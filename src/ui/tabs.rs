@@ -155,6 +155,13 @@ fn sql_tab<'a>(
     .height(32)
     .align_y(Alignment::Center);
 
+    if let Some(badge) = app
+        .tab(id)
+        .and_then(|tab| style::mode_badge(app.mode(tab.conn)))
+    {
+        toolbar = toolbar.push(rule::vertical(1)).push(badge);
+    }
+
     match conn.map(|c| &c.status) {
         Some(ConnStatus::Failed(e)) => {
             toolbar = toolbar.push(tooltip(
@@ -241,8 +248,11 @@ fn data_sort(t: &DataTab) -> Option<Sort> {
 }
 
 /// "+ Add row", or why rows of this table can't be edited.
-fn edit_controls<'a>(id: TabId, t: &'a DataTab) -> Element<'a, Message> {
-    match t.key_columns() {
+fn edit_controls<'a>(app: &App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
+    let badge = app
+        .tab(id)
+        .and_then(|tab| style::mode_badge(app.mode(tab.conn)));
+    let controls: Element<'a, Message> = match app.rows_editable(id) {
         Ok(_) => tooltip(
             button(text("+ Add row"))
                 .style(button::secondary)
@@ -255,6 +265,13 @@ fn edit_controls<'a>(id: TabId, t: &'a DataTab) -> Element<'a, Message> {
             .size(style::size::SMALL)
             .style(style::weak_text)
             .into(),
+    };
+    match badge {
+        Some(badge) => row![badge, controls]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
+        None => controls,
     }
 }
 
@@ -282,7 +299,7 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
         button(busy_label(busy, "⟳ Refresh", "Loading…", app.motion))
             .on_press_maybe((!busy).then_some(reload)),
         space().width(Fill),
-        edit_controls(id, t),
+        edit_controls(app, id, t),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -303,7 +320,7 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
             &t.query,
             Some(&t.database),
             data_sort(t),
-            t.editable(),
+            app.rows_editable(id).is_ok(),
         ))
         .into()
 }

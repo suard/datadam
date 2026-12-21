@@ -122,6 +122,10 @@ pub struct RowEditor {
     pub status: Status,
     /// When the last error appeared (it shakes).
     pub failed_at: Option<Instant>,
+    /// Name of a cautious connection: saving asks for confirmation first.
+    cautious: Option<String>,
+    /// Save was pressed on a cautious connection; waiting for "Save anyway".
+    confirming: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +134,8 @@ pub enum RowEditorMessage {
     Editor(usize, text_editor::Action),
     Null(usize, bool),
     Save,
+    /// Back from the "you are about to change data" confirmation.
+    Back,
     Cancel,
 }
 
@@ -174,7 +180,15 @@ impl RowEditor {
                 Status::Ready
             },
             failed_at: None,
+            cautious: None,
+            confirming: false,
         }
+    }
+
+    /// Asks for confirmation before saving, naming the connection.
+    pub fn with_caution(mut self, connection: Option<String>) -> Self {
+        self.cautious = connection;
+        self
     }
 
     /// The key of the row to fetch before the dialog is usable, if any.
@@ -287,6 +301,15 @@ impl RowEditor {
 
     pub fn update(&mut self, message: RowEditorMessage) -> RowEditorAction {
         match message {
+            // Editing again after Save takes the confirmation back.
+            RowEditorMessage::Line(..)
+            | RowEditorMessage::Editor(..)
+            | RowEditorMessage::Null(..)
+                if self.confirming =>
+            {
+                self.confirming = false;
+                return self.update(message);
+            }
             RowEditorMessage::Line(i, v) => {
                 if let Some(f) = self.fields.get_mut(i) {
                     f.line = Some(v);
@@ -313,10 +336,16 @@ impl RowEditor {
                 if matches!(self.status, Status::Ready | Status::Failed(_))
                     && let Some(edit) = self.edit()
                 {
+                    if self.cautious.is_some() && !self.confirming {
+                        self.confirming = true;
+                        return RowEditorAction::None;
+                    }
+                    self.confirming = false;
                     self.status = Status::Saving;
                     return RowEditorAction::Save(edit);
                 }
             }
+            RowEditorMessage::Back => self.confirming = false,
             RowEditorMessage::Cancel => return RowEditorAction::Cancel,
         }
         RowEditorAction::None
@@ -393,14 +422,40 @@ impl RowEditor {
             Mode::Edit(_) => "Save",
             Mode::Insert { .. } => "Add row",
         };
-        let buttons = row![
-            space().width(Fill),
-            button(save_label).on_press_maybe(edit.is_some().then_some(RowEditorMessage::Save)),
-            button("Cancel")
-                .style(button::secondary)
-                .on_press(RowEditorMessage::Cancel),
-        ]
-        .spacing(8);
+        let buttons: Element<'_, RowEditorMessage> = match (&self.cautious, self.confirming) {
+            (Some(name), true) => column![
+                container(
+                    text(format!(
+                        "⚠ You are about to change data on {name}. Check the SQL above."
+                    ))
+                    .style(style::caution_text),
+                )
+                .padding(8)
+                .width(Fill)
+                .style(style::caution_box),
+                row![
+                    space().width(Fill),
+                    button(text(format!("{save_label} anyway")))
+                        .style(style::caution_button)
+                        .on_press_maybe(edit.is_some().then_some(RowEditorMessage::Save)),
+                    button("Back")
+                        .style(button::secondary)
+                        .on_press(RowEditorMessage::Back),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10)
+            .into(),
+            _ => row![
+                space().width(Fill),
+                button(save_label).on_press_maybe(edit.is_some().then_some(RowEditorMessage::Save)),
+                button("Cancel")
+                    .style(button::secondary)
+                    .on_press(RowEditorMessage::Cancel),
+            ]
+            .spacing(8)
+            .into(),
+        };
 
         let form = column![
             column![
@@ -633,5 +688,30 @@ mod tests {
             panic!("expected an update")
         };
         assert_eq!(set, [("email".into(), EditValue::Text("a@b.c".into()))]);
+    }
+
+    #[test]
+    fn cautious_connection_asks_before_saving() {
+        let mut e = editor(Mode::Insert { from: None }).with_caution(Some("Prod".into()));
+        e.update(RowEditorMessage::Line(1, "Bob".into()));
+        assert!(matches!(
+            e.update(RowEditorMessage::Save),
+            RowEditorAction::None
+        ));
+        assert!(e.confirming);
+        // Editing again takes the confirmation back.
+        e.update(RowEditorMessage::Line(1, "Bobby".into()));
+        assert!(!e.confirming);
+        assert!(matches!(
+            e.update(RowEditorMessage::Save),
+            RowEditorAction::None
+        ));
+        e.update(RowEditorMessage::Back);
+        assert!(!e.confirming);
+        e.update(RowEditorMessage::Save);
+        assert!(matches!(
+            e.update(RowEditorMessage::Save),
+            RowEditorAction::Save(RowEdit::Insert { .. })
+        ));
     }
 }

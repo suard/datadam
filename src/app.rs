@@ -10,7 +10,7 @@ use iced::widget::pane_grid::{self, Axis, Configuration};
 use iced::widget::{Id, scrollable, text_editor};
 use iced::{Element, Event, Point, Subscription, Task, Theme, event, window};
 
-use crate::config::{AppConfig, ConnId, ConnectionConfig, DriverKind};
+use crate::config::{AppConfig, ConnId, ConnectionConfig, ConnectionMode, DriverKind};
 use crate::db::{Cell, ResultSet, RowKey, ServerInfo, TableInfo, TableStructure};
 use crate::sql;
 use crate::ui;
@@ -522,6 +522,21 @@ pub enum Message {
     /// The user confirmed deleting the row in `App::confirm_delete`.
     ConfirmDelete,
     CancelDelete,
+    /// Run the SQL in `App::confirm_run` (cautious connection).
+    ConfirmRun,
+    CancelRun,
+}
+
+/// SQL that changes data on a cautious connection, waiting for "Run anyway".
+pub struct PendingRun {
+    pub tab: TabId,
+    pub conn: ConnId,
+    pub database: Option<String>,
+    pub sql: String,
+    pub max_rows: usize,
+    /// The statements that write, for the confirmation.
+    pub writes: Vec<String>,
+    pub asked: Instant,
 }
 
 pub struct App {
@@ -542,6 +557,7 @@ pub struct App {
     pub deleting: bool,
     /// Asks for a connection's password when the keychain can't provide it.
     pub password_prompt: Option<PasswordPrompt>,
+    pub confirm_run: Option<PendingRun>,
     /// Whether the Dock icon has been set (macOS; done once the app runs).
     icon_set: bool,
     pub log: Vec<String>,
@@ -616,6 +632,7 @@ impl App {
             deleting: false,
             icon_set: false,
             password_prompt: None,
+            confirm_run: None,
             log: Vec::new(),
             panes,
             expanded: HashSet::new(),
@@ -763,6 +780,22 @@ impl App {
             .get(id)
             .map(|c| c.display_name())
             .unwrap_or_else(|| format!("#{id}"))
+    }
+
+    pub fn mode(&self, id: ConnId) -> ConnectionMode {
+        self.config.get(id).map(|c| c.mode).unwrap_or_default()
+    }
+
+    /// Whether rows of a data tab can be edited, or why not.
+    pub fn rows_editable(&self, tab: TabId) -> Result<(), String> {
+        let t = self.tab(tab).ok_or_else(String::new)?;
+        let TabKind::Data(d) = &t.kind else {
+            return Err(String::new());
+        };
+        if self.mode(t.conn) == ConnectionMode::ReadOnly {
+            return Err("Read-only: the connection is read only".into());
+        }
+        d.key_columns().map(|_| ())
     }
 
     fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
@@ -949,6 +982,8 @@ impl App {
                     self.dialog = None;
                 } else if self.password_prompt.is_some() {
                     return self.update(Message::PromptCancel);
+                } else if self.confirm_run.is_some() {
+                    self.confirm_run = None;
                 } else if self.confirm_delete.is_some() && !self.deleting {
                     self.confirm_delete = None;
                 } else if self
@@ -1187,6 +1222,16 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ConfirmRun => {
+                if let Some(p) = self.confirm_run.take() {
+                    self.start_run(p.tab, p.conn, p.database, p.sql, p.max_rows);
+                }
+                Task::none()
+            }
+            Message::CancelRun => {
+                self.confirm_run = None;
+                Task::none()
+            }
             Message::SortColumn(tab, column) => {
                 let Some(t) = self.tab_mut(tab) else {
                     return Task::none();
@@ -1423,16 +1468,68 @@ impl App {
         let Some(sql) = sql_to_run(&s.editor, script) else {
             return Task::none();
         };
+        let database = s.database.clone();
+        let max_rows = parse_limit(&s.max_rows, DEFAULT_MAX_ROWS);
+        let writes: Vec<String> = sql::write_statements(&sql)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        match self.mode(conn) {
+            ConnectionMode::ReadOnly if !writes.is_empty() => {
+                // Refuse the whole run: nothing is sent to the server.
+                if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+                    s.query.start();
+                }
+                let e = format!(
+                    "Connection is read only; nothing was run. This statement may change data: {}",
+                    one_line(&writes[0], 120)
+                );
+                self.handle_response(Response::QueryDone {
+                    tab,
+                    sql,
+                    result: Err(e),
+                });
+            }
+            ConnectionMode::Cautious if !writes.is_empty() => {
+                self.confirm_run = Some(PendingRun {
+                    tab,
+                    conn,
+                    database,
+                    sql,
+                    max_rows,
+                    writes,
+                    asked: self.motion.now,
+                });
+                self.animate(300);
+            }
+            _ => self.start_run(tab, conn, database, sql, max_rows),
+        }
+        Task::none()
+    }
+
+    fn start_run(
+        &mut self,
+        tab: TabId,
+        conn: ConnId,
+        database: Option<String>,
+        sql: String,
+        max_rows: usize,
+    ) {
+        let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+            return;
+        };
+        if s.query.running {
+            return;
+        }
         s.query.start();
         let req = Request::Execute {
             conn,
             tab,
-            database: s.database.clone(),
+            database,
             sql,
-            max_rows: parse_limit(&s.max_rows, DEFAULT_MAX_ROWS),
+            max_rows,
         };
         self.dispatch(conn, req);
-        Task::none()
     }
 
     // -----------------------------------------------------------------------
@@ -1897,6 +1994,9 @@ impl App {
                 );
             }
             Action::ReloadData(tab) => {
+                let read_only = self
+                    .tab(tab)
+                    .is_some_and(|t| self.mode(t.conn) == ConnectionMode::ReadOnly);
                 let Some(t) = self.tab_mut(tab) else { return };
                 let conn = t.conn;
                 let TabKind::Data(d) = &mut t.kind else {
@@ -1914,6 +2014,7 @@ impl App {
                     filter: d.filter.clone(),
                     order_by: d.order_by.clone(),
                     limit: parse_limit(&d.limit, DEFAULT_DATA_LIMIT),
+                    read_only,
                 };
                 self.dispatch(conn, req);
             }
@@ -1931,6 +2032,9 @@ impl App {
             }
             Action::AddRow(tab) => self.open_row_editor(tab, Mode::Insert { from: None }),
             Action::DeleteRow(tab, row) => {
+                if self.rows_editable(tab).is_err() {
+                    return;
+                }
                 if let Some(key) = self.data_tab(tab).and_then(|d| d.row_key(row)) {
                     self.confirm_delete = Some((tab, key, self.motion.now));
                     self.animate(300);
@@ -1968,11 +2072,13 @@ impl App {
         let Some(t) = self.tab(tab) else { return };
         let conn = t.conn;
         let TabKind::Data(d) = &t.kind else { return };
-        if !d.editable() {
+        if self.rows_editable(tab).is_err() {
             return;
         }
         let Some(specs) = d.field_specs() else { return };
-        let editor = RowEditor::new(tab, d.database.clone(), d.table.clone(), specs, mode);
+        let cautious = (self.mode(conn) == ConnectionMode::Cautious).then(|| self.conn_name(conn));
+        let editor = RowEditor::new(tab, d.database.clone(), d.table.clone(), specs, mode)
+            .with_caution(cautious);
         if let Some(key) = editor.fetch_key() {
             let req = Request::FetchRow {
                 conn,
@@ -2034,6 +2140,16 @@ fn shortcut(event: Event, status: event::Status, _window: window::Id) -> Option<
 
 /// Decides which SQL to run (like DBeaver):
 /// selection > statement under the cursor > everything (for a script).
+/// `s` on one line, cut to about `max` characters.
+pub fn one_line(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    } else {
+        flat
+    }
+}
+
 fn sql_to_run(editor: &text_editor::Content, script: bool) -> Option<String> {
     let text = editor.text();
     let picked = if script {

@@ -7,7 +7,7 @@
 //! DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test --test mysql_integration
 //! ```
 
-use datadam::config::{ConnectionConfig, DriverKind};
+use datadam::config::{ConnectionConfig, ConnectionMode, DriverKind};
 use datadam::db::{self, Cell, EditValue, RowEdit, RowKey, TableKind};
 
 fn config() -> Option<ConnectionConfig> {
@@ -199,4 +199,52 @@ async fn end_to_end() {
         .await
         .unwrap();
     conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn read_only_session_refuses_writes() {
+    let Some(mut cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let rw = db::connect(&cfg).await.expect("connect");
+    rw.execute(
+        "CREATE DATABASE IF NOT EXISTS datadam_ro;
+         CREATE TABLE IF NOT EXISTS datadam_ro.t (id INT PRIMARY KEY);
+         REPLACE INTO datadam_ro.t VALUES (1);",
+        None,
+        10,
+    )
+    .await
+    .expect("setup");
+
+    cfg.mode = ConnectionMode::ReadOnly;
+    let ro = db::connect(&cfg).await.expect("connect read-only");
+    let sets = ro
+        .execute("SELECT COUNT(*) FROM t", Some("datadam_ro"), 10)
+        .await
+        .expect("reading still works");
+    assert!(matches!(&sets[0].rows[0][0], Cell::Text(s) if s == "1"));
+
+    // Several times, so more than one pooled connection is checked.
+    for _ in 0..3 {
+        let e = ro
+            .execute("UPDATE t SET id = 2", Some("datadam_ro"), 10)
+            .await
+            .expect_err("the server must refuse writes");
+        assert!(format!("{e:#}").contains("READ ONLY"), "{e:#}");
+    }
+    let e = ro
+        .apply_edit(&RowEdit::Delete {
+            database: "datadam_ro".into(),
+            table: "t".into(),
+            key: RowKey(vec![("id".into(), "1".into())]),
+        })
+        .await
+        .expect_err("row edits are refused too");
+    assert!(format!("{e:#}").contains("READ ONLY"), "{e:#}");
+
+    rw.execute("DROP DATABASE datadam_ro", None, 10)
+        .await
+        .expect("cleanup");
 }

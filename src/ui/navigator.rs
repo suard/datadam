@@ -95,7 +95,7 @@ fn connection_rows<'a>(
         ConnStatus::Connected(_) => Dot::Connected,
         ConnStatus::Failed(_) => Dot::Failed,
     };
-    let label = row![
+    let mut label = row![
         anim::status_dot(dot, state.since, app.motion),
         text(name).font(style::BOLD),
         text(driver)
@@ -104,6 +104,9 @@ fn connection_rows<'a>(
     ]
     .spacing(6)
     .align_y(Alignment::Center);
+    if let Some(badge) = style::mode_badge(app.mode(id)) {
+        label = label.push(badge);
+    }
 
     let mut rows = vec![tree_row(
         app,

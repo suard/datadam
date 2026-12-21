@@ -29,6 +29,36 @@ impl DriverKind {
     }
 }
 
+/// What a connection may do. A guard rail against accidents (e.g. on
+/// production), not a security boundary: use database grants for that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMode {
+    /// Only reads: writing SQL and row edits are refused, and the session is
+    /// `READ ONLY` on the server too.
+    ReadOnly,
+    #[default]
+    Normal,
+    /// Reads and writes, but asks for confirmation before changing data.
+    Cautious,
+}
+
+impl ConnectionMode {
+    pub const ALL: [ConnectionMode; 3] = [
+        ConnectionMode::ReadOnly,
+        ConnectionMode::Normal,
+        ConnectionMode::Cautious,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnectionMode::ReadOnly => "Read only",
+            ConnectionMode::Normal => "Normal",
+            ConnectionMode::Cautious => "Cautious",
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ConnectionConfig {
     pub id: ConnId,
@@ -54,6 +84,8 @@ pub struct ConnectionConfig {
     pub use_tls: bool,
     #[serde(default)]
     pub tls_accept_invalid_certs: bool,
+    #[serde(default)]
+    pub mode: ConnectionMode,
 }
 
 fn yes() -> bool {
@@ -77,6 +109,7 @@ impl std::fmt::Debug for ConnectionConfig {
             .field("database", &self.database)
             .field("use_tls", &self.use_tls)
             .field("tls_accept_invalid_certs", &self.tls_accept_invalid_certs)
+            .field("mode", &self.mode)
             .finish()
     }
 }
@@ -96,6 +129,7 @@ impl ConnectionConfig {
             database: None,
             use_tls: false,
             tls_accept_invalid_certs: false,
+            mode: ConnectionMode::Normal,
         }
     }
 
@@ -227,8 +261,19 @@ mod tests {
         assert_eq!(cfg.legacy_password.as_deref(), Some("old-secret"));
         assert!(cfg.password.is_empty());
         assert!(cfg.save_password);
+        assert_eq!(cfg.mode, ConnectionMode::Normal);
         // Written back as long as it has not been migrated.
         assert!(serde_json::to_string(&cfg).unwrap().contains("old-secret"));
+    }
+
+    #[test]
+    fn mode_round_trips() {
+        let mut cfg = ConnectionConfig::new(DriverKind::MySql);
+        cfg.mode = ConnectionMode::ReadOnly;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""mode":"read_only""#), "{json}");
+        let back: ConnectionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mode, ConnectionMode::ReadOnly);
     }
 
     #[cfg(unix)]

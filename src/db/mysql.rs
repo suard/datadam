@@ -17,7 +17,7 @@ use super::{
     Cell, ColumnInfo, ColumnMeta, Connection, EditValue, IndexInfo, ResultSet, RowEdit, RowKey,
     ServerInfo, TableInfo, TableKind, TableStructure,
 };
-use crate::config::{ConnectionConfig, DriverKind};
+use crate::config::{ConnectionConfig, ConnectionMode, DriverKind};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BINARY_CHARSET: u16 = 63;
@@ -40,6 +40,11 @@ impl MySqlConnection {
                 PoolOpts::default()
                     .with_constraints(PoolConstraints::new(0, 8).expect("valid pool limits")),
             );
+        if cfg.mode == ConnectionMode::ReadOnly {
+            // Run on every new pooled connection and again after each reset,
+            // so the server refuses writes the SQL check might have missed.
+            builder = builder.setup(vec!["SET SESSION TRANSACTION READ ONLY"]);
+        }
         if cfg.use_tls {
             builder = builder.ssl_opts(Some(
                 SslOpts::default().with_danger_accept_invalid_certs(cfg.tls_accept_invalid_certs),

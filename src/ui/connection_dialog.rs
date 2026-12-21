@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use iced::{Alignment, Element, Fill, Length};
 
-use crate::config::{ConnectionConfig, DriverKind};
+use crate::config::{ConnectionConfig, ConnectionMode, DriverKind};
 use crate::ui::anim::{self, Motion};
 use crate::ui::style;
 
@@ -44,6 +44,7 @@ pub enum DialogMessage {
     Database(String),
     UseTls(bool),
     AcceptInvalidCerts(bool),
+    Mode(ConnectionMode),
     Test,
     Save,
     Cancel,
@@ -113,6 +114,7 @@ impl ConnectionDialog {
             DialogMessage::Database(v) => self.database_text = v,
             DialogMessage::UseTls(v) => self.cfg.use_tls = v,
             DialogMessage::AcceptInvalidCerts(v) => self.cfg.tls_accept_invalid_certs = v,
+            DialogMessage::Mode(m) => self.cfg.mode = m,
             DialogMessage::Test => match self.build() {
                 Ok(mut cfg) => {
                     self.test = TestState::Running;
@@ -213,6 +215,29 @@ impl ConnectionDialog {
         ]
         .spacing(6);
 
+        let modes = row(ConnectionMode::ALL.into_iter().map(|m| {
+            button(text(m.label()))
+                .style(style::toggle(self.cfg.mode == m))
+                .on_press(DialogMessage::Mode(m))
+                .into()
+        }))
+        .spacing(4);
+        let mode_hint = match self.cfg.mode {
+            ConnectionMode::ReadOnly => {
+                "Only reads: writing SQL and row edits are refused. A guard against \
+                 mistakes; for real protection give the user read-only grants."
+            }
+            ConnectionMode::Normal => "Reads and writes.",
+            ConnectionMode::Cautious => "Reads and writes, but asks before changing data.",
+        };
+        let mode = column![
+            modes,
+            text(mode_hint)
+                .size(style::size::SMALL)
+                .style(style::weak_text),
+        ]
+        .spacing(6);
+
         // The result slides in from the left; a failure shakes.
         let shown = motion.progress(self.tested_at, 300);
         let slide = anim::lerp(-16.0, 0.0, shown);
@@ -277,6 +302,7 @@ impl ConnectionDialog {
                 text_input("(optional)", &self.database_text).on_input(DialogMessage::Database)
             ),
             field("TLS", tls).align_y(Alignment::Start),
+            field("Mode", mode).align_y(Alignment::Start),
             status,
             rule::horizontal(1),
             buttons,

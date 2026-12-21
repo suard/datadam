@@ -303,3 +303,67 @@ pub fn error_box(flash: f32) -> impl Fn(&Theme) -> container::Style {
         }
     }
 }
+
+/// Orange for cautious connections and their confirmations.
+pub fn caution_color() -> Color {
+    iced::color!(0xd9731a)
+}
+
+pub fn caution_text(_theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(caution_color()),
+    }
+}
+
+/// Box around a "you are about to change data" warning.
+pub fn caution_box(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(Background::Color(super::anim::mix(
+            palette.background.weak.color,
+            caution_color(),
+            0.15,
+        ))),
+        border: Border {
+            color: caution_color(),
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Orange "do it anyway" button.
+pub fn caution_button(theme: &Theme, status: button::Status) -> button::Style {
+    let base = button::primary(theme, status);
+    let color = match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            super::anim::mix(caution_color(), Color::BLACK, 0.15)
+        }
+        button::Status::Disabled => caution_color().scale_alpha(0.5),
+        button::Status::Active => caution_color(),
+    };
+    button::Style {
+        background: Some(Background::Color(color)),
+        text_color: Color::WHITE,
+        ..base
+    }
+}
+
+/// Small badge showing a connection's mode, `None` for normal connections.
+pub fn mode_badge<'a, M: 'a>(mode: crate::config::ConnectionMode) -> Option<iced::Element<'a, M>> {
+    use crate::config::ConnectionMode;
+    let (label, color) = match mode {
+        ConnectionMode::Normal => return None,
+        ConnectionMode::ReadOnly => ("🔒 read only", None),
+        ConnectionMode::Cautious => ("⚠ cautious", Some(caution_color())),
+    };
+    Some(
+        iced::widget::text(label)
+            .size(size::SMALL)
+            .style(move |theme: &Theme| text::Style {
+                color: Some(color.unwrap_or_else(|| weak_color(theme))),
+            })
+            .into(),
+    )
+}

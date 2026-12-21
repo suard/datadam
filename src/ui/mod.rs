@@ -17,9 +17,9 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Point, Vector};
 
 use crate::app::{
-    Action, App, MainPane, Menu, Message, OpenMenu, TOAST_EXIT_MS, ThemeChoice, Toast,
+    Action, App, MainPane, Menu, Message, OpenMenu, PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
 };
-use crate::config::DriverKind;
+use crate::config::{ConnectionMode, DriverKind};
 use crate::db::mysql::quote_ident;
 
 const MENU_BAR_HEIGHT: f32 = 32.0;
@@ -57,6 +57,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if let Some(prompt) = &app.password_prompt {
         let shown = app.motion.progress(Some(prompt.opened), 220);
         layers = layers.push(modal(password_prompt(prompt), shown));
+    }
+    if let Some(run) = &app.confirm_run {
+        let shown = app.motion.progress(Some(run.asked), 220);
+        layers = layers.push(modal(confirm_run(app, run), shown));
     }
     if let Some((_, key, asked)) = &app.confirm_delete {
         let shown = app.motion.progress(Some(*asked), 220);
@@ -114,6 +118,19 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                 );
             }
             title = title.push(text(&tab.title).size(style::size::BODY));
+            match app.mode(tab.conn) {
+                ConnectionMode::ReadOnly => {
+                    title = title.push(text("🔒").size(style::size::SMALL));
+                }
+                ConnectionMode::Cautious => {
+                    title = title.push(
+                        text("⚠")
+                            .size(style::size::SMALL)
+                            .style(style::caution_text),
+                    );
+                }
+                ConnectionMode::Normal => {}
+            }
             let label = button(title)
                 .style(style::toggle(active))
                 .on_press(Message::Do(Action::ActivateTab(tab.id)));
@@ -209,6 +226,13 @@ fn confirm_delete<'a>(app: &'a App, key: &'a crate::db::RowKey) -> Element<'a, M
         .and_then(|(tab, ..)| app.data_tab(*tab))
         .map(|d| format!("{}.{}", d.database, d.table))
         .unwrap_or_default();
+    // On a cautious connection the confirmation is orange and names it.
+    let cautious = app
+        .confirm_delete
+        .as_ref()
+        .and_then(|(tab, ..)| app.tab(*tab))
+        .filter(|t| app.mode(t.conn) == ConnectionMode::Cautious)
+        .map(|t| app.conn_name(t.conn));
     let busy = app.deleting;
     let delete_label: Element<'a, Message> = if busy {
         row![anim::spinner(14.0, app.motion), text("Deleting…")]
@@ -224,11 +248,19 @@ fn confirm_delete<'a>(app: &'a App, key: &'a crate::db::RowKey) -> Element<'a, M
             .font(style::BOLD),
         anim::progress_line(busy, app.motion),
         text(format!("Row {} will be deleted from {table}.", key.label())),
+        match &cautious {
+            Some(name) => caution_note(format!("This changes data on {name}.")),
+            None => space().height(0).into(),
+        },
         text("This can't be undone.").style(style::weak_text),
         row![
             space().width(Fill),
             button(delete_label)
-                .style(button::danger)
+                .style(if cautious.is_some() {
+                    style::caution_button
+                } else {
+                    button::danger
+                })
                 .on_press_maybe((!busy).then_some(Message::ConfirmDelete)),
             button("Cancel")
                 .style(button::secondary)
@@ -240,6 +272,72 @@ fn confirm_delete<'a>(app: &'a App, key: &'a crate::db::RowKey) -> Element<'a, M
     container(content)
         .padding(16)
         .width(420)
+        .style(style::popup)
+        .into()
+}
+
+/// An orange "you are about to change data" note.
+fn caution_note<'a>(message: String) -> Element<'a, Message> {
+    container(text(format!("⚠ {message}")).style(style::caution_text))
+        .padding(8)
+        .width(Fill)
+        .style(style::caution_box)
+        .into()
+}
+
+/// How many writing statements the run confirmation lists.
+const CONFIRM_RUN_SHOWN: usize = 5;
+
+/// Asks before SQL that changes data runs on a cautious connection.
+fn confirm_run<'a>(app: &'a App, run: &'a PendingRun) -> Element<'a, Message> {
+    let name = app.conn_name(run.conn);
+    let mut statements = column![].spacing(4);
+    for stmt in run.writes.iter().take(CONFIRM_RUN_SHOWN) {
+        statements = statements.push(
+            text(crate::app::one_line(stmt, 90))
+                .font(style::MONO)
+                .size(style::size::SMALL),
+        );
+    }
+    if run.writes.len() > CONFIRM_RUN_SHOWN {
+        statements = statements.push(
+            text(format!(
+                "… and {} more",
+                run.writes.len() - CONFIRM_RUN_SHOWN
+            ))
+            .size(style::size::SMALL)
+            .style(style::weak_text),
+        );
+    }
+    let count = match run.writes.len() {
+        1 => "This statement may change data:".to_string(),
+        n => format!("These {n} statements may change data:"),
+    };
+    let content = column![
+        text("Change data?")
+            .size(style::size::TITLE)
+            .font(style::BOLD),
+        caution_note(format!("You are about to change data on {name}.")),
+        text(count),
+        container(statements)
+            .padding(8)
+            .width(Fill)
+            .style(style::pane),
+        row![
+            space().width(Fill),
+            button("Run anyway")
+                .style(style::caution_button)
+                .on_press(Message::ConfirmRun),
+            button("Cancel")
+                .style(button::secondary)
+                .on_press(Message::CancelRun),
+        ]
+        .spacing(8),
+    ]
+    .spacing(10);
+    container(content)
+        .padding(16)
+        .width(560)
         .style(style::popup)
         .into()
 }
@@ -509,7 +607,7 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                 ),
                 entry("Copy all (TSV with header)", Message::CopyResult(*tab)),
             ];
-            if app.data_tab(*tab).is_some_and(|d| d.editable()) {
+            if app.rows_editable(*tab).is_ok() {
                 items.extend([
                     Item::Separator,
                     entry("Edit row…", Message::Do(Action::EditRow(*tab, *row))),

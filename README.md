@@ -21,6 +21,11 @@ First version: **MySQL** and **MariaDB**.
   every time.
   They are stored in `~/.config/datadam/connections.json` (Linux; on macOS/Windows the
   default config directory).
+- **Connection modes**: *Read only* refuses writing SQL (before anything is sent) and row
+  edits, and runs every session as `SET SESSION TRANSACTION READ ONLY` so the server refuses
+  what slips through. *Cautious* asks for confirmation, naming the connection, before SQL or
+  a row edit changes data. *Normal* does neither. This is a guard against mistakes, not a
+  security boundary: for real protection give the database user read-only grants.
 - **Database Navigator**: connection → databases → tables/views, loaded lazily when expanded.
   Right-click for context menus, double-click a table to open its data.
 - **SQL editor** with syntax highlighting, a choice of default database and a row limit.

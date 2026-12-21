@@ -340,9 +340,117 @@ pub fn statement_at(text: &str, cursor: usize) -> Option<Range<usize>> {
     best
 }
 
+/// Statement kinds that only read. A statement counts as reading only when it
+/// starts with one of these and contains nothing that writes (see `is_write`).
+const READ_STARTS: &[&str] = &[
+    "DESC", "DESCRIBE", "EXPLAIN", "HELP", "SELECT", "SHOW", "TABLE", "USE", "VALUES", "WITH",
+];
+
+/// Whether a single statement may change data, settings or the session.
+///
+/// Fail safe: anything that is not clearly a read counts as a write, including
+/// `SET` (it could turn a read-only session back to read-write), transactions,
+/// `CALL`, `DO` and unknown statements. A read statement still counts as a
+/// write when it contains `INSERT`/`REPLACE` (not as a function call),
+/// `UPDATE` (except `FOR UPDATE`), `DELETE`, `OUTFILE` or `DUMPFILE`, or a
+/// MySQL executable comment (`/*! ... */`). Strings and normal comments are
+/// ignored.
+pub fn is_write(statement: &str) -> bool {
+    let mut words: Vec<String> = Vec::new();
+    for tok in tokenize(statement) {
+        let text = &statement[tok.range.clone()];
+        match tok.kind {
+            TokenKind::Whitespace | TokenKind::String | TokenKind::QuotedIdent => {}
+            TokenKind::Comment => {
+                if text.starts_with("/*!") || text.starts_with("/*M!") {
+                    return true;
+                }
+            }
+            TokenKind::Keyword | TokenKind::Word => words.push(text.to_ascii_uppercase()),
+            _ => words.push(text.to_string()),
+        }
+    }
+    let Some(first) = words.first() else {
+        return false;
+    };
+    if first != "(" && !READ_STARTS.contains(&first.as_str()) {
+        return true;
+    }
+    words.iter().enumerate().any(|(i, w)| match w.as_str() {
+        "DELETE" | "OUTFILE" | "DUMPFILE" => true,
+        "INSERT" | "REPLACE" => words.get(i + 1).map(String::as_str) != Some("("),
+        "UPDATE" => i == 0 || words[i - 1] != "FOR",
+        _ => false,
+    })
+}
+
+/// The statements in `sql` that may change something (see `is_write`).
+pub fn write_statements(sql: &str) -> Vec<&str> {
+    split_statements(sql)
+        .into_iter()
+        .map(|r| &sql[r])
+        .filter(|s| is_write(s))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_are_not_writes() {
+        for sql in [
+            "SELECT * FROM t WHERE name = 'DELETE me'",
+            "select id from t for update",
+            "SELECT REPLACE(name, 'a', 'b'), INSERT(name, 1, 2, 'x') FROM t",
+            "  -- delete everything?\n SHOW TABLES",
+            "DESCRIBE t",
+            "desc t",
+            "EXPLAIN SELECT 1",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "(SELECT 1) UNION (SELECT 2)",
+            "USE shop",
+            "SELECT `delete` FROM t /* update */",
+            "",
+        ] {
+            assert!(!is_write(sql), "{sql:?} must count as a read");
+        }
+    }
+
+    #[test]
+    fn writes_and_unknowns_are_writes() {
+        for sql in [
+            "UPDATE t SET a = 1",
+            "insert into t values (1)",
+            "REPLACE INTO t VALUES (1)",
+            "DELETE FROM t",
+            "DROP TABLE t",
+            "TRUNCATE t",
+            "ALTER TABLE t ADD c INT",
+            "SET SESSION TRANSACTION READ WRITE",
+            "START TRANSACTION READ WRITE",
+            "CALL p()",
+            "GRANT ALL ON *.* TO x",
+            "SELECT * FROM t INTO OUTFILE '/tmp/x'",
+            "SELECT 1 INTO DUMPFILE '/tmp/x'",
+            "EXPLAIN DELETE FROM t",
+            "WITH x AS (SELECT 1) UPDATE t SET a = 1",
+            "SELECT 1 /*! , (DELETE FROM t) */",
+            "ANALYZE SELECT 1",
+            "frobnicate",
+        ] {
+            assert!(is_write(sql), "{sql:?} must count as a write");
+        }
+    }
+
+    #[test]
+    fn finds_the_writing_statements_in_a_script() {
+        let sql = "SELECT 1; UPDATE t SET a = ';'; SHOW TABLES; DELETE FROM t";
+        assert_eq!(
+            write_statements(sql),
+            vec!["UPDATE t SET a = ';'", "DELETE FROM t"]
+        );
+    }
 
     #[test]
     fn keywords_are_sorted() {
