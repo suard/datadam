@@ -4,9 +4,9 @@
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, column, container, mouse_area, row, scrollable, space, text, tooltip};
-use iced::{Element, Fill, Length};
+use iced::{Element, Fill, Length, mouse};
 
-use crate::app::{GridScroll, Menu, Message, grid_body_id, grid_header_id};
+use crate::app::{GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
 use crate::db::{Cell, ResultSet};
 use crate::ui::navigator::tip;
 use crate::ui::style;
@@ -17,12 +17,19 @@ const NUMBER_WIDTH: f32 = 52.0;
 const TEXT_SIZE: f32 = style::size::BODY;
 const CHAR_WIDTH: f32 = 8.0;
 const MIN_COL_WIDTH: f32 = 60.0;
+/// Room for the sort arrow next to a column name.
+const SORT_ARROW_WIDTH: f32 = 14.0;
 const MAX_COL_WIDTH: f32 = 360.0;
 /// Rows drawn above and below the visible area, so fast scrolling looks smooth.
 const OVERSCAN: usize = 10;
 const MAX_INLINE_CHARS: usize = 200;
 
-pub fn result_grid<'a>(tab: TabId, rs: &'a ResultSet, scroll: GridScroll) -> Element<'a, Message> {
+pub fn result_grid<'a>(
+    tab: TabId,
+    rs: &'a ResultSet,
+    scroll: GridScroll,
+    sort: Option<Sort>,
+) -> Element<'a, Message> {
     if !rs.has_rows() {
         let mut msg = format!("{} row(s) affected", rs.affected_rows);
         if let Some(id) = rs.last_insert_id {
@@ -38,21 +45,42 @@ pub fn result_grid<'a>(tab: TabId, rs: &'a ResultSet, scroll: GridScroll) -> Ele
         text("#").size(TEXT_SIZE).style(style::weak_text).into(),
         NUMBER_WIDTH,
     ))
-    .chain(rs.columns.iter().zip(&widths).map(|(col, &w)| {
-        tooltip(
-            grid_cell(
-                text(&col.name)
-                    .size(TEXT_SIZE)
-                    .font(style::BOLD)
-                    .wrapping(Wrapping::None)
-                    .into(),
-                w,
-            ),
-            tip(format!("{}\n{}", col.name, col.type_name)),
-            tooltip::Position::Bottom,
-        )
-        .into()
-    })));
+    .chain(
+        rs.columns
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(i, (col, &w))| {
+                let dir = sort.filter(|s| s.column == i).map(|s| s.descending);
+                let (arrow, next) = match dir {
+                    None => ("", "ascending"),
+                    Some(false) => ("↑", "descending"),
+                    Some(true) => ("↓", "off"),
+                };
+                let label = row![
+                    text(&col.name)
+                        .size(TEXT_SIZE)
+                        .font(style::BOLD)
+                        .wrapping(Wrapping::None),
+                    text(arrow)
+                        .size(TEXT_SIZE)
+                        .font(style::BOLD)
+                        .style(style::accent_text),
+                ]
+                .spacing(4);
+                tooltip(
+                    mouse_area(grid_cell(label.into(), w))
+                        .on_press(Message::SortColumn(tab, i))
+                        .interaction(mouse::Interaction::Pointer),
+                    tip(format!(
+                        "{}\n{}\nClick to sort {next}",
+                        col.name, col.type_name
+                    )),
+                    tooltip::Position::Bottom,
+                )
+                .into()
+            }),
+    ));
     let header = scrollable(
         container(header)
             .style(style::grid_header)
@@ -182,7 +210,8 @@ fn column_widths(rs: &ResultSet) -> Vec<f32> {
                 .max()
                 .unwrap_or(0)
                 .max(col.name.chars().count());
-            (widest as f32 * CHAR_WIDTH + 14.0).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
+            (widest as f32 * CHAR_WIDTH + 14.0 + SORT_ARROW_WIDTH)
+                .clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
         })
         .collect()
 }

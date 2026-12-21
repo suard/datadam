@@ -10,7 +10,7 @@ use iced::{Alignment, Element, Fill};
 
 use crate::app::{
     Action, App, ConnState, ConnStatus, CopyTarget, DataTab, DbChoice, Load, Message, QueryState,
-    SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind,
+    Sort, SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind,
 };
 use crate::config::DriverKind;
 use crate::db::{ColumnInfo, IndexInfo};
@@ -179,9 +179,15 @@ fn sql_tab<'a>(
     let split = pane_grid(&t.split, move |_pane, kind, _maximized| {
         let body: Element<'a, Message> = match kind {
             SqlPane::Editor => editor(id, t),
-            SqlPane::Results => container(query_results(app, id, &t.query, t.database.as_deref()))
-                .padding(iced::Padding::ZERO.top(6))
-                .into(),
+            SqlPane::Results => container(query_results(
+                app,
+                id,
+                &t.query,
+                t.database.as_deref(),
+                t.query.sort,
+            ))
+            .padding(iced::Padding::ZERO.top(6))
+            .into(),
         };
         pane_grid::Content::new(body)
     })
@@ -217,6 +223,21 @@ fn editor(id: TabId, t: &SqlTab) -> Element<'_, Message> {
 // ---------------------------------------------------------------------------
 // Data viewer
 // ---------------------------------------------------------------------------
+
+/// The header-click sort of a data tab, as a column of the shown result.
+fn data_sort(t: &DataTab) -> Option<Sort> {
+    let (name, descending) = t.sort.as_ref()?;
+    let column = t
+        .query
+        .selected_result()?
+        .columns
+        .iter()
+        .position(|c| &c.name == name)?;
+    Some(Sort {
+        column,
+        descending: *descending,
+    })
+}
 
 fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
     let reload = Message::Do(Action::ReloadData(id));
@@ -255,7 +276,13 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
         );
     }
     content
-        .push(query_results(app, id, &t.query, Some(&t.database)))
+        .push(query_results(
+            app,
+            id,
+            &t.query,
+            Some(&t.database),
+            data_sort(t),
+        ))
         .into()
 }
 
@@ -268,6 +295,7 @@ fn query_results<'a>(
     id: TabId,
     q: &'a QueryState,
     database: Option<&'a str>,
+    sort: Option<Sort>,
 ) -> Element<'a, Message> {
     let motion = app.motion;
     if q.running {
@@ -370,7 +398,7 @@ fn query_results<'a>(
         .style(style::flash(flash));
 
     // The grid fades in and rises a few pixels.
-    let grid = container(result_grid(id, rs, q.scroll))
+    let grid = container(result_grid(id, rs, q.scroll, sort))
         .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
         .style(style::fade_in(appear));
 

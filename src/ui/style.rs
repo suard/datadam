@@ -77,6 +77,12 @@ pub fn weak_text(theme: &Theme) -> text::Style {
     }
 }
 
+pub fn accent_text(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(theme.palette().primary),
+    }
+}
+
 pub fn error_text(theme: &Theme) -> text::Style {
     text::Style {
         color: Some(theme.palette().danger),

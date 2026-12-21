@@ -16,6 +16,9 @@ First version: **MySQL** and **MariaDB**.
   - `Ctrl+Enter`: the selection, or else the statement under the cursor (like DBeaver)
   - `Ctrl+Shift+Enter`: the whole script; each statement gets its own result tab
 - **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`.
+- **Sort by clicking a column header**: ascending, descending, then off. In the data viewer
+  this sets `ORDER BY` and reloads, so it holds beyond the row limit; in SQL results it sorts
+  the fetched rows (numbers by value, `NULL` first).
 - **Structure** per table: columns, indexes and DDL (`SHOW CREATE TABLE`).
 - **Result grid** with virtual scrolling, NULL display, BLOB preview and copying
   (cell, row or everything as TSV).

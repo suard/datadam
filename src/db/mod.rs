@@ -26,6 +26,24 @@ pub enum Cell {
 }
 
 impl Cell {
+    /// Order for sorting a result column: NULL first (as in MySQL), then numbers
+    /// by value, then other text case-insensitively, then binary data by length.
+    /// Grouping by kind first keeps the order total for mixed columns.
+    pub fn sort_cmp(&self, other: &Cell) -> std::cmp::Ordering {
+        self.sort_key().cmp_key(&other.sort_key())
+    }
+
+    fn sort_key(&self) -> SortKey<'_> {
+        match self {
+            Cell::Null => SortKey::Null,
+            Cell::Text(s) => match s.trim().parse::<f64>() {
+                Ok(n) if !n.is_nan() => SortKey::Number(n),
+                _ => SortKey::Text(s),
+            },
+            Cell::Binary { len, .. } => SortKey::Binary(*len),
+        }
+    }
+
     /// Text as it goes to the clipboard.
     pub fn to_clipboard(&self) -> String {
         match self {
@@ -150,5 +168,60 @@ pub async fn connect(cfg: &ConnectionConfig) -> Result<Arc<dyn Connection>> {
         DriverKind::MySql | DriverKind::MariaDb => {
             Ok(Arc::new(mysql::MySqlConnection::connect(cfg).await?))
         }
+    }
+}
+
+enum SortKey<'a> {
+    Null,
+    Number(f64),
+    Text(&'a str),
+    Binary(usize),
+}
+
+impl SortKey<'_> {
+    fn rank(&self) -> u8 {
+        match self {
+            SortKey::Null => 0,
+            SortKey::Number(_) => 1,
+            SortKey::Text(_) => 2,
+            SortKey::Binary(_) => 3,
+        }
+    }
+
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (SortKey::Number(a), SortKey::Number(b)) => a.total_cmp(b),
+            (SortKey::Text(a), SortKey::Text(b)) => a
+                .to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b)),
+            (SortKey::Binary(a), SortKey::Binary(b)) => a.cmp(b),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cell;
+
+    fn text(s: &str) -> Cell {
+        Cell::Text(s.into())
+    }
+
+    #[test]
+    fn sort_cmp_orders_nulls_numbers_and_text() {
+        let mut cells = [
+            text("10"),
+            Cell::Null,
+            text("9"),
+            text("-2.5"),
+            text("b"),
+            text("A"),
+            text("1a"),
+        ];
+        cells.sort_by(Cell::sort_cmp);
+        let shown: Vec<String> = cells.iter().map(Cell::to_clipboard).collect();
+        assert_eq!(shown, ["NULL", "-2.5", "9", "10", "1a", "A", "b"]);
     }
 }

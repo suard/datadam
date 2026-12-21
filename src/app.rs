@@ -11,7 +11,7 @@ use iced::widget::{Id, scrollable, text_editor};
 use iced::{Element, Event, Point, Subscription, Task, Theme, event, window};
 
 use crate::config::{AppConfig, ConnId, ConnectionConfig, DriverKind};
-use crate::db::{ResultSet, ServerInfo, TableInfo, TableStructure};
+use crate::db::{Cell, ResultSet, ServerInfo, TableInfo, TableStructure};
 use crate::sql;
 use crate::ui;
 use crate::ui::anim::Motion;
@@ -108,6 +108,33 @@ pub struct QueryState {
     pub scroll: GridScroll,
     /// When the last run finished (flash, count-up, fade-in, shake).
     pub finished: Option<Instant>,
+    /// Client-side sort of the selected result (SQL tabs).
+    pub sort: Option<Sort>,
+    /// Rows of the selected result in the order the server sent them, kept
+    /// while it is sorted so the sort can be undone.
+    natural: Option<Vec<Vec<Cell>>>,
+}
+
+/// Sort on one result column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sort {
+    pub column: usize,
+    pub descending: bool,
+}
+
+/// Next step when a column header is clicked: ascending → descending → off.
+fn next_sort(current: Option<Sort>, column: usize) -> Option<Sort> {
+    match current {
+        Some(s) if s.column == column && !s.descending => Some(Sort {
+            column,
+            descending: true,
+        }),
+        Some(s) if s.column == column => None,
+        _ => Some(Sort {
+            column,
+            descending: false,
+        }),
+    }
 }
 
 impl QueryState {
@@ -115,6 +142,42 @@ impl QueryState {
         self.running = true;
         self.started = Some(Instant::now());
         self.error = None;
+    }
+
+    /// Index of the result that is shown.
+    fn selected_index(&self) -> usize {
+        self.selected.min(self.results.len().saturating_sub(1))
+    }
+
+    /// Sorts the shown result on the client, or restores the server order.
+    fn sort_by(&mut self, sort: Option<Sort>) {
+        let i = self.selected_index();
+        let Some(rs) = self.results.get_mut(i) else {
+            return;
+        };
+        let natural = self.natural.get_or_insert_with(|| rs.rows.clone());
+        rs.rows = natural.clone();
+        if let Some(s) = sort {
+            rs.rows.sort_by(|a, b| {
+                let ord = match (a.get(s.column), b.get(s.column)) {
+                    (Some(x), Some(y)) => x.sort_cmp(y),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if s.descending { ord.reverse() } else { ord }
+            });
+        } else {
+            self.natural = None;
+        }
+        self.sort = sort;
+    }
+
+    /// Forgets the client-side sort, putting the shown result back in server order.
+    fn clear_sort(&mut self) {
+        if self.sort.is_some() {
+            self.sort_by(None);
+        }
+        self.sort = None;
+        self.natural = None;
     }
 
     pub fn selected_result(&self) -> Option<&ResultSet> {
@@ -143,6 +206,9 @@ pub struct DataTab {
     pub table: String,
     pub filter: String,
     pub order_by: String,
+    /// Column (by name) and direction picked by clicking a header; `None` when
+    /// ORDER BY was typed by hand or is empty.
+    pub sort: Option<(String, bool)>,
     pub limit: String,
     pub query: QueryState,
 }
@@ -359,6 +425,8 @@ pub enum Message {
     OrderBy(TabId, String),
     Limit(TabId, String),
     SelectResult(TabId, usize),
+    /// Click on a result column header: sort ascending, descending, then off.
+    SortColumn(TabId, usize),
     StructureView(TabId, StructureView),
     SplitResized(TabId, pane_grid::ResizeEvent),
     GridScrolled(TabId, scrollable::Viewport),
@@ -859,6 +927,7 @@ impl App {
                 }) = self.tab_mut(tab)
                 {
                     d.order_by = v;
+                    d.sort = None;
                 }
                 Task::none()
             }
@@ -875,12 +944,65 @@ impl App {
             Message::SelectResult(tab, i) => {
                 let now = self.motion.now;
                 if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
+                    q.clear_sort();
                     q.selected = i;
                     q.scroll = GridScroll::default();
                     q.finished = Some(now);
                 }
                 self.animate(1200);
                 reset_grid_scroll(tab)
+            }
+            Message::SortColumn(tab, column) => {
+                let Some(t) = self.tab_mut(tab) else {
+                    return Task::none();
+                };
+                match &mut t.kind {
+                    TabKind::Data(d) => {
+                        if d.query.running {
+                            return Task::none();
+                        }
+                        let Some(name) = d
+                            .query
+                            .selected_result()
+                            .and_then(|rs| rs.columns.get(column))
+                            .map(|c| c.name.clone())
+                        else {
+                            return Task::none();
+                        };
+                        // Sort on the server, so it also holds beyond the row limit.
+                        let current = d.sort.as_ref().map(|(n, desc)| Sort {
+                            column: if *n == name { column } else { usize::MAX },
+                            descending: *desc,
+                        });
+                        match next_sort(current, column) {
+                            Some(s) => {
+                                d.order_by = format!(
+                                    "{} {}",
+                                    crate::db::mysql::quote_ident(&name),
+                                    if s.descending { "DESC" } else { "ASC" }
+                                );
+                                d.sort = Some((name, s.descending));
+                            }
+                            None => {
+                                d.order_by.clear();
+                                d.sort = None;
+                            }
+                        }
+                        self.handle_action(Action::ReloadData(tab));
+                    }
+                    TabKind::Sql(s) => {
+                        let q = &mut s.query;
+                        if q.running {
+                            return Task::none();
+                        }
+                        let sort = next_sort(q.sort, column);
+                        q.sort_by(sort);
+                        q.scroll = GridScroll::default();
+                        return reset_grid_scroll(tab);
+                    }
+                    TabKind::Structure(_) => {}
+                }
+                Task::none()
             }
             Message::StructureView(tab, view) => {
                 let now = self.motion.now;
@@ -1187,6 +1309,9 @@ impl App {
                 };
                 let title = t.title.clone();
                 t.unseen = !active;
+                // A data tab in view shows its new rows itself (e.g. after a
+                // sort click), so a success toast would only be noise.
+                let quiet = active && matches!(t.kind, TabKind::Data(_));
                 let Some(query) = t.kind.query_mut() else {
                     return;
                 };
@@ -1211,6 +1336,8 @@ impl App {
                             format!("{affected} row(s) affected")
                         };
                         let n = sets.len();
+                        query.sort = None;
+                        query.natural = None;
                         query.results = sets;
                         query.error = None;
                         (
@@ -1233,7 +1360,9 @@ impl App {
                 };
                 self.tasks.push(reset_grid_scroll(tab));
                 self.log(log_line);
-                self.toast(toast.0, toast.1, toast.2);
+                if !(quiet && toast.0 == ToastKind::Success) {
+                    self.toast(toast.0, toast.1, toast.2);
+                }
                 self.animate(1200);
             }
         }
@@ -1342,6 +1471,7 @@ impl App {
                         table,
                         filter: String::new(),
                         order_by: String::new(),
+                        sort: None,
                         limit: DEFAULT_DATA_LIMIT.to_string(),
                         query: QueryState::default(),
                     }),
@@ -1501,4 +1631,32 @@ fn cursor_offset(editor: &text_editor::Content) -> usize {
         offset += line.text.len() + ending.as_str().len();
     }
     offset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sort, next_sort};
+
+    #[test]
+    fn header_click_cycles_ascending_descending_off() {
+        let asc = Some(Sort {
+            column: 1,
+            descending: false,
+        });
+        let desc = Some(Sort {
+            column: 1,
+            descending: true,
+        });
+        assert_eq!(next_sort(None, 1), asc);
+        assert_eq!(next_sort(asc, 1), desc);
+        assert_eq!(next_sort(desc, 1), None);
+        // Another column starts over at ascending.
+        assert_eq!(
+            next_sort(desc, 2),
+            Some(Sort {
+                column: 2,
+                descending: false
+            })
+        );
+    }
 }
