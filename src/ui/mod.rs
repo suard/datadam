@@ -93,18 +93,18 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                 let pulse = app.motion.pulse(1200);
                 title = title.push(
                     text("●")
-                        .size(10)
+                        .size(style::size::SMALL)
                         .style(move |t| style::faded(style::success_text(t), 0.5 + 0.5 * pulse)),
                 );
             }
-            title = title.push(text(&tab.title).size(13));
+            title = title.push(text(&tab.title).size(style::size::BODY));
             let label = button(title)
                 .style(style::toggle(active))
                 .on_press(Message::Do(Action::ActivateTab(tab.id)));
             // New tabs grow into place.
             let grow = app.motion.progress(Some(tab.opened), 250);
             let label = float(label).scale(anim::lerp(0.7, 1.0, grow));
-            let close = button(text("✖").size(11))
+            let close = button(text("✖").size(style::size::SMALL))
                 .style(style::flat)
                 .padding([4, 6])
                 .on_press(Message::Do(Action::CloseTab(tab.id)));
@@ -130,9 +130,9 @@ fn center_pane(app: &App) -> Element<'_, Message> {
 
 fn log_pane(app: &App) -> Element<'_, Message> {
     let header = row![
-        text("Log").font(style::BOLD),
+        text("Log").font(style::BOLD).size(style::size::HEADING),
         text(format!("{} tab(s)", app.tabs.len()))
-            .size(12)
+            .size(style::size::SMALL)
             .style(style::weak_text),
     ]
     .spacing(10)
@@ -141,7 +141,7 @@ fn log_pane(app: &App) -> Element<'_, Message> {
     let flash = 1.0 - app.motion.progress(app.log_at, 1500);
     let last = app.log.len().saturating_sub(1);
     let lines = column(app.log.iter().enumerate().map(|(i, line)| {
-        let line = container(text(line).size(12).font(style::MONO)).width(Fill);
+        let line = container(text(line).size(style::size::SMALL).font(style::MONO)).width(Fill);
         if i == last && flash > 0.0 {
             line.style(style::flash(flash)).into()
         } else {
@@ -210,10 +210,12 @@ fn toast_card<'a>(app: &App, toast: &'a Toast, alpha: f32) -> Element<'a, Messag
         .style(move |t| style::strip(style::toast_color(t, kind).scale_alpha(alpha))(t));
     let mut body = column![
         row![
-            text(icon).size(15).style(move |t| text::Style {
-                color: Some(style::toast_color(t, kind).scale_alpha(alpha)),
-            }),
-            text(&toast.title).font(style::BOLD).size(14),
+            text(icon)
+                .size(style::size::BODY)
+                .style(move |t| text::Style {
+                    color: Some(style::toast_color(t, kind).scale_alpha(alpha)),
+                }),
+            text(&toast.title).font(style::BOLD).size(style::size::BODY),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -223,7 +225,7 @@ fn toast_card<'a>(app: &App, toast: &'a Toast, alpha: f32) -> Element<'a, Messag
     if !toast.body.is_empty() {
         body = body.push(
             text(&toast.body)
-                .size(12)
+                .size(style::size::SMALL)
                 .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
@@ -439,7 +441,7 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
 
     let list = column(items.into_iter().map(|item| {
         match item {
-            Item::Entry(label, message) => button(text(label).size(14))
+            Item::Entry(label, message) => button(text(label).size(style::size::BODY))
                 .width(Fill)
                 .height(MENU_ITEM_HEIGHT)
                 .padding([5, 10])

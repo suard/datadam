@@ -27,6 +27,13 @@ First version: **MySQL** and **MariaDB**.
   fails, flashes and shakes on new results and errors, and a pulsing dot on background tabs
   with new results. Turn the animations off under View → Animations.
 
+## Fonts
+
+The UI uses [Inter](https://rsms.me/inter/) and code uses
+[JetBrains Mono](https://www.jetbrains.com/lp/mono/). Both are bundled in `assets/fonts`
+(SIL Open Font License, see the license files there), so the app looks the same on every
+platform. Text sizes come from one type scale in `ui/style.rs` (`style::size`).
+
 ## Building and running
 
 ```bash

@@ -23,7 +23,7 @@ use crate::worker::TabId;
 
 pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
     let mut content = column![
-        text("Datadam").size(32).font(style::BOLD),
+        text("Datadam").size(style::size::DISPLAY).font(style::BOLD),
         text("Database tool for MySQL and MariaDB").style(style::weak_text),
         space().height(20),
     ]
@@ -90,7 +90,7 @@ fn copy_button<'a>(
     } else {
         (label, button::secondary)
     };
-    button(text(label).size(13))
+    button(text(label).size(style::size::BODY))
         .style(style)
         .padding([3, 8])
         .on_press(on_press)
@@ -208,7 +208,7 @@ fn editor(id: TabId, t: &SqlTab) -> Element<'_, Message> {
             Binding::from_key_press(press)
         })
         .font(style::MONO)
-        .size(14)
+        .size(style::size::BODY)
         .height(Fill)
         .highlight_with::<SqlHighlighter>((), highlight::format)
         .into()
@@ -249,7 +249,7 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
     if !t.query.last_sql.is_empty() {
         content = content.push(
             text(&t.query.last_sql)
-                .size(12)
+                .size(style::size::SMALL)
                 .font(style::MONO)
                 .style(style::weak_text),
         );
@@ -280,12 +280,12 @@ fn query_results<'a>(
         return center(
             column![
                 anim::spinner(36.0, motion),
-                text("Running query…").size(16),
+                text("Running query…").size(style::size::HEADING),
                 text(format!("{:.1} s", elapsed.as_secs_f32()))
-                    .size(22)
+                    .size(style::size::TITLE)
                     .font(style::MONO),
                 text(target)
-                    .size(12)
+                    .size(style::size::SMALL)
                     .style(move |t| style::faded(style::weak_text(t), 0.6 + 0.4 * pulse)),
             ]
             .spacing(8)
@@ -302,10 +302,15 @@ fn query_results<'a>(
         let shake = motion.shake(q.finished, 500);
         let error_flash = 1.0 - motion.progress(q.finished, 900);
         return container(
-            container(text(e).font(style::MONO).size(13).style(style::error_text))
-                .padding(8)
-                .width(Fill)
-                .style(style::error_box(error_flash)),
+            container(
+                text(e)
+                    .font(style::MONO)
+                    .size(style::size::BODY)
+                    .style(style::error_text),
+            )
+            .padding(8)
+            .width(Fill)
+            .style(style::error_box(error_flash)),
         )
         .padding(iced::Padding {
             top: 0.0,
@@ -326,7 +331,7 @@ fn query_results<'a>(
         let selected = q.selected.min(q.results.len() - 1);
         for i in 0..q.results.len() {
             bar = bar.push(
-                button(text(format!("Result {}", i + 1)).size(13))
+                button(text(format!("Result {}", i + 1)).size(style::size::BODY))
                     .style(style::toggle(i == selected))
                     .padding([3, 8])
                     .on_press(Message::SelectResult(id, i)),
@@ -475,7 +480,7 @@ fn structure_tab<'a>(app: &'a App, id: TabId, t: &'a StructureTab) -> Element<'a
             text_editor(&t.ddl)
                 .on_action(move |action| Message::Ddl(id, action))
                 .font(style::MONO)
-                .size(14)
+                .size(style::size::BODY)
                 .height(Fill)
                 .highlight_with::<SqlHighlighter>((), highlight::format),
         ]

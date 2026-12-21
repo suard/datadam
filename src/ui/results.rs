@@ -14,8 +14,8 @@ use crate::worker::TabId;
 
 const ROW_HEIGHT: f32 = 24.0;
 const NUMBER_WIDTH: f32 = 52.0;
-const TEXT_SIZE: f32 = 13.0;
-const CHAR_WIDTH: f32 = 7.5;
+const TEXT_SIZE: f32 = style::size::BODY;
+const CHAR_WIDTH: f32 = 8.0;
 const MIN_COL_WIDTH: f32 = 60.0;
 const MAX_COL_WIDTH: f32 = 360.0;
 /// Rows drawn above and below the visible area, so fast scrolling looks smooth.

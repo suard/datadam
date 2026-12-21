@@ -5,17 +5,59 @@ use iced::{Background, Border, Color, Font, Shadow, Theme, Vector, font};
 
 use crate::app::ToastKind;
 
+/// UI typeface (Inter), bundled so every platform renders the same.
+pub const SANS: Font = Font::with_name("Inter");
+
 pub const BOLD: Font = Font {
     weight: font::Weight::Bold,
-    ..Font::DEFAULT
+    ..SANS
 };
-
-pub const MONO: Font = Font::MONOSPACE;
 
 pub const ITALIC: Font = Font {
     style: font::Style::Italic,
-    ..Font::DEFAULT
+    ..SANS
 };
+
+/// Code typeface (JetBrains Mono): SQL, DDL, types, log and error messages.
+pub const MONO: Font = Font::with_name("JetBrains Mono");
+
+pub const MONO_ITALIC: Font = Font {
+    style: font::Style::Italic,
+    ..MONO
+};
+
+/// The bundled font files, loaded at startup.
+pub const FONTS: [&[u8]; 5] = [
+    include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../../assets/fonts/Inter-Bold.ttf"),
+    include_bytes!("../../assets/fonts/Inter-Italic.ttf"),
+    include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../../assets/fonts/JetBrainsMono-Italic.ttf"),
+];
+
+/// The type scale. Every text in the UI uses one of these sizes.
+pub mod size {
+    /// Secondary text: hints, badges, status lines, the log, toast bodies.
+    pub const SMALL: f32 = 12.0;
+    /// Default for everything else: labels, buttons, inputs, the editor, the grid.
+    pub const BODY: f32 = 14.0;
+    /// Pane and section headings.
+    pub const HEADING: f32 = 16.0;
+    /// Dialog titles and large figures.
+    pub const TITLE: f32 = 20.0;
+    /// The welcome screen.
+    pub const DISPLAY: f32 = 28.0;
+}
+
+/// Application settings with the bundled fonts and the type scale's body size.
+pub fn settings() -> iced::Settings {
+    iced::Settings {
+        fonts: FONTS.iter().map(|f| (*f).into()).collect(),
+        default_font: SANS,
+        default_text_size: iced::Pixels(size::BODY),
+        ..iced::Settings::default()
+    }
+}
 
 pub fn connected_color() -> Color {
     iced::color!(0x2ea043)

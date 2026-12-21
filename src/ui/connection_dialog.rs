@@ -194,7 +194,7 @@ impl ConnectionDialog {
         .spacing(8);
 
         let form = column![
-            text(title).size(18).font(style::BOLD),
+            text(title).size(style::size::TITLE).font(style::BOLD),
             anim::progress_line(testing, motion),
             field("Type", drivers),
             field(

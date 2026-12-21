@@ -28,10 +28,12 @@ static EMPTY: LazyLock<ConnState> = LazyLock::new(ConnState::default);
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let header = row![
-        text("Database Navigator").font(style::BOLD),
+        text("Database Navigator")
+            .font(style::BOLD)
+            .size(style::size::HEADING),
         space().width(Fill),
         tooltip(
-            button(text("+").size(16))
+            button(text("+").size(style::size::HEADING))
                 .style(style::flat)
                 .padding([0, 8])
                 .on_press(Message::ShowMenu(Menu::NewConnection)),
@@ -96,7 +98,9 @@ fn connection_rows<'a>(
     let label = row![
         anim::status_dot(dot, state.since, app.motion),
         text(name).font(style::BOLD),
-        text(driver).size(11).style(style::weak_text),
+        text(driver)
+            .size(style::size::SMALL)
+            .style(style::weak_text),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -123,7 +127,7 @@ fn connection_rows<'a>(
             rows.push(error(app, 1, e, state.since));
             rows.push(indent(
                 1,
-                button(text("Try again").size(12))
+                button(text("Try again").size(style::size::SMALL))
                     .style(button::secondary)
                     .on_press(Message::Do(Action::Connect(id)))
                     .into(),
@@ -156,7 +160,7 @@ fn database_rows<'a>(
             node.clone(),
             1,
             Some(open),
-            row![text("▣").size(12), text(db)]
+            row![text("▣").size(style::size::SMALL), text(db)]
                 .spacing(6)
                 .align_y(Alignment::Center)
                 .into(),
@@ -203,7 +207,7 @@ fn table_row<'a>(
         TableKind::Table => "▦",
         TableKind::View | TableKind::SystemView => "◫",
     };
-    let label: Element<'a, Message> = row![text(icon).size(12), text(&t.name)]
+    let label: Element<'a, Message> = row![text(icon).size(style::size::SMALL), text(&t.name)]
         .spacing(6)
         .align_y(Alignment::Center)
         .into();
@@ -313,9 +317,13 @@ fn indent(depth: usize, content: Element<'_, Message>) -> Element<'_, Message> {
 fn note<'a>(depth: usize, msg: &str) -> Element<'a, Message> {
     indent(
         depth,
-        container(text(msg.to_string()).size(12).style(style::weak_text))
-            .padding([2, 20])
-            .into(),
+        container(
+            text(msg.to_string())
+                .size(style::size::SMALL)
+                .style(style::weak_text),
+        )
+        .padding([2, 20])
+        .into(),
     )
 }
 
@@ -328,7 +336,7 @@ fn busy<'a>(app: &App, depth: usize, msg: &str) -> Element<'a, Message> {
             row![
                 anim::spinner(14.0, app.motion),
                 text(msg.to_string())
-                    .size(12)
+                    .size(style::size::SMALL)
                     .style(move |t| style::faded(style::weak_text(t), 0.6 + 0.4 * pulse)),
             ]
             .spacing(8)
@@ -344,19 +352,23 @@ fn error<'a>(app: &App, depth: usize, msg: &str, since: Option<Instant>) -> Elem
     let shake = app.motion.shake(since, 500);
     indent(
         depth,
-        container(text(msg.to_string()).size(12).style(style::error_text))
-            .padding(iced::Padding {
-                top: 2.0,
-                bottom: 2.0,
-                left: 20.0 + shake,
-                right: 20.0 - shake,
-            })
-            .into(),
+        container(
+            text(msg.to_string())
+                .size(style::size::SMALL)
+                .style(style::error_text),
+        )
+        .padding(iced::Padding {
+            top: 2.0,
+            bottom: 2.0,
+            left: 20.0 + shake,
+            right: 20.0 - shake,
+        })
+        .into(),
     )
 }
 
 pub fn tip<'a>(content: impl text::IntoFragment<'a>) -> Element<'a, Message> {
-    container(text(content).size(13))
+    container(text(content).size(style::size::SMALL))
         .padding([4, 8])
         .max_width(600)
         .style(style::popup)

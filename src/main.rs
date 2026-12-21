@@ -1,4 +1,5 @@
 use datadam::app::App;
+use datadam::ui::style;
 use iced::{Size, window};
 
 fn main() -> iced::Result {
@@ -6,6 +7,7 @@ fn main() -> iced::Result {
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
+        .settings(style::settings())
         .window(window::Settings {
             size: Size::new(1280.0, 800.0),
             min_size: Some(Size::new(800.0, 500.0)),

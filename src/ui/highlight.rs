@@ -81,9 +81,6 @@ pub fn format(kind: &TokenKind, theme: &Theme) -> highlighter::Format<Font> {
         (TokenKind::QuotedIdent, false) => Some(color!(0x001080)),
         _ => None,
     };
-    let font = matches!(kind, TokenKind::Comment).then_some(Font {
-        style: iced::font::Style::Italic,
-        ..Font::MONOSPACE
-    });
+    let font = matches!(kind, TokenKind::Comment).then_some(crate::ui::style::MONO_ITALIC);
     highlighter::Format { color, font }
 }
