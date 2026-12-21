@@ -22,6 +22,10 @@ First version: **MySQL** and **MariaDB**.
 - The server is recognized on connect (`VERSION()`), so you get a notice
   when a "MySQL" connection is actually a MariaDB server (or the other way round).
 - Light and dark theme, or follow the system (View menu).
+- **Visible progress everywhere**: connection status dots, spinners and progress lines while
+  connecting, loading or running a query (with elapsed time), toasts when work finishes or
+  fails, flashes and shakes on new results and errors, and a pulsing dot on background tabs
+  with new results. Turn the animations off under View → Animations.
 
 ## Building and running
 

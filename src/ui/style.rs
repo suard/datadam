@@ -3,6 +3,8 @@
 use iced::widget::{button, container, text};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector, font};
 
+use crate::app::ToastKind;
+
 pub const BOLD: Font = Font {
     weight: font::Weight::Bold,
     ..Font::DEFAULT
@@ -99,22 +101,92 @@ pub fn popup(theme: &Theme) -> container::Style {
     }
 }
 
-/// Dims everything behind a modal dialog.
-pub fn backdrop(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::BLACK.scale_alpha(0.4))),
+/// Dims everything behind a modal dialog; `alpha` fades it in.
+pub fn backdrop(alpha: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(Color::BLACK.scale_alpha(0.4 * alpha))),
         ..container::Style::default()
     }
 }
 
-/// The selected node in the navigator tree.
-pub fn selected_row(theme: &Theme) -> container::Style {
-    let palette = theme.extended_palette();
-    container::Style {
-        background: Some(Background::Color(
-            palette.primary.weak.color.scale_alpha(0.5),
-        )),
-        border: Border::default().rounded(4),
+/// The selected node in the navigator tree; `alpha` fades the highlight in.
+pub fn selected_row(alpha: f32) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let palette = theme.extended_palette();
+        container::Style {
+            background: Some(Background::Color(
+                palette.primary.weak.color.scale_alpha(0.5 * alpha),
+            )),
+            border: Border::default().rounded(4),
+            ..container::Style::default()
+        }
+    }
+}
+
+/// Fades a text style in or out.
+pub fn faded(style: text::Style, alpha: f32) -> text::Style {
+    text::Style {
+        color: style.color.map(|c| c.scale_alpha(alpha)),
+    }
+}
+
+/// Sets the default text color of everything inside, faded by `alpha`:
+/// used to fade freshly loaded content in.
+pub fn fade_in(alpha: f32) -> impl Fn(&Theme) -> container::Style {
+    move |theme| container::Style {
+        text_color: Some(theme.palette().text.scale_alpha(alpha)),
+        ..container::Style::default()
+    }
+}
+
+/// A highlight that fades out: `strength` goes from 1 to 0.
+pub fn flash(strength: f32) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let palette = theme.extended_palette();
+        container::Style {
+            background: (strength > 0.0).then(|| {
+                Background::Color(palette.primary.weak.color.scale_alpha(0.45 * strength))
+            }),
+            border: Border::default().rounded(4),
+            ..container::Style::default()
+        }
+    }
+}
+
+/// Accent color for a notification kind.
+pub fn toast_color(theme: &Theme, kind: ToastKind) -> Color {
+    match kind {
+        ToastKind::Info => theme.palette().primary,
+        ToastKind::Success => connected_color(),
+        ToastKind::Error => theme.palette().danger,
+    }
+}
+
+/// A notification card, faded by `alpha`.
+pub fn toast(alpha: f32) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let base = popup(theme);
+        container::Style {
+            background: base.background.map(|b| b.scale_alpha(alpha)),
+            text_color: base.text_color.map(|c| c.scale_alpha(alpha)),
+            border: Border {
+                color: base.border.color.scale_alpha(alpha),
+                ..base.border
+            },
+            shadow: Shadow {
+                color: base.shadow.color.scale_alpha(alpha),
+                ..base.shadow
+            },
+            ..base
+        }
+    }
+}
+
+/// A solid colored strip (toast edge, countdown bar).
+pub fn strip(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(color)),
+        border: Border::default().rounded(2),
         ..container::Style::default()
     }
 }
@@ -160,16 +232,22 @@ pub fn stripe(theme: &Theme) -> container::Style {
     }
 }
 
-/// Box around an error message.
-pub fn error_box(theme: &Theme) -> container::Style {
-    let palette = theme.extended_palette();
-    container::Style {
-        background: Some(Background::Color(palette.background.weak.color)),
-        border: Border {
-            color: palette.danger.base.color,
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        ..container::Style::default()
+/// Box around an error message; `flash` (1 → 0) makes it glow at first.
+pub fn error_box(flash: f32) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let palette = theme.extended_palette();
+        container::Style {
+            background: Some(Background::Color(super::anim::mix(
+                palette.background.weak.color,
+                palette.danger.weak.color,
+                0.5 * flash,
+            ))),
+            border: Border {
+                color: palette.danger.base.color,
+                width: 1.0 + 2.0 * flash,
+                radius: 4.0.into(),
+            },
+            ..container::Style::default()
+        }
     }
 }

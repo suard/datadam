@@ -2,6 +2,7 @@
 //! Everything is loaded lazily when you expand a node.
 
 use std::sync::LazyLock;
+use std::time::Instant;
 
 use iced::mouse::Interaction;
 use iced::widget::{
@@ -12,10 +13,15 @@ use iced::{Alignment, Element, Fill};
 use crate::app::{Action, App, ConnState, ConnStatus, Load, Menu, Message, Node};
 use crate::config::ConnId;
 use crate::db::{TableInfo, TableKind};
+use crate::ui::anim::{self, Dot};
 use crate::ui::style;
 
 const INDENT: f32 = 16.0;
 const ROW_HEIGHT: f32 = 24.0;
+/// Delay between rows when a freshly loaded list fades in.
+const STAGGER_MS: u64 = 18;
+/// After this many rows the rest of the list appears at once.
+const STAGGER_ROWS: usize = 25;
 
 /// State shown for connections that were never opened.
 static EMPTY: LazyLock<ConnState> = LazyLock::new(ConnState::default);
@@ -34,6 +40,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ),
     ]
     .align_y(Alignment::Center);
+
+    // A moving line under the header while any connection is busy.
+    let busy = app.conns.values().any(ConnState::is_busy);
+    let progress = anim::progress_line(busy, app.motion);
 
     if app.config.connections.is_empty() {
         return column![
@@ -59,12 +69,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     column![
         header,
-        rule::horizontal(1),
+        progress,
         scrollable(tree.padding(iced::Padding::ZERO.right(10).bottom(10)))
             .height(Fill)
             .width(Fill),
     ]
-    .spacing(6)
+    .spacing(4)
     .into()
 }
 
@@ -77,14 +87,14 @@ fn connection_rows<'a>(
 ) -> Vec<Element<'a, Message>> {
     let node = Node::Conn(id);
     let open = app.expanded.contains(&node);
-    let (dot, color) = match &state.status {
-        ConnStatus::Disconnected => ("○", None),
-        ConnStatus::Connecting => ("◌", Some(style::connecting_color())),
-        ConnStatus::Connected(_) => ("●", Some(style::connected_color())),
-        ConnStatus::Failed(_) => ("●", Some(iced::color!(0xe5484d))),
+    let dot = match &state.status {
+        ConnStatus::Disconnected => Dot::Disconnected,
+        ConnStatus::Connecting => Dot::Connecting,
+        ConnStatus::Connected(_) => Dot::Connected,
+        ConnStatus::Failed(_) => Dot::Failed,
     };
     let label = row![
-        text(dot).color_maybe(color),
+        anim::status_dot(dot, state.since, app.motion),
         text(name).font(style::BOLD),
         text(driver).size(11).style(style::weak_text),
     ]
@@ -100,6 +110,7 @@ fn connection_rows<'a>(
         Message::Toggle(node),
         None,
         Menu::Conn(id),
+        None,
     )];
     if !open {
         return rows;
@@ -107,9 +118,9 @@ fn connection_rows<'a>(
 
     match &state.status {
         ConnStatus::Disconnected => {}
-        ConnStatus::Connecting => rows.push(note(1, "Connecting…")),
+        ConnStatus::Connecting => rows.push(busy(app, 1, "Connecting…")),
         ConnStatus::Failed(e) => {
-            rows.push(error(1, e));
+            rows.push(error(app, 1, e, state.since));
             rows.push(indent(
                 1,
                 button(text("Try again").size(12))
@@ -132,12 +143,12 @@ fn database_rows<'a>(
     state: &'a ConnState,
 ) -> Vec<Element<'a, Message>> {
     let dbs = match &state.databases {
-        Load::Idle | Load::Loading => return vec![note(1, "Loading…")],
-        Load::Failed(e) => return vec![error(1, e)],
+        Load::Idle | Load::Loading => return vec![busy(app, 1, "Loading databases…")],
+        Load::Failed(e) => return vec![error(app, 1, e, state.databases_loaded)],
         Load::Ready(dbs) => dbs,
     };
     let mut rows = Vec::new();
-    for db in dbs {
+    for (i, db) in dbs.iter().enumerate() {
         let node = Node::Db(conn, db.clone());
         let open = app.expanded.contains(&node);
         rows.push(tree_row(
@@ -152,6 +163,7 @@ fn database_rows<'a>(
             Message::Toggle(node),
             None,
             Menu::Db(conn, db.clone()),
+            Some((state.databases_loaded, i)),
         ));
         if open {
             rows.extend(table_rows(app, conn, db, state));
@@ -166,15 +178,27 @@ fn table_rows<'a>(
     db: &'a str,
     state: &'a ConnState,
 ) -> Vec<Element<'a, Message>> {
+    let loaded = state.tables_loaded.get(db).copied();
     match state.tables.get(db) {
-        None | Some(Load::Idle) | Some(Load::Loading) => vec![note(2, "Loading…")],
-        Some(Load::Failed(e)) => vec![error(2, e)],
+        None | Some(Load::Idle) | Some(Load::Loading) => vec![busy(app, 2, "Loading tables…")],
+        Some(Load::Failed(e)) => vec![error(app, 2, e, loaded)],
         Some(Load::Ready(list)) if list.is_empty() => vec![note(2, "(no tables)")],
-        Some(Load::Ready(list)) => list.iter().map(|t| table_row(app, conn, db, t)).collect(),
+        Some(Load::Ready(list)) => list
+            .iter()
+            .enumerate()
+            .map(|(i, t)| table_row(app, conn, db, t, loaded, i))
+            .collect(),
     }
 }
 
-fn table_row<'a>(app: &'a App, conn: ConnId, db: &str, t: &'a TableInfo) -> Element<'a, Message> {
+fn table_row<'a>(
+    app: &'a App,
+    conn: ConnId,
+    db: &str,
+    t: &'a TableInfo,
+    loaded: Option<Instant>,
+    index: usize,
+) -> Element<'a, Message> {
     let icon = match t.kind {
         TableKind::Table => "▦",
         TableKind::View | TableKind::SystemView => "◫",
@@ -219,10 +243,13 @@ fn table_row<'a>(app: &'a App, conn: ConnId, db: &str, t: &'a TableInfo) -> Elem
             table: t.name.clone(),
         })),
         Menu::Table(conn, db.to_string(), t.name.clone()),
+        Some((loaded, index)),
     )
 }
 
 /// One clickable line in the tree, with an expand arrow if `open` is `Some`.
+/// `appear` is (when the list was loaded, position in it): new rows fade in
+/// and slide from the left one after another.
 #[allow(clippy::too_many_arguments)]
 fn tree_row<'a>(
     app: &App,
@@ -233,27 +260,41 @@ fn tree_row<'a>(
     on_press: Message,
     on_double_click: Option<Message>,
     menu: Menu,
+    appear: Option<(Option<Instant>, usize)>,
 ) -> Element<'a, Message> {
-    let arrow = match open {
-        Some(true) => "▾",
-        Some(false) => "▸",
-        None => "",
+    let arrow: Element<'a, Message> = match open {
+        Some(open) => anim::arrow(open, app.toggled.get(&node).copied(), app.motion),
+        None => space().width(12).into(),
     };
-    let content = row![text(arrow).width(12).size(12), label]
+    let shown = match appear {
+        Some((loaded, i)) => {
+            app.motion
+                .staggered(loaded, i.min(STAGGER_ROWS) as u64 * STAGGER_MS, 280)
+        }
+        None => 1.0,
+    };
+    let slide = anim::lerp(14.0, 0.0, shown);
+    let content = row![space().width(slide), arrow, label]
         .spacing(4)
         .align_y(Alignment::Center);
+
     let selected = app.selected.as_ref() == Some(&node);
+    let highlight = app.motion.progress(app.selected_at, 180);
     let line = container(content)
         .padding([0, 4])
         .height(ROW_HEIGHT)
         .width(Fill)
         .align_y(Alignment::Center)
         .style(move |theme| {
-            if selected {
-                style::selected_row(theme)
+            let mut style = if selected {
+                style::selected_row(highlight)(theme)
             } else {
                 container::Style::default()
+            };
+            if shown < 1.0 {
+                style.text_color = Some(theme.palette().text.scale_alpha(shown));
             }
+            style
         });
     let mut area = mouse_area(line)
         .on_press(on_press)
@@ -278,11 +319,38 @@ fn note<'a>(depth: usize, msg: &str) -> Element<'a, Message> {
     )
 }
 
-fn error<'a>(depth: usize, msg: &str) -> Element<'a, Message> {
+/// "Working on it" line: a spinner with a gently pulsing label.
+fn busy<'a>(app: &App, depth: usize, msg: &str) -> Element<'a, Message> {
+    let pulse = app.motion.pulse(1200);
+    indent(
+        depth,
+        container(
+            row![
+                anim::spinner(14.0, app.motion),
+                text(msg.to_string())
+                    .size(12)
+                    .style(move |t| style::faded(style::weak_text(t), 0.6 + 0.4 * pulse)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 18])
+        .into(),
+    )
+}
+
+/// An error line that shakes when it appears.
+fn error<'a>(app: &App, depth: usize, msg: &str, since: Option<Instant>) -> Element<'a, Message> {
+    let shake = app.motion.shake(since, 500);
     indent(
         depth,
         container(text(msg.to_string()).size(12).style(style::error_text))
-            .padding([2, 20])
+            .padding(iced::Padding {
+                top: 2.0,
+                bottom: 2.0,
+                left: 20.0 + shake,
+                right: 20.0 - shake,
+            })
             .into(),
     )
 }

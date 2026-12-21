@@ -9,18 +9,17 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{
-    Action, ConnState, ConnStatus, DataTab, DbChoice, Load, Message, QueryState, SqlPane, SqlTab,
-    StructureTab, StructureView, Tab, TabKind,
+    Action, App, ConnState, ConnStatus, CopyTarget, DataTab, DbChoice, Load, Message, QueryState,
+    SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind,
 };
 use crate::config::DriverKind;
 use crate::db::{ColumnInfo, IndexInfo};
+use crate::ui::anim::{self, Motion};
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
 use crate::ui::results::result_grid;
 use crate::ui::style;
 use crate::worker::TabId;
-
-const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
 pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
     let mut content = column![
@@ -50,20 +49,66 @@ pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
     center(content).into()
 }
 
-pub fn view<'a>(tab: &'a Tab, conn: Option<&'a ConnState>) -> Element<'a, Message> {
+pub fn view<'a>(app: &'a App, tab: &'a Tab, conn: Option<&'a ConnState>) -> Element<'a, Message> {
     match &tab.kind {
-        TabKind::Sql(t) => sql_tab(tab.id, t, conn),
-        TabKind::Data(t) => data_tab(tab.id, t),
-        TabKind::Structure(t) => structure_tab(tab.id, t),
+        TabKind::Sql(t) => sql_tab(app, tab.id, t, conn),
+        TabKind::Data(t) => data_tab(app, tab.id, t),
+        TabKind::Structure(t) => structure_tab(app, tab.id, t),
     }
+}
+
+/// A button label with a spinner in front while `busy`.
+fn busy_label<'a>(
+    busy: bool,
+    idle: &'a str,
+    working: &'a str,
+    motion: Motion,
+) -> Element<'a, Message> {
+    if busy {
+        row![anim::spinner(14.0, motion), text(working)]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        text(idle).into()
+    }
+}
+
+/// A copy button that says "Copied" for a moment after it was used.
+fn copy_button<'a>(
+    app: &App,
+    target: CopyTarget,
+    label: &'a str,
+    on_press: Message,
+) -> Element<'a, Message> {
+    // Feedback, not decoration: shown even with animations off.
+    let just = app.copied.is_some_and(|(t, at)| {
+        t == target && app.motion.now.saturating_duration_since(at).as_millis() < 1500
+    });
+    let (label, style): (&str, fn(&iced::Theme, button::Status) -> button::Style) = if just {
+        ("✔ Copied", button::success)
+    } else {
+        (label, button::secondary)
+    };
+    button(text(label).size(13))
+        .style(style)
+        .padding([3, 8])
+        .on_press(on_press)
+        .into()
 }
 
 // ---------------------------------------------------------------------------
 // SQL editor
 // ---------------------------------------------------------------------------
 
-fn sql_tab<'a>(id: TabId, t: &'a SqlTab, conn: Option<&'a ConnState>) -> Element<'a, Message> {
+fn sql_tab<'a>(
+    app: &'a App,
+    id: TabId,
+    t: &'a SqlTab,
+    conn: Option<&'a ConnState>,
+) -> Element<'a, Message> {
     let busy = t.query.running;
+    let motion = app.motion;
 
     let databases: Vec<DbChoice> = std::iter::once(DbChoice(None))
         .chain(
@@ -76,10 +121,12 @@ fn sql_tab<'a>(id: TabId, t: &'a SqlTab, conn: Option<&'a ConnState>) -> Element
 
     let mut toolbar = row![
         tooltip(
-            button("▶ Run").on_press_maybe((!busy).then_some(Message::Run {
-                tab: id,
-                script: false
-            })),
+            button(busy_label(busy, "▶ Run", "Running…", motion)).on_press_maybe(
+                (!busy).then_some(Message::Run {
+                    tab: id,
+                    script: false
+                })
+            ),
             tip("Selection or statement under the cursor (Ctrl+Enter)"),
             tooltip::Position::Bottom,
         ),
@@ -108,18 +155,31 @@ fn sql_tab<'a>(id: TabId, t: &'a SqlTab, conn: Option<&'a ConnState>) -> Element
     .height(32)
     .align_y(Alignment::Center);
 
-    if let Some(ConnStatus::Failed(e)) = conn.map(|c| &c.status) {
-        toolbar = toolbar.push(tooltip(
-            text("● not connected").style(style::error_text),
-            tip(e.as_str()),
-            tooltip::Position::Bottom,
-        ));
+    match conn.map(|c| &c.status) {
+        Some(ConnStatus::Failed(e)) => {
+            toolbar = toolbar.push(tooltip(
+                text("● not connected").style(style::error_text),
+                tip(e.as_str()),
+                tooltip::Position::Bottom,
+            ));
+        }
+        Some(ConnStatus::Connecting) => {
+            toolbar = toolbar.push(
+                row![
+                    anim::spinner(14.0, motion),
+                    text("connecting…").style(style::weak_text)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        _ => {}
     }
 
     let split = pane_grid(&t.split, move |_pane, kind, _maximized| {
         let body: Element<'a, Message> = match kind {
             SqlPane::Editor => editor(id, t),
-            SqlPane::Results => container(query_results(id, &t.query))
+            SqlPane::Results => container(query_results(app, id, &t.query, t.database.as_deref()))
                 .padding(iced::Padding::ZERO.top(6))
                 .into(),
         };
@@ -128,7 +188,9 @@ fn sql_tab<'a>(id: TabId, t: &'a SqlTab, conn: Option<&'a ConnState>) -> Element
     .on_resize(8, move |e| Message::SplitResized(id, e))
     .spacing(4);
 
-    column![toolbar, split].spacing(6).into()
+    column![toolbar, anim::progress_line(busy, motion), split]
+        .spacing(4)
+        .into()
 }
 
 fn editor(id: TabId, t: &SqlTab) -> Element<'_, Message> {
@@ -156,8 +218,9 @@ fn editor(id: TabId, t: &SqlTab) -> Element<'_, Message> {
 // Data viewer
 // ---------------------------------------------------------------------------
 
-fn data_tab(id: TabId, t: &DataTab) -> Element<'_, Message> {
+fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
     let reload = Message::Do(Action::ReloadData(id));
+    let busy = t.query.running;
     let filters = row![
         text("WHERE"),
         text_input("e.g. id > 10 AND name LIKE 'a%'", &t.filter)
@@ -176,12 +239,13 @@ fn data_tab(id: TabId, t: &DataTab) -> Element<'_, Message> {
             .on_input(move |v| Message::Limit(id, v))
             .on_submit(reload.clone())
             .width(90),
-        button("⟳ Refresh").on_press_maybe((!t.query.running).then_some(reload)),
+        button(busy_label(busy, "⟳ Refresh", "Loading…", app.motion))
+            .on_press_maybe((!busy).then_some(reload)),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let mut content = column![filters].spacing(6);
+    let mut content = column![filters, anim::progress_line(busy, app.motion)].spacing(6);
     if !t.query.last_sql.is_empty() {
         content = content.push(
             text(&t.query.last_sql)
@@ -190,28 +254,71 @@ fn data_tab(id: TabId, t: &DataTab) -> Element<'_, Message> {
                 .style(style::weak_text),
         );
     }
-    content.push(query_results(id, &t.query)).into()
+    content
+        .push(query_results(app, id, &t.query, Some(&t.database)))
+        .into()
 }
 
 // ---------------------------------------------------------------------------
 // Results (shared by the SQL editor and the data viewer)
 // ---------------------------------------------------------------------------
 
-fn query_results(id: TabId, q: &QueryState) -> Element<'_, Message> {
+fn query_results<'a>(
+    app: &'a App,
+    id: TabId,
+    q: &'a QueryState,
+    database: Option<&'a str>,
+) -> Element<'a, Message> {
+    let motion = app.motion;
     if q.running {
+        // A big, calm "working" panel, so it is obvious the query runs.
         let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
-        let frame = SPINNER[(elapsed.as_millis() / 150) as usize % SPINNER.len()];
-        return text(format!("{frame} Running… {:.1}s", elapsed.as_secs_f32())).into();
+        let pulse = motion.pulse(1400);
+        let target = database
+            .map(|d| format!("on {d}"))
+            .unwrap_or_else(|| "without a default database".into());
+        return center(
+            column![
+                anim::spinner(36.0, motion),
+                text("Running query…").size(16),
+                text(format!("{:.1} s", elapsed.as_secs_f32()))
+                    .size(22)
+                    .font(style::MONO),
+                text(target)
+                    .size(12)
+                    .style(move |t| style::faded(style::weak_text(t), 0.6 + 0.4 * pulse)),
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center),
+        )
+        .into();
     }
+
+    // Everything below animates relative to the moment the query finished.
+    let appear = motion.progress(q.finished, 350);
+    let flash = 1.0 - motion.progress(q.finished, 1200);
+
     if let Some(e) = &q.error {
-        return container(text(e).font(style::MONO).size(13).style(style::error_text))
-            .padding(8)
-            .width(Fill)
-            .style(style::error_box)
-            .into();
+        let shake = motion.shake(q.finished, 500);
+        let error_flash = 1.0 - motion.progress(q.finished, 900);
+        return container(
+            container(text(e).font(style::MONO).size(13).style(style::error_text))
+                .padding(8)
+                .width(Fill)
+                .style(style::error_box(error_flash)),
+        )
+        .padding(iced::Padding {
+            top: 0.0,
+            bottom: 0.0,
+            left: 8.0 + shake,
+            right: 8.0 - shake,
+        })
+        .into();
     }
     let Some(rs) = q.selected_result() else {
-        return text("No results yet.").style(style::weak_text).into();
+        return text("No results yet. Run a query to see its results here.")
+            .style(style::weak_text)
+            .into();
     };
 
     let mut bar = row![].spacing(8).align_y(Alignment::Center);
@@ -227,36 +334,78 @@ fn query_results(id: TabId, q: &QueryState) -> Element<'_, Message> {
         }
         bar = bar.push(rule::vertical(1));
     }
+    // The numbers count up from zero, which makes a fresh result stand out.
+    let count = motion.progress(q.finished, 600);
     if rs.has_rows() {
-        let mut status = format!("{} row(s)", rs.rows.len());
+        let shown = (rs.rows.len() as f32 * count).round() as usize;
+        let mut status = format!("{shown} row(s)");
         if rs.truncated {
             status.push_str(" (truncated — raise 'Max rows' or use LIMIT)");
         }
-        bar = bar.push(text(status));
+        bar = bar.push(text(status).font(style::BOLD));
     }
-    bar = bar.push(text(format!("{} ms", rs.elapsed.as_millis())).style(style::weak_text));
+    bar = bar.push(
+        text(format!(
+            "{} ms",
+            (rs.elapsed.as_millis() as f32 * count).round() as u64
+        ))
+        .style(style::weak_text),
+    );
     if rs.has_rows() {
-        bar = bar.push(
-            button(text("Copy as TSV").size(13))
-                .style(button::secondary)
-                .padding([3, 8])
-                .on_press(Message::CopyResult(id)),
-        );
+        bar = bar.push(copy_button(
+            app,
+            CopyTarget::Result(id),
+            "Copy as TSV",
+            Message::CopyResult(id),
+        ));
     }
+    let bar = container(bar.height(28))
+        .padding([0, 6])
+        .width(Fill)
+        .style(style::flash(flash));
 
-    column![bar.height(28), result_grid(id, rs, q.scroll)]
-        .spacing(4)
-        .into()
+    // The grid fades in and rises a few pixels.
+    let grid = container(result_grid(id, rs, q.scroll))
+        .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
+        .style(style::fade_in(appear));
+
+    column![bar, grid].spacing(4).into()
 }
 
 // ---------------------------------------------------------------------------
 // Structure
 // ---------------------------------------------------------------------------
 
-fn structure_tab(id: TabId, t: &StructureTab) -> Element<'_, Message> {
+fn structure_tab<'a>(app: &'a App, id: TabId, t: &'a StructureTab) -> Element<'a, Message> {
+    let motion = app.motion;
     let s = match &t.structure {
-        Load::Idle | Load::Loading => return text("Loading…").into(),
-        Load::Failed(e) => return text(e).style(style::error_text).into(),
+        Load::Idle | Load::Loading => {
+            return center(
+                column![
+                    anim::spinner(32.0, motion),
+                    text(format!("Loading structure of {}.{}…", t.database, t.table)),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .into();
+        }
+        Load::Failed(e) => {
+            let shake = motion.shake(t.loaded, 500);
+            return container(
+                container(text(e).style(style::error_text))
+                    .padding(8)
+                    .width(Fill)
+                    .style(style::error_box(1.0 - motion.progress(t.loaded, 900))),
+            )
+            .padding(iced::Padding {
+                top: 0.0,
+                bottom: 0.0,
+                left: 8.0 + shake,
+                right: 8.0 - shake,
+            })
+            .into();
+        }
         Load::Ready(s) => s,
     };
 
@@ -322,9 +471,7 @@ fn structure_tab(id: TabId, t: &StructureTab) -> Element<'_, Message> {
                 .into()
         }
         StructureView::Ddl => column![
-            button(text("Copy DDL").size(13))
-                .style(button::secondary)
-                .on_press(Message::Copy(s.ddl.clone())),
+            copy_button(app, CopyTarget::Ddl(id), "Copy DDL", Message::CopyDdl(id)),
             text_editor(&t.ddl)
                 .on_action(move |action| Message::Ddl(id, action))
                 .font(style::MONO)
@@ -335,6 +482,12 @@ fn structure_tab(id: TabId, t: &StructureTab) -> Element<'_, Message> {
         .spacing(6)
         .into(),
     };
+
+    // Switching views (and the first load) fades the content in.
+    let appear = motion.progress(t.loaded, 300);
+    let body = container(body)
+        .padding(iced::Padding::ZERO.top(anim::lerp(8.0, 0.0, appear)))
+        .style(style::fade_in(appear));
 
     column![views, rule::horizontal(1), body].spacing(6).into()
 }

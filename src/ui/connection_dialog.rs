@@ -1,9 +1,12 @@
 //! Dialog to create or edit a connection.
 
 use iced::widget::{button, checkbox, column, container, row, rule, space, text, text_input};
+use std::time::Instant;
+
 use iced::{Alignment, Element, Fill, Length};
 
 use crate::config::{ConnectionConfig, DriverKind};
+use crate::ui::anim::{self, Motion};
 use crate::ui::style;
 
 pub enum TestState {
@@ -17,6 +20,8 @@ pub struct ConnectionDialog {
     pub cfg: ConnectionConfig,
     pub is_new: bool,
     pub test: TestState,
+    /// When the last test result arrived (it slides in; an error shakes).
+    pub tested_at: Option<Instant>,
     port_text: String,
     database_text: String,
 }
@@ -55,6 +60,7 @@ impl ConnectionDialog {
             cfg,
             is_new,
             test: TestState::Idle,
+            tested_at: None,
         }
     }
 
@@ -100,7 +106,7 @@ impl ConnectionDialog {
         DialogAction::None
     }
 
-    pub fn view(&self) -> Element<'_, DialogMessage> {
+    pub fn view(&self, motion: Motion) -> Element<'_, DialogMessage> {
         let title = if self.is_new {
             "New connection"
         } else {
@@ -142,18 +148,41 @@ impl ConnectionDialog {
         ]
         .spacing(6);
 
+        // The result slides in from the left; a failure shakes.
+        let shown = motion.progress(self.tested_at, 300);
+        let slide = anim::lerp(-16.0, 0.0, shown);
+        let shake = match self.test {
+            TestState::Failed(_) => motion.shake(self.tested_at, 500),
+            _ => 0.0,
+        };
         let status: Element<'_, DialogMessage> = match &self.test {
             TestState::Idle => space().height(0).into(),
-            TestState::Running => text("Testing connection…").into(),
-            TestState::Ok(v) => text(format!("✔ Connected: {v}"))
-                .style(style::success_text)
+            TestState::Running => row![anim::spinner(16.0, motion), text("Testing connection…"),]
+                .spacing(8)
+                .align_y(Alignment::Center)
                 .into(),
-            TestState::Failed(e) => text(format!("✖ {e}")).style(style::error_text).into(),
+            TestState::Ok(v) => offset(
+                slide,
+                text(format!("✔ Connected: {v}"))
+                    .style(move |t| style::faded(style::success_text(t), shown)),
+            ),
+            TestState::Failed(e) => offset(
+                slide + shake,
+                text(format!("✖ {e}")).style(move |t| style::faded(style::error_text(t), shown)),
+            ),
         };
 
         let testing = matches!(self.test, TestState::Running);
+        let test_label: Element<'_, DialogMessage> = if testing {
+            row![anim::spinner(14.0, motion), text("Testing…")]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into()
+        } else {
+            text("Test connection").into()
+        };
         let buttons = row![
-            button("Test connection")
+            button(test_label)
                 .style(button::secondary)
                 .on_press_maybe((!testing).then_some(DialogMessage::Test)),
             space().width(Fill),
@@ -166,7 +195,7 @@ impl ConnectionDialog {
 
         let form = column![
             text(title).size(18).font(style::BOLD),
-            rule::horizontal(1),
+            anim::progress_line(testing, motion),
             field("Type", drivers),
             field(
                 "Name",
@@ -209,4 +238,17 @@ fn field<'a>(
     row![text(label).width(LABEL_WIDTH), input.into()]
         .spacing(12)
         .align_y(Alignment::Center)
+}
+
+/// Shifts content horizontally (negative = left) without changing its size.
+fn offset<'a>(
+    dx: f32,
+    content: impl Into<Element<'a, DialogMessage>>,
+) -> Element<'a, DialogMessage> {
+    if dx.abs() < 0.01 {
+        return content.into();
+    }
+    iced::widget::float(content)
+        .translate(move |_, _| iced::Vector::new(dx, 0.0))
+        .into()
 }

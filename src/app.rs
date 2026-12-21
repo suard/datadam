@@ -14,6 +14,7 @@ use crate::config::{AppConfig, ConnId, ConnectionConfig, DriverKind};
 use crate::db::{ResultSet, ServerInfo, TableInfo, TableStructure};
 use crate::sql;
 use crate::ui;
+use crate::ui::anim::Motion;
 use crate::ui::connection_dialog::{ConnectionDialog, DialogAction, DialogMessage, TestState};
 use crate::ui::results::{result_to_tsv, row_to_tsv};
 use crate::ui::widgets::Pointer;
@@ -23,6 +24,9 @@ pub const DEFAULT_MAX_ROWS: usize = 500;
 pub const DEFAULT_DATA_LIMIT: usize = 200;
 const MAX_ROW_LIMIT: usize = 1_000_000;
 const MAX_LOG: usize = 500;
+const MAX_TOASTS: usize = 5;
+/// How long a toast slides out before it is removed.
+pub const TOAST_EXIT_MS: u64 = 250;
 
 // ---------------------------------------------------------------------------
 // State
@@ -51,6 +55,11 @@ pub struct ConnState {
     pub status: ConnStatus,
     pub databases: Load<Vec<String>>,
     pub tables: HashMap<String, Load<Vec<TableInfo>>>,
+    /// When `status` last changed (drives the "ping" on the status dot).
+    pub since: Option<Instant>,
+    /// When the database list arrived, and each table list (fade-in).
+    pub databases_loaded: Option<Instant>,
+    pub tables_loaded: HashMap<String, Instant>,
     /// Requests waiting for the connection to be established.
     pending: Vec<Request>,
 }
@@ -65,6 +74,18 @@ impl ConnState {
 
     pub fn is_connected(&self) -> bool {
         matches!(self.status, ConnStatus::Connected(_))
+    }
+
+    /// Connecting, or loading databases or tables.
+    pub fn is_busy(&self) -> bool {
+        matches!(self.status, ConnStatus::Connecting)
+            || matches!(self.databases, Load::Loading)
+            || self.tables.values().any(|t| matches!(t, Load::Loading))
+    }
+
+    fn set_status(&mut self, status: ConnStatus, at: Instant) {
+        self.status = status;
+        self.since = Some(at);
     }
 }
 
@@ -85,6 +106,8 @@ pub struct QueryState {
     pub error: Option<String>,
     pub last_sql: String,
     pub scroll: GridScroll,
+    /// When the last run finished (flash, count-up, fade-in, shake).
+    pub finished: Option<Instant>,
 }
 
 impl QueryState {
@@ -138,6 +161,14 @@ pub struct StructureTab {
     pub view: StructureView,
     /// Read-only editor that shows the DDL (selectable, with highlighting).
     pub ddl: text_editor::Content,
+    /// When the structure arrived (fade-in).
+    pub loaded: Option<Instant>,
+}
+
+impl StructureTab {
+    pub fn is_loading(&self) -> bool {
+        matches!(self.structure, Load::Idle | Load::Loading)
+    }
 }
 
 pub enum TabKind {
@@ -162,6 +193,14 @@ impl TabKind {
             TabKind::Structure(_) => None,
         }
     }
+
+    /// Waiting for the worker: a query, or the structure.
+    pub fn is_busy(&self) -> bool {
+        match self {
+            TabKind::Structure(s) => s.is_loading(),
+            _ => self.query().is_some_and(|q| q.running),
+        }
+    }
 }
 
 pub struct Tab {
@@ -169,6 +208,9 @@ pub struct Tab {
     pub conn: ConnId,
     pub title: String,
     pub kind: TabKind,
+    pub opened: Instant,
+    /// Finished work the user has not looked at yet (tab is in the background).
+    pub unseen: bool,
 }
 
 /// Things the UI can ask for that change connections or tabs.
@@ -225,6 +267,33 @@ pub enum Menu {
 pub struct OpenMenu {
     pub menu: Menu,
     pub at: Point,
+    pub opened: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+/// A short notification in the bottom-right corner.
+pub struct Toast {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub title: String,
+    pub body: String,
+    pub born: Instant,
+    pub ttl: Duration,
+    /// Set when the toast starts sliding out.
+    pub closing: Option<Instant>,
+}
+
+/// Buttons that briefly show "Copied".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyTarget {
+    Result(TabId),
+    Ddl(TabId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,8 +323,10 @@ impl fmt::Display for DbChoice {
 #[derive(Debug, Clone)]
 pub enum Message {
     Worker(Response),
-    /// Redraws while something is running (elapsed time).
-    Tick,
+    /// Redraws while something moves; carries the frame time.
+    Frame(Instant),
+    DismissToast(u64),
+    ToggleAnimations,
     CloseRequested,
     Escape,
     Do(Action),
@@ -265,7 +336,9 @@ pub enum Message {
     ShowMenuAt(Menu, Point),
     CloseMenu,
     SetTheme(ThemeChoice),
-    Copy(String),
+    /// Copies text; the second field says what, for the notification.
+    Copy(String, String),
+    CopyDdl(TabId),
     CopyResult(TabId),
     PaneResized(pane_grid::ResizeEvent),
     Toggle(Node),
@@ -309,6 +382,19 @@ pub struct App {
     pub menu: Option<OpenMenu>,
     pub theme: ThemeChoice,
     pub pointer: Pointer,
+    /// The time for animations, and whether they are on.
+    pub motion: Motion,
+    /// Keep drawing frames until this moment (one-shot animations).
+    animate_until: Instant,
+    pub toasts: Vec<Toast>,
+    next_toast_id: u64,
+    /// When each tree node was last opened or closed (arrow rotation).
+    pub toggled: HashMap<Node, Instant>,
+    pub selected_at: Option<Instant>,
+    pub dialog_opened: Option<Instant>,
+    pub copied: Option<(CopyTarget, Instant)>,
+    /// When the newest log line arrived (highlight).
+    pub log_at: Option<Instant>,
 }
 
 pub fn grid_header_id(tab: TabId) -> Id {
@@ -362,6 +448,15 @@ impl App {
             menu: None,
             theme: ThemeChoice::System,
             pointer: Pointer::default(),
+            motion: Motion::new(true),
+            animate_until: Instant::now(),
+            toasts: Vec::new(),
+            next_toast_id: 1,
+            toggled: HashMap::new(),
+            selected_at: None,
+            dialog_opened: None,
+            copied: None,
+            log_at: None,
         };
         if let Some(path) = AppConfig::path() {
             app.log(format!("Config: {}", path.display()));
@@ -390,19 +485,80 @@ impl App {
             window::close_requests().map(|_| Message::CloseRequested),
             event::listen_with(shortcut),
         ];
-        if self.is_busy() {
-            subs.push(iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick));
+        let waiting = self.is_busy() || !self.toasts.is_empty();
+        if self.motion.enabled && (waiting || self.motion.now < self.animate_until) {
+            // Draw every frame while something moves.
+            subs.push(window::frames().map(Message::Frame));
+        } else if waiting {
+            // Still update elapsed times and expire toasts, just less often.
+            subs.push(iced::time::every(Duration::from_millis(200)).map(Message::Frame));
         }
         Subscription::batch(subs)
     }
 
+    /// Something is waiting for the worker (spinners need frames).
     fn is_busy(&self) -> bool {
-        self.tabs
-            .iter()
-            .any(|t| t.kind.query().is_some_and(|q| q.running))
+        self.tabs.iter().any(|t| t.kind.is_busy())
+            || self.conns.values().any(ConnState::is_busy)
+            || self
+                .dialog
+                .as_ref()
+                .is_some_and(|d| matches!(d.test, TestState::Running))
+    }
+
+    /// Keeps frames coming for a one-shot animation of `ms` milliseconds.
+    fn animate(&mut self, ms: u64) {
+        let until = self.motion.now + Duration::from_millis(ms);
+        self.animate_until = self.animate_until.max(until);
+    }
+
+    fn toast(&mut self, kind: ToastKind, title: impl Into<String>, body: impl Into<String>) {
+        let mut body: String = body.into();
+        if body.chars().count() > 220 {
+            body = body.chars().take(220).collect::<String>() + "…";
+        }
+        let ttl = match kind {
+            ToastKind::Error => Duration::from_secs(8),
+            _ => Duration::from_millis(3500),
+        };
+        self.toasts.push(Toast {
+            id: self.next_toast_id,
+            kind,
+            title: title.into(),
+            body,
+            born: self.motion.now,
+            ttl,
+            closing: None,
+        });
+        self.next_toast_id += 1;
+        // Too many: let the oldest one leave.
+        let open: Vec<usize> = (0..self.toasts.len())
+            .filter(|&i| self.toasts[i].closing.is_none())
+            .collect();
+        if open.len() > MAX_TOASTS {
+            self.toasts[open[0]].closing = Some(self.motion.now);
+        }
+    }
+
+    /// Starts the exit of expired toasts and drops the ones that are gone.
+    fn expire_toasts(&mut self) {
+        let now = self.motion.now;
+        for t in &mut self.toasts {
+            if t.closing.is_none() && now.saturating_duration_since(t.born) >= t.ttl {
+                t.closing = Some(now);
+            }
+        }
+        let exit = Duration::from_millis(TOAST_EXIT_MS);
+        let animated = self.motion.enabled;
+        self.toasts.retain(|t| match t.closing {
+            Some(c) => animated && now.saturating_duration_since(c) < exit,
+            None => true,
+        });
     }
 
     fn log(&mut self, msg: impl Into<String>) {
+        self.log_at = Some(self.motion.now);
+        self.animate(1500);
         self.log.push(msg.into());
         if self.log.len() > MAX_LOG {
             self.log.remove(0);
@@ -460,7 +616,7 @@ impl App {
         ) {
             return;
         }
-        state.status = ConnStatus::Connecting;
+        state.set_status(ConnStatus::Connecting, self.motion.now);
         self.log(format!("Connecting to {}…", cfg.display_name()));
         self.send(Request::Connect(cfg));
     }
@@ -473,7 +629,10 @@ impl App {
             conn,
             title,
             kind,
+            opened: self.motion.now,
+            unseen: false,
         });
+        self.animate(300);
         self.active_tab = Some(id);
         id
     }
@@ -524,12 +683,19 @@ impl App {
     // -----------------------------------------------------------------------
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        self.motion.now = match message {
+            Message::Frame(at) => at,
+            _ => Instant::now(),
+        };
+
         // Choosing a menu entry closes the menu.
         if matches!(
             message,
             Message::Do(_)
-                | Message::Copy(_)
+                | Message::Copy(..)
+                | Message::CopyDdl(_)
                 | Message::CopyResult(_)
+                | Message::ToggleAnimations
                 | Message::SetTheme(_)
                 | Message::CloseRequested
         ) {
@@ -541,7 +707,23 @@ impl App {
                 self.handle_response(resp);
                 Task::none()
             }
-            Message::Tick => Task::none(),
+            Message::Frame(_) => {
+                self.expire_toasts();
+                Task::none()
+            }
+            Message::DismissToast(id) => {
+                if let Some(t) = self.toasts.iter_mut().find(|t| t.id == id) {
+                    t.closing.get_or_insert(self.motion.now);
+                }
+                self.expire_toasts();
+                Task::none()
+            }
+            Message::ToggleAnimations => {
+                self.motion.enabled = !self.motion.enabled;
+                let state = if self.motion.enabled { "on" } else { "off" };
+                self.toast(ToastKind::Info, format!("Animations {state}"), "");
+                Task::none()
+            }
             Message::CloseRequested => self.quit(),
             Message::Escape => {
                 if self.menu.is_some() {
@@ -559,14 +741,12 @@ impl App {
                 if let Menu::Table(conn, db, table) = &menu {
                     self.selected = Some(Node::Table(*conn, db.clone(), table.clone()));
                 }
-                self.menu = Some(OpenMenu {
-                    menu,
-                    at: self.pointer.position(),
-                });
+                let at = self.pointer.position();
+                self.open_menu(menu, at);
                 Task::none()
             }
             Message::ShowMenuAt(menu, at) => {
-                self.menu = Some(OpenMenu { menu, at });
+                self.open_menu(menu, at);
                 Task::none()
             }
             Message::CloseMenu => {
@@ -577,16 +757,31 @@ impl App {
                 self.theme = theme;
                 Task::none()
             }
-            Message::Copy(text) => iced::clipboard::write(text),
+            Message::Copy(text, what) => self.copy(text, &what),
+            Message::CopyDdl(tab) => {
+                let ddl = match self.tab(tab).map(|t| &t.kind) {
+                    Some(TabKind::Structure(StructureTab {
+                        structure: Load::Ready(s),
+                        ..
+                    })) => s.ddl.clone(),
+                    _ => return Task::none(),
+                };
+                self.copied = Some((CopyTarget::Ddl(tab), self.motion.now));
+                self.animate(1500);
+                self.copy(ddl, "DDL")
+            }
             Message::CopyResult(tab) => {
-                match self
+                let Some(rs) = self
                     .tab(tab)
                     .and_then(|t| t.kind.query())
                     .and_then(QueryState::selected_result)
-                {
-                    Some(rs) => iced::clipboard::write(result_to_tsv(rs)),
-                    None => Task::none(),
-                }
+                else {
+                    return Task::none();
+                };
+                let (text, rows) = (result_to_tsv(rs), rs.rows.len());
+                self.copied = Some((CopyTarget::Result(tab), self.motion.now));
+                self.animate(1500);
+                self.copy(text, &format!("{rows} row(s) as TSV, with header"))
             }
             Message::PaneResized(e) => {
                 self.panes.resize(e.split, e.ratio);
@@ -597,7 +792,7 @@ impl App {
                 Task::none()
             }
             Message::Select(node) => {
-                self.selected = Some(node);
+                self.select(node);
                 Task::none()
             }
             Message::Editor(tab, action) => {
@@ -678,20 +873,26 @@ impl App {
                 Task::none()
             }
             Message::SelectResult(tab, i) => {
+                let now = self.motion.now;
                 if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
                     q.selected = i;
                     q.scroll = GridScroll::default();
+                    q.finished = Some(now);
                 }
+                self.animate(1200);
                 reset_grid_scroll(tab)
             }
             Message::StructureView(tab, view) => {
+                let now = self.motion.now;
                 if let Some(Tab {
                     kind: TabKind::Structure(s),
                     ..
                 }) = self.tab_mut(tab)
                 {
                     s.view = view;
+                    s.loaded = Some(now);
                 }
+                self.animate(300);
                 Task::none()
             }
             Message::SplitResized(tab, e) => {
@@ -736,8 +937,37 @@ impl App {
         Task::batch([task, worker])
     }
 
+    fn open_menu(&mut self, menu: Menu, at: Point) {
+        self.menu = Some(OpenMenu {
+            menu,
+            at,
+            opened: self.motion.now,
+        });
+        self.animate(200);
+    }
+
+    fn select(&mut self, node: Node) {
+        if self.selected.as_ref() != Some(&node) {
+            self.selected = Some(node);
+            self.selected_at = Some(self.motion.now);
+            self.animate(200);
+        }
+    }
+
+    fn copy(&mut self, text: String, what: &str) -> Task<Message> {
+        let chars = text.chars().count();
+        self.toast(
+            ToastKind::Info,
+            "Copied to clipboard",
+            format!("{what} · {chars} characters"),
+        );
+        iced::clipboard::write(text)
+    }
+
     fn toggle(&mut self, node: Node) {
-        self.selected = Some(node.clone());
+        self.select(node.clone());
+        self.toggled.insert(node.clone(), self.motion.now);
+        self.animate(200);
         if self.expanded.remove(&node) {
             return;
         }
@@ -784,6 +1014,7 @@ impl App {
                 self.save_config();
                 self.dialog = None;
                 self.log(format!("Connection {name} saved"));
+                self.toast(ToastKind::Success, "Connection saved", name);
                 if was_connected {
                     // New settings only apply after reconnecting.
                     self.send(Request::Disconnect(id));
@@ -837,8 +1068,14 @@ impl App {
                     );
                     self.log(msg);
                 }
+                self.toast(
+                    ToastKind::Success,
+                    "Connected",
+                    format!("{name} · {}", info.label()),
+                );
+                let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
-                state.status = ConnStatus::Connected(info);
+                state.set_status(ConnStatus::Connected(info), now);
                 state.databases = Load::Loading;
                 let pending = std::mem::take(&mut state.pending);
                 self.send(Request::ListDatabases(id));
@@ -849,14 +1086,22 @@ impl App {
             Response::Connected(id, Err(e)) => {
                 let name = self.conn_name(id);
                 self.log(format!("Connecting to {name} failed: {e}"));
+                self.toast(
+                    ToastKind::Error,
+                    format!("Could not connect to {name}"),
+                    e.clone(),
+                );
+                self.animate(900);
+                let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
-                state.status = ConnStatus::Failed(e.clone());
+                state.set_status(ConnStatus::Failed(e.clone()), now);
                 state.pending.clear();
                 self.fail_running_tabs(id, &e);
             }
             Response::Disconnected(id) => {
                 let name = self.conn_name(id);
                 self.log(format!("Disconnected from {name}"));
+                self.toast(ToastKind::Info, "Disconnected", name);
                 self.conns.insert(id, ConnState::default());
                 self.expanded.retain(|n| match n {
                     Node::Conn(c) | Node::Db(c, _) | Node::Table(c, ..) => *c != id,
@@ -864,6 +1109,10 @@ impl App {
             }
             Response::TestResult(result) => {
                 if let Some(dialog) = &mut self.dialog {
+                    dialog.tested_at = Some(self.motion.now);
+                    self.animate_until = self
+                        .animate_until
+                        .max(self.motion.now + Duration::from_millis(600));
                     dialog.test = match result {
                         Ok(info) => TestState::Ok(info.label()),
                         Err(e) => TestState::Failed(e),
@@ -873,8 +1122,12 @@ impl App {
             Response::Databases(id, result) => {
                 if let Err(e) = &result {
                     self.log(format!("Loading databases failed: {e}"));
+                    self.toast(ToastKind::Error, "Loading databases failed", e.clone());
                 }
+                self.animate(800);
+                let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
+                state.databases_loaded = Some(now);
                 state.databases = match result {
                     Ok(v) => Load::Ready(v),
                     Err(e) => Load::Failed(e),
@@ -883,8 +1136,16 @@ impl App {
             Response::Tables(id, db, result) => {
                 if let Err(e) = &result {
                     self.log(format!("Loading tables of {db} failed: {e}"));
+                    self.toast(
+                        ToastKind::Error,
+                        format!("Loading tables of {db} failed"),
+                        e.clone(),
+                    );
                 }
+                self.animate(800);
+                let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
+                state.tables_loaded.insert(db.clone(), now);
                 state.tables.insert(
                     db,
                     match result {
@@ -894,57 +1155,86 @@ impl App {
                 );
             }
             Response::Structure(tab, result) => {
-                if let Some(Tab {
-                    kind: TabKind::Structure(s),
-                    ..
-                }) = self.tab_mut(tab)
+                let now = self.motion.now;
+                let active = self.active_tab == Some(tab);
+                let mut failed = None;
+                if let Some(t) = self.tab_mut(tab)
+                    && let TabKind::Structure(s) = &mut t.kind
                 {
+                    t.unseen = !active;
+                    s.loaded = Some(now);
                     s.structure = match result {
                         Ok(v) => {
                             s.ddl = text_editor::Content::with_text(&v.ddl);
                             Load::Ready(v)
                         }
-                        Err(e) => Load::Failed(e),
+                        Err(e) => {
+                            failed = Some((t.title.clone(), e.clone()));
+                            Load::Failed(e)
+                        }
                     };
                 }
+                if let Some((title, e)) = failed {
+                    self.toast(ToastKind::Error, format!("Loading {title} failed"), e);
+                }
+                self.animate(600);
             }
             Response::QueryDone { tab, sql, result } => {
-                let mut log_line = None;
-                if let Some(t) = self.tab_mut(tab) {
-                    let title = t.title.clone();
-                    let Some(query) = t.kind.query_mut() else {
-                        return;
-                    };
-                    query.running = false;
-                    query.last_sql = sql;
-                    query.scroll = GridScroll::default();
-                    let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
-                    match result {
-                        Ok(sets) => {
-                            // Prefer showing the first set that has rows.
-                            query.selected = sets
-                                .iter()
-                                .position(|s| s.has_rows())
-                                .unwrap_or(sets.len().saturating_sub(1));
-                            log_line = Some(format!(
-                                "[{title}] {} statement(s) executed in {} ms",
-                                sets.len(),
-                                elapsed.as_millis()
-                            ));
-                            query.results = sets;
-                            query.error = None;
-                        }
-                        Err(e) => {
-                            log_line = Some(format!("[{title}] Error: {e}"));
-                            query.error = Some(e);
-                            query.results.clear();
-                        }
+                let now = self.motion.now;
+                let active = self.active_tab == Some(tab);
+                let Some(t) = self.tab_mut(tab) else {
+                    return;
+                };
+                let title = t.title.clone();
+                t.unseen = !active;
+                let Some(query) = t.kind.query_mut() else {
+                    return;
+                };
+                query.running = false;
+                query.finished = Some(now);
+                query.last_sql = sql;
+                query.scroll = GridScroll::default();
+                let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
+                let ms = elapsed.as_millis();
+                let (log_line, toast) = match result {
+                    Ok(sets) => {
+                        // Prefer showing the first set that has rows.
+                        query.selected = sets
+                            .iter()
+                            .position(|s| s.has_rows())
+                            .unwrap_or(sets.len().saturating_sub(1));
+                        let rows: usize = sets.iter().map(|s| s.rows.len()).sum();
+                        let affected: u64 = sets.iter().map(|s| s.affected_rows).sum();
+                        let summary = if sets.iter().any(|s| s.has_rows()) {
+                            format!("{rows} row(s)")
+                        } else {
+                            format!("{affected} row(s) affected")
+                        };
+                        let n = sets.len();
+                        query.results = sets;
+                        query.error = None;
+                        (
+                            format!("[{title}] {n} statement(s) executed in {ms} ms"),
+                            (
+                                ToastKind::Success,
+                                format!("Done: {title}"),
+                                format!("{n} statement(s) · {summary} · {ms} ms"),
+                            ),
+                        )
                     }
-                    self.tasks.push(reset_grid_scroll(tab));
-                }
-                if let Some(l) = log_line {
-                    self.log(l);
-                }
+                    Err(e) => {
+                        query.error = Some(e.clone());
+                        query.results.clear();
+                        (
+                            format!("[{title}] Error: {e}"),
+                            (ToastKind::Error, format!("Failed: {title}"), e),
+                        )
+                    }
+                };
+                self.tasks.push(reset_grid_scroll(tab));
+                self.log(log_line);
+                self.toast(toast.0, toast.1, toast.2);
+                self.animate(1200);
             }
         }
     }
@@ -957,10 +1247,14 @@ impl App {
         match action {
             Action::NewConnection(kind) => {
                 self.dialog = Some(ConnectionDialog::new(ConnectionConfig::new(kind), true));
+                self.dialog_opened = Some(self.motion.now);
+                self.animate(300);
             }
             Action::EditConnection(id) => {
                 if let Some(cfg) = self.config.get(id).cloned() {
                     self.dialog = Some(ConnectionDialog::new(cfg, false));
+                    self.dialog_opened = Some(self.motion.now);
+                    self.animate(300);
                 }
             }
             Action::DeleteConnection(id) => {
@@ -974,6 +1268,7 @@ impl App {
                 }
                 self.save_config();
                 self.log(format!("Connection {name} deleted"));
+                self.toast(ToastKind::Info, "Connection deleted", name);
             }
             Action::Connect(id) => {
                 self.expanded.insert(Node::Conn(id));
@@ -1075,6 +1370,7 @@ impl App {
                         structure: Load::Loading,
                         view: StructureView::Columns,
                         ddl: text_editor::Content::new(),
+                        loaded: None,
                     }),
                 );
                 self.dispatch(
@@ -1108,7 +1404,12 @@ impl App {
                 };
                 self.dispatch(conn, req);
             }
-            Action::ActivateTab(id) => self.active_tab = Some(id),
+            Action::ActivateTab(id) => {
+                self.active_tab = Some(id);
+                if let Some(t) = self.tab_mut(id) {
+                    t.unseen = false;
+                }
+            }
             Action::CloseTab(id) => {
                 if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
                     self.tabs.remove(pos);

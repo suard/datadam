@@ -1,5 +1,6 @@
 //! The view: layout, menu bar, popup menus and the connection dialog.
 
+pub mod anim;
 pub mod connection_dialog;
 pub mod highlight;
 pub mod navigator;
@@ -9,12 +10,14 @@ pub mod tabs;
 pub mod widgets;
 
 use iced::widget::{
-    button, center, column, container, mouse_area, opaque, pane_grid, pin, row, rule, scrollable,
-    space, stack, text,
+    button, center, column, container, float, mouse_area, opaque, pane_grid, pin, row, rule,
+    scrollable, space, stack, text,
 };
-use iced::{Alignment, Element, Fill, Point};
+use iced::{Alignment, Element, Fill, Point, Vector};
 
-use crate::app::{Action, App, MainPane, Menu, Message, OpenMenu, ThemeChoice};
+use crate::app::{
+    Action, App, MainPane, Menu, Message, OpenMenu, TOAST_EXIT_MS, ThemeChoice, Toast,
+};
 use crate::config::DriverKind;
 use crate::db::mysql::quote_ident;
 
@@ -36,8 +39,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .spacing(3);
 
     let mut layers = stack![column![menu_bar(), panes]];
+    if !app.toasts.is_empty() {
+        layers = layers.push(toasts(app));
+    }
     if let Some(dialog) = &app.dialog {
-        layers = layers.push(modal(dialog.view().map(Message::Dialog)));
+        let shown = app.motion.progress(app.dialog_opened, 260);
+        layers = layers.push(modal(dialog.view(app.motion).map(Message::Dialog), shown));
     }
     if let Some(open) = &app.menu {
         layers = layers.push(popup_menu(app, open));
@@ -77,9 +84,26 @@ fn center_pane(app: &App) -> Element<'_, Message> {
     let tab_bar = scrollable(
         row(app.tabs.iter().map(|tab| {
             let active = app.active_tab == Some(tab.id);
-            let label = button(text(&tab.title).size(13))
+            // A spinner while the tab waits for the database, and a dot for
+            // results that arrived while the tab was in the background.
+            let mut title = row![].spacing(6).align_y(Alignment::Center);
+            if tab.kind.is_busy() {
+                title = title.push(anim::spinner(12.0, app.motion));
+            } else if tab.unseen {
+                let pulse = app.motion.pulse(1200);
+                title = title.push(
+                    text("●")
+                        .size(10)
+                        .style(move |t| style::faded(style::success_text(t), 0.5 + 0.5 * pulse)),
+                );
+            }
+            title = title.push(text(&tab.title).size(13));
+            let label = button(title)
                 .style(style::toggle(active))
                 .on_press(Message::Do(Action::ActivateTab(tab.id)));
+            // New tabs grow into place.
+            let grow = app.motion.progress(Some(tab.opened), 250);
+            let label = float(label).scale(anim::lerp(0.7, 1.0, grow));
             let close = button(text("✖").size(11))
                 .style(style::flat)
                 .padding([4, 6])
@@ -96,7 +120,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
     let content = app
         .active_tab
         .and_then(|id| app.tab(id))
-        .map(|tab| tabs::view(tab, app.conns.get(&tab.conn)))
+        .map(|tab| tabs::view(app, tab, app.conns.get(&tab.conn)))
         .unwrap_or_else(|| space().into());
 
     column![tab_bar, rule::horizontal(1), content]
@@ -113,11 +137,17 @@ fn log_pane(app: &App) -> Element<'_, Message> {
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    let lines = column(
-        app.log
-            .iter()
-            .map(|line| text(line).size(12).font(style::MONO).into()),
-    );
+    // The newest line lights up, so you see that something was logged.
+    let flash = 1.0 - app.motion.progress(app.log_at, 1500);
+    let last = app.log.len().saturating_sub(1);
+    let lines = column(app.log.iter().enumerate().map(|(i, line)| {
+        let line = container(text(line).size(12).font(style::MONO)).width(Fill);
+        if i == last && flash > 0.0 {
+            line.style(style::flash(flash)).into()
+        } else {
+            line.into()
+        }
+    }));
     column![
         header,
         scrollable(lines).anchor_bottom().width(Fill).height(Fill)
@@ -126,9 +156,118 @@ fn log_pane(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-fn modal<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
+/// A dialog over a dimmed backdrop. `shown` (0 → 1) fades the backdrop in
+/// and lets the dialog drop into place.
+fn modal<'a>(content: Element<'a, Message>, shown: f32) -> Element<'a, Message> {
+    let dialog = float(content)
+        .scale(anim::lerp(0.94, 1.0, shown))
+        .translate(move |_, _| Vector::new(0.0, anim::lerp(-24.0, 0.0, shown)));
     // `opaque` keeps clicks and hovers from reaching the UI behind the dialog.
-    opaque(center(content).style(style::backdrop))
+    opaque(center(dialog).style(style::backdrop(shown)))
+}
+
+// ---------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------
+
+const TOAST_WIDTH: f32 = 340.0;
+const TOAST_HEIGHT: f32 = 74.0;
+const TOAST_GAP: f32 = 8.0;
+
+/// Toasts stack up from the bottom-right corner. They slide in from the
+/// right, show a shrinking countdown bar, and slide out again.
+fn toasts(app: &App) -> Element<'_, Message> {
+    let bounds = app.pointer.bounds();
+    let mut layer = stack![];
+    let mut slot = 0.0;
+    for toast in app.toasts.iter().rev() {
+        let enter = app.motion.progress(Some(toast.born), 300);
+        let exit = toast
+            .closing
+            .map(|c| app.motion.progress(Some(c), TOAST_EXIT_MS))
+            .unwrap_or(0.0);
+        let shown = (enter * (1.0 - exit)).clamp(0.0, 1.0);
+        let x = bounds.width - TOAST_WIDTH - 16.0 + (1.0 - shown) * (TOAST_WIDTH + 24.0);
+        let y = bounds.height - 16.0 - (slot + 1.0) * (TOAST_HEIGHT + TOAST_GAP);
+        // Toasts above a leaving one slide down smoothly to fill the gap.
+        slot += anim::lerp(1.0, 0.0, exit);
+        if y < 0.0 {
+            break;
+        }
+        layer = layer.push(pin(toast_card(app, toast, shown)).x(x).y(y));
+    }
+    layer.into()
+}
+
+fn toast_card<'a>(app: &App, toast: &'a Toast, alpha: f32) -> Element<'a, Message> {
+    let kind = toast.kind;
+    let icon = match kind {
+        crate::app::ToastKind::Info => "ℹ",
+        crate::app::ToastKind::Success => "✔",
+        crate::app::ToastKind::Error => "✖",
+    };
+    let edge = container(space().width(4).height(Fill))
+        .style(move |t| style::strip(style::toast_color(t, kind).scale_alpha(alpha))(t));
+    let mut body = column![
+        row![
+            text(icon).size(15).style(move |t| text::Style {
+                color: Some(style::toast_color(t, kind).scale_alpha(alpha)),
+            }),
+            text(&toast.title).font(style::BOLD).size(14),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(4)
+    .width(Fill);
+    if !toast.body.is_empty() {
+        body = body.push(
+            text(&toast.body)
+                .size(12)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+
+    // Countdown: how long the toast stays (frozen when animations are off).
+    let left = 1.0
+        - app
+            .motion
+            .now
+            .saturating_duration_since(toast.born)
+            .as_secs_f32()
+            / toast.ttl.as_secs_f32();
+    let left = if app.motion.enabled {
+        left.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let countdown = row![
+        container(space().height(2).width(Fill))
+            .width(iced::Length::FillPortion((left * 1000.0) as u16 + 1))
+            .style(move |t| style::strip(style::toast_color(t, kind).scale_alpha(0.6 * alpha))(t)),
+        space().width(iced::Length::FillPortion(
+            ((1.0 - left) * 1000.0) as u16 + 1
+        )),
+    ];
+
+    let card = container(
+        row![
+            edge,
+            column![container(body).height(Fill).clip(true), countdown]
+                .spacing(4)
+                .padding([8, 10]),
+        ]
+        .height(Fill),
+    )
+    .width(TOAST_WIDTH)
+    .height(TOAST_HEIGHT)
+    .clip(true)
+    .style(style::toast(alpha));
+
+    mouse_area(card)
+        .on_press(Message::DismissToast(toast.id))
+        .interaction(iced::mouse::Interaction::Pointer)
+        .into()
 }
 
 // ---------------------------------------------------------------------------
@@ -170,17 +309,27 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                 })
             }),
         )],
-        Menu::View => [
-            ("System theme", ThemeChoice::System),
-            ("Light theme", ThemeChoice::Light),
-            ("Dark theme", ThemeChoice::Dark),
-        ]
-        .into_iter()
-        .map(|(label, choice)| {
-            let mark = if app.theme == choice { "✔ " } else { "    " };
-            entry(format!("{mark}{label}"), Message::SetTheme(choice))
-        })
-        .collect(),
+        Menu::View => {
+            let mut items: Vec<Item> = [
+                ("System theme", ThemeChoice::System),
+                ("Light theme", ThemeChoice::Light),
+                ("Dark theme", ThemeChoice::Dark),
+            ]
+            .into_iter()
+            .map(|(label, choice)| {
+                entry(
+                    format!("{}{label}", check(app.theme == choice)),
+                    Message::SetTheme(choice),
+                )
+            })
+            .collect();
+            items.push(Item::Separator);
+            items.push(entry(
+                format!("{}Animations", check(app.motion.enabled)),
+                Message::ToggleAnimations,
+            ));
+            items
+        }
         Menu::NewConnection => DriverKind::ALL
             .into_iter()
             .map(|kind| entry(kind.label(), Message::Do(Action::NewConnection(kind))))
@@ -223,7 +372,10 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                 "Refresh tables",
                 Message::Do(Action::LoadTables(*conn, db.clone())),
             ),
-            entry("Copy name", Message::Copy(db.clone())),
+            entry(
+                "Copy name",
+                Message::Copy(db.clone(), format!("Database name {db}")),
+            ),
         ],
         Menu::Table(conn, db, table) => vec![
             entry(
@@ -250,15 +402,21 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                     sql: format!("SELECT *\nFROM {}\nLIMIT 100;", quote_ident(table)),
                 }),
             ),
-            entry("Copy name", Message::Copy(table.clone())),
+            entry(
+                "Copy name",
+                Message::Copy(table.clone(), format!("Table name {table}")),
+            ),
         ],
         Menu::Cell { tab, row, col } => {
             let Some((value, row_tsv)) = app.cell_texts(*tab, *row, *col) else {
                 return Vec::new();
             };
             vec![
-                entry("Copy value", Message::Copy(value)),
-                entry("Copy row (TSV)", Message::Copy(row_tsv)),
+                entry("Copy value", Message::Copy(value, "Cell value".into())),
+                entry(
+                    "Copy row (TSV)",
+                    Message::Copy(row_tsv, "Row as TSV".into()),
+                ),
                 entry("Copy all (TSV with header)", Message::CopyResult(*tab)),
             ]
         }
@@ -301,6 +459,12 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
     let x = open.at.x.min(bounds.width - MENU_WIDTH - 4.0).max(0.0);
     let y = open.at.y.min(bounds.height - height - 4.0).max(0.0);
 
+    // The menu pops open: it grows from 96% and drops a few pixels.
+    let shown = app.motion.progress(Some(open.opened), 160);
+    let menu = float(menu)
+        .scale(anim::lerp(0.96, 1.0, shown))
+        .translate(move |_, _| Vector::new(0.0, anim::lerp(-8.0, 0.0, shown)));
+
     stack![
         mouse_area(space().width(Fill).height(Fill))
             .on_press(Message::CloseMenu)
@@ -308,4 +472,8 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
         pin(menu).x(x).y(y),
     ]
     .into()
+}
+
+fn check(on: bool) -> &'static str {
+    if on { "✔ " } else { "    " }
 }
