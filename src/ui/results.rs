@@ -1,0 +1,213 @@
+//! Result grid for query results. Only the rows in view are built, so large
+//! results stay fast.
+
+use iced::widget::scrollable::{Direction, Scrollbar};
+use iced::widget::text::Wrapping;
+use iced::widget::{Column, column, container, mouse_area, row, scrollable, space, text, tooltip};
+use iced::{Element, Fill, Length};
+
+use crate::app::{GridScroll, Menu, Message, grid_body_id, grid_header_id};
+use crate::db::{Cell, ResultSet};
+use crate::ui::navigator::tip;
+use crate::ui::style;
+use crate::worker::TabId;
+
+const ROW_HEIGHT: f32 = 24.0;
+const NUMBER_WIDTH: f32 = 52.0;
+const TEXT_SIZE: f32 = 13.0;
+const CHAR_WIDTH: f32 = 7.5;
+const MIN_COL_WIDTH: f32 = 60.0;
+const MAX_COL_WIDTH: f32 = 360.0;
+/// Rows drawn above and below the visible area, so fast scrolling looks smooth.
+const OVERSCAN: usize = 10;
+const MAX_INLINE_CHARS: usize = 200;
+
+pub fn result_grid<'a>(tab: TabId, rs: &'a ResultSet, scroll: GridScroll) -> Element<'a, Message> {
+    if !rs.has_rows() {
+        let mut msg = format!("{} row(s) affected", rs.affected_rows);
+        if let Some(id) = rs.last_insert_id {
+            msg.push_str(&format!(" — last insert id: {id}"));
+        }
+        return container(text(msg)).padding([8, 0]).into();
+    }
+
+    let widths = column_widths(rs);
+    let total_width = NUMBER_WIDTH + widths.iter().sum::<f32>();
+
+    let header = row(std::iter::once(grid_cell(
+        text("#").size(TEXT_SIZE).style(style::weak_text).into(),
+        NUMBER_WIDTH,
+    ))
+    .chain(rs.columns.iter().zip(&widths).map(|(col, &w)| {
+        tooltip(
+            grid_cell(
+                text(&col.name)
+                    .size(TEXT_SIZE)
+                    .font(style::BOLD)
+                    .wrapping(Wrapping::None)
+                    .into(),
+                w,
+            ),
+            tip(format!("{}\n{}", col.name, col.type_name)),
+            tooltip::Position::Bottom,
+        )
+        .into()
+    })));
+    let header = scrollable(
+        container(header)
+            .style(style::grid_header)
+            .width(total_width),
+    )
+    .id(grid_header_id(tab))
+    .direction(Direction::Horizontal(Scrollbar::hidden()))
+    .width(Fill);
+
+    // Virtual scrolling: spacers stand in for the rows outside the viewport.
+    let total = rs.rows.len();
+    let viewport = if scroll.height > 0.0 {
+        scroll.height
+    } else {
+        1000.0
+    };
+    let first = ((scroll.y / ROW_HEIGHT) as usize)
+        .saturating_sub(OVERSCAN)
+        .min(total);
+    let last = (first + (viewport / ROW_HEIGHT) as usize + 2 * OVERSCAN).min(total);
+
+    let mut body = Column::new()
+        .width(total_width)
+        .push(space().height(first as f32 * ROW_HEIGHT));
+    for (idx, cells) in rs.rows[first..last].iter().enumerate() {
+        let idx = first + idx;
+        let line = row(std::iter::once(grid_cell(
+            text((idx + 1).to_string())
+                .size(TEXT_SIZE)
+                .style(style::weak_text)
+                .into(),
+            NUMBER_WIDTH,
+        ))
+        .chain(
+            cells
+                .iter()
+                .zip(&widths)
+                .enumerate()
+                .map(|(col, (cell, &w))| cell_view(tab, idx, col, cell, w)),
+        ));
+        let line = container(line).width(total_width);
+        body = body.push(if idx % 2 == 1 {
+            line.style(style::stripe)
+        } else {
+            line
+        });
+    }
+    body = body.push(space().height((total - last) as f32 * ROW_HEIGHT));
+
+    let body = scrollable(body)
+        .id(grid_body_id(tab))
+        .direction(Direction::Both {
+            vertical: Scrollbar::default(),
+            horizontal: Scrollbar::default(),
+        })
+        .on_scroll(move |viewport| Message::GridScrolled(tab, viewport))
+        .width(Fill)
+        .height(Fill);
+
+    column![header, body].into()
+}
+
+fn grid_cell(content: Element<'_, Message>, width: f32) -> Element<'_, Message> {
+    container(content)
+        .width(Length::Fixed(width))
+        .height(ROW_HEIGHT)
+        .padding([3, 6])
+        .clip(true)
+        .into()
+}
+
+fn cell_view(tab: TabId, row: usize, col: usize, cell: &Cell, width: f32) -> Element<'_, Message> {
+    let (content, hover): (Element<'_, Message>, Option<String>) = match cell {
+        Cell::Null => (
+            text("NULL")
+                .size(TEXT_SIZE)
+                .font(style::ITALIC)
+                .style(style::weak_text)
+                .into(),
+            None,
+        ),
+        Cell::Text(s) => {
+            let first_line = s.lines().next().unwrap_or("");
+            let mut shown: String = first_line.chars().take(MAX_INLINE_CHARS).collect();
+            if shown.len() < s.len() {
+                shown.push('…');
+            }
+            let long = s.len() > first_line.len() || s.chars().count() > 40;
+            (
+                text(shown).size(TEXT_SIZE).wrapping(Wrapping::None).into(),
+                long.then(|| s.chars().take(2000).collect()),
+            )
+        }
+        Cell::Binary { len, preview } => (
+            text(format!("[BLOB {len} bytes]"))
+                .size(TEXT_SIZE)
+                .style(style::weak_text)
+                .wrapping(Wrapping::None)
+                .into(),
+            Some(preview.clone()),
+        ),
+    };
+    let cell = mouse_area(grid_cell(content, width))
+        .on_right_press(Message::ShowMenu(Menu::Cell { tab, row, col }));
+    match hover {
+        Some(full) => tooltip(cell, tip(full), tooltip::Position::FollowCursor).into(),
+        None => cell.into(),
+    }
+}
+
+/// Column widths estimated from the header and the first rows.
+fn column_widths(rs: &ResultSet) -> Vec<f32> {
+    rs.columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| {
+            let widest = rs
+                .rows
+                .iter()
+                .take(200)
+                .filter_map(|r| r.get(i))
+                .map(|c| match c {
+                    Cell::Null => 4,
+                    Cell::Text(s) => s.lines().next().unwrap_or("").chars().take(60).count(),
+                    Cell::Binary { .. } => 18,
+                })
+                .max()
+                .unwrap_or(0)
+                .max(col.name.chars().count());
+            (widest as f32 * CHAR_WIDTH + 14.0).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
+        })
+        .collect()
+}
+
+fn tsv_escape(s: &str) -> String {
+    s.replace(['\t', '\n', '\r'], " ")
+}
+
+pub fn row_to_tsv(row: &[Cell]) -> String {
+    row.iter()
+        .map(|c| tsv_escape(&c.to_clipboard()))
+        .collect::<Vec<_>>()
+        .join("\t")
+}
+
+pub fn result_to_tsv(rs: &ResultSet) -> String {
+    let mut out = rs
+        .columns
+        .iter()
+        .map(|c| tsv_escape(&c.name))
+        .collect::<Vec<_>>()
+        .join("\t");
+    for row in &rs.rows {
+        out.push('\n');
+        out.push_str(&row_to_tsv(row));
+    }
+    out
+}

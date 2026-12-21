@@ -1,0 +1,99 @@
+# Datadam
+
+A lightweight database tool in Rust, inspired by DBeaver.
+First version: **MySQL** and **MariaDB**.
+
+![Screenshot](docs/screenshot.png)
+
+## What it can do
+
+- **Manage connections**: create, edit, test and delete them (MySQL/MariaDB, optional TLS).
+  They are stored in `~/.config/datadam/connections.json` (Linux; on macOS/Windows the
+  default config directory).
+- **Database Navigator**: connection → databases → tables/views, loaded lazily when expanded.
+  Right-click for context menus, double-click a table to open its data.
+- **SQL editor** with syntax highlighting, a choice of default database and a row limit.
+  - `Ctrl+Enter`: the selection, or else the statement under the cursor (like DBeaver)
+  - `Ctrl+Shift+Enter`: the whole script; each statement gets its own result tab
+- **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`.
+- **Structure** per table: columns, indexes and DDL (`SHOW CREATE TABLE`).
+- **Result grid** with virtual scrolling, NULL display, BLOB preview and copying
+  (cell, row or everything as TSV).
+- The server is recognized on connect (`VERSION()`), so you get a notice
+  when a "MySQL" connection is actually a MariaDB server (or the other way round).
+- Light and dark theme, or follow the system (View menu).
+
+## Building and running
+
+```bash
+cargo run --release
+```
+
+On Linux you need the usual runtime libraries for a GUI (X11 or Wayland, plus
+`libxkbcommon` and a GPU driver or Mesa).
+
+## Testing
+
+```bash
+cargo test
+```
+
+Integration test against a real server (skipped without `DATADAM_TEST_PORT`):
+
+```bash
+docker run -d --name dd-mariadb -e MARIADB_ROOT_PASSWORD=secret -p 3307:3306 mariadb:11
+docker run -d --name dd-mysql   -e MYSQL_ROOT_PASSWORD=secret   -p 3308:3306 mysql:8.4
+DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test --test mysql_integration
+DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test --test mysql_integration
+```
+
+## Architecture
+
+```
+src/
+├── main.rs              starts the iced application
+├── app.rs               state, Message, update and subscriptions
+├── config.rs            saved connections (JSON)
+├── worker.rs            all DB I/O as async tasks, off the UI thread
+├── sql.rs               tokenizer: highlighting + splitting statements
+├── db/
+│   ├── mod.rs           Connection trait + shared types (ResultSet, TableInfo, …)
+│   └── mysql.rs         MySQL/MariaDB driver (mysql_async)
+└── ui/
+    ├── mod.rs           layout, menu bar, popup menus, modal dialog
+    ├── navigator.rs     tree on the left
+    ├── tabs.rs          SQL editor, data viewer, structure
+    ├── results.rs       result grid (only visible rows are built)
+    ├── highlight.rs     SQL highlighter for iced's text_editor
+    ├── connection_dialog.rs
+    ├── style.rs         shared styles
+    └── widgets.rs       cursor tracking for context menus
+```
+
+- **UI**: [iced](https://github.com/iced-rs/iced) (Elm architecture). The view is a pure
+  function of the `App` state; every interaction becomes a `Message` that `App::update`
+  handles. iced has no menus or context menus, so they are drawn as an overlay
+  (`stack` + `pin`) at the cursor position recorded by `ui::widgets`.
+- **Worker**: `Worker::run` turns a `Request` into a future; the app runs it as an iced
+  `Task` on the tokio runtime and gets a `Response` back as `Message::Worker`. If a
+  connection is not open yet, `App::dispatch` connects first and queues the request.
+- **Drivers**: everything goes through the `db::Connection` trait. Adding a database (PostgreSQL,
+  SQLite, …) means: implement the trait, add a variant to `DriverKind` and wire it up in
+  `db::connect`.
+
+## Known limitations / roadmap
+
+- [ ] Passwords are stored **in plain text** in the config (file mode `0600`). Next step:
+      the OS keychain via the `keyring` crate.
+- [ ] Queries run on a connection pool in autocommit mode, so transactions across
+      several runs (`BEGIN` … `COMMIT` in separate runs) are not reliable.
+      Fix: a dedicated connection per editor tab plus a manual commit button.
+- [ ] Cancelling a running query (`KILL QUERY <id>`).
+- [ ] Resizable columns in the result grid.
+- [ ] Editing cells in the grid (UPDATE based on the primary key).
+- [ ] Export to CSV/JSON/SQL and import.
+- [ ] SSH tunnel.
+- [ ] Autocomplete in the editor (table and column names from the navigator).
+- [ ] Query history, and keeping open tabs between sessions.
+- [ ] More navigator nodes: routines, triggers, events, users.
+- [ ] Extra drivers: PostgreSQL, SQLite.

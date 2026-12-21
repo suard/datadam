@@ -1,0 +1,8 @@
+//! Datadam — a lightweight database tool in Rust, inspired by DBeaver.
+
+pub mod app;
+pub mod config;
+pub mod db;
+pub mod sql;
+pub mod ui;
+pub mod worker;

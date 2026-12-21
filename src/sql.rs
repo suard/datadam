@@ -1,0 +1,399 @@
+//! Small SQL tokenizer: used for syntax highlighting and to find the statement
+//! under the cursor (Ctrl+Enter, like in DBeaver).
+
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    Whitespace,
+    Comment,
+    String,
+    QuotedIdent,
+    Number,
+    Keyword,
+    Word,
+    Semicolon,
+    Punct,
+}
+
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub range: Range<usize>,
+}
+
+const KEYWORDS: &[&str] = &[
+    "ADD",
+    "ALL",
+    "ALTER",
+    "AND",
+    "ANY",
+    "AS",
+    "ASC",
+    "AUTO_INCREMENT",
+    "BEGIN",
+    "BETWEEN",
+    "BIGINT",
+    "BINARY",
+    "BLOB",
+    "BOOLEAN",
+    "BY",
+    "CASCADE",
+    "CASE",
+    "CHAR",
+    "CHARSET",
+    "CHECK",
+    "COLLATE",
+    "COLUMN",
+    "COMMIT",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "DATABASE",
+    "DATABASES",
+    "DATE",
+    "DATETIME",
+    "DECIMAL",
+    "DEFAULT",
+    "DELETE",
+    "DESC",
+    "DESCRIBE",
+    "DISTINCT",
+    "DOUBLE",
+    "DROP",
+    "ELSE",
+    "END",
+    "ENGINE",
+    "ENUM",
+    "EXISTS",
+    "EXPLAIN",
+    "FALSE",
+    "FLOAT",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "FUNCTION",
+    "GROUP",
+    "HAVING",
+    "IF",
+    "IGNORE",
+    "IN",
+    "INDEX",
+    "INNER",
+    "INSERT",
+    "INT",
+    "INTEGER",
+    "INTERVAL",
+    "INTO",
+    "IS",
+    "JOIN",
+    "JSON",
+    "KEY",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "LONGTEXT",
+    "MEDIUMTEXT",
+    "MODIFY",
+    "NOT",
+    "NULL",
+    "OFFSET",
+    "ON",
+    "OR",
+    "ORDER",
+    "OUTER",
+    "OVER",
+    "PARTITION",
+    "PRIMARY",
+    "PROCEDURE",
+    "REFERENCES",
+    "RENAME",
+    "REPLACE",
+    "RIGHT",
+    "ROLLBACK",
+    "SCHEMA",
+    "SELECT",
+    "SET",
+    "SHOW",
+    "SMALLINT",
+    "START",
+    "TABLE",
+    "TABLES",
+    "TEXT",
+    "THEN",
+    "TIMESTAMP",
+    "TINYINT",
+    "TO",
+    "TRANSACTION",
+    "TRIGGER",
+    "TRUE",
+    "TRUNCATE",
+    "UNION",
+    "UNIQUE",
+    "UNSIGNED",
+    "UPDATE",
+    "USE",
+    "USING",
+    "VALUES",
+    "VARCHAR",
+    "VIEW",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+];
+
+fn is_keyword(word: &str) -> bool {
+    let upper = word.to_ascii_uppercase();
+    KEYWORDS.binary_search(&upper.as_str()).is_ok()
+}
+
+/// Lexer state at a line boundary, for constructs that can span lines.
+/// Used by the editor's line-by-line syntax highlighter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LexState {
+    #[default]
+    Normal,
+    /// Inside a `/* ... */` comment.
+    BlockComment,
+    /// Inside a quoted string or identifier opened with this quote byte.
+    Quoted(u8),
+}
+
+pub fn tokenize(text: &str) -> Vec<Token> {
+    tokenize_with_state(text).0
+}
+
+/// Tokenizes one line of a larger text, given the lexer state at the start of
+/// the line. Returns the tokens (with ranges relative to `line`) and the state
+/// at the end of the line.
+pub fn tokenize_line(line: &str, state: LexState) -> (Vec<Token>, LexState) {
+    // Re-open the unterminated construct with a synthetic prefix, then strip it.
+    let prefix = match state {
+        LexState::Normal => String::new(),
+        LexState::BlockComment => "/*".to_string(),
+        LexState::Quoted(q) => (q as char).to_string(),
+    };
+    if prefix.is_empty() {
+        return tokenize_with_state(line);
+    }
+    let full = format!("{prefix}{line}");
+    let (tokens, end) = tokenize_with_state(&full);
+    let shift = prefix.len();
+    let tokens = tokens
+        .into_iter()
+        .filter_map(|t| {
+            let range = t.range.start.saturating_sub(shift)..t.range.end - shift;
+            (!range.is_empty()).then_some(Token {
+                kind: t.kind,
+                range,
+            })
+        })
+        .collect();
+    (tokens, end)
+}
+
+fn tokenize_with_state(text: &str) -> (Vec<Token>, LexState) {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut end_state = LexState::Normal;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let start = i;
+        let c = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let kind = match c {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                TokenKind::Whitespace
+            }
+            // `-- ` (MySQL requires whitespace or end of line after the dashes) and `#`.
+            b'-' if next == Some(b'-')
+                && bytes.get(i + 2).is_none_or(|b| b.is_ascii_whitespace()) =>
+            {
+                i = text[i..].find('\n').map(|p| i + p).unwrap_or(text.len());
+                TokenKind::Comment
+            }
+            b'#' => {
+                i = text[i..].find('\n').map(|p| i + p).unwrap_or(text.len());
+                TokenKind::Comment
+            }
+            b'/' if next == Some(b'*') => {
+                match text[i + 2..].find("*/") {
+                    Some(p) => i = i + 2 + p + 2,
+                    None => {
+                        i = text.len();
+                        end_state = LexState::BlockComment;
+                    }
+                }
+                TokenKind::Comment
+            }
+            b'\'' | b'"' | b'`' => {
+                let quote = c;
+                let mut closed = false;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && quote != b'`' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        // A doubled quote is an escape.
+                        if bytes.get(i + 1) == Some(&quote) {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                i = i.min(bytes.len());
+                if !closed {
+                    end_state = LexState::Quoted(quote);
+                }
+                if quote == b'`' {
+                    TokenKind::QuotedIdent
+                } else {
+                    TokenKind::String
+                }
+            }
+            b'0'..=b'9' => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                TokenKind::Number
+            }
+            b';' => {
+                i += 1;
+                TokenKind::Semicolon
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' || c == b'@' || c >= 0x80 => {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || bytes[i] == b'_'
+                        || bytes[i] == b'$'
+                        || bytes[i] == b'@'
+                        || bytes[i] >= 0x80)
+                {
+                    i += 1;
+                }
+                if is_keyword(&text[start..i]) {
+                    TokenKind::Keyword
+                } else {
+                    TokenKind::Word
+                }
+            }
+            _ => {
+                // A single (possibly multi-byte) character.
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+                TokenKind::Punct
+            }
+        };
+        tokens.push(Token {
+            kind,
+            range: start..i,
+        });
+    }
+    (tokens, end_state)
+}
+
+/// Byte ranges of all non-empty statements (without the `;`).
+pub fn split_statements(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut current: Option<Range<usize>> = None;
+    for tok in tokenize(text) {
+        match tok.kind {
+            TokenKind::Semicolon => {
+                if let Some(r) = current.take() {
+                    out.push(r);
+                }
+            }
+            TokenKind::Whitespace | TokenKind::Comment => {}
+            _ => match &mut current {
+                Some(r) => r.end = tok.range.end,
+                None => current = Some(tok.range.clone()),
+            },
+        }
+    }
+    out.extend(current);
+    out
+}
+
+/// The statement the cursor (a byte offset) is in or directly after.
+pub fn statement_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+    let stmts = split_statements(text);
+    // Prefer the statement the cursor is in, or just after (before the next one).
+    let mut best: Option<Range<usize>> = None;
+    for r in stmts {
+        if r.start <= cursor {
+            best = Some(r);
+        } else {
+            // The cursor is before this statement: take it if nothing came earlier.
+            return best.or(Some(r));
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keywords_are_sorted() {
+        let mut sorted = KEYWORDS.to_vec();
+        sorted.sort();
+        assert_eq!(
+            sorted, KEYWORDS,
+            "KEYWORDS must be sorted for binary_search"
+        );
+    }
+
+    #[test]
+    fn splits_respecting_strings_and_comments() {
+        let sql = "SELECT ';' AS x; -- a;b\nSELECT 2 /* ; */;\n\n  UPDATE t SET a = 1";
+        let parts: Vec<&str> = split_statements(sql).into_iter().map(|r| &sql[r]).collect();
+        assert_eq!(
+            parts,
+            vec!["SELECT ';' AS x", "SELECT 2", "UPDATE t SET a = 1"]
+        );
+    }
+
+    #[test]
+    fn finds_statement_under_cursor() {
+        let sql = "SELECT 1;\nSELECT 2;\n\nSELECT 3";
+        let at = |pos| statement_at(sql, pos).map(|r| &sql[r]);
+        assert_eq!(at(0), Some("SELECT 1"));
+        assert_eq!(at(9), Some("SELECT 1")); // right after the ;
+        assert_eq!(at(12), Some("SELECT 2"));
+        assert_eq!(at(sql.len()), Some("SELECT 3"));
+    }
+
+    #[test]
+    fn handles_escaped_quotes() {
+        let sql = r"SELECT 'it''s', 'a\'b'; SELECT `we``ird`";
+        assert_eq!(split_statements(sql).len(), 2);
+    }
+
+    #[test]
+    fn line_tokenizer_carries_state_across_lines() {
+        let (t1, s1) = tokenize_line("SELECT /* start", LexState::Normal);
+        assert_eq!(s1, LexState::BlockComment);
+        assert_eq!(t1.last().unwrap().kind, TokenKind::Comment);
+
+        let (t2, s2) = tokenize_line("still comment */ FROM 'abc", s1);
+        assert_eq!(t2[0].kind, TokenKind::Comment);
+        assert_eq!(t2[0].range, 0..16);
+        assert_eq!(s2, LexState::Quoted(b'\''));
+
+        let (t3, s3) = tokenize_line("def' x", s2);
+        assert_eq!(t3[0].kind, TokenKind::String);
+        assert_eq!(t3[0].range, 0..4);
+        assert_eq!(s3, LexState::Normal);
+    }
+}

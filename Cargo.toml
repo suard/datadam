@@ -1,0 +1,17 @@
+[package]
+name = "datadam"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+directories = "6.0.0"
+iced = { version = "0.14", features = ["tokio", "advanced"] }
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "default-rustls-ring"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "macros", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
