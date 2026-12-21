@@ -1,4 +1,9 @@
-# Datadam
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/datadam-logo-dark.png">
+    <img alt="Datadam" src="assets/logo/datadam-logo-light.png" height="72">
+  </picture>
+</h1>
 
 A lightweight database tool in Rust, inspired by DBeaver.
 First version: **MySQL** and **MariaDB**.
@@ -41,6 +46,12 @@ The UI uses [Inter](https://rsms.me/inter/) and code uses
 [JetBrains Mono](https://www.jetbrains.com/lp/mono/). Both are bundled in `assets/fonts`
 (SIL Open Font License, see the license files there), so the app looks the same on every
 platform. Text sizes come from one type scale in `ui/style.rs` (`style::size`).
+
+## Logo
+
+`assets/logo/datadam-icon.svg` is the source of the icon: a database whose lower layers hold
+water, a dam for data. The PNGs and the raw 128×128 RGBA window icon are rendered from it,
+e.g. `rsvg-convert -w 128 -h 128 datadam-icon.svg | magick - -depth 8 rgba:datadam-icon-128.rgba`.
 
 ## Building and running
 

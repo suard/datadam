@@ -35,6 +35,10 @@ pub const FONTS: [&[u8]; 5] = [
     include_bytes!("../../assets/fonts/JetBrainsMono-Italic.ttf"),
 ];
 
+/// The app icon as raw 128×128 RGBA pixels, rendered from
+/// `assets/logo/datadam-icon.svg` (kept raw so no image decoder is needed).
+pub const ICON_RGBA: &[u8] = include_bytes!("../../assets/logo/datadam-icon-128.rgba");
+
 /// The type scale. Every text in the UI uses one of these sizes.
 pub mod size {
     /// Secondary text: hints, badges, status lines, the log, toast bodies.
