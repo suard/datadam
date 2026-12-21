@@ -24,6 +24,12 @@ pub struct ConnectionDialog {
     pub tested_at: Option<Instant>,
     port_text: String,
     database_text: String,
+    /// What is typed in the password field. Saved passwords are never loaded
+    /// into it: an untouched field keeps the saved one.
+    password_text: String,
+    password_touched: bool,
+    /// Whether the password was kept in the keychain when the dialog opened.
+    was_saving: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +40,7 @@ pub enum DialogMessage {
     Port(String),
     User(String),
     Password(String),
+    SavePassword(bool),
     Database(String),
     UseTls(bool),
     AcceptInvalidCerts(bool),
@@ -45,8 +52,17 @@ pub enum DialogMessage {
 /// What the app has to do after the dialog handled a message.
 pub enum DialogAction {
     None,
-    Test(ConnectionConfig),
-    Save(ConnectionConfig),
+    /// Test with this config; `from_keychain`: use the saved password.
+    Test {
+        cfg: ConnectionConfig,
+        from_keychain: bool,
+    },
+    /// Save the config. `typed` is the new password if the field was edited.
+    Save {
+        cfg: ConnectionConfig,
+        typed: Option<String>,
+        was_saving: bool,
+    },
     Cancel,
 }
 
@@ -57,6 +73,9 @@ impl ConnectionDialog {
         Self {
             port_text: cfg.port.to_string(),
             database_text: cfg.database.clone().unwrap_or_default(),
+            password_text: String::new(),
+            password_touched: false,
+            was_saving: cfg.save_password,
             cfg,
             is_new,
             test: TestState::Idle,
@@ -86,19 +105,36 @@ impl ConnectionDialog {
             DialogMessage::Host(v) => self.cfg.host = v,
             DialogMessage::Port(v) => self.port_text = v,
             DialogMessage::User(v) => self.cfg.user = v,
-            DialogMessage::Password(v) => self.cfg.password = v,
+            DialogMessage::Password(v) => {
+                self.password_text = v;
+                self.password_touched = true;
+            }
+            DialogMessage::SavePassword(v) => self.cfg.save_password = v,
             DialogMessage::Database(v) => self.database_text = v,
             DialogMessage::UseTls(v) => self.cfg.use_tls = v,
             DialogMessage::AcceptInvalidCerts(v) => self.cfg.tls_accept_invalid_certs = v,
             DialogMessage::Test => match self.build() {
-                Ok(cfg) => {
+                Ok(mut cfg) => {
                     self.test = TestState::Running;
-                    return DialogAction::Test(cfg);
+                    if self.password_touched {
+                        cfg.password = self.password_text.clone();
+                    }
+                    let from_keychain = !self.password_touched
+                        && !self.is_new
+                        && self.was_saving
+                        && cfg.password.is_empty();
+                    return DialogAction::Test { cfg, from_keychain };
                 }
                 Err(e) => self.test = TestState::Failed(e),
             },
             DialogMessage::Save => match self.build() {
-                Ok(cfg) => return DialogAction::Save(cfg),
+                Ok(cfg) => {
+                    return DialogAction::Save {
+                        cfg,
+                        typed: self.password_touched.then(|| self.password_text.clone()),
+                        was_saving: self.was_saving,
+                    };
+                }
                 Err(e) => self.test = TestState::Failed(e),
             },
             DialogMessage::Cancel => return DialogAction::Cancel,
@@ -145,6 +181,35 @@ impl ConnectionDialog {
                         .use_tls
                         .then_some(DialogMessage::AcceptInvalidCerts)
                 ),
+        ]
+        .spacing(6);
+        let tls = if self.cfg.use_tls && self.cfg.tls_accept_invalid_certs {
+            tls.push(
+                text(
+                    "⚠ The server's identity is not checked: someone on the network \
+                     could intercept the password and data.",
+                )
+                .size(style::size::SMALL)
+                .style(style::error_text),
+            )
+        } else {
+            tls
+        };
+
+        let password_hint = if !self.cfg.save_password {
+            "Not saved: asked when connecting"
+        } else if self.is_new || !self.was_saving {
+            ""
+        } else {
+            "Saved in keychain — leave empty to keep"
+        };
+        let password = column![
+            text_input(password_hint, &self.password_text)
+                .secure(true)
+                .on_input(DialogMessage::Password),
+            checkbox(self.cfg.save_password)
+                .label("Save password in the system keychain")
+                .on_toggle(DialogMessage::SavePassword),
         ]
         .spacing(6);
 
@@ -206,12 +271,7 @@ impl ConnectionDialog {
                 "User",
                 text_input("", &self.cfg.user).on_input(DialogMessage::User)
             ),
-            field(
-                "Password",
-                text_input("", &self.cfg.password)
-                    .secure(true)
-                    .on_input(DialogMessage::Password)
-            ),
+            field("Password", password).align_y(Alignment::Start),
             field(
                 "Database",
                 text_input("(optional)", &self.database_text).on_input(DialogMessage::Database)

@@ -54,6 +54,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
             shown,
         ));
     }
+    if let Some(prompt) = &app.password_prompt {
+        let shown = app.motion.progress(Some(prompt.opened), 220);
+        layers = layers.push(modal(password_prompt(prompt), shown));
+    }
     if let Some((_, key, asked)) = &app.confirm_delete {
         let shown = app.motion.progress(Some(*asked), 220);
         layers = layers.push(modal(confirm_delete(app, key), shown));
@@ -166,6 +170,35 @@ fn log_pane(app: &App) -> Element<'_, Message> {
     ]
     .spacing(4)
     .into()
+}
+
+/// Asks for a password the keychain could not provide.
+fn password_prompt(prompt: &crate::app::PasswordPrompt) -> Element<'_, Message> {
+    let content = column![
+        text(format!("Password for {}", prompt.name))
+            .size(style::size::TITLE)
+            .font(style::BOLD),
+        text(&prompt.reason).style(style::weak_text),
+        iced::widget::text_input("Password", &prompt.input)
+            .id(crate::app::password_prompt_id())
+            .secure(true)
+            .on_input(Message::PromptInput)
+            .on_submit(Message::PromptSubmit),
+        row![
+            space().width(Fill),
+            button("Connect").on_press(Message::PromptSubmit),
+            button("Cancel")
+                .style(button::secondary)
+                .on_press(Message::PromptCancel),
+        ]
+        .spacing(8),
+    ]
+    .spacing(10);
+    container(content)
+        .padding(16)
+        .width(420)
+        .style(style::popup)
+        .into()
 }
 
 /// Asks before a row is deleted.

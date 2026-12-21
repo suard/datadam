@@ -10,14 +10,26 @@ use crate::config::{ConnId, ConnectionConfig};
 use crate::db::{
     self, Cell, Connection, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableStructure,
 };
+use crate::secrets;
 
 pub type TabId = u64;
 
 #[derive(Debug)]
 pub enum Request {
-    Connect(ConnectionConfig),
+    /// Connects; with `from_keychain` the password is read from the keychain first.
+    Connect {
+        cfg: ConnectionConfig,
+        from_keychain: bool,
+    },
     Disconnect(ConnId),
-    TestConnection(ConnectionConfig),
+    TestConnection {
+        cfg: ConnectionConfig,
+        from_keychain: bool,
+    },
+    /// Stores (`Some`) or removes (`None`) a connection's password in the keychain.
+    SavePassword(ConnId, Option<String>),
+    /// Moves plain-text passwords from an old config into the keychain.
+    MigratePasswords(Vec<(ConnId, String)>),
     ListDatabases(ConnId),
     ListTables {
         conn: ConnId,
@@ -65,6 +77,10 @@ pub enum Request {
 #[derive(Debug, Clone)]
 pub enum Response {
     Connected(ConnId, Result<ServerInfo, String>),
+    /// The keychain could not provide the password: the app has to ask for it.
+    NeedPassword(ConnId, String),
+    PasswordSaved(ConnId, Result<(), String>),
+    PasswordsMigrated(Vec<(ConnId, Result<(), String>)>),
     Disconnected(ConnId),
     TestResult(Result<ServerInfo, String>),
     Databases(ConnId, Result<Vec<String>, String>),
@@ -105,6 +121,27 @@ impl Worker {
     }
 }
 
+/// Runs a blocking keychain call off the async runtime's threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f)
+        .await
+        .expect("keychain task panicked")
+}
+
+/// Fills in the password from the keychain; no saved password means none.
+async fn with_keychain_password(
+    mut cfg: ConnectionConfig,
+    from_keychain: bool,
+) -> Result<ConnectionConfig, String> {
+    if from_keychain {
+        let id = cfg.id;
+        cfg.password = blocking(move || secrets::get(id))
+            .await?
+            .unwrap_or_default();
+    }
+    Ok(cfg)
+}
+
 fn err(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
@@ -120,7 +157,12 @@ fn get(conns: &ConnMap, id: ConnId) -> Result<Arc<dyn Connection>, String> {
 
 async fn handle(req: Request, conns: ConnMap) -> Response {
     match req {
-        Request::Connect(cfg) => {
+        Request::Connect { cfg, from_keychain } => {
+            let id = cfg.id;
+            let cfg = match with_keychain_password(cfg, from_keychain).await {
+                Ok(cfg) => cfg,
+                Err(e) => return Response::NeedPassword(id, e),
+            };
             let result = db::connect(&cfg).await.map_err(err).map(|c| {
                 let info = c.server_info().clone();
                 conns.lock().unwrap().insert(cfg.id, c);
@@ -135,7 +177,13 @@ async fn handle(req: Request, conns: ConnMap) -> Response {
             }
             Response::Disconnected(id)
         }
-        Request::TestConnection(cfg) => {
+        Request::TestConnection { cfg, from_keychain } => {
+            let cfg = match with_keychain_password(cfg, from_keychain).await {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    return Response::TestResult(Err(format!("{e}; type the password to test")));
+                }
+            };
             let result = match db::connect(&cfg).await {
                 Ok(c) => {
                     let info = c.server_info().clone();
@@ -145,6 +193,24 @@ async fn handle(req: Request, conns: ConnMap) -> Response {
                 Err(e) => Err(err(e)),
             };
             Response::TestResult(result)
+        }
+        Request::SavePassword(id, password) => {
+            let result = blocking(move || match password {
+                Some(p) if !p.is_empty() => secrets::set(id, &p),
+                _ => secrets::delete(id),
+            })
+            .await;
+            Response::PasswordSaved(id, result)
+        }
+        Request::MigratePasswords(passwords) => {
+            let results = blocking(move || {
+                passwords
+                    .into_iter()
+                    .map(|(id, p)| (id, secrets::set(id, &p)))
+                    .collect()
+            })
+            .await;
+            Response::PasswordsMigrated(results)
         }
         Request::ListDatabases(id) => {
             let result = match get(&conns, id) {

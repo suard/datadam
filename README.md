@@ -13,6 +13,12 @@ First version: **MySQL** and **MariaDB**.
 ## What it can do
 
 - **Manage connections**: create, edit, test and delete them (MySQL/MariaDB, optional TLS).
+- **Passwords in the system keychain**: macOS Keychain, Windows Credential Manager, or the
+  Secret Service on Linux (GNOME Keyring, KWallet, KeePassXC). They are never written to the
+  config file. Without a keychain (e.g. over SSH or on a bare window manager) Datadam asks for
+  the password when connecting and keeps it for the session only. Plain-text passwords from
+  older versions are moved to the keychain on startup. Untick "Save password" to be asked
+  every time.
   They are stored in `~/.config/datadam/connections.json` (Linux; on macOS/Windows the
   default config directory).
 - **Database Navigator**: connection → databases → tables/views, loaded lazily when expanded.
@@ -77,6 +83,12 @@ DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test --test mysql_inte
 DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test --test mysql_integration
 ```
 
+Round trip through the real OS keychain (writes and removes a temporary entry):
+
+```bash
+DATADAM_TEST_KEYCHAIN=1 cargo test --test keychain
+```
+
 ## Architecture
 
 ```
@@ -113,8 +125,6 @@ src/
 
 ## Known limitations / roadmap
 
-- [ ] Passwords are stored **in plain text** in the config (file mode `0600`). Next step:
-      the OS keychain via the `keyring` crate.
 - [ ] Queries run on a connection pool in autocommit mode, so transactions across
       several runs (`BEGIN` … `COMMIT` in separate runs) are not reliable.
       Fix: a dedicated connection per editor tab plus a manual commit button.

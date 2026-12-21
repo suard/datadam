@@ -405,6 +405,15 @@ pub enum Menu {
     Cell { tab: TabId, row: usize, col: usize },
 }
 
+pub struct PasswordPrompt {
+    pub conn: ConnId,
+    pub name: String,
+    /// Why the password is asked.
+    pub reason: String,
+    pub input: String,
+    pub opened: Instant,
+}
+
 pub struct OpenMenu {
     pub menu: Menu,
     pub at: Point,
@@ -507,6 +516,9 @@ pub enum Message {
     GridScrolled(TabId, scrollable::Viewport),
     Dialog(DialogMessage),
     RowEditor(RowEditorMessage),
+    PromptInput(String),
+    PromptSubmit,
+    PromptCancel,
     /// The user confirmed deleting the row in `App::confirm_delete`.
     ConfirmDelete,
     CancelDelete,
@@ -528,6 +540,8 @@ pub struct App {
     pub confirm_delete: Option<(TabId, RowKey, Instant)>,
     /// A delete that is running.
     pub deleting: bool,
+    /// Asks for a connection's password when the keychain can't provide it.
+    pub password_prompt: Option<PasswordPrompt>,
     /// Whether the Dock icon has been set (macOS; done once the app runs).
     icon_set: bool,
     pub log: Vec<String>,
@@ -601,6 +615,7 @@ impl App {
             confirm_delete: None,
             deleting: false,
             icon_set: false,
+            password_prompt: None,
             log: Vec::new(),
             panes,
             expanded: HashSet::new(),
@@ -621,7 +636,25 @@ impl App {
         if let Some(path) = AppConfig::path() {
             app.log(format!("Config: {}", path.display()));
         }
+        app.migrate_passwords();
         app
+    }
+
+    /// Plain-text passwords from an older config: use them this session and
+    /// move them to the keychain. They leave the config file only once stored.
+    fn migrate_passwords(&mut self) {
+        let mut legacy = Vec::new();
+        for cfg in &mut self.config.connections {
+            if let Some(p) = &cfg.legacy_password {
+                cfg.password = p.clone();
+                if cfg.save_password {
+                    legacy.push((cfg.id, p.clone()));
+                }
+            }
+        }
+        if !legacy.is_empty() {
+            self.send(Request::MigratePasswords(legacy));
+        }
     }
 
     pub fn title(&self) -> String {
@@ -776,9 +809,27 @@ impl App {
         ) {
             return;
         }
+        if cfg.password.is_empty() && !cfg.save_password {
+            self.ask_password(id, "The password for this connection is not saved.".into());
+            return;
+        }
         state.set_status(ConnStatus::Connecting, self.motion.now);
         self.log(format!("Connecting to {}…", cfg.display_name()));
-        self.send(Request::Connect(cfg));
+        let from_keychain = cfg.password.is_empty();
+        self.send(Request::Connect { cfg, from_keychain });
+    }
+
+    fn ask_password(&mut self, conn: ConnId, reason: String) {
+        self.password_prompt = Some(PasswordPrompt {
+            conn,
+            name: self.conn_name(conn),
+            reason,
+            input: String::new(),
+            opened: self.motion.now,
+        });
+        self.menu = None;
+        self.tasks.push(operation::focus(password_prompt_id()));
+        self.animate(300);
     }
 
     fn open_tab(&mut self, conn: ConnId, title: String, kind: TabKind) -> TabId {
@@ -896,6 +947,8 @@ impl App {
                     self.menu = None;
                 } else if self.dialog.is_some() {
                     self.dialog = None;
+                } else if self.password_prompt.is_some() {
+                    return self.update(Message::PromptCancel);
                 } else if self.confirm_delete.is_some() && !self.deleting {
                     self.confirm_delete = None;
                 } else if self
@@ -1071,6 +1124,42 @@ impl App {
                             self.dispatch(conn, Request::ApplyEdit { conn, tab, edit });
                         }
                     }
+                }
+                Task::none()
+            }
+            Message::PromptInput(v) => {
+                if let Some(p) = &mut self.password_prompt {
+                    p.input = v;
+                }
+                Task::none()
+            }
+            Message::PromptSubmit => {
+                if let Some(p) = self.password_prompt.take() {
+                    let id = p.conn;
+                    let Some(mut cfg) = self.config.get(id).cloned() else {
+                        return Task::none();
+                    };
+                    // Kept for this session only; never written to disk.
+                    cfg.password = p.input;
+                    self.config.upsert(cfg.clone());
+                    let now = self.motion.now;
+                    let state = self.conns.entry(id).or_default();
+                    state.set_status(ConnStatus::Connecting, now);
+                    self.log(format!("Connecting to {}…", cfg.display_name()));
+                    self.send(Request::Connect {
+                        cfg,
+                        from_keychain: false,
+                    });
+                }
+                Task::none()
+            }
+            Message::PromptCancel => {
+                if let Some(p) = self.password_prompt.take() {
+                    let state = self.conns.entry(p.conn).or_default();
+                    state.pending.clear();
+                    let now = self.motion.now;
+                    state.set_status(ConnStatus::Disconnected, now);
+                    self.fail_running_tabs(p.conn, "No password given");
                 }
                 Task::none()
             }
@@ -1273,11 +1362,40 @@ impl App {
         match dialog.update(msg) {
             DialogAction::None => {}
             DialogAction::Cancel => self.dialog = None,
-            DialogAction::Test(cfg) => self.send(Request::TestConnection(cfg)),
-            DialogAction::Save(cfg) => {
+            DialogAction::Test { cfg, from_keychain } => {
+                self.send(Request::TestConnection { cfg, from_keychain })
+            }
+            DialogAction::Save {
+                mut cfg,
+                typed,
+                was_saving,
+            } => {
                 let id = cfg.id;
                 let name = cfg.display_name();
                 let was_connected = self.conns.get(&id).is_some_and(ConnState::is_connected);
+                // The password in memory: what was typed, else what we had.
+                let session = self.config.get(id).map(|c| c.password.clone());
+                cfg.password = typed.clone().or(session).unwrap_or_default();
+                if cfg.save_password {
+                    let store = match typed {
+                        Some(p) => Some(p),
+                        // Saving was just turned on: store what we know.
+                        None if !was_saving && !cfg.password.is_empty() => {
+                            Some(cfg.password.clone())
+                        }
+                        None => None,
+                    };
+                    // A plain-text copy from an old config only goes once a new
+                    // password is on its way to the keychain; an untouched one
+                    // stays until the migration succeeds.
+                    if let Some(p) = store {
+                        cfg.legacy_password = None;
+                        self.send(Request::SavePassword(id, Some(p)));
+                    }
+                } else {
+                    self.send(Request::SavePassword(id, None));
+                    cfg.legacy_password = None;
+                }
                 self.config.upsert(cfg);
                 self.save_config();
                 self.dialog = None;
@@ -1349,6 +1467,62 @@ impl App {
                 self.send(Request::ListDatabases(id));
                 for req in pending {
                     self.send(req);
+                }
+            }
+            Response::NeedPassword(id, reason) => {
+                let now = self.motion.now;
+                let state = self.conns.entry(id).or_default();
+                state.set_status(ConnStatus::Disconnected, now);
+                self.log(format!("{reason}; asking for the password"));
+                self.ask_password(
+                    id,
+                    format!("{reason}. The password is kept for this session only."),
+                );
+            }
+            Response::PasswordSaved(id, result) => {
+                if let Err(e) = result {
+                    let name = self.conn_name(id);
+                    self.log(format!("Password for {name} not saved: {e}"));
+                    self.toast(
+                        ToastKind::Error,
+                        "Password not saved",
+                        format!("{e}. It is kept for this session only."),
+                    );
+                }
+            }
+            Response::PasswordsMigrated(results) => {
+                let mut moved = 0;
+                let mut failed = None;
+                for (id, result) in results {
+                    match result {
+                        Ok(()) => {
+                            if let Some(mut cfg) = self.config.get(id).cloned() {
+                                cfg.legacy_password = None;
+                                self.config.upsert(cfg);
+                            }
+                            moved += 1;
+                        }
+                        Err(e) => failed = Some(e),
+                    }
+                }
+                if moved > 0 {
+                    self.save_config();
+                    self.log(format!(
+                        "Moved {moved} password(s) from the config file to the keychain"
+                    ));
+                    self.toast(
+                        ToastKind::Success,
+                        "Passwords moved to the keychain",
+                        format!("{moved} password(s) are no longer stored in plain text"),
+                    );
+                }
+                if let Some(e) = failed {
+                    self.log(format!("Passwords stay in the config file: {e}"));
+                    self.toast(
+                        ToastKind::Error,
+                        "Passwords still in plain text",
+                        format!("{e}. They are moved as soon as a keychain is available."),
+                    );
                 }
             }
             Response::Connected(id, Err(e)) => {
@@ -1586,6 +1760,7 @@ impl App {
             Action::DeleteConnection(id) => {
                 let name = self.conn_name(id);
                 self.send(Request::Disconnect(id));
+                self.send(Request::SavePassword(id, None));
                 self.config.remove(id);
                 self.conns.remove(&id);
                 self.tabs.retain(|t| t.conn != id);
@@ -1828,6 +2003,10 @@ impl Default for App {
 }
 
 /// Scrolls a result grid (body and header) back to the top-left.
+pub fn password_prompt_id() -> Id {
+    Id::from("password-prompt")
+}
+
 fn reset_grid_scroll(tab: TabId) -> Task<Message> {
     Task::batch([
         operation::snap_to(grid_body_id(tab), RelativeOffset::START),

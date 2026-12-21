@@ -4,6 +4,7 @@ pub mod app;
 pub mod config;
 pub mod db;
 pub mod platform;
+pub mod secrets;
 pub mod sql;
 pub mod ui;
 pub mod worker;
