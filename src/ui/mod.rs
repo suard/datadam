@@ -5,6 +5,7 @@ pub mod connection_dialog;
 pub mod highlight;
 pub mod navigator;
 pub mod results;
+pub mod row_editor;
 pub mod style;
 pub mod tabs;
 pub mod widgets;
@@ -45,6 +46,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if let Some(dialog) = &app.dialog {
         let shown = app.motion.progress(app.dialog_opened, 260);
         layers = layers.push(modal(dialog.view(app.motion).map(Message::Dialog), shown));
+    }
+    if let Some(editor) = &app.row_editor {
+        let shown = app.motion.progress(app.row_editor_opened, 260);
+        layers = layers.push(modal(
+            editor.view(app.motion).map(Message::RowEditor),
+            shown,
+        ));
+    }
+    if let Some((_, key, asked)) = &app.confirm_delete {
+        let shown = app.motion.progress(Some(*asked), 220);
+        layers = layers.push(modal(confirm_delete(app, key), shown));
     }
     if let Some(open) = &app.menu {
         layers = layers.push(popup_menu(app, open));
@@ -154,6 +166,49 @@ fn log_pane(app: &App) -> Element<'_, Message> {
     ]
     .spacing(4)
     .into()
+}
+
+/// Asks before a row is deleted.
+fn confirm_delete<'a>(app: &'a App, key: &'a crate::db::RowKey) -> Element<'a, Message> {
+    let table = app
+        .confirm_delete
+        .as_ref()
+        .and_then(|(tab, ..)| app.data_tab(*tab))
+        .map(|d| format!("{}.{}", d.database, d.table))
+        .unwrap_or_default();
+    let busy = app.deleting;
+    let delete_label: Element<'a, Message> = if busy {
+        row![anim::spinner(14.0, app.motion), text("Deleting…")]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        text("Delete").into()
+    };
+    let content = column![
+        text("Delete row?")
+            .size(style::size::TITLE)
+            .font(style::BOLD),
+        anim::progress_line(busy, app.motion),
+        text(format!("Row {} will be deleted from {table}.", key.label())),
+        text("This can't be undone.").style(style::weak_text),
+        row![
+            space().width(Fill),
+            button(delete_label)
+                .style(button::danger)
+                .on_press_maybe((!busy).then_some(Message::ConfirmDelete)),
+            button("Cancel")
+                .style(button::secondary)
+                .on_press_maybe((!busy).then_some(Message::CancelDelete)),
+        ]
+        .spacing(8),
+    ]
+    .spacing(10);
+    container(content)
+        .padding(16)
+        .width(420)
+        .style(style::popup)
+        .into()
 }
 
 /// A dialog over a dimmed backdrop. `shown` (0 → 1) fades the backdrop in
@@ -413,14 +468,26 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
             let Some((value, row_tsv)) = app.cell_texts(*tab, *row, *col) else {
                 return Vec::new();
             };
-            vec![
+            let mut items = vec![
                 entry("Copy value", Message::Copy(value, "Cell value".into())),
                 entry(
                     "Copy row (TSV)",
                     Message::Copy(row_tsv, "Row as TSV".into()),
                 ),
                 entry("Copy all (TSV with header)", Message::CopyResult(*tab)),
-            ]
+            ];
+            if app.data_tab(*tab).is_some_and(|d| d.editable()) {
+                items.extend([
+                    Item::Separator,
+                    entry("Edit row…", Message::Do(Action::EditRow(*tab, *row))),
+                    entry(
+                        "Duplicate row…",
+                        Message::Do(Action::DuplicateRow(*tab, *row)),
+                    ),
+                    entry("Delete row", Message::Do(Action::DeleteRow(*tab, *row))),
+                ]);
+            }
+            items
         }
     }
 }

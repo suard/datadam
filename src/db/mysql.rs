@@ -5,15 +5,17 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::*;
-use mysql_async::{Column, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value};
+use mysql_async::{
+    Column, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value,
+};
 
 use super::{
-    Cell, ColumnInfo, ColumnMeta, Connection, IndexInfo, ResultSet, ServerInfo, TableInfo,
-    TableKind, TableStructure,
+    Cell, ColumnInfo, ColumnMeta, Connection, EditValue, IndexInfo, ResultSet, RowEdit, RowKey,
+    ServerInfo, TableInfo, TableKind, TableStructure,
 };
 use crate::config::{ConnectionConfig, DriverKind};
 
@@ -223,7 +225,7 @@ impl Connection for MySqlConnection {
                     (Vec::new(), false),
                     |(mut rows, mut truncated), row: Row| {
                         if rows.len() < max_rows {
-                            rows.push(convert_row(row, &raw_columns));
+                            rows.push(convert_row(row, &raw_columns, true));
                         } else {
                             truncated = true;
                         }
@@ -269,6 +271,72 @@ impl Connection for MySqlConnection {
         sql
     }
 
+    async fn fetch_row(&self, database: &str, table: &str, key: &RowKey) -> Result<Vec<Cell>> {
+        let (cond, params) = key_condition(key);
+        let sql = format!(
+            "SELECT * FROM {} WHERE {cond} LIMIT 2",
+            table_ref(database, table)
+        );
+        let mut conn = self.pool.get_conn().await?;
+        let rows: Vec<Row> = conn.exec(sql, params).await?;
+        match rows.len() {
+            0 => bail!("Row {} not found; it may have been deleted", key.label()),
+            1 => {}
+            _ => bail!("More than one row matches {}", key.label()),
+        }
+        let row = rows.into_iter().next().expect("one row");
+        let columns = row.columns();
+        Ok(convert_row(row, &columns, false))
+    }
+
+    async fn apply_edit(&self, edit: &RowEdit) -> Result<u64> {
+        if let RowEdit::Update { set, .. } = edit
+            && set.is_empty()
+        {
+            bail!("Nothing to update");
+        }
+        let (sql, params) = edit_sql(edit);
+        let mut conn = self.pool.get_conn().await?;
+        conn.exec_drop(
+            sql,
+            Params::Positional(params.iter().map(to_value).collect()),
+        )
+        .await?;
+        let affected = conn.affected_rows();
+        if affected > 0 {
+            return Ok(affected);
+        }
+        match edit {
+            // MySQL counts only rows that really changed, so an UPDATE writing
+            // the same values reports 0. Check the row is still there.
+            RowEdit::Update {
+                database,
+                table,
+                key,
+                ..
+            } => {
+                let (cond, params) = key_condition(key);
+                let sql = format!(
+                    "SELECT 1 FROM {} WHERE {cond} LIMIT 1",
+                    table_ref(database, table)
+                );
+                let found: Option<u8> = conn.exec_first(sql, params).await?;
+                if found.is_none() {
+                    bail!(
+                        "Row {} not found; it may have been deleted or its key changed",
+                        key.label()
+                    );
+                }
+                Ok(0)
+            }
+            RowEdit::Delete { key, .. } => bail!(
+                "Row {} not found; it may have been deleted or its key changed",
+                key.label()
+            ),
+            RowEdit::Insert { .. } => Ok(0),
+        }
+    }
+
     async fn close(&self) -> Result<()> {
         self.pool.clone().disconnect().await?;
         Ok(())
@@ -278,6 +346,147 @@ impl Connection for MySqlConnection {
 /// Wraps an identifier in backticks (escaping backticks inside it).
 pub fn quote_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
+}
+
+fn table_ref(database: &str, table: &str) -> String {
+    format!("{}.{}", quote_ident(database), quote_ident(table))
+}
+
+/// `` `a` = ? AND `b` = ? `` and the key values that go with it.
+fn key_parts(key: &RowKey) -> (String, Vec<EditValue>) {
+    let cond = key
+        .0
+        .iter()
+        .map(|(c, _)| format!("{} = ?", quote_ident(c)))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let values = key
+        .0
+        .iter()
+        .map(|(_, v)| EditValue::Text(v.clone()))
+        .collect();
+    (cond, values)
+}
+
+/// The key condition with its values as driver parameters.
+fn key_condition(key: &RowKey) -> (String, Params) {
+    let (cond, values) = key_parts(key);
+    (
+        cond,
+        Params::Positional(values.iter().map(to_value).collect()),
+    )
+}
+
+fn to_value(v: &EditValue) -> Value {
+    match v {
+        EditValue::Null => Value::NULL,
+        EditValue::Text(s) => Value::Bytes(s.clone().into_bytes()),
+    }
+}
+
+/// The SQL for a row edit, with `?` placeholders, and the values that go
+/// with them in order.
+pub fn edit_sql(edit: &RowEdit) -> (String, Vec<EditValue>) {
+    match edit {
+        RowEdit::Update {
+            database,
+            table,
+            key,
+            set,
+        } => {
+            let assignments = set
+                .iter()
+                .map(|(c, _)| format!("{} = ?", quote_ident(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let (cond, key_values) = key_parts(key);
+            let sql = format!(
+                "UPDATE {} SET {assignments} WHERE {cond} LIMIT 1",
+                table_ref(database, table)
+            );
+            let params = set
+                .iter()
+                .map(|(_, v)| v.clone())
+                .chain(key_values)
+                .collect();
+            (sql, params)
+        }
+        RowEdit::Insert {
+            database,
+            table,
+            values,
+        } => {
+            let columns = values
+                .iter()
+                .map(|(c, _)| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let marks = vec!["?"; values.len()].join(", ");
+            let sql = format!(
+                "INSERT INTO {} ({columns}) VALUES ({marks})",
+                table_ref(database, table)
+            );
+            (sql, values.iter().map(|(_, v)| v.clone()).collect())
+        }
+        RowEdit::Delete {
+            database,
+            table,
+            key,
+        } => {
+            let (cond, key_values) = key_parts(key);
+            let sql = format!(
+                "DELETE FROM {} WHERE {cond} LIMIT 1",
+                table_ref(database, table)
+            );
+            (sql, key_values)
+        }
+    }
+}
+
+/// A MySQL string literal, for showing SQL to the user (never executed).
+fn literal(v: &EditValue) -> String {
+    match v {
+        EditValue::Null => "NULL".into(),
+        EditValue::Text(s) => {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('\'');
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("\\'"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\0' => out.push_str("\\0"),
+                    c => out.push(c),
+                }
+            }
+            out.push('\'');
+            out
+        }
+    }
+}
+
+/// The SQL of a row edit with the values filled in, for display only.
+pub fn preview_sql(edit: &RowEdit) -> String {
+    let (sql, params) = edit_sql(edit);
+    let mut params = params.iter();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut in_ident = false;
+    for ch in sql.chars() {
+        match ch {
+            '`' => {
+                in_ident = !in_ident;
+                out.push(ch);
+            }
+            '?' if !in_ident => match params.next() {
+                Some(v) => out.push_str(&literal(v)),
+                None => out.push('?'),
+            },
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn type_name(col: &Column) -> String {
@@ -301,18 +510,18 @@ fn is_binary_column(col: &Column) -> bool {
         )
 }
 
-fn convert_row(row: Row, columns: &[Column]) -> Vec<Cell> {
+fn convert_row(row: Row, columns: &[Column], truncate: bool) -> Vec<Cell> {
     row.unwrap()
         .into_iter()
         .enumerate()
         .map(|(i, v)| {
             let binary = columns.get(i).is_some_and(is_binary_column);
-            convert_value(v, binary)
+            convert_value(v, binary, truncate)
         })
         .collect()
 }
 
-fn convert_value(value: Value, binary: bool) -> Cell {
+fn convert_value(value: Value, binary: bool, truncate: bool) -> Cell {
     match value {
         Value::NULL => Cell::Null,
         Value::Bytes(bytes) => {
@@ -321,7 +530,7 @@ fn convert_value(value: Value, binary: bool) -> Cell {
             }
             match String::from_utf8(bytes) {
                 Ok(mut s) => {
-                    if s.chars().count() > MAX_CELL_CHARS {
+                    if truncate && s.chars().count() > MAX_CELL_CHARS {
                         s = s.chars().take(MAX_CELL_CHARS).collect::<String>() + "…";
                     }
                     Cell::Text(s)
@@ -369,6 +578,75 @@ fn binary_cell(bytes: &[u8]) -> Cell {
 mod tests {
     use super::*;
 
+    fn key(pairs: &[(&str, &str)]) -> RowKey {
+        RowKey(
+            pairs
+                .iter()
+                .map(|(c, v)| (c.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn edit_sql_update_uses_all_key_columns() {
+        let edit = RowEdit::Update {
+            database: "d".into(),
+            table: "t".into(),
+            key: key(&[("k1", "1"), ("k2", "x")]),
+            set: vec![("a".into(), EditValue::Null)],
+        };
+        let (sql, params) = edit_sql(&edit);
+        assert_eq!(
+            sql,
+            "UPDATE `d`.`t` SET `a` = ? WHERE `k1` = ? AND `k2` = ? LIMIT 1"
+        );
+        assert_eq!(
+            params,
+            [
+                EditValue::Null,
+                EditValue::Text("1".into()),
+                EditValue::Text("x".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn edit_sql_insert_empty_uses_empty_values() {
+        let edit = RowEdit::Insert {
+            database: "d".into(),
+            table: "t".into(),
+            values: vec![],
+        };
+        assert_eq!(edit_sql(&edit).0, "INSERT INTO `d`.`t` () VALUES ()");
+    }
+
+    #[test]
+    fn edit_sql_delete_is_limited_to_one_row() {
+        let edit = RowEdit::Delete {
+            database: "d".into(),
+            table: "t".into(),
+            key: key(&[("id", "42")]),
+        };
+        assert_eq!(
+            edit_sql(&edit).0,
+            "DELETE FROM `d`.`t` WHERE `id` = ? LIMIT 1"
+        );
+    }
+
+    #[test]
+    fn preview_escapes_quotes() {
+        let edit = RowEdit::Update {
+            database: "d".into(),
+            table: "we?rd".into(),
+            key: key(&[("id", "7")]),
+            set: vec![("name".into(), EditValue::Text("O'Brien\\".into()))],
+        };
+        assert_eq!(
+            preview_sql(&edit),
+            "UPDATE `d`.`we?rd` SET `name` = 'O\\'Brien\\\\' WHERE `id` = '7' LIMIT 1"
+        );
+    }
+
     #[test]
     fn quotes_identifiers() {
         assert_eq!(quote_ident("users"), "`users`");
@@ -377,19 +655,22 @@ mod tests {
 
     #[test]
     fn formats_values() {
-        assert!(matches!(convert_value(Value::NULL, false), Cell::Null));
-        match convert_value(Value::Bytes(b"hello".to_vec()), false) {
+        assert!(matches!(
+            convert_value(Value::NULL, false, true),
+            Cell::Null
+        ));
+        match convert_value(Value::Bytes(b"hello".to_vec()), false, true) {
             Cell::Text(s) => assert_eq!(s, "hello"),
             other => panic!("unexpected: {other:?}"),
         }
-        match convert_value(Value::Bytes(vec![0xff, 0x00]), false) {
+        match convert_value(Value::Bytes(vec![0xff, 0x00]), false, true) {
             Cell::Binary { len, preview } => {
                 assert_eq!(len, 2);
                 assert_eq!(preview, "0xFF00");
             }
             other => panic!("unexpected: {other:?}"),
         }
-        match convert_value(Value::Time(true, 1, 2, 3, 4, 0), false) {
+        match convert_value(Value::Time(true, 1, 2, 3, 4, 0), false, true) {
             Cell::Text(s) => assert_eq!(s, "-26:03:04"),
             other => panic!("unexpected: {other:?}"),
         }

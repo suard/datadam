@@ -3,6 +3,7 @@
 //! The UI only talks to the [`Connection`] trait. Every driver (MySQL and
 //! MariaDB for now, later e.g. PostgreSQL or SQLite) provides an implementation.
 
+pub mod edit;
 pub mod mysql;
 
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::config::{ConnectionConfig, DriverKind};
+pub use edit::{EditValue, RowEdit, RowKey};
 
 /// One cell in a result set, already converted into something the UI can show.
 #[derive(Clone, Debug)]
@@ -159,6 +161,14 @@ pub trait Connection: Send + Sync {
         order_by: &str,
         limit: usize,
     ) -> String;
+
+    /// Loads one row by its primary key, without truncating long values.
+    /// Fails when no row or more than one row matches.
+    async fn fetch_row(&self, database: &str, table: &str, key: &RowKey) -> Result<Vec<Cell>>;
+
+    /// Runs one row edit and returns the number of affected rows. An UPDATE
+    /// or DELETE whose row no longer exists is an error.
+    async fn apply_edit(&self, edit: &RowEdit) -> Result<u64>;
 
     async fn close(&self) -> Result<()>;
 }

@@ -16,6 +16,11 @@ First version: **MySQL** and **MariaDB**.
   - `Ctrl+Enter`: the selection, or else the statement under the cursor (like DBeaver)
   - `Ctrl+Shift+Enter`: the whole script; each statement gets its own result tab
 - **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`.
+- **Edit, add, duplicate and delete rows** in the data viewer: double-click a row (or
+  right-click → Edit row…) to open it in a form, with a NULL checkbox per nullable column and
+  the SQL shown before you save. The row is fetched again in full, so long values are never
+  written back truncated. Each save is one parameterized statement matched on the primary
+  key; tables without a primary key, views and binary columns are read-only.
 - **Sort by clicking a column header**: ascending, descending, then off. In the data viewer
   this sets `ORDER BY` and reloads, so it holds beyond the row limit; in SQL results it sorts
   the fetched rows (numbers by value, `NULL` first).
@@ -104,7 +109,6 @@ src/
       Fix: a dedicated connection per editor tab plus a manual commit button.
 - [ ] Cancelling a running query (`KILL QUERY <id>`).
 - [ ] Resizable columns in the result grid.
-- [ ] Editing cells in the grid (UPDATE based on the primary key).
 - [ ] Export to CSV/JSON/SQL and import.
 - [ ] SSH tunnel.
 - [ ] Autocomplete in the editor (table and column names from the navigator).

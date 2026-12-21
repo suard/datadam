@@ -185,6 +185,7 @@ fn sql_tab<'a>(
                 &t.query,
                 t.database.as_deref(),
                 t.query.sort,
+                false,
             ))
             .padding(iced::Padding::ZERO.top(6))
             .into(),
@@ -239,6 +240,24 @@ fn data_sort(t: &DataTab) -> Option<Sort> {
     })
 }
 
+/// "+ Add row", or why rows of this table can't be edited.
+fn edit_controls<'a>(id: TabId, t: &'a DataTab) -> Element<'a, Message> {
+    match t.key_columns() {
+        Ok(_) => tooltip(
+            button(text("+ Add row"))
+                .style(button::secondary)
+                .on_press_maybe((!t.query.running).then_some(Message::Do(Action::AddRow(id)))),
+            tip("Double-click a row to edit it; right-click for more"),
+            tooltip::Position::Bottom,
+        )
+        .into(),
+        Err(reason) => text(reason)
+            .size(style::size::SMALL)
+            .style(style::weak_text)
+            .into(),
+    }
+}
+
 fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
     let reload = Message::Do(Action::ReloadData(id));
     let busy = t.query.running;
@@ -262,6 +281,8 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
             .width(90),
         button(busy_label(busy, "⟳ Refresh", "Loading…", app.motion))
             .on_press_maybe((!busy).then_some(reload)),
+        space().width(Fill),
+        edit_controls(id, t),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -282,6 +303,7 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
             &t.query,
             Some(&t.database),
             data_sort(t),
+            t.editable(),
         ))
         .into()
 }
@@ -296,6 +318,7 @@ fn query_results<'a>(
     q: &'a QueryState,
     database: Option<&'a str>,
     sort: Option<Sort>,
+    editable: bool,
 ) -> Element<'a, Message> {
     let motion = app.motion;
     if q.running {
@@ -398,7 +421,7 @@ fn query_results<'a>(
         .style(style::flash(flash));
 
     // The grid fades in and rises a few pixels.
-    let grid = container(result_grid(id, rs, q.scroll, sort))
+    let grid = container(result_grid(id, rs, q.scroll, sort, editable))
         .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
         .style(style::fade_in(appear));
 

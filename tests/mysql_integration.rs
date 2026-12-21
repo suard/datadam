@@ -8,7 +8,7 @@
 //! ```
 
 use datadam::config::{ConnectionConfig, DriverKind};
-use datadam::db::{self, Cell, TableKind};
+use datadam::db::{self, Cell, EditValue, RowEdit, RowKey, TableKind};
 
 fn config() -> Option<ConnectionConfig> {
     let port = std::env::var("DATADAM_TEST_PORT").ok()?.parse().ok()?;
@@ -115,6 +115,85 @@ async fn end_to_end() {
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("does_not_exist"));
+
+    // Row edits: insert, fetch, update (also with unchanged values), delete.
+    let text = |s: &str| EditValue::Text(s.into());
+    let id_key = |id: &str| RowKey(vec![("id".into(), id.into())]);
+    let tricky = "O'Brien \\ \"quoted\"\nsecond line";
+    let affected = conn
+        .apply_edit(&RowEdit::Insert {
+            database: "datadam_test".into(),
+            table: "customer".into(),
+            values: vec![
+                ("name".into(), text(tricky)),
+                ("email".into(), EditValue::Null),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(affected, 1);
+    let row = conn
+        .fetch_row("datadam_test", "customer", &id_key("4"))
+        .await
+        .unwrap();
+    assert!(matches!(&row[1], Cell::Text(s) if s == tricky));
+    assert!(matches!(&row[2], Cell::Null));
+
+    let update = |name: &str| RowEdit::Update {
+        database: "datadam_test".into(),
+        table: "customer".into(),
+        key: id_key("4"),
+        set: vec![("name".into(), text(name))],
+    };
+    assert_eq!(conn.apply_edit(&update("Hopper")).await.unwrap(), 1);
+    // Same value again: MySQL reports 0 changed rows, which is still fine.
+    assert_eq!(conn.apply_edit(&update("Hopper")).await.unwrap(), 0);
+
+    // Long values are fetched whole (the grid truncates them).
+    let long = "x".repeat(20_000);
+    conn.apply_edit(&RowEdit::Update {
+        database: "datadam_test".into(),
+        table: "customer".into(),
+        key: id_key("4"),
+        set: vec![("email".into(), text(&long))],
+    })
+    .await
+    .unwrap_err(); // email is VARCHAR(200): the server rejects it in strict mode
+    conn.execute(
+        "ALTER TABLE customer MODIFY email TEXT NULL",
+        Some("datadam_test"),
+        1,
+    )
+    .await
+    .unwrap();
+    conn.apply_edit(&RowEdit::Update {
+        database: "datadam_test".into(),
+        table: "customer".into(),
+        key: id_key("4"),
+        set: vec![("email".into(), text(&long))],
+    })
+    .await
+    .unwrap();
+    let row = conn
+        .fetch_row("datadam_test", "customer", &id_key("4"))
+        .await
+        .unwrap();
+    assert!(matches!(&row[2], Cell::Text(s) if s.len() == 20_000));
+
+    let delete = RowEdit::Delete {
+        database: "datadam_test".into(),
+        table: "customer".into(),
+        key: id_key("4"),
+    };
+    assert_eq!(conn.apply_edit(&delete).await.unwrap(), 1);
+    let err = conn.apply_edit(&delete).await.unwrap_err();
+    assert!(format!("{err:#}").contains("not found"));
+    assert!(conn.apply_edit(&update("Gone")).await.is_err());
+    assert!(
+        conn.fetch_row("datadam_test", "customer", &id_key("4"))
+            .await
+            .is_err()
+    );
 
     conn.execute("DROP DATABASE datadam_test", None, 10)
         .await

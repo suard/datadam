@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::{ConnId, ConnectionConfig};
-use crate::db::{self, Connection, ResultSet, ServerInfo, TableInfo, TableStructure};
+use crate::db::{
+    self, Cell, Connection, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableStructure,
+};
 
 pub type TabId = u64;
 
@@ -44,6 +46,20 @@ pub enum Request {
         order_by: String,
         limit: usize,
     },
+    /// Loads one row, untruncated, for the row editor.
+    FetchRow {
+        conn: ConnId,
+        tab: TabId,
+        database: String,
+        table: String,
+        key: RowKey,
+    },
+    /// Saves a row edit from the row editor.
+    ApplyEdit {
+        conn: ConnId,
+        tab: TabId,
+        edit: RowEdit,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +74,12 @@ pub enum Response {
         tab: TabId,
         sql: String,
         result: Result<Vec<ResultSet>, String>,
+    },
+    RowFetched(TabId, Result<Vec<Cell>, String>),
+    EditDone {
+        tab: TabId,
+        edit: RowEdit,
+        result: Result<u64, String>,
     },
 }
 
@@ -184,6 +206,26 @@ async fn handle(req: Request, conns: ConnMap) -> Response {
                 Err(e) => (String::new(), Err(e)),
             };
             Response::QueryDone { tab, sql, result }
+        }
+        Request::FetchRow {
+            conn,
+            tab,
+            database,
+            table,
+            key,
+        } => {
+            let result = match get(&conns, conn) {
+                Ok(c) => c.fetch_row(&database, &table, &key).await.map_err(err),
+                Err(e) => Err(e),
+            };
+            Response::RowFetched(tab, result)
+        }
+        Request::ApplyEdit { conn, tab, edit } => {
+            let result = match get(&conns, conn) {
+                Ok(c) => c.apply_edit(&edit).await.map_err(err),
+                Err(e) => Err(e),
+            };
+            Response::EditDone { tab, edit, result }
         }
     }
 }

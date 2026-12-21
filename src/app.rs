@@ -11,12 +11,13 @@ use iced::widget::{Id, scrollable, text_editor};
 use iced::{Element, Event, Point, Subscription, Task, Theme, event, window};
 
 use crate::config::{AppConfig, ConnId, ConnectionConfig, DriverKind};
-use crate::db::{Cell, ResultSet, ServerInfo, TableInfo, TableStructure};
+use crate::db::{Cell, ResultSet, RowKey, ServerInfo, TableInfo, TableStructure};
 use crate::sql;
 use crate::ui;
 use crate::ui::anim::Motion;
 use crate::ui::connection_dialog::{ConnectionDialog, DialogAction, DialogMessage, TestState};
 use crate::ui::results::{result_to_tsv, row_to_tsv};
+use crate::ui::row_editor::{FieldSpec, Mode, RowEditor, RowEditorAction, RowEditorMessage};
 use crate::ui::widgets::Pointer;
 use crate::worker::{Request, Response, TabId, Worker};
 
@@ -211,6 +212,76 @@ pub struct DataTab {
     pub sort: Option<(String, bool)>,
     pub limit: String,
     pub query: QueryState,
+    /// Columns and keys, to know whether and how rows can be edited.
+    pub structure: Load<TableStructure>,
+}
+
+impl DataTab {
+    /// Indexes (in the shown result) of the primary key columns, or why rows
+    /// of this table can't be edited.
+    pub fn key_columns(&self) -> Result<Vec<usize>, String> {
+        let structure = match &self.structure {
+            Load::Ready(s) => s,
+            Load::Failed(e) => {
+                return Err(format!("Read-only: loading the structure failed ({e})"));
+            }
+            Load::Idle | Load::Loading => return Err("Loading table structure…".into()),
+        };
+        let Some(primary) = structure.indexes.iter().find(|i| i.name == "PRIMARY") else {
+            return Err("Read-only: this table has no primary key".into());
+        };
+        let rs = self
+            .query
+            .selected_result()
+            .ok_or_else(|| "Load the data first".to_string())?;
+        primary
+            .columns
+            .iter()
+            .map(|name| {
+                let i = rs
+                    .columns
+                    .iter()
+                    .position(|c| &c.name == name)
+                    .ok_or_else(|| {
+                        format!("Read-only: key column `{name}` is not in the result")
+                    })?;
+                if rs
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r.get(i), Some(Cell::Binary { .. })))
+                {
+                    return Err(format!("Read-only: key column `{name}` is binary"));
+                }
+                Ok(i)
+            })
+            .collect()
+    }
+
+    pub fn editable(&self) -> bool {
+        self.key_columns().is_ok()
+    }
+
+    /// The primary key of a shown row.
+    pub fn row_key(&self, row: usize) -> Option<RowKey> {
+        let keys = self.key_columns().ok()?;
+        let rs = self.query.selected_result()?;
+        let cells = rs.rows.get(row)?;
+        keys.into_iter()
+            .map(|i| match cells.get(i)? {
+                Cell::Text(v) => Some((rs.columns[i].name.clone(), v.clone())),
+                Cell::Null | Cell::Binary { .. } => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(RowKey)
+    }
+
+    /// The row editor's view of the table's columns.
+    fn field_specs(&self) -> Option<Vec<FieldSpec>> {
+        match &self.structure {
+            Load::Ready(s) => Some(s.columns.iter().map(FieldSpec::from_column).collect()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +376,10 @@ pub enum Action {
         table: String,
     },
     ReloadData(TabId),
+    EditRow(TabId, usize),
+    DuplicateRow(TabId, usize),
+    AddRow(TabId),
+    DeleteRow(TabId, usize),
     ActivateTab(TabId),
     CloseTab(TabId),
 }
@@ -431,6 +506,10 @@ pub enum Message {
     SplitResized(TabId, pane_grid::ResizeEvent),
     GridScrolled(TabId, scrollable::Viewport),
     Dialog(DialogMessage),
+    RowEditor(RowEditorMessage),
+    /// The user confirmed deleting the row in `App::confirm_delete`.
+    ConfirmDelete,
+    CancelDelete,
 }
 
 pub struct App {
@@ -443,6 +522,12 @@ pub struct App {
     pub active_tab: Option<TabId>,
     next_tab_id: TabId,
     pub dialog: Option<ConnectionDialog>,
+    pub row_editor: Option<RowEditor>,
+    pub row_editor_opened: Option<Instant>,
+    /// A delete waiting for confirmation: tab, row key, and when it was asked.
+    pub confirm_delete: Option<(TabId, RowKey, Instant)>,
+    /// A delete that is running.
+    pub deleting: bool,
     pub log: Vec<String>,
     pub panes: pane_grid::State<MainPane>,
     pub expanded: HashSet<Node>,
@@ -509,6 +594,10 @@ impl App {
             active_tab: None,
             next_tab_id: 1,
             dialog: None,
+            row_editor: None,
+            row_editor_opened: None,
+            confirm_delete: None,
+            deleting: false,
             log: Vec::new(),
             panes,
             expanded: HashSet::new(),
@@ -798,6 +887,14 @@ impl App {
                     self.menu = None;
                 } else if self.dialog.is_some() {
                     self.dialog = None;
+                } else if self.confirm_delete.is_some() && !self.deleting {
+                    self.confirm_delete = None;
+                } else if self
+                    .row_editor
+                    .as_ref()
+                    .is_some_and(|e| !matches!(e.status, crate::ui::row_editor::Status::Saving))
+                {
+                    self.row_editor = None;
                 }
                 Task::none()
             }
@@ -951,6 +1048,46 @@ impl App {
                 }
                 self.animate(1200);
                 reset_grid_scroll(tab)
+            }
+            Message::RowEditor(msg) => {
+                let Some(editor) = &mut self.row_editor else {
+                    return Task::none();
+                };
+                match editor.update(msg) {
+                    RowEditorAction::None => {}
+                    RowEditorAction::Cancel => self.row_editor = None,
+                    RowEditorAction::Save(edit) => {
+                        let tab = editor.tab;
+                        if let Some(conn) = self.tab(tab).map(|t| t.conn) {
+                            self.dispatch(conn, Request::ApplyEdit { conn, tab, edit });
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::ConfirmDelete => {
+                if let Some((tab, key, _)) = &self.confirm_delete
+                    && !self.deleting
+                    && let Some(t) = self.tab(*tab)
+                    && let TabKind::Data(d) = &t.kind
+                {
+                    let conn = t.conn;
+                    let edit = crate::db::RowEdit::Delete {
+                        database: d.database.clone(),
+                        table: d.table.clone(),
+                        key: key.clone(),
+                    };
+                    let tab = *tab;
+                    self.deleting = true;
+                    self.dispatch(conn, Request::ApplyEdit { conn, tab, edit });
+                }
+                Task::none()
+            }
+            Message::CancelDelete => {
+                if !self.deleting {
+                    self.confirm_delete = None;
+                }
+                Task::none()
             }
             Message::SortColumn(tab, column) => {
                 let Some(t) = self.tab_mut(tab) else {
@@ -1281,6 +1418,15 @@ impl App {
                 let active = self.active_tab == Some(tab);
                 let mut failed = None;
                 if let Some(t) = self.tab_mut(tab)
+                    && let TabKind::Data(d) = &mut t.kind
+                {
+                    d.structure = match result {
+                        Ok(v) => Load::Ready(v),
+                        Err(e) => Load::Failed(e),
+                    };
+                    return;
+                }
+                if let Some(t) = self.tab_mut(tab)
                     && let TabKind::Structure(s) = &mut t.kind
                 {
                     t.unseen = !active;
@@ -1300,6 +1446,48 @@ impl App {
                     self.toast(ToastKind::Error, format!("Loading {title} failed"), e);
                 }
                 self.animate(600);
+            }
+            Response::RowFetched(tab, result) => {
+                let now = self.motion.now;
+                if let Some(editor) = &mut self.row_editor
+                    && editor.tab == tab
+                {
+                    editor.loaded(result, now);
+                    self.animate(900);
+                }
+            }
+            Response::EditDone { tab, edit, result } => {
+                let now = self.motion.now;
+                let was_delete = matches!(edit, crate::db::RowEdit::Delete { .. });
+                match result {
+                    Ok(_) => {
+                        let summary = edit.describe();
+                        self.log(summary.clone());
+                        if was_delete {
+                            self.confirm_delete = None;
+                            self.deleting = false;
+                        } else if self.row_editor.as_ref().is_some_and(|e| e.tab == tab) {
+                            self.row_editor = None;
+                        }
+                        self.toast(ToastKind::Success, "Saved", summary);
+                        self.handle_action(Action::ReloadData(tab));
+                    }
+                    Err(e) => {
+                        self.log(format!("Saving failed: {e}"));
+                        if was_delete {
+                            self.confirm_delete = None;
+                            self.deleting = false;
+                            self.toast(ToastKind::Error, "Delete failed", e);
+                        } else if let Some(editor) = &mut self.row_editor
+                            && editor.tab == tab
+                        {
+                            editor.save_failed(e, now);
+                        } else {
+                            self.toast(ToastKind::Error, "Saving failed", e);
+                        }
+                    }
+                }
+                self.animate(900);
             }
             Response::QueryDone { tab, sql, result } => {
                 let now = self.motion.now;
@@ -1463,6 +1651,7 @@ impl App {
                     self.active_tab = Some(t.id);
                     return;
                 }
+                let (database_name, table_name) = (database.clone(), table.clone());
                 let id = self.open_tab(
                     conn,
                     format!("{database}.{table}"),
@@ -1474,7 +1663,17 @@ impl App {
                         sort: None,
                         limit: DEFAULT_DATA_LIMIT.to_string(),
                         query: QueryState::default(),
+                        structure: Load::Loading,
                     }),
+                );
+                self.dispatch(
+                    conn,
+                    Request::LoadStructure {
+                        conn,
+                        tab: id,
+                        database: database_name,
+                        table: table_name,
+                    },
                 );
                 self.handle_action(Action::ReloadData(id));
             }
@@ -1534,6 +1733,25 @@ impl App {
                 };
                 self.dispatch(conn, req);
             }
+            Action::EditRow(tab, row) | Action::DuplicateRow(tab, row) => {
+                let duplicate = matches!(action, Action::DuplicateRow(..));
+                let Some(key) = self.data_tab(tab).and_then(|d| d.row_key(row)) else {
+                    return;
+                };
+                let mode = if duplicate {
+                    Mode::Insert { from: Some(key) }
+                } else {
+                    Mode::Edit(key)
+                };
+                self.open_row_editor(tab, mode);
+            }
+            Action::AddRow(tab) => self.open_row_editor(tab, Mode::Insert { from: None }),
+            Action::DeleteRow(tab, row) => {
+                if let Some(key) = self.data_tab(tab).and_then(|d| d.row_key(row)) {
+                    self.confirm_delete = Some((tab, key, self.motion.now));
+                    self.animate(300);
+                }
+            }
             Action::ActivateTab(id) => {
                 self.active_tab = Some(id);
                 if let Some(t) = self.tab_mut(id) {
@@ -1555,6 +1773,38 @@ impl App {
     }
 
     /// Text for the context menu of a result cell: (value, row as TSV).
+    pub fn data_tab(&self, tab: TabId) -> Option<&DataTab> {
+        match &self.tab(tab)?.kind {
+            TabKind::Data(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    fn open_row_editor(&mut self, tab: TabId, mode: Mode) {
+        let Some(t) = self.tab(tab) else { return };
+        let conn = t.conn;
+        let TabKind::Data(d) = &t.kind else { return };
+        if !d.editable() {
+            return;
+        }
+        let Some(specs) = d.field_specs() else { return };
+        let editor = RowEditor::new(tab, d.database.clone(), d.table.clone(), specs, mode);
+        if let Some(key) = editor.fetch_key() {
+            let req = Request::FetchRow {
+                conn,
+                tab,
+                database: d.database.clone(),
+                table: d.table.clone(),
+                key: key.clone(),
+            };
+            self.dispatch(conn, req);
+        }
+        self.row_editor = Some(editor);
+        self.row_editor_opened = Some(self.motion.now);
+        self.menu = None;
+        self.animate(400);
+    }
+
     pub fn cell_texts(&self, tab: TabId, row: usize, col: usize) -> Option<(String, String)> {
         let rs = self.tab(tab)?.kind.query()?.selected_result()?;
         let cells = rs.rows.get(row)?;

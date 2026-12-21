@@ -367,7 +367,7 @@ fn error<'a>(app: &App, depth: usize, msg: &str, since: Option<Instant>) -> Elem
     )
 }
 
-pub fn tip<'a>(content: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+pub fn tip<'a, M: 'a>(content: impl text::IntoFragment<'a>) -> Element<'a, M> {
     container(text(content).size(style::size::SMALL))
         .padding([4, 8])
         .max_width(600)

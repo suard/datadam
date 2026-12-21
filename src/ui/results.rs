@@ -6,7 +6,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Column, column, container, mouse_area, row, scrollable, space, text, tooltip};
 use iced::{Element, Fill, Length, mouse};
 
-use crate::app::{GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
+use crate::app::{Action, GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
 use crate::db::{Cell, ResultSet};
 use crate::ui::navigator::tip;
 use crate::ui::style;
@@ -29,6 +29,7 @@ pub fn result_grid<'a>(
     rs: &'a ResultSet,
     scroll: GridScroll,
     sort: Option<Sort>,
+    editable: bool,
 ) -> Element<'a, Message> {
     if !rs.has_rows() {
         let mut msg = format!("{} row(s) affected", rs.affected_rows);
@@ -119,7 +120,7 @@ pub fn result_grid<'a>(
                 .iter()
                 .zip(&widths)
                 .enumerate()
-                .map(|(col, (cell, &w))| cell_view(tab, idx, col, cell, w)),
+                .map(|(col, (cell, &w))| cell_view(tab, idx, col, cell, w, editable)),
         ));
         let line = container(line).width(total_width);
         body = body.push(if idx % 2 == 1 {
@@ -152,7 +153,14 @@ fn grid_cell(content: Element<'_, Message>, width: f32) -> Element<'_, Message> 
         .into()
 }
 
-fn cell_view(tab: TabId, row: usize, col: usize, cell: &Cell, width: f32) -> Element<'_, Message> {
+fn cell_view(
+    tab: TabId,
+    row: usize,
+    col: usize,
+    cell: &Cell,
+    width: f32,
+    editable: bool,
+) -> Element<'_, Message> {
     let (content, hover): (Element<'_, Message>, Option<String>) = match cell {
         Cell::Null => (
             text("NULL")
@@ -183,8 +191,11 @@ fn cell_view(tab: TabId, row: usize, col: usize, cell: &Cell, width: f32) -> Ele
             Some(preview.clone()),
         ),
     };
-    let cell = mouse_area(grid_cell(content, width))
+    let mut cell = mouse_area(grid_cell(content, width))
         .on_right_press(Message::ShowMenu(Menu::Cell { tab, row, col }));
+    if editable {
+        cell = cell.on_double_click(Message::Do(Action::EditRow(tab, row)));
+    }
     match hover {
         Some(full) => tooltip(cell, tip(full), tooltip::Position::FollowCursor).into(),
         None => cell.into(),
