@@ -528,6 +528,8 @@ pub struct App {
     pub confirm_delete: Option<(TabId, RowKey, Instant)>,
     /// A delete that is running.
     pub deleting: bool,
+    /// Whether the Dock icon has been set (macOS; done once the app runs).
+    icon_set: bool,
     pub log: Vec<String>,
     pub panes: pane_grid::State<MainPane>,
     pub expanded: HashSet<Node>,
@@ -598,6 +600,7 @@ impl App {
             row_editor_opened: None,
             confirm_delete: None,
             deleting: false,
+            icon_set: false,
             log: Vec::new(),
             panes,
             expanded: HashSet::new(),
@@ -840,6 +843,12 @@ impl App {
     // -----------------------------------------------------------------------
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if !self.icon_set {
+            // Done here rather than at startup: macOS would reset an icon set
+            // before the application finished launching.
+            crate::platform::set_app_icon();
+            self.icon_set = true;
+        }
         self.motion.now = match message {
             Message::Frame(at) => at,
             _ => Instant::now(),

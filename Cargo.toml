@@ -14,3 +14,9 @@ serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "macros", "time"] }
 
 [dev-dependencies]
+# Sets the Dock icon at runtime: macOS ignores window icons and only reads an
+# app bundle's icon, so a plain binary would show the generic "exec" icon.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
