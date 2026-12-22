@@ -361,6 +361,7 @@ pub fn mode_badge<'a, M: 'a>(mode: crate::config::ConnectionMode) -> Option<iced
     Some(
         iced::widget::text(label)
             .size(size::SMALL)
+            .wrapping(iced::widget::text::Wrapping::None)
             .style(move |theme: &Theme| text::Style {
                 color: Some(color.unwrap_or_else(|| weak_color(theme))),
             })

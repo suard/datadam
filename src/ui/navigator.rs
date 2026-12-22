@@ -11,7 +11,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{Action, App, ConnState, ConnStatus, Load, Menu, Message, Node};
-use crate::config::ConnId;
+use crate::config::{ConnId, ConnectionMode};
 use crate::db::{TableInfo, TableKind};
 use crate::ui::anim::{self, Dot};
 use crate::ui::style;
@@ -104,8 +104,27 @@ fn connection_rows<'a>(
     ]
     .spacing(6)
     .align_y(Alignment::Center);
-    if let Some(badge) = style::mode_badge(app.mode(id)) {
-        label = label.push(badge);
+    // Only the icon here, where room is short; the tooltip says what it means.
+    let mode_tip = match app.mode(id) {
+        ConnectionMode::ReadOnly => {
+            Some(("🔒", "Read only: writing SQL and row edits are refused"))
+        }
+        ConnectionMode::Cautious => Some(("⚠", "Cautious: asks before changing data")),
+        ConnectionMode::Normal => None,
+    };
+    if let Some((icon, explanation)) = mode_tip {
+        let cautious = app.mode(id) == ConnectionMode::Cautious;
+        label = label.push(tooltip(
+            text(icon).size(style::size::SMALL).style(move |t| {
+                if cautious {
+                    style::caution_text(t)
+                } else {
+                    style::weak_text(t)
+                }
+            }),
+            tip(explanation),
+            tooltip::Position::Bottom,
+        ));
     }
 
     let mut rows = vec![tree_row(
