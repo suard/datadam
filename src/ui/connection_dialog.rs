@@ -407,6 +407,8 @@ mod tests {
         actions: Vec<&'static str>,
     }
 
+    const SIZE: Size = Size::new(600.0, 700.0);
+
     impl Harness {
         fn new() -> Self {
             let cfg = ConnectionConfig::new(DriverKind::MySql);
@@ -423,16 +425,20 @@ mod tests {
         }
 
         fn send(&mut self, event: Event) {
+            self.send_at(event, mouse::Cursor::Unavailable);
+        }
+
+        fn send_at(&mut self, event: Event, cursor: mouse::Cursor) {
             let mut messages = Vec::new();
             let mut ui = UserInterface::build(
                 self.dialog.view(Motion::new(false)),
-                Size::new(600.0, 700.0),
+                SIZE,
                 std::mem::take(&mut self.cache),
                 &mut self.renderer,
             );
             let _ = ui.update(
                 &[event],
-                mouse::Cursor::Unavailable,
+                cursor,
                 &mut self.renderer,
                 &mut clipboard::Null,
                 &mut messages,
@@ -446,6 +452,32 @@ mod tests {
                     DialogAction::Cancel => self.actions.push("cancel"),
                 }
             }
+        }
+
+        /// Focuses the field that the app focuses when it opens the dialog.
+        fn focus_initial(&mut self) {
+            let mut ui = UserInterface::build(
+                self.dialog.view(Motion::new(false)),
+                SIZE,
+                std::mem::take(&mut self.cache),
+                &mut self.renderer,
+            );
+            let mut focus = iced::advanced::widget::operation::focusable::focus(name_input_id());
+            ui.operate(&self.renderer, &mut focus);
+            self.cache = ui.into_cache();
+        }
+
+        /// Presses a mouse button or finger on the widget with this text.
+        fn press_on(&mut self, label: &str, event: Event) {
+            let bounds = iced_test::Simulator::with_size(
+                style::settings(),
+                SIZE,
+                self.dialog.view(Motion::new(false)),
+            )
+            .find(label)
+            .expect("the label is in the dialog")
+            .bounds();
+            self.send_at(event, mouse::Cursor::Available(bounds.center()));
         }
 
         fn press(&mut self, key: Named) {
@@ -562,7 +594,10 @@ mod tests {
     #[test]
     fn invalid_certificates_is_a_stop_only_with_tls_on() {
         let mut h = Harness::new();
-        h.tab(9);
+        h.tab(10);
+        h.press(Named::Space);
+        assert!(!h.dialog.cfg.tls_accept_invalid_certs);
+        h.shift_tab();
         h.press(Named::Space);
         assert!(h.dialog.cfg.use_tls);
         h.tab(1);
@@ -582,6 +617,55 @@ mod tests {
         h.tab(2);
         h.press(Named::Enter);
         assert_eq!(h.actions, ["test", "cancel"]);
+    }
+
+    #[test]
+    fn the_initial_focus_is_the_name() {
+        let mut h = Harness::new();
+        h.focus_initial();
+        h.type_text("x");
+        assert_eq!(h.dialog.cfg.name, "x");
+    }
+
+    #[test]
+    fn a_right_click_does_not_give_a_second_widget_the_focus() {
+        let mut h = Harness::new();
+        h.focus_initial();
+        h.press_on(
+            "Cancel",
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+        );
+        h.press(Named::Enter);
+        assert_eq!(h.actions, ["save"]);
+    }
+
+    #[test]
+    fn a_touch_moves_the_focus_away_from_a_button() {
+        let mut h = Harness::new();
+        h.tab(1);
+        h.shift_tab(); // Cancel
+        h.press_on(
+            "Name",
+            Event::Touch(iced::touch::Event::FingerPressed {
+                id: iced::touch::Finger(0),
+                position: iced::Point::ORIGIN,
+            }),
+        );
+        h.press(Named::Enter);
+        assert_eq!(h.actions, ["save"]);
+    }
+
+    #[test]
+    fn holding_enter_does_not_press_a_button_again() {
+        let mut h = Harness::new();
+        h.tab(1);
+        h.shift_tab(); // Cancel
+        let mut event = press_key(Named::Enter, None);
+        if let Event::Keyboard(keyboard::Event::KeyPressed { repeat, .. }) = &mut event {
+            *repeat = true;
+        }
+        h.send(event);
+        assert!(h.actions.is_empty());
     }
 
     #[test]

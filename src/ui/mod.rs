@@ -358,8 +358,9 @@ fn modal<'a>(content: Element<'a, Message>, shown: f32) -> Element<'a, Message> 
     let dialog = float(content)
         .scale(anim::lerp(0.94, 1.0, shown))
         .translate(move |_, _| Vector::new(0.0, anim::lerp(-24.0, 0.0, shown)));
-    // `opaque` keeps clicks and hovers from reaching the UI behind the dialog.
-    opaque(center(dialog).style(style::backdrop(shown)))
+    // `opaque` keeps clicks and hovers from reaching the UI behind the dialog,
+    // `trap` does the same for keys.
+    focus::trap(opaque(center(dialog).style(style::backdrop(shown))))
 }
 
 // ---------------------------------------------------------------------------
@@ -670,13 +671,17 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
         .scale(anim::lerp(0.96, 1.0, shown))
         .translate(move |_, _| Vector::new(0.0, anim::lerp(-8.0, 0.0, shown)));
 
-    stack![
+    menu_layer(pin(menu).x(x).y(y))
+}
+
+/// Puts a popup menu over the rest of the UI; a click next to it closes it.
+fn menu_layer<'a>(menu: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    focus::trap(stack![
         mouse_area(space().width(Fill).height(Fill))
             .on_press(Message::CloseMenu)
             .on_right_press(Message::CloseMenu),
-        pin(menu).x(x).y(y),
-    ]
-    .into()
+        menu.into(),
+    ])
 }
 
 /// The entries of a popup menu; the arrow keys and Enter work too.
@@ -736,6 +741,46 @@ mod tests {
             menu_keys(&[Named::ArrowDown, Named::Enter])[..],
             [Message::Do(Action::NewConnection(DriverKind::MySql))]
         ));
+    }
+
+    /// What Enter, Space and a letter send when `top` covers a connection dialog.
+    fn keys_over_a_dialog(top: Element<'_, Message>) -> Vec<Message> {
+        let dialog = connection_dialog::ConnectionDialog::new(
+            crate::config::ConnectionConfig::new(DriverKind::MySql),
+            true,
+        );
+        let below = modal(
+            dialog.view(anim::Motion::new(false)).map(Message::Dialog),
+            1.0,
+        );
+        let mut ui = simulator(stack![below, top]);
+        ui.tap_key(Named::Enter);
+        ui.tap_key(Named::Tab);
+        ui.typewrite("a");
+        ui.into_messages().collect()
+    }
+
+    #[test]
+    fn keys_do_not_reach_a_dialog_below_the_password_prompt() {
+        let prompt = crate::app::PasswordPrompt {
+            conn: 1,
+            name: "prod".into(),
+            reason: String::new(),
+            input: String::new(),
+            opened: std::time::Instant::now(),
+        };
+        let sent = keys_over_a_dialog(modal(password_prompt(&prompt), 1.0));
+        assert!(
+            !sent.iter().any(|m| matches!(m, Message::Dialog(_))),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn keys_do_not_reach_what_is_below_a_menu() {
+        let menu = menu_list(vec![entry("Quit", Message::CloseRequested)]);
+        let sent = keys_over_a_dialog(menu_layer(menu));
+        assert!(sent.is_empty(), "{sent:?}");
     }
 
     #[test]

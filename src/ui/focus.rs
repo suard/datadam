@@ -7,7 +7,7 @@ use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget};
 use iced::advanced::{layout, mouse, overlay, renderer};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::{Border, Color, Element, Event, Length, Rectangle, Size, Vector};
+use iced::{Border, Color, Element, Event, Length, Rectangle, Size, Vector, touch};
 
 /// What a focused widget does with a key.
 enum Reaction<Message> {
@@ -26,6 +26,8 @@ enum Role<'a, Message> {
     },
     /// Moves the focus between the stops and text fields inside it.
     Scope { on_enter: Option<Message> },
+    /// Keeps key presses from what is below it.
+    Trap,
 }
 
 struct Keys<'a, Message> {
@@ -105,6 +107,18 @@ pub fn scope<'a, Message: Clone + 'a>(
     Element::new(Keys {
         content: content.into(),
         role: Role::Scope { on_enter },
+    })
+}
+
+/// Captures the key presses `content` does not use, so they never reach the
+/// layers below a dialog or menu. The app's own shortcuts still see them, but
+/// as captured.
+pub fn trap<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Keys {
+        content: content.into(),
+        role: Role::Trap,
     })
 }
 
@@ -286,9 +300,13 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
             viewport,
         );
 
-        // A click moves the focus, like it does for text fields.
-        if let (Role::Stop { enabled, .. }, Event::Mouse(mouse::Event::ButtonPressed(_))) =
-            (&self.role, event)
+        // Exactly the presses that move the focus of iced's text fields: with
+        // any other, two widgets could have the focus.
+        if let (
+            Role::Stop { enabled, .. },
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. }),
+        ) = (&self.role, event)
         {
             let state = tree.state.downcast_mut::<State>();
             state.focused = *enabled && cursor.is_over(layout.bounds());
@@ -298,6 +316,12 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
         }
 
         if shell.is_event_captured() {
+            return;
+        }
+        if let (Role::Trap, Event::Keyboard(keyboard::Event::KeyPressed { .. })) =
+            (&self.role, event)
+        {
+            shell.capture_event();
             return;
         }
         let Event::Keyboard(keyboard::Event::KeyPressed {
@@ -317,6 +341,7 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
         let held = *repeat && matches!(key, Named::Enter | Named::Space);
 
         match &self.role {
+            Role::Trap => return,
             Role::Stop { on_key, .. } => {
                 let state = tree.state.downcast_mut::<State>();
                 if !state.focused {
