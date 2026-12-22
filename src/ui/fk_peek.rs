@@ -1,0 +1,350 @@
+//! Small floating window with the row a foreign key value refers to. Keys in
+//! that row can be followed; the back button returns to the previous row.
+
+use iced::widget::{
+    button, column, container, float, mouse_area, opaque, pin, row, rule, scrollable, space, stack,
+    text,
+};
+use iced::{Alignment, Element, Fill, Point, Vector};
+
+use crate::app::{App, Message};
+use crate::config::ConnId;
+use crate::db::{Cell, ColumnMeta, PeekRow, RowKey};
+use crate::ui::{anim, focus, style};
+
+pub enum PeekState {
+    Loading,
+    /// No row has this key (any more).
+    Missing,
+    Failed(String),
+    Ready {
+        columns: Vec<ColumnMeta>,
+        cells: Vec<Cell>,
+    },
+}
+
+pub struct PeekEntry {
+    /// Matches the worker's answer to this entry's request.
+    pub id: u64,
+    pub database: String,
+    pub table: String,
+    pub key: RowKey,
+    pub state: PeekState,
+}
+
+pub struct FkPeek {
+    pub conn: ConnId,
+    /// Where it was opened (the mouse), in window coordinates.
+    pub at: Point,
+    /// The rows followed so far; the last one is shown.
+    pub stack: Vec<PeekEntry>,
+}
+
+/// Request ids are unique for the whole run, so a late answer meant for an
+/// earlier (closed) window can never land in a new one.
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl FkPeek {
+    /// A window for the row `key` refers to; returns it and the request id.
+    pub fn open(
+        conn: ConnId,
+        at: Point,
+        database: String,
+        table: String,
+        key: RowKey,
+    ) -> (Self, u64) {
+        let mut peek = Self {
+            conn,
+            at,
+            stack: Vec::new(),
+        };
+        let id = peek.follow(database, table, key);
+        (peek, id)
+    }
+
+    /// Follows a key from the shown row; returns the request id.
+    pub fn follow(&mut self, database: String, table: String, key: RowKey) -> u64 {
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stack.push(PeekEntry {
+            id,
+            database,
+            table,
+            key,
+            state: PeekState::Loading,
+        });
+        id
+    }
+
+    /// Back to the previous row (the first one stays).
+    pub fn back(&mut self) {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+        }
+    }
+
+    /// The worker's answer; ignored when its row is no longer on the stack.
+    pub fn loaded(&mut self, id: u64, result: Result<Option<PeekRow>, String>) {
+        let Some(entry) = self.stack.iter_mut().find(|e| e.id == id) else {
+            return;
+        };
+        entry.state = match result {
+            Ok(Some((columns, cells))) => PeekState::Ready { columns, cells },
+            Ok(None) => PeekState::Missing,
+            Err(e) => PeekState::Failed(e),
+        };
+    }
+
+    /// Rows still loading will never get an answer (the connection failed).
+    pub fn fail_loading(&mut self, reason: &str) {
+        for entry in &mut self.stack {
+            if matches!(entry.state, PeekState::Loading) {
+                entry.state = PeekState::Failed(reason.to_string());
+            }
+        }
+    }
+
+    pub fn current(&self) -> &PeekEntry {
+        self.stack.last().expect("a peek always shows a row")
+    }
+}
+
+const WIDTH: f32 = 420.0;
+const MAX_HEIGHT: f32 = 480.0;
+/// Longest value shown on one line; the rest is cut off with "…".
+const MAX_VALUE_CHARS: usize = 120;
+
+/// The window, floating next to where it was opened.
+pub fn view<'a>(app: &'a App, peek: &'a FkPeek) -> Element<'a, Message> {
+    let entry = peek.current();
+    let back = button(text("←").size(style::size::BODY))
+        .style(style::flat)
+        .padding([2, 8])
+        .on_press_maybe((peek.stack.len() > 1).then_some(Message::PeekBack));
+    let title = column![
+        text(format!("{}.{}", entry.database, entry.table)).font(style::BOLD),
+        text(entry.key.label())
+            .size(style::size::SMALL)
+            .font(style::MONO)
+            .style(style::weak_text),
+    ]
+    .spacing(2)
+    .width(Fill);
+    let close = button(text("✖").size(style::size::SMALL))
+        .style(style::flat)
+        .padding([4, 6])
+        .on_press(Message::PeekClose);
+    let header = row![back, title, close]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+    let body: Element<'a, Message> = match &entry.state {
+        PeekState::Loading => row![anim::spinner(14.0, app.motion), text("Loading…")]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+        PeekState::Missing => text(format!(
+            "No row in {} with {}",
+            entry.table,
+            entry.key.label()
+        ))
+        .style(style::weak_text)
+        .into(),
+        PeekState::Failed(e) => text(format!("✖ {e}")).style(style::error_text).into(),
+        PeekState::Ready { columns, cells } => {
+            let links = app.links_for(peek.conn, columns);
+            let rows = columns.iter().zip(cells).enumerate().map(|(i, (c, cell))| {
+                let followable = links
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|l| l.key(cells).is_some());
+                row![
+                    text(&c.name)
+                        .size(style::size::SMALL)
+                        .style(style::weak_text)
+                        .width(140)
+                        .wrapping(text::Wrapping::None),
+                    container(value(cell, followable.then_some(i)))
+                        .width(Fill)
+                        .clip(true),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
+            });
+            scrollable(
+                column(rows)
+                    .spacing(6)
+                    .padding(iced::Padding::ZERO.right(12)),
+            )
+            .into()
+        }
+    };
+    let open_table = button(text("Open table").size(style::size::BODY))
+        .style(button::secondary)
+        .padding([3, 10])
+        .on_press(Message::PeekOpenTable);
+    let window = container(
+        column![
+            header,
+            rule::horizontal(1),
+            body,
+            row![space().width(Fill), open_table],
+        ]
+        .spacing(10),
+    )
+    .padding(12)
+    .width(WIDTH)
+    .max_height(MAX_HEIGHT)
+    .style(style::popup);
+
+    // Next to the mouse, but inside the window.
+    let bounds = app.pointer.bounds();
+    let x = (peek.at.x + 8.0).min(bounds.width - WIDTH - 8.0).max(0.0);
+    let y = (peek.at.y + 8.0)
+        .min(bounds.height - MAX_HEIGHT - 8.0)
+        .max(0.0);
+    let shown = app.motion.progress(app.peek_opened, 160);
+    let window = float(window)
+        .scale(anim::lerp(0.96, 1.0, shown))
+        .translate(move |_, _| Vector::new(0.0, anim::lerp(-8.0, 0.0, shown)));
+
+    layer(pin(opaque(window)).x(x).y(y))
+}
+
+/// Puts the window over the rest of the UI: a click next to it closes it, and
+/// keys do not reach the inputs below.
+pub(crate) fn layer<'a>(window: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    focus::trap(stack![
+        mouse_area(space().width(Fill).height(Fill))
+            .on_press(Message::PeekClose)
+            .on_right_press(Message::PeekClose),
+        window.into(),
+    ])
+}
+
+/// One value: NULL greyed, BLOBs by size, long text cut off. `follow` is the
+/// column index when the value is a key that can be followed.
+fn value<'a>(cell: &'a Cell, follow: Option<usize>) -> Element<'a, Message> {
+    match cell {
+        Cell::Null => text("NULL")
+            .font(style::ITALIC)
+            .style(style::weak_text)
+            .into(),
+        Cell::Binary { len, .. } => text(format!("[BLOB {len} bytes]"))
+            .style(style::weak_text)
+            .into(),
+        Cell::Text(s) => {
+            let first = s.lines().next().unwrap_or("");
+            let mut shown: String = first.chars().take(MAX_VALUE_CHARS).collect();
+            if shown.len() < s.len() {
+                shown.push('…');
+            }
+            let value = text(shown).wrapping(text::Wrapping::None);
+            match follow {
+                Some(i) => row![
+                    value,
+                    mouse_area(text("↗").style(style::accent_text))
+                        .on_press(Message::PeekFollow(i))
+                        .interaction(iced::mouse::Interaction::Pointer),
+                ]
+                .spacing(6)
+                .into(),
+                None => value.into(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(v: &str) -> RowKey {
+        RowKey(vec![("id".into(), v.into())])
+    }
+
+    fn row(v: &str) -> Result<Option<PeekRow>, String> {
+        Ok(Some((
+            vec![ColumnMeta {
+                name: "id".into(),
+                type_name: "INT".into(),
+                origin: None,
+            }],
+            vec![Cell::Text(v.into())],
+        )))
+    }
+
+    fn shown(p: &FkPeek) -> String {
+        match &p.current().state {
+            PeekState::Ready { cells, .. } => match &cells[0] {
+                Cell::Text(s) => format!("{}:{s}", p.current().table),
+                _ => unreachable!(),
+            },
+            PeekState::Loading => "loading".into(),
+            PeekState::Missing => "missing".into(),
+            PeekState::Failed(e) => e.clone(),
+        }
+    }
+
+    #[test]
+    fn follow_and_back_keep_entries() {
+        let (mut p, a) = FkPeek::open(1, Point::ORIGIN, "shop".into(), "customer".into(), key("7"));
+        assert_eq!(shown(&p), "loading");
+        p.loaded(a, row("7"));
+        assert_eq!(shown(&p), "customer:7");
+        let b = p.follow("shop".into(), "country".into(), key("NL"));
+        p.loaded(b, row("NL"));
+        let c = p.follow("shop".into(), "continent".into(), key("EU"));
+        p.loaded(c, row("EU"));
+        assert_eq!(shown(&p), "continent:EU");
+        p.back();
+        assert_eq!(shown(&p), "country:NL");
+        p.back();
+        assert_eq!(shown(&p), "customer:7");
+        p.back();
+        assert_eq!(p.stack.len(), 1, "the first row stays");
+    }
+
+    #[test]
+    fn late_response_for_popped_entry_is_ignored() {
+        let (mut p, a) = FkPeek::open(1, Point::ORIGIN, "shop".into(), "customer".into(), key("7"));
+        p.loaded(a, row("7"));
+        let b = p.follow("shop".into(), "country".into(), key("NL"));
+        p.back();
+        p.loaded(b, row("NL"));
+        assert_eq!(shown(&p), "customer:7");
+        assert_eq!(p.stack.len(), 1);
+    }
+
+    #[test]
+    fn missing_row_state() {
+        let (mut p, a) = FkPeek::open(1, Point::ORIGIN, "shop".into(), "customer".into(), key("9"));
+        p.loaded(a, Ok(None));
+        assert_eq!(shown(&p), "missing");
+        let (mut p, a) = FkPeek::open(1, Point::ORIGIN, "shop".into(), "customer".into(), key("9"));
+        p.loaded(a, Err("gone".into()));
+        assert_eq!(shown(&p), "gone");
+    }
+
+    #[test]
+    fn a_new_peek_ignores_answers_for_an_old_one() {
+        let (old, old_id) = FkPeek::open(
+            ConnId::default(),
+            Point::ORIGIN,
+            "shop".into(),
+            "customer".into(),
+            key("7"),
+        );
+        drop(old);
+        let (mut new, new_id) = FkPeek::open(
+            ConnId::default(),
+            Point::ORIGIN,
+            "shop".into(),
+            "customer".into(),
+            key("9"),
+        );
+        assert_ne!(old_id, new_id);
+        new.loaded(old_id, row("customer 7"));
+        assert!(matches!(new.current().state, PeekState::Loading));
+    }
+}

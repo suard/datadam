@@ -9,6 +9,7 @@ use iced::{Element, Fill, Length, mouse};
 use crate::app::{Action, GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
 use crate::db::{Cell, ResultSet};
 use crate::export::Block;
+use crate::fk::ColumnLink;
 use crate::ui::navigator::tip;
 use crate::ui::style;
 use crate::worker::TabId;
@@ -32,6 +33,7 @@ pub fn result_grid<'a>(
     sort: Option<Sort>,
     editable: bool,
     selection: Option<Block>,
+    links: &[Option<ColumnLink>],
 ) -> Element<'a, Message> {
     if !rs.has_rows() {
         let mut msg = format!("{} row(s) affected", rs.affected_rows);
@@ -124,7 +126,8 @@ pub fn result_grid<'a>(
                 std::iter::once(number.into()).chain(cells.iter().zip(&widths).enumerate().map(
                     |(col, (cell, &w))| {
                         let selected = selection.as_ref().is_some_and(|b| b.contains(idx, col));
-                        cell_view(tab, idx, col, cell, w, editable, selected)
+                        let linked = links.get(col).is_some_and(Option::is_some);
+                        cell_view(tab, idx, col, cell, w, editable, selected, linked)
                     },
                 )),
             );
@@ -159,6 +162,7 @@ fn grid_cell(content: Element<'_, Message>, width: f32) -> Element<'_, Message> 
         .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cell_view(
     tab: TabId,
     row: usize,
@@ -167,6 +171,7 @@ fn cell_view(
     width: f32,
     editable: bool,
     selected: bool,
+    linked: bool,
 ) -> Element<'_, Message> {
     let (content, hover): (Element<'_, Message>, Option<String>) = match cell {
         Cell::Null => (
@@ -197,6 +202,19 @@ fn cell_view(
                 .into(),
             Some(preview.clone()),
         ),
+    };
+    // A foreign key value gets a ↗ that shows the row it refers to.
+    let content = if linked && matches!(cell, Cell::Text(_)) {
+        row![
+            container(content).width(Fill).clip(true),
+            mouse_area(text("↗").size(TEXT_SIZE).style(style::accent_text))
+                .on_press(Message::PeekCell { tab, row, col })
+                .interaction(mouse::Interaction::Pointer),
+        ]
+        .spacing(4)
+        .into()
+    } else {
+        content
     };
     let content = grid_cell(content, width);
     let content: Element<'_, Message> = if selected {

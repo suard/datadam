@@ -15,6 +15,9 @@ use async_trait::async_trait;
 use crate::config::{ConnectionConfig, DriverKind};
 pub use edit::{EditValue, RowEdit, RowKey};
 
+/// One row read on its own: its columns and values.
+pub type PeekRow = (Vec<ColumnMeta>, Vec<Cell>);
+
 /// One cell in a result set, already converted into something the UI can show.
 #[derive(Clone, Debug)]
 pub enum Cell {
@@ -60,6 +63,27 @@ impl Cell {
 pub struct ColumnMeta {
     pub name: String,
     pub type_name: String,
+    /// The table column this result column comes straight from; `None` for
+    /// expressions.
+    pub origin: Option<ColumnOrigin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ColumnOrigin {
+    pub database: String,
+    pub table: String,
+    pub column: String,
+}
+
+/// A declared foreign key: `table.columns` refer to `ref_table.ref_columns`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub name: String,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub ref_database: String,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
 }
 
 /// Result of a single statement.
@@ -169,6 +193,18 @@ pub trait Connection: Send + Sync {
     /// Runs one row edit and returns the number of affected rows. An UPDATE
     /// or DELETE whose row no longer exists is an error.
     async fn apply_edit(&self, edit: &RowEdit) -> Result<u64>;
+
+    /// All foreign keys declared in a database.
+    async fn foreign_keys(&self, database: &str) -> Result<Vec<ForeignKey>>;
+
+    /// The row `key` refers to, with its columns; `None` when no row matches.
+    /// Long values are cut like in the result grid.
+    async fn fetch_referenced(
+        &self,
+        database: &str,
+        table: &str,
+        key: &RowKey,
+    ) -> Result<Option<PeekRow>>;
 
     async fn close(&self) -> Result<()>;
 }

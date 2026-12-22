@@ -437,6 +437,7 @@ fn query_results<'a>(
         .width(Fill)
         .style(style::flash(flash));
 
+    let links = app.links(id);
     // The grid fades in and rises a few pixels.
     let grid = container(result_grid(
         id,
@@ -445,6 +446,7 @@ fn query_results<'a>(
         sort,
         editable,
         app.selection_block(id),
+        &links,
     ))
     .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
     .style(style::fade_in(appear));

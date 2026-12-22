@@ -3,6 +3,7 @@
 pub mod anim;
 pub mod connection_dialog;
 pub mod export_dialog;
+pub mod fk_peek;
 pub mod focus;
 pub mod highlight;
 pub mod navigator;
@@ -75,6 +76,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if let Some((_, key, asked)) = &app.confirm_delete {
         let shown = app.motion.progress(Some(*asked), 220);
         layers = layers.push(modal(confirm_delete(app, key), shown));
+    }
+    if let Some(peek) = &app.fk_peek {
+        layers = layers.push(fk_peek::view(app, peek));
     }
     if let Some(open) = &app.menu {
         layers = layers.push(popup_menu(app, open));
@@ -619,6 +623,19 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                 entry("Copy all (TSV with header)", Message::CopyResult(*tab)),
                 entry("Export…", Message::OpenExport(*tab)),
             ];
+            if let Some((link, _)) = app.cell_key(*tab, *row, *col) {
+                items.insert(
+                    0,
+                    entry(
+                        format!("Show referenced row ({})", link.fk.ref_table),
+                        Message::PeekCell {
+                            tab: *tab,
+                            row: *row,
+                            col: *col,
+                        },
+                    ),
+                );
+            }
             if app
                 .selection_block(*tab)
                 .is_some_and(|b| b.rows.len() * b.cols.len() > 1)
@@ -780,6 +797,12 @@ mod tests {
     fn keys_do_not_reach_what_is_below_a_menu() {
         let menu = menu_list(vec![entry("Quit", Message::CloseRequested)]);
         let sent = keys_over_a_dialog(menu_layer(menu));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[test]
+    fn keys_do_not_reach_what_is_below_a_foreign_key_window() {
+        let sent = keys_over_a_dialog(fk_peek::layer(text("row")));
         assert!(sent.is_empty(), "{sent:?}");
     }
 

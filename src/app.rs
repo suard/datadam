@@ -11,8 +11,11 @@ use iced::widget::{Id, scrollable, text_editor};
 use iced::{Element, Event, Point, Subscription, Task, Theme, event, window};
 
 use crate::config::{AppConfig, ConnId, ConnectionConfig, ConnectionMode, DriverKind};
-use crate::db::{Cell, ResultSet, RowKey, ServerInfo, TableInfo, TableStructure};
+use crate::db::{
+    Cell, ColumnMeta, ForeignKey, ResultSet, RowKey, ServerInfo, TableInfo, TableStructure,
+};
 use crate::export::{self, Block};
+use crate::fk::{ColumnLink, link_columns};
 use crate::sql;
 use crate::ui;
 use crate::ui::anim::Motion;
@@ -20,6 +23,7 @@ use crate::ui::connection_dialog::{
     ConnectionDialog, DialogAction, DialogMessage, TestState, name_input_id,
 };
 use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
+use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::results::{result_to_tsv, row_to_tsv};
 use crate::ui::row_editor::{FieldSpec, Mode, RowEditor, RowEditorAction, RowEditorMessage};
 use crate::ui::widgets::Pointer;
@@ -65,6 +69,8 @@ pub struct ConnState {
     /// When the database list arrived, and each table list (fade-in).
     pub databases_loaded: Option<Instant>,
     pub tables_loaded: HashMap<String, Instant>,
+    /// Foreign keys per database, loaded when a result needs them.
+    pub fks: HashMap<String, Load<Vec<ForeignKey>>>,
     /// Requests waiting for the connection to be established.
     pending: Vec<Request>,
 }
@@ -592,6 +598,18 @@ pub enum Message {
     SelectAll,
     /// Cmd/Ctrl+C outside text fields: copy the selection as TSV.
     CopySelection,
+    /// Shows the row a foreign key cell refers to.
+    PeekCell {
+        tab: TabId,
+        row: usize,
+        col: usize,
+    },
+    /// Follows the foreign key in column `n` of the row shown in the peek.
+    PeekFollow(usize),
+    PeekBack,
+    PeekClose,
+    /// Opens the peeked row's table, filtered on that row.
+    PeekOpenTable,
     /// Opens the export dialog for a tab's shown result.
     OpenExport(TabId),
     Export(ExportMessage),
@@ -627,6 +645,8 @@ pub struct App {
     pub row_editor: Option<RowEditor>,
     pub row_editor_opened: Option<Instant>,
     pub export_dialog: Option<ExportDialog>,
+    pub fk_peek: Option<FkPeek>,
+    pub peek_opened: Option<Instant>,
     pub export_opened: Option<Instant>,
     /// A delete waiting for confirmation: tab, row key, and when it was asked.
     pub confirm_delete: Option<(TabId, RowKey, Instant)>,
@@ -708,6 +728,8 @@ impl App {
             row_editor: None,
             row_editor_opened: None,
             export_dialog: None,
+            fk_peek: None,
+            peek_opened: None,
             export_opened: None,
             confirm_delete: None,
             deleting: false,
@@ -1089,6 +1111,7 @@ impl App {
                 | Message::CopyResult(_)
                 | Message::OpenExport(_)
                 | Message::CopySelection
+                | Message::PeekCell { .. }
                 | Message::ToggleAnimations
                 | Message::SetTheme(_)
                 | Message::CloseRequested
@@ -1132,6 +1155,8 @@ impl App {
             Message::Escape => {
                 if self.menu.is_some() {
                     self.menu = None;
+                } else if self.fk_peek.is_some() {
+                    self.fk_peek = None;
                 } else if self.dialog.is_some() {
                     self.dialog = None;
                 } else if self.password_prompt.is_some() {
@@ -1154,6 +1179,10 @@ impl App {
                 Task::none()
             }
             Message::CellPress { tab, row, col } => {
+                if self.modifiers.command() && self.cell_key(tab, row, col).is_some() {
+                    return self.update(Message::PeekCell { tab, row, col });
+                }
+                self.fk_peek = None;
                 let extend = self.modifiers.shift();
                 if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
                     let anchor = match q.selection {
@@ -1254,6 +1283,7 @@ impl App {
                 Task::none()
             }
             Message::ShowMenu(menu) => {
+                self.fk_peek = None;
                 if let Menu::Table(conn, db, table) = &menu {
                     self.selected = Some(Node::Table(*conn, db.clone(), table.clone()));
                 }
@@ -1311,6 +1341,68 @@ impl App {
                 self.copied = Some((CopyTarget::Result(tab), self.motion.now));
                 self.animate(1500);
                 self.copy(text, &format!("{rows} row(s) as TSV, with header"))
+            }
+            Message::PeekCell { tab, row, col } => {
+                let Some((link, key)) = self.cell_key(tab, row, col) else {
+                    return Task::none();
+                };
+                let Some(conn) = self.tab(tab).map(|t| t.conn) else {
+                    return Task::none();
+                };
+                let fk = link.fk;
+                let (peek, id) = FkPeek::open(
+                    conn,
+                    self.pointer.position(),
+                    fk.ref_database.clone(),
+                    fk.ref_table.clone(),
+                    key.clone(),
+                );
+                self.fk_peek = Some(peek);
+                self.peek_opened = Some(self.motion.now);
+                self.animate(300);
+                self.fetch_referenced(conn, id, fk.ref_database, fk.ref_table, key);
+                Task::none()
+            }
+            Message::PeekFollow(col) => {
+                let Some(peek) = &self.fk_peek else {
+                    return Task::none();
+                };
+                let conn = peek.conn;
+                let PeekState::Ready { columns, cells } = &peek.current().state else {
+                    return Task::none();
+                };
+                let Some(link) = self.links_for(conn, columns).swap_remove_opt(col) else {
+                    return Task::none();
+                };
+                let Some(key) = link.key(cells) else {
+                    return Task::none();
+                };
+                let fk = link.fk;
+                let id = self.fk_peek.as_mut().expect("checked above").follow(
+                    fk.ref_database.clone(),
+                    fk.ref_table.clone(),
+                    key.clone(),
+                );
+                self.fetch_referenced(conn, id, fk.ref_database, fk.ref_table, key);
+                Task::none()
+            }
+            Message::PeekBack => {
+                if let Some(peek) = &mut self.fk_peek {
+                    peek.back();
+                }
+                Task::none()
+            }
+            Message::PeekClose => {
+                self.fk_peek = None;
+                Task::none()
+            }
+            Message::PeekOpenTable => {
+                if let Some(peek) = self.fk_peek.take() {
+                    let e = peek.current();
+                    let filter = key_filter(&e.key);
+                    self.open_data(peek.conn, e.database.clone(), e.table.clone(), Some(filter));
+                }
+                Task::none()
             }
             Message::OpenExport(tab) => {
                 self.open_export(tab);
@@ -1510,8 +1602,8 @@ impl App {
             }
             Message::PromptCancel => {
                 if let Some(p) = self.password_prompt.take() {
+                    self.drop_pending(p.conn, "No password given");
                     let state = self.conns.entry(p.conn).or_default();
-                    state.pending.clear();
                     let now = self.motion.now;
                     state.set_status(ConnStatus::Disconnected, now);
                     self.fail_running_tabs(p.conn, "No password given");
@@ -1866,6 +1958,26 @@ impl App {
 
     fn handle_response(&mut self, resp: Response) {
         match resp {
+            Response::ForeignKeys(conn, database, result) => {
+                let load = match result {
+                    Ok(keys) => Load::Ready(keys),
+                    Err(e) => {
+                        self.log(format!("Loading foreign keys of {database} failed: {e}"));
+                        Load::Failed(e)
+                    }
+                };
+                self.conns
+                    .entry(conn)
+                    .or_default()
+                    .fks
+                    .insert(database, load);
+            }
+            Response::Referenced(id, result) => {
+                if let Some(peek) = &mut self.fk_peek {
+                    peek.loaded(id, result);
+                    self.animate(300);
+                }
+            }
             Response::Connected(id, Ok(info)) => {
                 let name = self.conn_name(id);
                 self.log(format!("Connected to {name} ({})", info.label()));
@@ -1962,7 +2074,7 @@ impl App {
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.set_status(ConnStatus::Failed(e.clone()), now);
-                state.pending.clear();
+                self.drop_pending(id, &e);
                 self.fail_running_tabs(id, &e);
             }
             Response::Disconnected(id) => {
@@ -2160,8 +2272,149 @@ impl App {
                     self.toast(toast.0, toast.1, toast.2);
                 }
                 self.animate(1200);
+                self.load_fks_for_tab(tab);
             }
         }
+    }
+
+    /// Opens (or shows) a table's data tab; `filter` replaces its WHERE.
+    fn open_data(&mut self, conn: ConnId, database: String, table: String, filter: Option<String>) {
+        let existing = self.tabs.iter_mut().find(|t| {
+            t.conn == conn
+                && matches!(&t.kind, TabKind::Data(d) if d.database == database && d.table == table)
+        });
+        if let Some(t) = existing {
+            let id = t.id;
+            if let (Some(filter), TabKind::Data(d)) = (filter, &mut t.kind) {
+                d.filter = filter;
+                self.active_tab = Some(id);
+                self.handle_action(Action::ReloadData(id));
+            } else {
+                self.active_tab = Some(id);
+            }
+            return;
+        }
+        let (database_name, table_name) = (database.clone(), table.clone());
+        let id = self.open_tab(
+            conn,
+            format!("{database}.{table}"),
+            TabKind::Data(DataTab {
+                database,
+                table,
+                filter: filter.unwrap_or_default(),
+                order_by: String::new(),
+                sort: None,
+                limit: DEFAULT_DATA_LIMIT.to_string(),
+                query: QueryState::default(),
+                structure: Load::Loading,
+            }),
+        );
+        self.dispatch(
+            conn,
+            Request::LoadStructure {
+                conn,
+                tab: id,
+                database: database_name,
+                table: table_name,
+            },
+        );
+        self.handle_action(Action::ReloadData(id));
+    }
+
+    /// The foreign key of a result cell and the key of the row it refers to.
+    pub fn cell_key(&self, tab: TabId, row: usize, col: usize) -> Option<(ColumnLink, RowKey)> {
+        let cells = self
+            .tab(tab)?
+            .kind
+            .query()?
+            .selected_result()?
+            .rows
+            .get(row)?;
+        let link = self.links(tab).swap_remove_opt(col)?;
+        let key = link.key(cells)?;
+        Some((link, key))
+    }
+
+    fn fetch_referenced(
+        &mut self,
+        conn: ConnId,
+        peek: u64,
+        database: String,
+        table: String,
+        key: RowKey,
+    ) {
+        // So the keys in the fetched row can be followed too.
+        self.load_fks(conn, [database.clone()]);
+        self.dispatch(
+            conn,
+            Request::FetchReferenced {
+                conn,
+                peek,
+                database,
+                table,
+                key,
+            },
+        );
+    }
+
+    /// Requests queued for a connection that failed will never be answered:
+    /// forget them, and what was waiting for them.
+    fn drop_pending(&mut self, conn: ConnId, reason: &str) {
+        let state = self.conns.entry(conn).or_default();
+        state.pending.clear();
+        state.fks.retain(|_, load| !matches!(load, Load::Loading));
+        if let Some(peek) = self.fk_peek.as_mut().filter(|p| p.conn == conn) {
+            peek.fail_loading(reason);
+        }
+    }
+
+    /// Loads the foreign keys of every database a tab's result comes from.
+    fn load_fks_for_tab(&mut self, tab: TabId) {
+        let Some(t) = self.tab(tab) else { return };
+        let conn = t.conn;
+        let databases: Vec<String> = t
+            .kind
+            .query()
+            .into_iter()
+            .flat_map(|q| &q.results)
+            .flat_map(|rs| &rs.columns)
+            .filter_map(|c| c.origin.as_ref().map(|o| o.database.clone()))
+            .collect();
+        self.load_fks(conn, databases);
+    }
+
+    /// Asks for the foreign keys of databases not known (or asked for) yet.
+    fn load_fks(&mut self, conn: ConnId, databases: impl IntoIterator<Item = String>) {
+        for database in databases {
+            let state = self.conns.entry(conn).or_default();
+            if database.is_empty() || state.fks.contains_key(&database) {
+                continue;
+            }
+            state.fks.insert(database.clone(), Load::Loading);
+            self.dispatch(conn, Request::ForeignKeys { conn, database });
+        }
+    }
+
+    /// Foreign key link of each column of a tab's shown result.
+    pub fn links(&self, tab: TabId) -> Vec<Option<ColumnLink>> {
+        let Some(t) = self.tab(tab) else {
+            return Vec::new();
+        };
+        let Some(rs) = t.kind.query().and_then(QueryState::selected_result) else {
+            return Vec::new();
+        };
+        self.links_for(t.conn, &rs.columns)
+    }
+
+    /// Foreign key link of each of `columns` (of a result on `conn`).
+    pub fn links_for(&self, conn: ConnId, columns: &[ColumnMeta]) -> Vec<Option<ColumnLink>> {
+        let Some(state) = self.conns.get(&conn) else {
+            return vec![None; columns.len()];
+        };
+        link_columns(columns, |db| match state.fks.get(db) {
+            Some(Load::Ready(keys)) => Some(keys.as_slice()),
+            _ => None,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -2201,7 +2454,18 @@ impl App {
                 let state = self.conns.entry(id).or_default();
                 state.databases = Load::Loading;
                 state.tables.clear();
+                state.fks.clear();
                 self.dispatch(id, Request::ListDatabases(id));
+                // Grids on screen keep their links.
+                let tabs: Vec<TabId> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| t.conn == id)
+                    .map(|t| t.id)
+                    .collect();
+                for tab in tabs {
+                    self.load_fks_for_tab(tab);
+                }
             }
             Action::LoadTables(id, database) => {
                 let state = self.conns.entry(id).or_default();
@@ -2247,41 +2511,7 @@ impl App {
                 conn,
                 database,
                 table,
-            } => {
-                let existing = self.tabs.iter().find(|t| {
-                    t.conn == conn
-                        && matches!(&t.kind, TabKind::Data(d) if d.database == database && d.table == table)
-                });
-                if let Some(t) = existing {
-                    self.active_tab = Some(t.id);
-                    return;
-                }
-                let (database_name, table_name) = (database.clone(), table.clone());
-                let id = self.open_tab(
-                    conn,
-                    format!("{database}.{table}"),
-                    TabKind::Data(DataTab {
-                        database,
-                        table,
-                        filter: String::new(),
-                        order_by: String::new(),
-                        sort: None,
-                        limit: DEFAULT_DATA_LIMIT.to_string(),
-                        query: QueryState::default(),
-                        structure: Load::Loading,
-                    }),
-                );
-                self.dispatch(
-                    conn,
-                    Request::LoadStructure {
-                        conn,
-                        tab: id,
-                        database: database_name,
-                        table: table_name,
-                    },
-                );
-                self.handle_action(Action::ReloadData(id));
-            }
+            } => self.open_data(conn, database, table, None),
             Action::OpenStructure {
                 conn,
                 database,
@@ -2365,12 +2595,14 @@ impl App {
                 }
             }
             Action::ActivateTab(id) => {
+                self.fk_peek = None;
                 self.active_tab = Some(id);
                 if let Some(t) = self.tab_mut(id) {
                     t.unseen = false;
                 }
             }
             Action::CloseTab(id) => {
+                self.fk_peek = None;
                 if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
                     self.tabs.remove(pos);
                     if self.active_tab == Some(id) {
@@ -2502,6 +2734,37 @@ async fn save_export(
     Ok(Some(path))
 }
 
+/// A WHERE condition matching exactly this key, for the data viewer.
+fn key_filter(key: &RowKey) -> String {
+    use crate::db::mysql::{literal, quote_ident};
+    key.0
+        .iter()
+        .map(|(c, v)| {
+            format!(
+                "{} = {}",
+                quote_ident(c),
+                literal(&crate::db::EditValue::Text(v.clone()))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+/// Takes element `i` out of a vector of options.
+trait TakeAt<T> {
+    fn swap_remove_opt(self, i: usize) -> Option<T>;
+}
+
+impl<T> TakeAt<T> for Vec<Option<T>> {
+    fn swap_remove_opt(mut self, i: usize) -> Option<T> {
+        if i < self.len() {
+            self.swap_remove(i)
+        } else {
+            None
+        }
+    }
+}
+
 /// `s` on one line, cut to about `max` characters.
 pub fn one_line(s: &str, max: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2578,6 +2841,7 @@ mod tests {
                 columns: vec![crate::db::ColumnMeta {
                     name: "a".into(),
                     type_name: "INT".into(),
+                    origin: None,
                 }],
                 rows: vec![vec![Cell::Text("2".into())], vec![Cell::Text("1".into())]],
                 truncated: false,
@@ -2613,6 +2877,7 @@ mod tests {
                 columns: vec![crate::db::ColumnMeta {
                     name: "a".into(),
                     type_name: "INT".into(),
+                    origin: None,
                 }],
                 rows: vec![vec![Cell::Text("1".into())]],
                 truncated: false,

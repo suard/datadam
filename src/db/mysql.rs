@@ -14,8 +14,8 @@ use mysql_async::{
 };
 
 use super::{
-    Cell, ColumnInfo, ColumnMeta, Connection, EditValue, IndexInfo, ResultSet, RowEdit, RowKey,
-    ServerInfo, TableInfo, TableKind, TableStructure,
+    Cell, ColumnInfo, ColumnMeta, ColumnOrigin, Connection, EditValue, ForeignKey, IndexInfo,
+    PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableKind, TableStructure,
 };
 use crate::config::{ConnectionConfig, ConnectionMode, DriverKind};
 
@@ -214,13 +214,7 @@ impl Connection for MySqlConnection {
         // for statements without rows. `is_empty()` is no use here: it already
         // returns `true` before the last OK set has been read.
         while let Some(raw_columns) = result.columns() {
-            let columns: Vec<ColumnMeta> = raw_columns
-                .iter()
-                .map(|c| ColumnMeta {
-                    name: c.name_str().into_owned(),
-                    type_name: type_name(c),
-                })
-                .collect();
+            let columns: Vec<ColumnMeta> = raw_columns.iter().map(column_meta).collect();
             // Read these before `reduce`, because after it the next set is already pending.
             let affected_rows = result.affected_rows();
             let last_insert_id = result.last_insert_id().filter(|id| *id != 0);
@@ -292,6 +286,58 @@ impl Connection for MySqlConnection {
         let row = rows.into_iter().next().expect("one row");
         let columns = row.columns();
         Ok(convert_row(row, &columns, false))
+    }
+
+    async fn foreign_keys(&self, database: &str) -> Result<Vec<ForeignKey>> {
+        let mut conn = self.pool.get_conn().await?;
+        let rows: Vec<(String, String, String, String, String, String)> = conn
+            .exec(
+                "SELECT CONSTRAINT_NAME, TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, \
+                        REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+                 FROM information_schema.KEY_COLUMN_USAGE \
+                 WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
+                 ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+                (database,),
+            )
+            .await?;
+        let mut keys: Vec<ForeignKey> = Vec::new();
+        for (name, table, column, ref_db, ref_table, ref_column) in rows {
+            match keys.last_mut() {
+                Some(k) if k.name == name && k.table == table => {
+                    k.columns.push(column);
+                    k.ref_columns.push(ref_column);
+                }
+                _ => keys.push(ForeignKey {
+                    name,
+                    table,
+                    columns: vec![column],
+                    ref_database: ref_db,
+                    ref_table,
+                    ref_columns: vec![ref_column],
+                }),
+            }
+        }
+        Ok(keys)
+    }
+
+    async fn fetch_referenced(
+        &self,
+        database: &str,
+        table: &str,
+        key: &RowKey,
+    ) -> Result<Option<PeekRow>> {
+        let (cond, params) = key_condition(key);
+        let sql = format!(
+            "SELECT * FROM {} WHERE {cond} LIMIT 1",
+            table_ref(database, table)
+        );
+        let mut conn = self.pool.get_conn().await?;
+        let row: Option<Row> = conn.exec_first(sql, params).await?;
+        Ok(row.map(|row| {
+            let columns = row.columns();
+            let meta = columns.iter().map(column_meta).collect();
+            (meta, convert_row(row, &columns, true))
+        }))
     }
 
     async fn apply_edit(&self, edit: &RowEdit) -> Result<u64> {
@@ -492,6 +538,20 @@ pub fn preview_sql(edit: &RowEdit) -> String {
         }
     }
     out
+}
+
+fn column_meta(c: &Column) -> ColumnMeta {
+    let table = c.org_table_str();
+    let column = c.org_name_str();
+    ColumnMeta {
+        name: c.name_str().into_owned(),
+        type_name: type_name(c),
+        origin: (!table.is_empty() && !column.is_empty()).then(|| ColumnOrigin {
+            database: c.schema_str().into_owned(),
+            table: table.into_owned(),
+            column: column.into_owned(),
+        }),
+    }
 }
 
 fn type_name(col: &Column) -> String {

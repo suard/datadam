@@ -241,10 +241,12 @@ mod tests {
                 ColumnMeta {
                     name: "id".into(),
                     type_name: "INT".into(),
+                    origin: None,
                 },
                 ColumnMeta {
                     name: "name".into(),
                     type_name: "VARCHAR".into(),
+                    origin: None,
                 },
             ],
             rows: vec![

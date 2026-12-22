@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use crate::config::{ConnId, ConnectionConfig};
 use crate::db::{
-    self, Cell, Connection, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableStructure,
+    self, Cell, Connection, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo,
+    TableStructure,
 };
 use crate::secrets;
 
@@ -68,6 +69,19 @@ pub enum Request {
         table: String,
         key: RowKey,
     },
+    /// Loads the foreign keys of a database.
+    ForeignKeys {
+        conn: ConnId,
+        database: String,
+    },
+    /// Loads the row a foreign key value refers to (`peek` identifies the request).
+    FetchReferenced {
+        conn: ConnId,
+        peek: u64,
+        database: String,
+        table: String,
+        key: RowKey,
+    },
     /// Saves a row edit from the row editor.
     ApplyEdit {
         conn: ConnId,
@@ -94,6 +108,8 @@ pub enum Response {
         result: Result<Vec<ResultSet>, String>,
     },
     RowFetched(TabId, Result<Vec<Cell>, String>),
+    ForeignKeys(ConnId, String, Result<Vec<ForeignKey>, String>),
+    Referenced(u64, Result<Option<PeekRow>, String>),
     EditDone {
         tab: TabId,
         edit: RowEdit,
@@ -291,6 +307,29 @@ async fn handle(req: Request, conns: ConnMap) -> Response {
                 Err(e) => Err(e),
             };
             Response::RowFetched(tab, result)
+        }
+        Request::ForeignKeys { conn, database } => {
+            let result = match get(&conns, conn) {
+                Ok(c) => c.foreign_keys(&database).await.map_err(err),
+                Err(e) => Err(e),
+            };
+            Response::ForeignKeys(conn, database, result)
+        }
+        Request::FetchReferenced {
+            conn,
+            peek,
+            database,
+            table,
+            key,
+        } => {
+            let result = match get(&conns, conn) {
+                Ok(c) => c
+                    .fetch_referenced(&database, &table, &key)
+                    .await
+                    .map_err(err),
+                Err(e) => Err(e),
+            };
+            Response::Referenced(peek, result)
         }
         Request::ApplyEdit { conn, tab, edit } => {
             let result = match get(&conns, conn) {

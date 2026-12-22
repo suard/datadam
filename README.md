@@ -53,6 +53,11 @@ First version: **MySQL** and **MariaDB**.
   statements or an HTML table, with a preview: copy it, or save it via the system save
   dialog. Exports use the rows as loaded (up to the row limit; long values are cut at
   10,000 characters).
+- **Follow foreign keys**: values of a foreign key column get a `↗`. Click it (or
+  Cmd/Ctrl+click the cell, or use the cell menu) to see the row it refers to in a small
+  window; follow keys in that row further, go back with `←`, or open the table filtered
+  on that row. Foreign keys are read per database from `information_schema` the first
+  time they are needed; Refresh reloads them.
 - The server is recognized on connect (`VERSION()`), so you get a notice
   when a "MySQL" connection is actually a MariaDB server (or the other way round).
 - Light and dark theme, or follow the system (View menu).
@@ -145,7 +150,7 @@ src/
       Fix: a dedicated connection per editor tab plus a manual commit button.
 - [ ] Cancelling a running query (`KILL QUERY <id>`).
 - [ ] Resizable columns in the result grid.
-- [ ] Export to CSV/JSON/SQL and import.
+- [ ] Import (CSV, SQL).
 - [ ] SSH tunnel.
 - [ ] Autocomplete in the editor (table and column names from the navigator).
 - [ ] Query history, and keeping open tabs between sessions.

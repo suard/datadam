@@ -318,6 +318,7 @@ mod tests {
         let col = |n: &str| ColumnMeta {
             name: n.into(),
             type_name: "VARCHAR".into(),
+            origin: None,
         };
         let t = |s: &str| Cell::Text(s.into());
         ResultSet {

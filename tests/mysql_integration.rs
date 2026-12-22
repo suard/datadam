@@ -8,7 +8,7 @@
 //! ```
 
 use datadam::config::{ConnectionConfig, ConnectionMode, DriverKind};
-use datadam::db::{self, Cell, EditValue, RowEdit, RowKey, TableKind};
+use datadam::db::{self, Cell, ColumnOrigin, EditValue, RowEdit, RowKey, TableKind};
 
 fn config() -> Option<ConnectionConfig> {
     let port = std::env::var("DATADAM_TEST_PORT").ok()?.parse().ok()?;
@@ -247,4 +247,88 @@ async fn read_only_session_refuses_writes() {
     rw.execute("DROP DATABASE datadam_ro", None, 10)
         .await
         .expect("cleanup");
+}
+
+#[tokio::test]
+async fn foreign_keys_and_referenced_row() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = db::connect(&cfg).await.expect("connect");
+    conn.execute(
+        "DROP DATABASE IF EXISTS datadam_fk;
+         CREATE DATABASE datadam_fk;
+         USE datadam_fk;
+         CREATE TABLE country (code CHAR(2) PRIMARY KEY, name VARCHAR(50));
+         CREATE TABLE customer (id INT PRIMARY KEY, name VARCHAR(50),
+             country CHAR(2), FOREIGN KEY (country) REFERENCES country(code));
+         CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT,
+             CONSTRAINT fk_customer FOREIGN KEY (customer_id) REFERENCES customer(id));
+         CREATE TABLE a (x INT, y INT, PRIMARY KEY (x, y));
+         CREATE TABLE b (id INT PRIMARY KEY, ax INT, ay INT,
+             CONSTRAINT fk_ab FOREIGN KEY (ax, ay) REFERENCES a(x, y));
+         INSERT INTO country VALUES ('NL', 'Netherlands');
+         INSERT INTO customer VALUES (1, 'Ada', 'NL');
+         INSERT INTO orders VALUES (10, 1);",
+        None,
+        10,
+    )
+    .await
+    .expect("setup");
+
+    let keys = conn.foreign_keys("datadam_fk").await.expect("foreign keys");
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    let ab = keys
+        .iter()
+        .find(|k| k.name == "fk_ab")
+        .expect("composite key");
+    assert_eq!(ab.table, "b");
+    assert_eq!(ab.columns, ["ax", "ay"]);
+    assert_eq!(ab.ref_database, "datadam_fk");
+    assert_eq!(ab.ref_table, "a");
+    assert_eq!(ab.ref_columns, ["x", "y"]);
+    let oc = keys.iter().find(|k| k.name == "fk_customer").unwrap();
+    assert_eq!(
+        (oc.columns.clone(), oc.ref_table.clone()),
+        (vec!["customer_id".to_string()], "customer".to_string())
+    );
+
+    let sets = conn
+        .execute(
+            "SELECT o.customer_id AS c, 1 + o.id FROM orders o",
+            Some("datadam_fk"),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sets[0].columns[0].origin,
+        Some(ColumnOrigin {
+            database: "datadam_fk".into(),
+            table: "orders".into(),
+            column: "customer_id".into()
+        })
+    );
+    assert_eq!(sets[0].columns[1].origin, None);
+
+    let key = |v: &str| RowKey(vec![("id".into(), v.into())]);
+    let (columns, cells) = conn
+        .fetch_referenced("datadam_fk", "customer", &key("1"))
+        .await
+        .unwrap()
+        .expect("row 1 exists");
+    let names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "name", "country"]);
+    assert!(matches!(&cells[2], Cell::Text(s) if s == "NL"));
+    assert!(
+        conn.fetch_referenced("datadam_fk", "customer", &key("999"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    conn.execute("DROP DATABASE datadam_fk", None, 10)
+        .await
+        .unwrap();
 }
