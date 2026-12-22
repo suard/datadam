@@ -5,7 +5,7 @@ use iced::widget::{
     button, column, container, float, mouse_area, opaque, pin, row, rule, scrollable, space, stack,
     text,
 };
-use iced::{Alignment, Element, Fill, Point, Vector};
+use iced::{Alignment, Element, Fill, Length, Point, Vector};
 
 use crate::app::{App, Message};
 use crate::config::ConnId;
@@ -110,6 +110,9 @@ impl FkPeek {
 
 const WIDTH: f32 = 420.0;
 const MAX_HEIGHT: f32 = 480.0;
+/// Rough height of one column → value line, and the room for them.
+const ROW_HEIGHT: f32 = 22.0;
+const ROWS_FIT: f32 = 330.0;
 /// Longest value shown on one line; the rest is cut off with "…".
 const MAX_VALUE_CHARS: usize = 120;
 
@@ -171,11 +174,15 @@ pub fn view<'a>(app: &'a App, peek: &'a FkPeek) -> Element<'a, Message> {
                 .align_y(Alignment::Center)
                 .into()
             });
+            // A wide row scrolls within the window instead of pushing the
+            // buttons out of it.
+            let fits = columns.len() as f32 * (ROW_HEIGHT + 6.0) <= ROWS_FIT;
             scrollable(
                 column(rows)
                     .spacing(6)
                     .padding(iced::Padding::ZERO.right(12)),
             )
+            .height(if fits { Length::Shrink } else { Length::Fill })
             .into()
         }
     };

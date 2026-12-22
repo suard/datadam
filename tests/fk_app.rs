@@ -134,3 +134,41 @@ fn failed_connect_ends_waiting_foreign_key_loads_and_peeks() {
         "the window does not spin forever"
     );
 }
+
+#[test]
+fn open_table_stays_visible_for_a_wide_row() {
+    let mut app = app();
+    let id = add_conn(&mut app);
+    connected(&mut app, id);
+    let tab = orders_tab(&mut app, id);
+    shop_fks(&mut app, id);
+    let _ = app.update(Message::PeekCell {
+        tab,
+        row: 0,
+        col: 1,
+    });
+    let peek = app.fk_peek.as_ref().unwrap().current().id;
+    let columns = (0..40)
+        .map(|i| ColumnMeta {
+            name: format!("c{i}"),
+            type_name: "INT".into(),
+            origin: None,
+        })
+        .collect();
+    let cells = (0..40).map(|i| Cell::Text(i.to_string())).collect();
+    let _ = app.update(Message::Worker(Response::Referenced(
+        peek,
+        Ok(Some((columns, cells))),
+    )));
+    let mut ui = iced_test::Simulator::with_size(
+        datadam::ui::style::settings(),
+        (1280.0, 800.0),
+        app.view(),
+    );
+    let bounds = ui
+        .find("Open table")
+        .expect("button exists")
+        .visible_bounds()
+        .expect("button visible");
+    assert!(bounds.height > 10.0, "{bounds:?}");
+}

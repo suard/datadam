@@ -148,6 +148,14 @@ pub enum RowEditorAction {
 
 const LABEL_WIDTH: f32 = 170.0;
 const DIALOG_WIDTH: f32 = 640.0;
+const DIALOG_MAX_HEIGHT: f32 = 640.0;
+/// Height of the field list above which it scrolls instead of growing.
+const FIELDS_FIT: f32 = 360.0;
+const PREVIEW_MAX_HEIGHT: f32 = 90.0;
+/// Rough height of one field: name and type next to an input, or a
+/// multi-line editor.
+const FIELD_HEIGHT: f32 = 42.0;
+const EDITOR_FIELD_HEIGHT: f32 = 110.0;
 
 impl RowEditor {
     pub fn new(
@@ -369,12 +377,18 @@ impl RowEditor {
                 .align_y(Alignment::Center)
                 .into(),
             Status::LoadFailed(_) => space().height(0).into(),
+            // When the fields don't fit, the list takes the room the title,
+            // preview and buttons leave; otherwise it is as tall as it is.
             _ => scrollable(
                 column((0..self.specs.len()).map(|i| self.field_view(i)))
                     .spacing(10)
                     .padding(iced::Padding::ZERO.right(14)),
             )
-            .height(Length::Shrink)
+            .height(if self.fields_height() > FIELDS_FIT {
+                Length::Fill
+            } else {
+                Length::Shrink
+            })
             .into(),
         };
 
@@ -399,13 +413,14 @@ impl RowEditor {
             _ => None,
         };
         let preview: Element<'_, RowEditorMessage> = match &edit {
-            Some(e) => container(
+            Some(e) => container(scrollable(
                 text(preview_sql(e))
                     .font(style::MONO)
                     .size(style::size::SMALL)
                     .style(style::weak_text),
-            )
+            ))
             .width(Fill)
+            .max_height(PREVIEW_MAX_HEIGHT)
             .into(),
             None if matches!(self.mode, Mode::Edit(_))
                 && matches!(self.status, Status::Ready | Status::Failed(_)) =>
@@ -475,9 +490,25 @@ impl RowEditor {
         container(form)
             .padding(16)
             .width(Length::Fixed(DIALOG_WIDTH))
-            .max_height(640)
+            .max_height(DIALOG_MAX_HEIGHT)
             .style(style::popup)
             .into()
+    }
+
+    /// Estimated height of all fields, spacing included.
+    fn fields_height(&self) -> f32 {
+        let fields: f32 = self
+            .fields
+            .iter()
+            .map(|f| {
+                if f.editor.is_some() {
+                    EDITOR_FIELD_HEIGHT
+                } else {
+                    FIELD_HEIGHT
+                }
+            })
+            .sum();
+        fields + 10.0 * self.fields.len().saturating_sub(1) as f32
     }
 
     fn field_view(&self, i: usize) -> Element<'_, RowEditorMessage> {
@@ -501,10 +532,12 @@ impl RowEditor {
         });
         let label = column![
             name,
+            // Types like enum(...) have no spaces: break anywhere.
             text(&spec.column_type)
                 .size(style::size::SMALL)
                 .font(style::MONO)
-                .style(style::weak_text),
+                .style(style::weak_text)
+                .wrapping(text::Wrapping::WordOrGlyph),
         ]
         .width(LABEL_WIDTH);
 
@@ -713,5 +746,32 @@ mod tests {
             e.update(RowEditorMessage::Save),
             RowEditorAction::Save(RowEdit::Insert { .. })
         ));
+    }
+
+    /// A table with many columns still shows Save and Cancel.
+    #[test]
+    fn buttons_stay_visible_with_many_columns() {
+        let specs: Vec<FieldSpec> = (0..40)
+            .map(|i| spec(&if i == 0 { "id".into() } else { format!("c{i}") }, true))
+            .collect();
+        let mut e = RowEditor::new(1, "d".into(), "t".into(), specs, Mode::Edit(key()));
+        e.loaded(
+            Ok((0..40).map(|i| Cell::Text(i.to_string())).collect()),
+            Instant::now(),
+        );
+        let view = iced::widget::center(e.view(Motion::new(false)));
+        let mut ui =
+            iced_test::Simulator::with_size(crate::ui::style::settings(), (1280.0, 800.0), view);
+        for label in ["Save", "Cancel"] {
+            let bounds = ui
+                .find(label)
+                .unwrap_or_else(|_| panic!("{label} not found"))
+                .visible_bounds()
+                .unwrap_or_else(|| panic!("{label} not visible"));
+            assert!(
+                bounds.height > 10.0 && bounds.y + bounds.height <= 800.0,
+                "{label} at {bounds:?}"
+            );
+        }
     }
 }
