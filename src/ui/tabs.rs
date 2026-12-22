@@ -223,6 +223,25 @@ fn sql_tab<'a>(
         .into()
 }
 
+/// What a key does in the SQL editor.
+fn editor_binding(id: TabId, press: KeyPress) -> Option<Binding<Message>> {
+    // Ctrl+Enter runs the statement, Ctrl+Shift+Enter the whole script.
+    if press.key == Key::Named(key::Named::Enter) && press.modifiers.command() {
+        return Some(Binding::Custom(Message::Run {
+            tab: id,
+            script: press.modifiers.shift(),
+        }));
+    }
+    if press.key == Key::Named(key::Named::Tab) {
+        // Tab indents; Shift+Tab is left to the app, which moves the pane.
+        return press
+            .modifiers
+            .is_empty()
+            .then(|| Binding::Sequence(vec![Binding::Insert(' '); 4]));
+    }
+    Binding::from_key_press(press)
+}
+
 /// The SQL editor of a tab, so Tab can give it the focus.
 pub fn editor_id(tab: TabId) -> iced::widget::Id {
     iced::widget::Id::from(format!("sql-editor-{tab}"))
@@ -233,16 +252,7 @@ fn editor(id: TabId, t: &SqlTab) -> Element<'_, Message> {
         .id(editor_id(id))
         .placeholder("-- Type your SQL here. Ctrl+Enter runs the statement under the cursor.")
         .on_action(move |action| Message::Editor(id, action))
-        .key_binding(move |press: KeyPress| {
-            // Ctrl+Enter runs the statement, Ctrl+Shift+Enter the whole script.
-            if press.key == Key::Named(key::Named::Enter) && press.modifiers.command() {
-                return Some(Binding::Custom(Message::Run {
-                    tab: id,
-                    script: press.modifiers.shift(),
-                }));
-            }
-            Binding::from_key_press(press)
-        })
+        .key_binding(move |press: KeyPress| editor_binding(id, press))
         .font(style::MONO)
         .size(style::size::BODY)
         .height(Fill)
@@ -750,4 +760,39 @@ fn info_view<'a>(app: &'a App, id: TabId, t: &'a StructureTab) -> Element<'a, Me
 
 fn header<'a>(label: &'a str) -> Element<'a, Message> {
     text(label).font(style::BOLD).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::keyboard::{Key, Modifiers, key};
+    use iced::widget::text_editor::{Binding, KeyPress, Status};
+
+    use super::editor_binding;
+
+    fn press(named: key::Named, modifiers: Modifiers) -> KeyPress {
+        KeyPress {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: key::Physical::Code(key::Code::Tab),
+            modifiers,
+            text: Some("\t".into()),
+            status: Status::Focused { is_hovered: false },
+        }
+    }
+
+    #[test]
+    fn tab_in_the_editor_indents_four_spaces() {
+        let binding = editor_binding(1, press(key::Named::Tab, Modifiers::empty()));
+        let Some(Binding::Sequence(steps)) = binding else {
+            panic!("not a sequence: {binding:?}");
+        };
+        assert_eq!(steps.len(), 4);
+        assert!(steps.iter().all(|b| matches!(b, Binding::Insert(' '))));
+    }
+
+    #[test]
+    fn shift_tab_is_left_to_the_app() {
+        let binding = editor_binding(1, press(key::Named::Tab, Modifiers::SHIFT));
+        assert!(binding.is_none(), "{binding:?}");
+    }
 }

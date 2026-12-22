@@ -24,6 +24,11 @@ First version: **MySQL** and **MariaDB**.
 - **Keyboard control** of the connection dialog and popup menus: Tab, Shift+Tab, Up and Down
   move between fields, Left and Right choose the type and mode, Space ticks a checkbox, Enter
   saves (or presses the focused button) and Esc closes.
+- **Keyboard control of the main window**: Tab and Shift+Tab move between the navigator, the
+  SQL editor and the result grid; the active pane has a coloured border (a click makes a pane
+  active too). In the grid the arrow keys move the selected cell and Shift+arrow grows the
+  block. In the navigator Up and Down move, Right expands, Left collapses or goes up, and
+  Enter opens a table. In the SQL editor Tab indents; Esc leaves the editor.
 - **Connection modes**: *Read only* refuses writing SQL (before anything is sent) and row
   edits, and runs every session as `SET SESSION TRANSACTION READ ONLY` so the server refuses
   what slips through. *Cautious* asks for confirmation, naming the connection, before SQL or
