@@ -2,6 +2,7 @@
 
 pub mod anim;
 pub mod connection_dialog;
+pub mod export_dialog;
 pub mod highlight;
 pub mod navigator;
 pub mod results;
@@ -53,6 +54,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
             editor.view(app.motion).map(Message::RowEditor),
             shown,
         ));
+    }
+    if let Some((dialog, rs)) = app.export_source() {
+        let shown = app.motion.progress(app.export_opened, 260);
+        layers = layers.push(modal(dialog.view(rs).map(Message::Export), shown));
     }
     if let Some(prompt) = &app.password_prompt {
         let shown = app.motion.progress(Some(prompt.opened), 220);
@@ -606,7 +611,14 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                     Message::Copy(row_tsv, "Row as TSV".into()),
                 ),
                 entry("Copy all (TSV with header)", Message::CopyResult(*tab)),
+                entry("Export…", Message::OpenExport(*tab)),
             ];
+            if app
+                .selection_block(*tab)
+                .is_some_and(|b| b.rows.len() * b.cols.len() > 1)
+            {
+                items.insert(1, entry("Copy selection (TSV)", Message::CopySelection));
+            }
             if app.rows_editable(*tab).is_ok() {
                 items.extend([
                     Item::Separator,

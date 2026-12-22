@@ -8,6 +8,7 @@ use iced::{Element, Fill, Length, mouse};
 
 use crate::app::{Action, GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
 use crate::db::{Cell, ResultSet};
+use crate::export::Block;
 use crate::ui::navigator::tip;
 use crate::ui::style;
 use crate::worker::TabId;
@@ -30,6 +31,7 @@ pub fn result_grid<'a>(
     scroll: GridScroll,
     sort: Option<Sort>,
     editable: bool,
+    selection: Option<Block>,
 ) -> Element<'a, Message> {
     if !rs.has_rows() {
         let mut msg = format!("{} row(s) affected", rs.affected_rows);
@@ -108,20 +110,24 @@ pub fn result_grid<'a>(
         .push(space().height(first as f32 * ROW_HEIGHT));
     for (idx, cells) in rs.rows[first..last].iter().enumerate() {
         let idx = first + idx;
-        let line = row(std::iter::once(grid_cell(
+        let number = mouse_area(grid_cell(
             text((idx + 1).to_string())
                 .size(TEXT_SIZE)
                 .style(style::weak_text)
                 .into(),
             NUMBER_WIDTH,
         ))
-        .chain(
-            cells
-                .iter()
-                .zip(&widths)
-                .enumerate()
-                .map(|(col, (cell, &w))| cell_view(tab, idx, col, cell, w, editable)),
-        ));
+        .on_press(Message::RowPress { tab, row: idx })
+        .interaction(mouse::Interaction::Pointer);
+        let line =
+            row(
+                std::iter::once(number.into()).chain(cells.iter().zip(&widths).enumerate().map(
+                    |(col, (cell, &w))| {
+                        let selected = selection.as_ref().is_some_and(|b| b.contains(idx, col));
+                        cell_view(tab, idx, col, cell, w, editable, selected)
+                    },
+                )),
+            );
         let line = container(line).width(total_width);
         body = body.push(if idx % 2 == 1 {
             line.style(style::stripe)
@@ -160,6 +166,7 @@ fn cell_view(
     cell: &Cell,
     width: f32,
     editable: bool,
+    selected: bool,
 ) -> Element<'_, Message> {
     let (content, hover): (Element<'_, Message>, Option<String>) = match cell {
         Cell::Null => (
@@ -191,7 +198,15 @@ fn cell_view(
             Some(preview.clone()),
         ),
     };
-    let mut cell = mouse_area(grid_cell(content, width))
+    let content = grid_cell(content, width);
+    let content: Element<'_, Message> = if selected {
+        container(content).style(style::selected_cell).into()
+    } else {
+        content
+    };
+    let mut cell = mouse_area(content)
+        .on_press(Message::CellPress { tab, row, col })
+        .on_enter(Message::CellEnter { tab, row, col })
         .on_right_press(Message::ShowMenu(Menu::Cell { tab, row, col }));
     if editable {
         cell = cell.on_double_click(Message::Do(Action::EditRow(tab, row)));

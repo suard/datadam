@@ -12,10 +12,12 @@ use iced::{Element, Event, Point, Subscription, Task, Theme, event, window};
 
 use crate::config::{AppConfig, ConnId, ConnectionConfig, ConnectionMode, DriverKind};
 use crate::db::{Cell, ResultSet, RowKey, ServerInfo, TableInfo, TableStructure};
+use crate::export::{self, Block};
 use crate::sql;
 use crate::ui;
 use crate::ui::anim::Motion;
 use crate::ui::connection_dialog::{ConnectionDialog, DialogAction, DialogMessage, TestState};
+use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
 use crate::ui::results::{result_to_tsv, row_to_tsv};
 use crate::ui::row_editor::{FieldSpec, Mode, RowEditor, RowEditorAction, RowEditorMessage};
 use crate::ui::widgets::Pointer;
@@ -114,6 +116,27 @@ pub struct QueryState {
     /// Rows of the selected result in the order the server sent them, kept
     /// while it is sorted so the sort can be undone.
     natural: Option<Vec<Vec<Cell>>>,
+    /// Selected block of cells in the shown result.
+    pub selection: Option<GridSelection>,
+    /// Changes whenever the shown rows change (new run, result, sort), so
+    /// anything holding row/column positions can tell it is out of date.
+    pub generation: u64,
+}
+
+/// A block of selected cells: from where it started to where it ends now,
+/// as (row, column) of the shown (possibly sorted) result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridSelection {
+    pub anchor: (usize, usize),
+    pub focus: (usize, usize),
+    /// The mouse button is still down: entering a cell moves the focus.
+    pub dragging: bool,
+}
+
+impl GridSelection {
+    pub fn block(&self) -> Block {
+        Block::spanning(self.anchor, self.focus)
+    }
 }
 
 /// Sort on one result column.
@@ -143,6 +166,26 @@ impl QueryState {
         self.running = true;
         self.started = Some(Instant::now());
         self.error = None;
+        self.changed();
+    }
+
+    /// The shown rows changed: positions held elsewhere are no longer valid.
+    fn changed(&mut self) {
+        self.selection = None;
+        self.generation += 1;
+    }
+
+    /// Shows result set `i` of a script, in server order.
+    fn show_result(&mut self, i: usize) {
+        self.clear_sort();
+        self.selected = i;
+        self.changed();
+    }
+
+    /// Replaces the results with those of a finished run.
+    fn set_results(&mut self, sets: Vec<ResultSet>) {
+        self.results = sets;
+        self.changed();
     }
 
     /// Index of the result that is shown.
@@ -170,6 +213,7 @@ impl QueryState {
             self.natural = None;
         }
         self.sort = sort;
+        self.changed();
     }
 
     /// Forgets the client-side sort, putting the shown result back in server order.
@@ -522,6 +566,35 @@ pub enum Message {
     /// The user confirmed deleting the row in `App::confirm_delete`.
     ConfirmDelete,
     CancelDelete,
+    /// Mouse down on a result cell: starts (or with Shift extends) a selection.
+    CellPress {
+        tab: TabId,
+        row: usize,
+        col: usize,
+    },
+    /// The mouse entered a result cell (extends a selection while dragging).
+    CellEnter {
+        tab: TabId,
+        row: usize,
+        col: usize,
+    },
+    /// The left mouse button went up anywhere.
+    MouseReleased,
+    /// Click on a row number: selects the whole row.
+    RowPress {
+        tab: TabId,
+        row: usize,
+    },
+    ModifiersChanged(keyboard::Modifiers),
+    /// Cmd/Ctrl+A outside text fields: select the whole result.
+    SelectAll,
+    /// Cmd/Ctrl+C outside text fields: copy the selection as TSV.
+    CopySelection,
+    /// Opens the export dialog for a tab's shown result.
+    OpenExport(TabId),
+    Export(ExportMessage),
+    /// The export file was written (`None`: the save dialog was cancelled).
+    ExportSaved(Result<Option<std::path::PathBuf>, String>),
     /// Run the SQL in `App::confirm_run` (cautious connection).
     ConfirmRun,
     CancelRun,
@@ -551,6 +624,8 @@ pub struct App {
     pub dialog: Option<ConnectionDialog>,
     pub row_editor: Option<RowEditor>,
     pub row_editor_opened: Option<Instant>,
+    pub export_dialog: Option<ExportDialog>,
+    pub export_opened: Option<Instant>,
     /// A delete waiting for confirmation: tab, row key, and when it was asked.
     pub confirm_delete: Option<(TabId, RowKey, Instant)>,
     /// A delete that is running.
@@ -558,6 +633,8 @@ pub struct App {
     /// Asks for a connection's password when the keychain can't provide it.
     pub password_prompt: Option<PasswordPrompt>,
     pub confirm_run: Option<PendingRun>,
+    /// Shift/Cmd state, for Shift+click in the result grid.
+    modifiers: keyboard::Modifiers,
     /// Whether the Dock icon has been set (macOS; done once the app runs).
     icon_set: bool,
     pub log: Vec<String>,
@@ -628,11 +705,14 @@ impl App {
             dialog: None,
             row_editor: None,
             row_editor_opened: None,
+            export_dialog: None,
+            export_opened: None,
             confirm_delete: None,
             deleting: false,
             icon_set: false,
             password_prompt: None,
             confirm_run: None,
+            modifiers: keyboard::Modifiers::default(),
             log: Vec::new(),
             panes,
             expanded: HashSet::new(),
@@ -798,6 +878,66 @@ impl App {
         d.key_columns().map(|_| ())
     }
 
+    fn open_export(&mut self, tab: TabId) {
+        let Some(t) = self.tab(tab) else { return };
+        let Some(rs) = t.kind.query().and_then(QueryState::selected_result) else {
+            return;
+        };
+        if !rs.has_rows() {
+            return;
+        }
+        let (table, stem) = match &t.kind {
+            TabKind::Data(d) => (
+                format!(
+                    "{}.{}",
+                    crate::db::mysql::quote_ident(&d.database),
+                    crate::db::mysql::quote_ident(&d.table)
+                ),
+                d.table.clone(),
+            ),
+            _ => ("`result`".to_string(), "result".to_string()),
+        };
+        let generation = t.kind.query().map_or(0, |q| q.generation);
+        let mut dialog =
+            ExportDialog::new(tab, self.selection_block(tab), Block::all(rs), table, stem);
+        dialog.generation = generation;
+        self.export_dialog = Some(dialog);
+        self.export_opened = Some(self.motion.now);
+        self.animate(300);
+    }
+
+    /// The result the export dialog works on, while it is still shown.
+    pub fn export_source(&self) -> Option<(&ExportDialog, &ResultSet)> {
+        let dialog = self.export_dialog.as_ref()?;
+        let q = self.tab(dialog.tab)?.kind.query()?;
+        if q.generation != dialog.generation {
+            return None;
+        }
+        Some((dialog, q.selected_result()?))
+    }
+
+    /// A dialog or confirmation is open: shortcuts for the main window wait.
+    fn modal_open(&self) -> bool {
+        self.dialog.is_some()
+            || self.row_editor.is_some()
+            || self.export_dialog.is_some()
+            || self.password_prompt.is_some()
+            || self.confirm_run.is_some()
+            || self.confirm_delete.is_some()
+    }
+
+    /// The selected cells of a tab's shown result, if any.
+    pub fn selection_block(&self, tab: TabId) -> Option<Block> {
+        let q = self.tab(tab)?.kind.query()?;
+        let block = q.selection?.block().clamp(q.selected_result()?);
+        (!block.is_empty()).then_some(block)
+    }
+
+    fn active_query_mut(&mut self) -> Option<&mut QueryState> {
+        let id = self.active_tab?;
+        self.tab_mut(id)?.kind.query_mut()
+    }
+
     fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
@@ -945,6 +1085,8 @@ impl App {
                 | Message::Copy(..)
                 | Message::CopyDdl(_)
                 | Message::CopyResult(_)
+                | Message::OpenExport(_)
+                | Message::CopySelection
                 | Message::ToggleAnimations
                 | Message::SetTheme(_)
                 | Message::CloseRequested
@@ -952,6 +1094,16 @@ impl App {
             self.menu = None;
         }
 
+        let task = self.handle(message);
+        // An export dialog whose rows changed (new result, sort, closed tab)
+        // would export the wrong cells: close it.
+        if self.export_dialog.is_some() && self.export_source().is_none() {
+            self.export_dialog = None;
+        }
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         let task = match message {
             Message::Worker(resp) => {
                 self.handle_response(resp);
@@ -984,6 +1136,8 @@ impl App {
                     return self.update(Message::PromptCancel);
                 } else if self.confirm_run.is_some() {
                     self.confirm_run = None;
+                } else if self.export_dialog.is_some() {
+                    self.export_dialog = None;
                 } else if self.confirm_delete.is_some() && !self.deleting {
                     self.confirm_delete = None;
                 } else if self
@@ -992,8 +1146,106 @@ impl App {
                     .is_some_and(|e| !matches!(e.status, crate::ui::row_editor::Status::Saving))
                 {
                     self.row_editor = None;
+                } else if let Some(q) = self.active_query_mut() {
+                    q.selection = None;
                 }
                 Task::none()
+            }
+            Message::CellPress { tab, row, col } => {
+                let extend = self.modifiers.shift();
+                if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
+                    let anchor = match q.selection {
+                        Some(sel) if extend => sel.anchor,
+                        _ => (row, col),
+                    };
+                    q.selection = Some(GridSelection {
+                        anchor,
+                        focus: (row, col),
+                        dragging: true,
+                    });
+                }
+                Task::none()
+            }
+            Message::CellEnter { tab, row, col } => {
+                if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut())
+                    && let Some(sel) = &mut q.selection
+                    && sel.dragging
+                {
+                    sel.focus = (row, col);
+                }
+                Task::none()
+            }
+            Message::MouseReleased => {
+                for t in &mut self.tabs {
+                    if let Some(sel) = t.kind.query_mut().and_then(|q| q.selection.as_mut()) {
+                        sel.dragging = false;
+                    }
+                }
+                Task::none()
+            }
+            Message::RowPress { tab, row } => {
+                let extend = self.modifiers.shift();
+                if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
+                    let last_col = q
+                        .selected_result()
+                        .map_or(0, |rs| rs.columns.len().saturating_sub(1));
+                    let first_row = match q.selection {
+                        Some(sel) if extend => sel.anchor.0,
+                        _ => row,
+                    };
+                    q.selection = Some(GridSelection {
+                        anchor: (first_row, 0),
+                        focus: (row, last_col),
+                        dragging: false,
+                    });
+                }
+                Task::none()
+            }
+            Message::ModifiersChanged(m) => {
+                self.modifiers = m;
+                Task::none()
+            }
+            Message::SelectAll if self.modal_open() => Task::none(),
+            Message::CopySelection if self.modal_open() => Task::none(),
+            Message::SelectAll => {
+                if let Some(q) = self.active_query_mut()
+                    && let Some(rs) = q.selected_result()
+                    && !rs.rows.is_empty()
+                    && !rs.columns.is_empty()
+                {
+                    let end = (rs.rows.len() - 1, rs.columns.len() - 1);
+                    q.selection = Some(GridSelection {
+                        anchor: (0, 0),
+                        focus: end,
+                        dragging: false,
+                    });
+                }
+                Task::none()
+            }
+            Message::CopySelection => {
+                let Some(tab) = self.active_tab else {
+                    return Task::none();
+                };
+                let Some(block) = self.selection_block(tab) else {
+                    return Task::none();
+                };
+                let Some(rs) = self
+                    .tab(tab)
+                    .and_then(|t| t.kind.query()?.selected_result())
+                else {
+                    return Task::none();
+                };
+                let text = export::export(
+                    rs,
+                    &block,
+                    export::Format::Tsv,
+                    &export::Options {
+                        header: false,
+                        table: String::new(),
+                    },
+                );
+                let what = format!("{} as TSV", block.size_label());
+                self.copy(text, &what)
             }
             Message::Do(action) => {
                 self.handle_action(action);
@@ -1002,6 +1254,19 @@ impl App {
             Message::ShowMenu(menu) => {
                 if let Menu::Table(conn, db, table) = &menu {
                     self.selected = Some(Node::Table(*conn, db.clone(), table.clone()));
+                }
+                // Right-click outside the selection selects that cell instead.
+                if let Menu::Cell { tab, row, col } = menu
+                    && self
+                        .selection_block(tab)
+                        .is_none_or(|b| !b.contains(row, col))
+                    && let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut())
+                {
+                    q.selection = Some(GridSelection {
+                        anchor: (row, col),
+                        focus: (row, col),
+                        dragging: false,
+                    });
                 }
                 let at = self.pointer.position();
                 self.open_menu(menu, at);
@@ -1045,6 +1310,60 @@ impl App {
                 self.animate(1500);
                 self.copy(text, &format!("{rows} row(s) as TSV, with header"))
             }
+            Message::OpenExport(tab) => {
+                self.open_export(tab);
+                Task::none()
+            }
+            Message::Export(msg) => {
+                let Some(dialog) = &mut self.export_dialog else {
+                    return Task::none();
+                };
+                let Some(rs) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == dialog.tab)
+                    .and_then(|t| t.kind.query())
+                    .filter(|q| q.generation == dialog.generation)
+                    .and_then(QueryState::selected_result)
+                else {
+                    // The tab is gone or shows other rows now.
+                    self.export_dialog = None;
+                    return Task::none();
+                };
+                match dialog.update(msg, rs) {
+                    ExportAction::None => Task::none(),
+                    ExportAction::Cancel => {
+                        self.export_dialog = None;
+                        Task::none()
+                    }
+                    ExportAction::Copy(text, what) => {
+                        self.export_dialog = None;
+                        self.copy(text, &what)
+                    }
+                    ExportAction::Save {
+                        text,
+                        file_name,
+                        format,
+                    } => {
+                        self.export_dialog = None;
+                        Task::perform(save_export(text, file_name, format), Message::ExportSaved)
+                    }
+                }
+            }
+            Message::ExportSaved(result) => {
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(path)) => {
+                        self.log(format!("Exported to {}", path.display()));
+                        self.toast(ToastKind::Success, "Exported", path.display().to_string());
+                    }
+                    Err(e) => {
+                        self.log(format!("Export failed: {e}"));
+                        self.toast(ToastKind::Error, "Export failed", e);
+                    }
+                }
+                Task::none()
+            }
             Message::PaneResized(e) => {
                 self.panes.resize(e.split, e.ratio);
                 Task::none()
@@ -1081,7 +1400,7 @@ impl App {
             }
             Message::Run { tab, script } => self.run_sql(tab, script),
             Message::RunActive { script } => match self.active_tab {
-                Some(tab) if self.dialog.is_none() => self.run_sql(tab, script),
+                Some(tab) if !self.modal_open() => self.run_sql(tab, script),
                 _ => Task::none(),
             },
             Message::SetDatabase(tab, choice) => {
@@ -1138,8 +1457,7 @@ impl App {
             Message::SelectResult(tab, i) => {
                 let now = self.motion.now;
                 if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
-                    q.clear_sort();
-                    q.selected = i;
+                    q.show_result(i);
                     q.scroll = GridScroll::default();
                     q.finished = Some(now);
                 }
@@ -1806,7 +2124,7 @@ impl App {
                         let n = sets.len();
                         query.sort = None;
                         query.natural = None;
-                        query.results = sets;
+                        query.set_results(sets);
                         query.error = None;
                         (
                             format!("[{title}] {n} statement(s) executed in {ms} ms"),
@@ -1819,7 +2137,7 @@ impl App {
                     }
                     Err(e) => {
                         query.error = Some(e.clone());
-                        query.results.clear();
+                        query.set_results(Vec::new());
                         (
                             format!("[{title}] Error: {e}"),
                             (ToastKind::Error, format!("Failed: {title}"), e),
@@ -2122,9 +2440,26 @@ fn reset_grid_scroll(tab: TabId) -> Task<Message> {
 
 /// Global keyboard shortcuts, for keys no focused widget used.
 fn shortcut(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
-    let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
-        return None;
+    let (key, modifiers) = match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => (key, modifiers),
+        Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+            return Some(Message::ModifiersChanged(m));
+        }
+        Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+            return Some(Message::MouseReleased);
+        }
+        _ => return None,
     };
+    let free = status == event::Status::Ignored;
+    match key.as_ref() {
+        keyboard::Key::Character("a") if modifiers.command() && free => {
+            return Some(Message::SelectAll);
+        }
+        keyboard::Key::Character("c") if modifiers.command() && free => {
+            return Some(Message::CopySelection);
+        }
+        _ => {}
+    }
     match key {
         keyboard::Key::Named(key::Named::Escape) => Some(Message::Escape),
         keyboard::Key::Named(key::Named::Enter)
@@ -2138,8 +2473,29 @@ fn shortcut(event: Event, status: event::Status, _window: window::Id) -> Option<
     }
 }
 
-/// Decides which SQL to run (like DBeaver):
-/// selection > statement under the cursor > everything (for a script).
+/// Asks where to save an export and writes it there. `Ok(None)`: cancelled.
+async fn save_export(
+    text: String,
+    file_name: String,
+    format: export::Format,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_file_name(&file_name)
+        .add_filter(format.label(), &[format.extension()])
+        .save_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let path = file.path().to_path_buf();
+    let target = path.clone();
+    tokio::task::spawn_blocking(move || std::fs::write(&target, text))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(path))
+}
+
 /// `s` on one line, cut to about `max` characters.
 pub fn one_line(s: &str, max: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2150,6 +2506,8 @@ pub fn one_line(s: &str, max: usize) -> String {
     }
 }
 
+/// Decides which SQL to run (like DBeaver):
+/// selection > statement under the cursor > everything (for a script).
 fn sql_to_run(editor: &text_editor::Content, script: bool) -> Option<String> {
     let text = editor.text();
     let picked = if script {
@@ -2189,7 +2547,93 @@ fn cursor_offset(editor: &text_editor::Content) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sort, next_sort};
+    use super::*;
+
+    #[test]
+    fn selection_block_any_direction() {
+        let sel = GridSelection {
+            anchor: (5, 3),
+            focus: (1, 1),
+            dragging: false,
+        };
+        assert_eq!(
+            sel.block(),
+            Block {
+                rows: 1..6,
+                cols: 1..4
+            }
+        );
+    }
+
+    #[test]
+    fn sorting_clears_selection() {
+        let mut q = QueryState {
+            results: vec![ResultSet {
+                columns: vec![crate::db::ColumnMeta {
+                    name: "a".into(),
+                    type_name: "INT".into(),
+                }],
+                rows: vec![vec![Cell::Text("2".into())], vec![Cell::Text("1".into())]],
+                truncated: false,
+                affected_rows: 0,
+                last_insert_id: None,
+                elapsed: Default::default(),
+            }],
+            selection: Some(GridSelection {
+                anchor: (0, 0),
+                focus: (1, 0),
+                dragging: false,
+            }),
+            ..QueryState::default()
+        };
+        q.sort_by(Some(Sort {
+            column: 0,
+            descending: false,
+        }));
+        assert_eq!(q.selection, None);
+        q.selection = Some(GridSelection {
+            anchor: (0, 0),
+            focus: (0, 0),
+            dragging: false,
+        });
+        q.start();
+        assert_eq!(q.selection, None, "a new run clears it too");
+    }
+
+    #[test]
+    fn every_result_change_bumps_the_generation() {
+        let mut q = QueryState {
+            results: vec![ResultSet {
+                columns: vec![crate::db::ColumnMeta {
+                    name: "a".into(),
+                    type_name: "INT".into(),
+                }],
+                rows: vec![vec![Cell::Text("1".into())]],
+                truncated: false,
+                affected_rows: 0,
+                last_insert_id: None,
+                elapsed: Default::default(),
+            }],
+            ..QueryState::default()
+        };
+        let mut seen = vec![q.generation];
+        q.sort_by(Some(Sort {
+            column: 0,
+            descending: true,
+        }));
+        seen.push(q.generation);
+        q.clear_sort();
+        seen.push(q.generation);
+        q.start();
+        seen.push(q.generation);
+        q.show_result(0);
+        seen.push(q.generation);
+        q.set_results(Vec::new());
+        seen.push(q.generation);
+        let mut unique = seen.clone();
+        unique.dedup();
+        assert_eq!(unique, seen, "each change gets a new generation: {seen:?}");
+    }
 
     #[test]
     fn header_click_cycles_ascending_descending_off() {

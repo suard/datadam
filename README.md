@@ -43,6 +43,13 @@ First version: **MySQL** and **MariaDB**.
 - **Structure** per table: columns, indexes and DDL (`SHOW CREATE TABLE`).
 - **Result grid** with virtual scrolling, NULL display, BLOB preview and copying
   (cell, row or everything as TSV).
+- **Select cells like a spreadsheet**: click, drag or Shift+click a block; click a row number
+  for the whole row; Cmd/Ctrl+A selects everything, Esc clears it. Cmd/Ctrl+C copies the
+  selection as TSV (pastes into Excel or Numbers).
+- **Export** the selection or all loaded rows as CSV, TSV, Markdown, JSON, SQL `INSERT`
+  statements or an HTML table, with a preview: copy it, or save it via the system save
+  dialog. Exports use the rows as loaded (up to the row limit; long values are cut at
+  10,000 characters).
 - The server is recognized on connect (`VERSION()`), so you get a notice
   when a "MySQL" connection is actually a MariaDB server (or the other way round).
 - Light and dark theme, or follow the system (View menu).

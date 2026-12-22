@@ -10,6 +10,7 @@ directories = "6.0.0"
 iced = { version = "0.14", features = ["tokio", "advanced", "canvas"] }
 keyring = "4.2"
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "default-rustls-ring"] }
+rfd = "0.18"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "macros", "time"] }

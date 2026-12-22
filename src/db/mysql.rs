@@ -449,7 +449,7 @@ pub fn edit_sql(edit: &RowEdit) -> (String, Vec<EditValue>) {
 }
 
 /// A MySQL string literal, for showing SQL to the user (never executed).
-fn literal(v: &EditValue) -> String {
+pub fn literal(v: &EditValue) -> String {
     match v {
         EditValue::Null => "NULL".into(),
         EditValue::Text(s) => {

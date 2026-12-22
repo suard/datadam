@@ -425,12 +425,12 @@ fn query_results<'a>(
         .style(style::weak_text),
     );
     if rs.has_rows() {
-        bar = bar.push(copy_button(
-            app,
-            CopyTarget::Result(id),
-            "Copy as TSV",
-            Message::CopyResult(id),
-        ));
+        bar = bar.push(
+            button(text("Export…").size(style::size::BODY))
+                .style(button::secondary)
+                .padding([3, 8])
+                .on_press(Message::OpenExport(id)),
+        );
     }
     let bar = container(bar.height(28))
         .padding([0, 6])
@@ -438,9 +438,16 @@ fn query_results<'a>(
         .style(style::flash(flash));
 
     // The grid fades in and rises a few pixels.
-    let grid = container(result_grid(id, rs, q.scroll, sort, editable))
-        .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
-        .style(style::fade_in(appear));
+    let grid = container(result_grid(
+        id,
+        rs,
+        q.scroll,
+        sort,
+        editable,
+        app.selection_block(id),
+    ))
+    .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
+    .style(style::fade_in(appear));
 
     column![bar, grid].spacing(4).into()
 }

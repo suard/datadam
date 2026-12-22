@@ -367,3 +367,11 @@ pub fn mode_badge<'a, M: 'a>(mode: crate::config::ConnectionMode) -> Option<iced
             .into(),
     )
 }
+
+/// Background of a selected result cell.
+pub fn selected_cell(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(theme.palette().primary.scale_alpha(0.22))),
+        ..container::Style::default()
+    }
+}
