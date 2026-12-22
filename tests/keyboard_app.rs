@@ -378,3 +378,45 @@ fn tab_reaches_the_app_while_the_sql_editor_has_no_focus() {
         "{sent:?}"
     );
 }
+
+/// Scrolling the header row (with the mouse over it) moves the grid along.
+#[test]
+fn scrolling_the_header_scrolls_the_grid() {
+    let (mut app, tab) = sql_tab(3);
+    let _ = app.update(Message::GridHeaderScrolled(tab, 120.0));
+    let q = app.tab(tab).unwrap().kind.query().unwrap();
+    assert_eq!(q.scroll.x, 120.0);
+}
+
+/// The header row reports a scroll instead of moving on its own.
+#[test]
+fn the_header_row_reports_its_scroll() {
+    let (mut app, tab) = sql_tab(3);
+    // Wider than the window, so there is something to scroll.
+    let mut wide = result(1);
+    wide.columns = (0..40)
+        .map(|i| ColumnMeta {
+            name: format!("column_{i}"),
+            type_name: "INT".into(),
+            origin: None,
+        })
+        .collect();
+    wide.rows = vec![(0..40).map(|_| Cell::Text("x".into())).collect()];
+    finish(&mut app, tab, wide);
+    let mut ui = iced_test::Simulator::with_size(
+        datadam::ui::style::settings(),
+        (1280.0, 800.0),
+        app.view(),
+    );
+    let header = ui.find("column_3").expect("the column header").bounds();
+    ui.point_at(header.center());
+    let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: -40.0, y: 0.0 },
+    })]);
+    let sent: Vec<Message> = ui.into_messages().collect();
+    assert!(
+        sent.iter()
+            .any(|m| matches!(m, Message::GridHeaderScrolled(t, _) if *t == tab)),
+        "{sent:?}"
+    );
+}

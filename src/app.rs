@@ -617,6 +617,8 @@ pub enum Message {
     StructureView(TabId, StructureView),
     SplitResized(TabId, pane_grid::ResizeEvent),
     GridScrolled(TabId, scrollable::Viewport),
+    /// The header row of a grid was scrolled (horizontal offset).
+    GridHeaderScrolled(TabId, f32),
     Dialog(DialogMessage),
     RowEditor(RowEditorMessage),
     PromptInput(String),
@@ -2052,6 +2054,22 @@ impl App {
                     s.split.resize(e.split, e.ratio);
                 }
                 Task::none()
+            }
+            Message::GridHeaderScrolled(tab, x) => {
+                // Scrolled with the mouse over the header: the body follows.
+                match self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
+                    Some(q) if q.scroll.x != x => {
+                        q.scroll.x = x;
+                        operation::scroll_to(
+                            grid_body_id(tab),
+                            AbsoluteOffset {
+                                x: Some(x),
+                                y: None,
+                            },
+                        )
+                    }
+                    _ => Task::none(),
+                }
             }
             Message::GridScrolled(tab, viewport) => {
                 let offset = viewport.absolute_offset();

@@ -98,6 +98,7 @@ pub fn result_grid<'a>(
     )
     .id(grid_header_id(tab))
     .direction(Direction::Horizontal(Scrollbar::hidden()))
+    .on_scroll(move |viewport| Message::GridHeaderScrolled(tab, viewport.absolute_offset().x))
     .width(Fill);
 
     // Virtual scrolling: spacers stand in for the rows outside the viewport.
