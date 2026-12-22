@@ -9,8 +9,8 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{
-    Action, App, ConnState, ConnStatus, CopyTarget, CountState, DataTab, DbChoice, Load, Message,
-    QueryState, Sort, SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind,
+    Action, ActivePane, App, ConnState, ConnStatus, CopyTarget, CountState, DataTab, DbChoice,
+    Load, Message, QueryState, Sort, SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind,
 };
 use crate::config::DriverKind;
 use crate::db::{ColumnInfo, IndexInfo, TableKind};
@@ -198,7 +198,15 @@ fn sql_tab<'a>(
             .padding(iced::Padding::ZERO.top(6))
             .into(),
         };
-        pane_grid::Content::new(body)
+        let active = match kind {
+            SqlPane::Editor => app.active_pane() == ActivePane::Editor,
+            SqlPane::Results => app.active_pane() == ActivePane::Grid,
+        };
+        pane_grid::Content::new(
+            container(body)
+                .padding(2)
+                .style(style::active_outline(active)),
+        )
     })
     .on_resize(8, move |e| Message::SplitResized(id, e))
     .spacing(4);
@@ -208,8 +216,14 @@ fn sql_tab<'a>(
         .into()
 }
 
+/// The SQL editor of a tab, so Tab can give it the focus.
+pub fn editor_id(tab: TabId) -> iced::widget::Id {
+    iced::widget::Id::from(format!("sql-editor-{tab}"))
+}
+
 fn editor(id: TabId, t: &SqlTab) -> Element<'_, Message> {
     text_editor(&t.editor)
+        .id(editor_id(id))
         .placeholder("-- Type your SQL here. Ctrl+Enter runs the statement under the cursor.")
         .on_action(move |action| Message::Editor(id, action))
         .key_binding(move |press: KeyPress| {
@@ -315,17 +329,22 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
                 .style(style::weak_text),
         );
     }
+    let grid = query_results(
+        app,
+        id,
+        &t.query,
+        Some(&t.database),
+        data_sort(t),
+        app.rows_editable(id).is_ok(),
+        app.tab(id)
+            .and_then(|tab| app.table_estimate(tab.conn, &t.database, &t.table)),
+    );
     content
-        .push(query_results(
-            app,
-            id,
-            &t.query,
-            Some(&t.database),
-            data_sort(t),
-            app.rows_editable(id).is_ok(),
-            app.tab(id)
-                .and_then(|tab| app.table_estimate(tab.conn, &t.database, &t.table)),
-        ))
+        .push(
+            container(grid)
+                .padding(2)
+                .style(style::active_outline(app.active_pane() == ActivePane::Grid)),
+        )
         .into()
 }
 

@@ -544,9 +544,26 @@ impl fmt::Display for DbChoice {
     }
 }
 
+/// The pane the keyboard works in: Tab and Shift+Tab move between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivePane {
+    Navigator,
+    /// The SQL editor of the active (SQL) tab.
+    Editor,
+    /// The result grid of the active tab.
+    Grid,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Worker(Response),
+    /// Tab, an arrow key or Enter that no widget used.
+    NavKey {
+        key: key::Named,
+        shift: bool,
+    },
+    /// A click somewhere in a pane.
+    PaneClicked(ActivePane),
     /// Redraws while something moves; carries the frame time.
     Frame(Instant),
     DismissToast(u64),
@@ -703,6 +720,8 @@ pub struct App {
     pub copied: Option<(CopyTarget, Instant)>,
     /// When the newest log line arrived (highlight).
     pub log_at: Option<Instant>,
+    /// Where the keyboard works; see [`App::active_pane`].
+    pane: ActivePane,
 }
 
 pub fn grid_header_id(tab: TabId) -> Id {
@@ -777,6 +796,7 @@ impl App {
             dialog_opened: None,
             copied: None,
             log_at: None,
+            pane: ActivePane::Navigator,
         };
         if let Some(path) = AppConfig::path() {
             app.log(format!("Config: {}", path.display()));
@@ -979,6 +999,69 @@ impl App {
         let q = self.tab(tab)?.kind.query()?;
         let block = q.selection?.block().clamp(q.selected_result()?);
         (!block.is_empty()).then_some(block)
+    }
+
+    /// The panes Tab moves through, in order: the navigator, the SQL editor
+    /// (SQL tab) and the result grid (when the active tab shows rows).
+    pub fn pane_order(&self) -> Vec<ActivePane> {
+        let mut order = vec![ActivePane::Navigator];
+        let Some(tab) = self.active_tab.and_then(|id| self.tab(id)) else {
+            return order;
+        };
+        if matches!(tab.kind, TabKind::Sql(_)) {
+            order.push(ActivePane::Editor);
+        }
+        if tab
+            .kind
+            .query()
+            .and_then(QueryState::selected_result)
+            .is_some_and(|rs| rs.has_rows() && !rs.rows.is_empty())
+        {
+            order.push(ActivePane::Grid);
+        }
+        order
+    }
+
+    /// Where the keyboard works: the navigator when the pane last chosen is
+    /// not there (anymore) in the active tab.
+    pub fn active_pane(&self) -> ActivePane {
+        if self.pane_order().contains(&self.pane) {
+            self.pane
+        } else {
+            ActivePane::Navigator
+        }
+    }
+
+    /// Tab / Shift+Tab: the next or previous pane. Takes the text focus away
+    /// from any field, and gives it to the editor when that is the new pane.
+    fn move_pane(&mut self, back: bool) -> Task<Message> {
+        let order = self.pane_order();
+        let at = order
+            .iter()
+            .position(|p| *p == self.active_pane())
+            .unwrap_or(0);
+        let next = if back {
+            (at + order.len() - 1) % order.len()
+        } else {
+            (at + 1) % order.len()
+        };
+        self.pane = order[next];
+        let unfocus = iced::advanced::widget::operate(
+            iced::advanced::widget::operation::focusable::unfocus(),
+        );
+        match (self.pane, self.active_tab) {
+            (ActivePane::Editor, Some(tab)) => {
+                unfocus.chain(operation::focus(ui::tabs::editor_id(tab)))
+            }
+            _ => unfocus,
+        }
+    }
+
+    fn nav_key(&mut self, key: key::Named, shift: bool) -> Task<Message> {
+        match key {
+            key::Named::Tab => self.move_pane(shift),
+            _ => Task::none(),
+        }
     }
 
     fn active_query_mut(&mut self) -> Option<&mut QueryState> {
@@ -1184,6 +1267,11 @@ impl App {
                 Task::none()
             }
             Message::CloseRequested => self.quit(),
+            Message::NavKey { key, shift } => self.nav_key(key, shift),
+            Message::PaneClicked(pane) => {
+                self.pane = pane;
+                Task::none()
+            }
             Message::Escape => {
                 if self.menu.is_some() {
                     self.menu = None;
@@ -1205,7 +1293,9 @@ impl App {
                     .is_some_and(|e| !matches!(e.status, crate::ui::row_editor::Status::Saving))
                 {
                     self.row_editor = None;
-                } else if let Some(q) = self.active_query_mut() {
+                } else if self.active_pane() == ActivePane::Grid
+                    && let Some(q) = self.active_query_mut()
+                {
                     q.selection = None;
                 }
                 Task::none()
@@ -2797,6 +2887,19 @@ fn shortcut(event: Event, status: event::Status, _window: window::Id) -> Option<
     }
     match key {
         keyboard::Key::Named(key::Named::Escape) => Some(Message::Escape),
+        keyboard::Key::Named(
+            named @ (key::Named::Tab
+            | key::Named::ArrowUp
+            | key::Named::ArrowDown
+            | key::Named::ArrowLeft
+            | key::Named::ArrowRight
+            | key::Named::Enter),
+        ) if free && !modifiers.command() && !modifiers.control() && !modifiers.alt() => {
+            Some(Message::NavKey {
+                key: named,
+                shift: modifiers.shift(),
+            })
+        }
         keyboard::Key::Named(key::Named::Enter)
             if modifiers.command() && status == event::Status::Ignored =>
         {

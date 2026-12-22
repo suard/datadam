@@ -313,6 +313,35 @@ pub fn strip(color: Color) -> impl Fn(&Theme) -> container::Style {
 }
 
 /// Background of the panes in the main layout.
+/// The pane the keyboard works in: [`pane`] with a primary-coloured border.
+pub fn pane_active(theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border {
+            color: theme.palette().primary,
+            width: 1.5,
+            radius: 0.0.into(),
+        },
+        ..pane(theme)
+    }
+}
+
+/// A primary-coloured border around a part of a pane (the SQL editor or a
+/// result grid) while the keyboard works in it; nothing otherwise.
+pub fn active_outline(active: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| container::Style {
+        border: Border {
+            color: if active {
+                theme.palette().primary
+            } else {
+                Color::TRANSPARENT
+            },
+            width: 1.5,
+            radius: 3.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 pub fn pane(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();
     container::Style {

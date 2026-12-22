@@ -21,7 +21,8 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Point, Vector};
 
 use crate::app::{
-    Action, App, MainPane, Menu, Message, OpenMenu, PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
+    Action, ActivePane, App, MainPane, Menu, Message, OpenMenu, PendingRun, TOAST_EXIT_MS,
+    ThemeChoice, Toast,
 };
 use crate::config::{ConnectionMode, DriverKind};
 use crate::db::mysql::quote_ident;
@@ -37,8 +38,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
             MainPane::Center => center_pane(app),
             MainPane::Log => log_pane(app),
         };
-        pane_grid::Content::new(container(body).padding(6).width(Fill).height(Fill))
-            .style(style::pane)
+        let active = kind == &MainPane::Navigator && app.active_pane() == ActivePane::Navigator;
+        pane_grid::Content::new(container(body).padding(6).width(Fill).height(Fill)).style(
+            if active {
+                style::pane_active
+            } else {
+                style::pane
+            },
+        )
     })
     .on_resize(8, Message::PaneResized)
     .spacing(3);
