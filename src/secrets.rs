@@ -35,7 +35,17 @@ pub fn get(id: ConnId) -> Result<Option<String>, String> {
 }
 
 pub fn set(id: ConnId, password: &str) -> Result<(), String> {
-    entry(id)?.set_password(password).map_err(describe)
+    let entry = entry(id)?;
+    // On macOS, changing an existing item first reads its password and then
+    // modifies it: two prompts when another build of datadam saved it (every
+    // build has a new ad-hoc signature). Removing it asks only once, and the
+    // new item trusts this build, so connecting later asks nothing.
+    #[cfg(target_os = "macos")]
+    match entry.delete_credential() {
+        Ok(()) | Err(Error::NoEntry) => {}
+        Err(e) => return Err(describe(e)),
+    }
+    entry.set_password(password).map_err(describe)
 }
 
 /// Removes the saved password; a missing entry is fine.
