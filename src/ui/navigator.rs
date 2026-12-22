@@ -73,6 +73,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         header,
         progress,
         scrollable(tree.padding(iced::Padding::ZERO.right(10).bottom(10)))
+            .id(scroll_id())
             .height(Fill)
             .width(Fill),
     ]
@@ -306,7 +307,11 @@ fn tree_row<'a>(
 
     let selected = app.selected.as_ref() == Some(&node);
     let highlight = app.motion.progress(app.selected_at, 180);
-    let line = container(content)
+    let mut line = container(content);
+    if selected {
+        line = line.id(selected_id());
+    }
+    let line = line
         .padding([0, 4])
         .height(ROW_HEIGHT)
         .width(Fill)
@@ -395,4 +400,105 @@ pub fn tip<'a, M: 'a>(content: impl text::IntoFragment<'a>) -> Element<'a, M> {
         .max_width(600)
         .style(style::popup)
         .into()
+}
+
+fn scroll_id() -> iced::widget::Id {
+    iced::widget::Id::from("navigator-scroll")
+}
+
+/// The selected row, so [`reveal_selected`] can find it.
+fn selected_id() -> iced::widget::Id {
+    iced::widget::Id::from("navigator-selected")
+}
+
+/// Where a view (from `view_top`, `view_height` high) must start to show a
+/// row from `top` to `bottom`; `None` when it shows the row already.
+fn scroll_to_show(top: f32, bottom: f32, view_top: f32, view_height: f32) -> Option<f32> {
+    if top < view_top {
+        Some(top)
+    } else if bottom > view_top + view_height {
+        Some(bottom - view_height)
+    } else {
+        None
+    }
+}
+
+/// Scrolls the navigator so the selected row is in view.
+pub fn reveal_selected<T: Send + 'static>() -> iced::Task<T> {
+    use iced::advanced::widget::Operation;
+    use iced::advanced::widget::operation::{Outcome, Scrollable, scrollable};
+    use iced::widget::operation::AbsoluteOffset;
+    use iced::{Rectangle, Vector};
+
+    #[derive(Default)]
+    struct Reveal {
+        /// The view's height, and the content's top and scroll offset.
+        view: Option<(f32, f32, f32)>,
+        row: Option<Rectangle>,
+    }
+
+    impl<T: 'static> Operation<T> for Reveal {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            operate(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&iced::widget::Id>,
+            bounds: Rectangle,
+            content_bounds: Rectangle,
+            translation: Vector,
+            _state: &mut dyn Scrollable,
+        ) {
+            if id == Some(&scroll_id()) {
+                self.view = Some((bounds.height, content_bounds.y, translation.y));
+            }
+        }
+
+        fn container(&mut self, id: Option<&iced::widget::Id>, bounds: Rectangle) {
+            if id == Some(&selected_id()) {
+                self.row = Some(bounds);
+            }
+        }
+
+        fn finish(&self) -> Outcome<T> {
+            let (Some((height, content_top, offset)), Some(row)) = (self.view, self.row) else {
+                return Outcome::None;
+            };
+            let top = row.y - content_top;
+            match scroll_to_show(top, top + row.height, offset, height) {
+                Some(y) => Outcome::Chain(Box::new(scrollable::scroll_to(
+                    scroll_id(),
+                    AbsoluteOffset {
+                        x: None,
+                        y: Some(y),
+                    },
+                ))),
+                None => Outcome::None,
+            }
+        }
+    }
+
+    iced::advanced::widget::operate(Reveal::default())
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::scroll_to_show;
+
+    // A 100 px high view of the content from y = 50.
+    #[test]
+    fn a_row_in_view_needs_no_scroll() {
+        assert_eq!(scroll_to_show(60.0, 84.0, 50.0, 100.0), None);
+    }
+
+    #[test]
+    fn a_row_above_scrolls_up_to_it() {
+        assert_eq!(scroll_to_show(20.0, 44.0, 50.0, 100.0), Some(20.0));
+    }
+
+    #[test]
+    fn a_row_below_scrolls_down_until_it_fits() {
+        assert_eq!(scroll_to_show(160.0, 184.0, 50.0, 100.0), Some(84.0));
+    }
 }

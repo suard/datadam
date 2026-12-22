@@ -243,3 +243,119 @@ fn moving_below_the_viewport_scrolls() {
     let q = app.tab(tab).unwrap().kind.query().unwrap();
     assert_eq!(q.scroll.y, 0.0);
 }
+
+use datadam::app::Node;
+use datadam::db::{TableInfo, TableKind};
+
+fn table(name: &str) -> TableInfo {
+    TableInfo {
+        name: name.into(),
+        kind: TableKind::Table,
+        engine: None,
+        rows_estimate: None,
+        comment: String::new(),
+    }
+}
+
+/// Connection "Shop" expanded with databases a and b; a expanded with t1, t2.
+fn tree() -> (App, ConnId) {
+    let mut app = app();
+    let id = connected(&mut app);
+    let _ = app.update(Message::Toggle(Node::Conn(id)));
+    let _ = app.update(Message::Worker(Response::Databases(
+        id,
+        Ok(vec!["a".into(), "b".into()]),
+    )));
+    let _ = app.update(Message::Toggle(Node::Db(id, "a".into())));
+    let _ = app.update(Message::Worker(Response::Tables(
+        id,
+        "a".into(),
+        Ok(vec![table("t1"), table("t2")]),
+    )));
+    (app, id)
+}
+
+fn db(id: ConnId, name: &str) -> Node {
+    Node::Db(id, name.into())
+}
+
+fn tbl(id: ConnId, name: &str) -> Node {
+    Node::Table(id, "a".into(), name.into())
+}
+
+#[test]
+fn navigator_nodes_follow_the_tree() {
+    let (app, id) = tree();
+    assert_eq!(
+        app.navigator_nodes(),
+        vec![
+            Node::Conn(id),
+            db(id, "a"),
+            tbl(id, "t1"),
+            tbl(id, "t2"),
+            db(id, "b"),
+        ]
+    );
+}
+
+#[test]
+fn down_and_up_move_the_selection() {
+    let (mut app, id) = tree();
+    app.selected = None;
+    key(&mut app, Named::ArrowDown);
+    assert_eq!(app.selected, Some(Node::Conn(id)));
+    key(&mut app, Named::ArrowDown);
+    assert_eq!(app.selected, Some(db(id, "a")));
+    key(&mut app, Named::ArrowUp);
+    assert_eq!(app.selected, Some(Node::Conn(id)));
+    key(&mut app, Named::ArrowUp);
+    assert_eq!(app.selected, Some(Node::Conn(id)));
+}
+
+#[test]
+fn right_expands_then_enters_left_collapses_then_leaves() {
+    let (mut app, id) = tree();
+    app.selected = Some(db(id, "b"));
+    key(&mut app, Named::ArrowRight);
+    assert!(app.expanded.contains(&db(id, "b")));
+
+    app.selected = Some(db(id, "a"));
+    key(&mut app, Named::ArrowRight);
+    assert_eq!(app.selected, Some(tbl(id, "t1")));
+    key(&mut app, Named::ArrowLeft);
+    assert_eq!(app.selected, Some(db(id, "a")));
+    key(&mut app, Named::ArrowLeft);
+    assert!(!app.expanded.contains(&db(id, "a")));
+    assert_eq!(app.selected, Some(db(id, "a")));
+}
+
+#[test]
+fn enter_on_a_table_opens_its_data() {
+    let (mut app, id) = tree();
+    app.selected = Some(tbl(id, "t1"));
+    key(&mut app, Named::Enter);
+    let tab = app.tab(app.active_tab.expect("a tab")).unwrap();
+    assert!(matches!(&tab.kind, datadam::app::TabKind::Data(d) if d.table == "t1"));
+    assert_eq!(app.active_pane(), ActivePane::Navigator);
+}
+
+#[test]
+fn enter_on_a_database_toggles_it() {
+    let (mut app, id) = tree();
+    app.selected = Some(db(id, "a"));
+    key(&mut app, Named::Enter);
+    assert!(!app.expanded.contains(&db(id, "a")));
+    key(&mut app, Named::Enter);
+    assert!(app.expanded.contains(&db(id, "a")));
+}
+
+#[test]
+fn a_connecting_connection_has_no_child_nodes() {
+    let mut app = app();
+    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
+    c.password = "secret".into();
+    let id = c.id;
+    app.config.upsert(c);
+    let _ = app.update(Message::Toggle(Node::Conn(id)));
+    assert_eq!(app.navigator_nodes(), vec![Node::Conn(id)]);
+}

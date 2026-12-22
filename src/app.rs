@@ -459,6 +459,15 @@ pub enum Action {
     CloseTab(TabId),
 }
 
+/// The item one level up in the navigator tree.
+fn parent_of(node: &Node) -> Option<Node> {
+    match node {
+        Node::Conn(_) => None,
+        Node::Db(c, _) => Some(Node::Conn(*c)),
+        Node::Table(c, d, _) => Some(Node::Db(*c, d.clone())),
+    }
+}
+
 /// A node in the navigator tree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Node {
@@ -1062,8 +1071,94 @@ impl App {
         match key {
             key::Named::Tab => self.move_pane(shift),
             _ if self.active_pane() == ActivePane::Grid => self.grid_key(key, shift),
+            _ if self.active_pane() == ActivePane::Navigator => self.navigator_key(key),
             _ => Task::none(),
         }
+    }
+
+    /// The navigator's items in the order it shows them: connections, the
+    /// databases of an expanded connection, the tables of an expanded
+    /// database. Lines that only say something (loading, errors) are not items.
+    pub fn navigator_nodes(&self) -> Vec<Node> {
+        let mut nodes = Vec::new();
+        for cfg in &self.config.connections {
+            let conn = Node::Conn(cfg.id);
+            let open = self.expanded.contains(&conn);
+            nodes.push(conn);
+            let Some(state) = self.conns.get(&cfg.id) else {
+                continue;
+            };
+            if !open || !matches!(state.status, ConnStatus::Connected(_)) {
+                continue;
+            }
+            let Load::Ready(dbs) = &state.databases else {
+                continue;
+            };
+            for db in dbs {
+                let node = Node::Db(cfg.id, db.clone());
+                let open = self.expanded.contains(&node);
+                nodes.push(node);
+                if let (true, Some(Load::Ready(tables))) = (open, state.tables.get(db)) {
+                    nodes.extend(
+                        tables
+                            .iter()
+                            .map(|t| Node::Table(cfg.id, db.clone(), t.name.clone())),
+                    );
+                }
+            }
+        }
+        nodes
+    }
+
+    /// An arrow or Enter in the navigator.
+    fn navigator_key(&mut self, key: key::Named) -> Task<Message> {
+        let nodes = self.navigator_nodes();
+        if nodes.is_empty() {
+            return Task::none();
+        }
+        let at = self
+            .selected
+            .as_ref()
+            .and_then(|s| nodes.iter().position(|n| n == s));
+        let Some(at) = at else {
+            // Nothing (visible) selected: any key starts at the top.
+            self.select(nodes[0].clone());
+            return ui::navigator::reveal_selected();
+        };
+        let node = nodes[at].clone();
+        let parent = parent_of(&node);
+        let expandable = !matches!(node, Node::Table(..));
+        let open = self.expanded.contains(&node);
+        match key {
+            key::Named::ArrowUp => self.select(nodes[at.saturating_sub(1)].clone()),
+            key::Named::ArrowDown => self.select(nodes[(at + 1).min(nodes.len() - 1)].clone()),
+            key::Named::ArrowRight if expandable && !open => self.toggle(node),
+            key::Named::ArrowRight => {
+                // Into the first child, if it is shown.
+                if let Some(next) = nodes.get(at + 1)
+                    && parent_of(next).as_ref() == Some(&node)
+                {
+                    self.select(next.clone());
+                }
+            }
+            key::Named::ArrowLeft if expandable && open => self.toggle(node),
+            key::Named::ArrowLeft => {
+                if let Some(p) = parent {
+                    self.select(p);
+                }
+            }
+            key::Named::Enter => match node {
+                Node::Table(conn, database, table) => self.handle_action(Action::OpenData {
+                    conn,
+                    database,
+                    table,
+                }),
+                other => self.toggle(other),
+            },
+            _ => {}
+        }
+        // Rows can come or go (expanding), so look where it is after the view.
+        ui::navigator::reveal_selected()
     }
 
     /// An arrow in the grid: moves the selected cell (Shift: only the focus
