@@ -9,16 +9,16 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{
-    Action, App, ConnState, ConnStatus, CopyTarget, DataTab, DbChoice, Load, Message, QueryState,
-    Sort, SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind,
+    Action, App, ConnState, ConnStatus, CopyTarget, CountState, DataTab, DbChoice, Load, Message,
+    QueryState, Sort, SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind,
 };
 use crate::config::DriverKind;
-use crate::db::{ColumnInfo, IndexInfo};
+use crate::db::{ColumnInfo, IndexInfo, TableKind};
 use crate::ui::anim::{self, Motion};
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
 use crate::ui::results::result_grid;
-use crate::ui::style;
+use crate::ui::{format, style};
 use crate::worker::TabId;
 
 pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
@@ -193,6 +193,7 @@ fn sql_tab<'a>(
                 t.database.as_deref(),
                 t.query.sort,
                 false,
+                None,
             ))
             .padding(iced::Padding::ZERO.top(6))
             .into(),
@@ -322,6 +323,8 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
             Some(&t.database),
             data_sort(t),
             app.rows_editable(id).is_ok(),
+            app.tab(id)
+                .and_then(|tab| app.table_estimate(tab.conn, &t.database, &t.table)),
         ))
         .into()
 }
@@ -337,6 +340,7 @@ fn query_results<'a>(
     database: Option<&'a str>,
     sort: Option<Sort>,
     editable: bool,
+    in_table: Option<u64>,
 ) -> Element<'a, Message> {
     let motion = app.motion;
     if q.running {
@@ -415,6 +419,9 @@ fn query_results<'a>(
         let mut status = format!("{shown} row(s)");
         if rs.truncated {
             status.push_str(" (truncated — raise 'Max rows' or use LIMIT)");
+        }
+        if let Some(n) = in_table {
+            status.push_str(&format!(" · ≈ {} in table", format::thousands(n)));
         }
         bar = bar.push(text(status).font(style::BOLD));
     }
@@ -501,6 +508,7 @@ fn structure_tab<'a>(app: &'a App, id: TabId, t: &'a StructureTab) -> Element<'a
         ("Columns", StructureView::Columns),
         ("Indexes", StructureView::Indexes),
         ("DDL", StructureView::Ddl),
+        ("Info", StructureView::Info),
     ]
     .into_iter()
     .map(|(label, view)| {
@@ -569,6 +577,7 @@ fn structure_tab<'a>(app: &'a App, id: TabId, t: &'a StructureTab) -> Element<'a
         ]
         .spacing(6)
         .into(),
+        StructureView::Info => info_view(app, id, t),
     };
 
     // Switching views (and the first load) fades the content in.
@@ -578,6 +587,140 @@ fn structure_tab<'a>(app: &'a App, id: TabId, t: &'a StructureTab) -> Element<'a
         .style(style::fade_in(appear));
 
     column![views, rule::horizontal(1), body].spacing(6).into()
+}
+
+const INFO_LABEL_WIDTH: f32 = 170.0;
+
+/// A table's properties, and its exact row count on request.
+fn info_view<'a>(app: &'a App, id: TabId, t: &'a StructureTab) -> Element<'a, Message> {
+    let p = match &t.props {
+        Load::Idle | Load::Loading => {
+            return row![anim::spinner(16.0, app.motion), text("Loading properties…")]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into();
+        }
+        Load::Failed(e) => return text(format!("✖ {e}")).style(style::error_text).into(),
+        Load::Ready(p) => p,
+    };
+    let dash = || "—".to_string();
+    let size = |n: Option<u64>| n.map(format::human_size).unwrap_or_else(dash);
+    let opt = |s: &Option<String>| s.clone().filter(|s| !s.is_empty()).unwrap_or_else(dash);
+    let estimate = p
+        .rows_estimate
+        .map(|n| format!("≈ {} (estimate)", format::thousands(n)))
+        .unwrap_or_else(dash);
+    let props: Vec<(&str, String)> = vec![
+        (
+            "Type",
+            match p.kind {
+                TableKind::Table => "Table",
+                TableKind::View => "View",
+                TableKind::SystemView => "System view",
+            }
+            .to_string(),
+        ),
+        ("Rows", estimate),
+        ("Data size", size(p.data_length)),
+        ("Index size", size(p.index_length)),
+        ("Average row", size(p.avg_row_length)),
+        (
+            "Next auto increment",
+            p.auto_increment.map(|n| n.to_string()).unwrap_or_else(dash),
+        ),
+        ("Engine", opt(&p.engine)),
+        ("Row format", opt(&p.row_format)),
+        ("Collation", opt(&p.collation)),
+        ("Created", opt(&p.created)),
+        ("Last updated", opt(&p.updated)),
+        (
+            "Comment",
+            if p.comment.is_empty() {
+                dash()
+            } else {
+                p.comment.clone()
+            },
+        ),
+    ];
+    let as_text = props
+        .iter()
+        .map(|(k, v)| format!("{k}\t{v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // The rows line has the estimate, then the count on request.
+    let count: Element<'a, Message> = match &t.count {
+        CountState::Idle => button(text("Count exactly").size(style::size::SMALL))
+            .style(style::secondary)
+            .padding([2, 8])
+            .on_press(Message::CountRows(id))
+            .into(),
+        CountState::Counting => row![
+            anim::spinner(12.0, app.motion),
+            text("Counting…")
+                .size(style::size::SMALL)
+                .style(style::weak_text),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into(),
+        CountState::Done { rows, at } => row![
+            text(format!("{} (counted at {at})", format::thousands(*rows))).font(style::BOLD),
+            button(text("Count again").size(style::size::SMALL))
+                .style(style::secondary)
+                .padding([2, 8])
+                .on_press(Message::CountRows(id)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into(),
+        CountState::Failed(e) => row![
+            text(format!("✖ {e}")).style(style::error_text),
+            button(text("Try again").size(style::size::SMALL))
+                .style(style::secondary)
+                .padding([2, 8])
+                .on_press(Message::CountRows(id)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into(),
+    };
+
+    // The rows line gets the count next to the estimate.
+    let mut count = Some(count);
+    let mut list = column![].spacing(10);
+    for (name, value) in props {
+        let weak = value == "—";
+        let mut shown = row![if weak {
+            text(value).style(style::weak_text)
+        } else {
+            text(value)
+        }]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        if name == "Rows"
+            && let Some(count) = count.take()
+        {
+            shown = shown.push(count);
+        }
+        list = list.push(
+            row![
+                text(name).style(style::weak_text).width(INFO_LABEL_WIDTH),
+                shown,
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
+    }
+    column![
+        button(text("Copy all").size(style::size::SMALL))
+            .style(style::secondary)
+            .padding([2, 8])
+            .on_press(Message::Copy(as_text, "Table properties".into())),
+        scrollable(list.padding(iced::Padding::ZERO.right(12))).height(Fill),
+    ]
+    .spacing(10)
+    .into()
 }
 
 fn header<'a>(label: &'a str) -> Element<'a, Message> {

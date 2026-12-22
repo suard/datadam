@@ -5,6 +5,7 @@ pub mod connection_dialog;
 pub mod export_dialog;
 pub mod fk_peek;
 pub mod focus;
+pub mod format;
 pub mod highlight;
 pub mod navigator;
 pub mod results;

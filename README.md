@@ -43,7 +43,10 @@ First version: **MySQL** and **MariaDB**.
 - **Sort by clicking a column header**: ascending, descending, then off. In the data viewer
   this sets `ORDER BY` and reloads, so it holds beyond the row limit; in SQL results it sorts
   the fetched rows (numbers by value, `NULL` first).
-- **Structure** per table: columns, indexes and DDL (`SHOW CREATE TABLE`).
+- **Structure** per table: columns, indexes, DDL (`SHOW CREATE TABLE`) and **Info**: the
+  estimated row count (with a button to count exactly), data and index size, next auto
+  increment, engine, collation and dates. The data viewer shows the estimate next to the
+  number of loaded rows.
 - **Result grid** with virtual scrolling, NULL display, BLOB preview and copying
   (cell, row or everything as TSV).
 - **Select cells like a spreadsheet**: click, drag or Shift+click a block; click a row number

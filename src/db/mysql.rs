@@ -15,7 +15,8 @@ use mysql_async::{
 
 use super::{
     Cell, ColumnInfo, ColumnMeta, ColumnOrigin, Connection, EditValue, ForeignKey, IndexInfo,
-    PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableKind, TableStructure,
+    PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableKind, TableProps,
+    TableStructure,
 };
 use crate::config::{ConnectionConfig, ConnectionMode, DriverKind};
 
@@ -114,6 +115,78 @@ impl Connection for MySqlConnection {
                 comment: comment.unwrap_or_default(),
             })
             .collect())
+    }
+
+    async fn table_properties(&self, database: &str, table: &str) -> Result<TableProps> {
+        let mut conn = self.pool.get_conn().await?;
+        // MySQL 8 caches these statistics for a day by default; MariaDB has
+        // no such cache (nor the variable).
+        if self.server_info().flavor == DriverKind::MySql {
+            conn.query_drop("SET SESSION information_schema_stats_expiry = 0")
+                .await?;
+        }
+        let row: Option<Row> = conn
+            .exec_first(
+                "SELECT TABLE_TYPE, ENGINE, ROW_FORMAT, TABLE_ROWS, AVG_ROW_LENGTH, \
+                 DATA_LENGTH, INDEX_LENGTH, AUTO_INCREMENT, TABLE_COLLATION, \
+                 CREATE_TIME, UPDATE_TIME, TABLE_COMMENT \
+                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                (database, table),
+            )
+            .await?;
+        let Some(mut row) = row else {
+            bail!("Table {database}.{table} not found");
+        };
+        let mut text = |i: usize| -> Option<String> {
+            match row.take::<Value, _>(i)? {
+                Value::NULL => None,
+                Value::Bytes(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+                Value::Date(y, mo, d, h, mi, s, _) => {
+                    Some(format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}"))
+                }
+                Value::Int(n) => Some(n.to_string()),
+                Value::UInt(n) => Some(n.to_string()),
+                other => Some(other.as_sql(true)),
+            }
+        };
+        let kind = match text(0).as_deref() {
+            Some("VIEW") => TableKind::View,
+            Some("SYSTEM VIEW") => TableKind::SystemView,
+            _ => TableKind::Table,
+        };
+        let engine = text(1);
+        let row_format = text(2);
+        let mut number = |i: usize| text(i).and_then(|t| t.parse::<u64>().ok());
+        let rows_estimate = number(3);
+        let avg_row_length = number(4);
+        let data_length = number(5);
+        let index_length = number(6);
+        let auto_increment = number(7);
+        Ok(TableProps {
+            kind,
+            engine,
+            row_format,
+            rows_estimate,
+            avg_row_length,
+            data_length,
+            index_length,
+            auto_increment,
+            collation: text(8),
+            created: text(9),
+            updated: text(10),
+            comment: text(11).unwrap_or_default(),
+        })
+    }
+
+    async fn count_rows(&self, database: &str, table: &str) -> Result<u64> {
+        let mut conn = self.pool.get_conn().await?;
+        let count: Option<u64> = conn
+            .query_first(format!(
+                "SELECT COUNT(*) FROM {}",
+                table_ref(database, table)
+            ))
+            .await?;
+        Ok(count.unwrap_or(0))
     }
 
     async fn table_structure(&self, database: &str, table: &str) -> Result<TableStructure> {

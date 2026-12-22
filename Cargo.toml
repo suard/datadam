@@ -8,6 +8,7 @@ anyhow = "1.0.105"
 async-trait = "0.1.92"
 directories = "6.0.0"
 iced = { version = "0.14", features = ["tokio", "advanced", "canvas"] }
+jiff = "1.1.1"
 keyring = "4.2"
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "default-rustls-ring"] }
 rfd = "0.18"

@@ -104,8 +104,29 @@ impl ResultSet {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Properties of a table from `information_schema.TABLES`. `None` where the
+/// server has no value (views have no sizes or engine).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableProps {
+    pub kind: TableKind,
+    pub engine: Option<String>,
+    pub row_format: Option<String>,
+    /// An estimate for InnoDB.
+    pub rows_estimate: Option<u64>,
+    pub avg_row_length: Option<u64>,
+    pub data_length: Option<u64>,
+    pub index_length: Option<u64>,
+    pub auto_increment: Option<u64>,
+    pub collation: Option<String>,
+    /// `YYYY-MM-DD HH:MM:SS`.
+    pub created: Option<String>,
+    pub updated: Option<String>,
+    pub comment: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TableKind {
+    #[default]
     Table,
     View,
     SystemView,
@@ -200,6 +221,12 @@ pub trait Connection: Send + Sync {
     /// Runs one row edit and returns the number of affected rows. An UPDATE
     /// or DELETE whose row no longer exists is an error.
     async fn apply_edit(&self, edit: &RowEdit) -> Result<u64>;
+
+    /// Properties of one table or view (sizes, engine, dates, …).
+    async fn table_properties(&self, database: &str, table: &str) -> Result<TableProps>;
+
+    /// The exact number of rows (`SELECT COUNT(*)`); slow on big tables.
+    async fn count_rows(&self, database: &str, table: &str) -> Result<u64>;
 
     /// All foreign keys declared in a database.
     async fn foreign_keys(&self, database: &str) -> Result<Vec<ForeignKey>>;

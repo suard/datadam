@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::config::{ConnId, ConnectionConfig};
 use crate::db::{
     self, Cell, Connection, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo,
-    TableStructure,
+    TableProps, TableStructure,
 };
 use crate::secrets;
 
@@ -37,6 +37,18 @@ pub enum Request {
         database: String,
     },
     LoadStructure {
+        conn: ConnId,
+        tab: TabId,
+        database: String,
+        table: String,
+    },
+    TableProps {
+        conn: ConnId,
+        tab: TabId,
+        database: String,
+        table: String,
+    },
+    CountRows {
         conn: ConnId,
         tab: TabId,
         database: String,
@@ -102,6 +114,8 @@ pub enum Response {
     Databases(ConnId, Result<Vec<String>, String>),
     Tables(ConnId, String, Result<Vec<TableInfo>, String>),
     Structure(TabId, Result<TableStructure, String>),
+    TableProps(TabId, Result<Box<TableProps>, String>),
+    RowCount(TabId, Result<u64, String>),
     QueryDone {
         tab: TabId,
         sql: String,
@@ -255,6 +269,34 @@ async fn handle(req: Request, conns: ConnMap) -> Response {
                 Err(e) => Err(e),
             };
             Response::Structure(tab, result)
+        }
+        Request::TableProps {
+            conn,
+            tab,
+            database,
+            table,
+        } => {
+            let result = match get(&conns, conn) {
+                Ok(c) => c
+                    .table_properties(&database, &table)
+                    .await
+                    .map(Box::new)
+                    .map_err(err),
+                Err(e) => Err(e),
+            };
+            Response::TableProps(tab, result)
+        }
+        Request::CountRows {
+            conn,
+            tab,
+            database,
+            table,
+        } => {
+            let result = match get(&conns, conn) {
+                Ok(c) => c.count_rows(&database, &table).await.map_err(err),
+                Err(e) => Err(e),
+            };
+            Response::RowCount(tab, result)
         }
         Request::Execute {
             conn,

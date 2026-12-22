@@ -12,7 +12,8 @@ use iced::{Element, Event, Point, Subscription, Task, Theme, event, window};
 
 use crate::config::{AppConfig, ConnId, ConnectionConfig, ConnectionMode, DriverKind};
 use crate::db::{
-    Cell, ColumnMeta, ForeignKey, ResultSet, RowKey, ServerInfo, TableInfo, TableStructure,
+    Cell, ColumnMeta, ForeignKey, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
+    TableStructure,
 };
 use crate::export::{self, Block};
 use crate::fk::{ColumnLink, link_columns};
@@ -277,7 +278,7 @@ impl DataTab {
             Load::Failed(e) => {
                 return Err(format!("Read-only: loading the structure failed ({e})"));
             }
-            Load::Idle | Load::Loading => return Err("Loading table structure…".into()),
+            Load::Idle | Load::Loading => return Err("Loading structure…".into()),
         };
         let Some(primary) = structure.indexes.iter().find(|i| i.name == "PRIMARY") else {
             return Err("Read-only: this table has no primary key".into());
@@ -341,12 +342,29 @@ pub enum StructureView {
     Columns,
     Indexes,
     Ddl,
+    Info,
+}
+
+/// The exact row count of a Structure tab's table.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum CountState {
+    #[default]
+    Idle,
+    Counting,
+    /// `at` is the local time of the count, `HH:MM`.
+    Done {
+        rows: u64,
+        at: String,
+    },
+    Failed(String),
 }
 
 pub struct StructureTab {
     pub database: String,
     pub table: String,
     pub structure: Load<TableStructure>,
+    pub props: Load<TableProps>,
+    pub count: CountState,
     pub view: StructureView,
     /// Read-only editor that shows the DDL (selectable, with highlighting).
     pub ddl: text_editor::Content,
@@ -355,8 +373,12 @@ pub struct StructureTab {
 }
 
 impl StructureTab {
+    /// Something is still on its way: the structure, the properties or the
+    /// exact count (so the tab shows a spinner and animations keep running).
     pub fn is_loading(&self) -> bool {
         matches!(self.structure, Load::Idle | Load::Loading)
+            || matches!(self.props, Load::Loading)
+            || self.count == CountState::Counting
     }
 }
 
@@ -541,6 +563,8 @@ pub enum Message {
     /// Copies text; the second field says what, for the notification.
     Copy(String, String),
     CopyDdl(TabId),
+    /// Count the rows of a Structure tab's table exactly.
+    CountRows(TabId),
     CopyResult(TabId),
     PaneResized(pane_grid::ResizeEvent),
     Toggle(Node),
@@ -1054,8 +1078,16 @@ impl App {
                     query.running = false;
                     query.error = Some(err.to_string());
                 }
-                TabKind::Structure(s) if matches!(s.structure, Load::Loading) => {
-                    s.structure = Load::Failed(err.to_string());
+                TabKind::Structure(s) => {
+                    if matches!(s.structure, Load::Loading) {
+                        s.structure = Load::Failed(err.to_string());
+                    }
+                    if matches!(s.props, Load::Loading) {
+                        s.props = Load::Failed(err.to_string());
+                    }
+                    if s.count == CountState::Counting {
+                        s.count = CountState::Failed(err.to_string());
+                    }
                 }
                 _ => {}
             }
@@ -1317,6 +1349,28 @@ impl App {
                 Task::none()
             }
             Message::Copy(text, what) => self.copy(text, &what),
+            Message::CountRows(tab) => {
+                let Some(t) = self.tab_mut(tab) else {
+                    return Task::none();
+                };
+                let conn = t.conn;
+                let TabKind::Structure(s) = &mut t.kind else {
+                    return Task::none();
+                };
+                if s.count == CountState::Counting {
+                    return Task::none();
+                }
+                s.count = CountState::Counting;
+                let request = Request::CountRows {
+                    conn,
+                    tab,
+                    database: s.database.clone(),
+                    table: s.table.clone(),
+                };
+                self.dispatch(conn, request);
+                self.animate(600);
+                Task::none()
+            }
             Message::CopyDdl(tab) => {
                 let ddl = match self.tab(tab).map(|t| &t.kind) {
                     Some(TabKind::Structure(StructureTab {
@@ -2133,6 +2187,30 @@ impl App {
                     },
                 );
             }
+            Response::TableProps(tab, result) => {
+                if let Some(t) = self.tab_mut(tab)
+                    && let TabKind::Structure(s) = &mut t.kind
+                {
+                    s.props = match result {
+                        Ok(p) => Load::Ready(*p),
+                        Err(e) => Load::Failed(e),
+                    };
+                }
+            }
+            Response::RowCount(tab, result) => {
+                if let Some(t) = self.tab_mut(tab)
+                    && let TabKind::Structure(s) = &mut t.kind
+                {
+                    s.count = match result {
+                        Ok(rows) => CountState::Done {
+                            rows,
+                            at: jiff::ZonedDateTime::now().strftime("%H:%M").to_string(),
+                        },
+                        Err(e) => CountState::Failed(e),
+                    };
+                }
+                self.animate(600);
+            }
             Response::Structure(tab, result) => {
                 let now = self.motion.now;
                 let active = self.active_tab == Some(tab);
@@ -2395,6 +2473,14 @@ impl App {
         }
     }
 
+    /// The server's row estimate of a table, if the navigator loaded it.
+    pub fn table_estimate(&self, conn: ConnId, database: &str, table: &str) -> Option<u64> {
+        match self.conns.get(&conn)?.tables.get(database)? {
+            Load::Ready(tables) => tables.iter().find(|t| t.name == table)?.rows_estimate,
+            _ => None,
+        }
+    }
+
     /// Foreign key link of each column of a tab's shown result.
     pub fn links(&self, tab: TabId) -> Vec<Option<ColumnLink>> {
         let Some(t) = self.tab(tab) else {
@@ -2532,6 +2618,8 @@ impl App {
                         database: database.clone(),
                         table: table.clone(),
                         structure: Load::Loading,
+                        props: Load::Loading,
+                        count: CountState::Idle,
                         view: StructureView::Columns,
                         ddl: text_editor::Content::new(),
                         loaded: None,
@@ -2540,6 +2628,15 @@ impl App {
                 self.dispatch(
                     conn,
                     Request::LoadStructure {
+                        conn,
+                        tab: id,
+                        database: database.clone(),
+                        table: table.clone(),
+                    },
+                );
+                self.dispatch(
+                    conn,
+                    Request::TableProps {
                         conn,
                         tab: id,
                         database,

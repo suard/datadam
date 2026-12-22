@@ -332,3 +332,78 @@ async fn foreign_keys_and_referenced_row() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn table_properties_and_count() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = db::connect(&cfg).await.expect("connect");
+    conn.execute(
+        "DROP DATABASE IF EXISTS datadam_info;
+         CREATE DATABASE datadam_info;
+         USE datadam_info;
+         CREATE TABLE `odd name` (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(10))
+             ENGINE=InnoDB COMMENT='hello';
+         INSERT INTO `odd name` (v) VALUES ('a'), ('b'), ('c');
+         CREATE VIEW v AS SELECT * FROM `odd name`;",
+        None,
+        10,
+    )
+    .await
+    .expect("setup");
+
+    let t = conn
+        .table_properties("datadam_info", "odd name")
+        .await
+        .expect("table properties");
+    assert_eq!(t.kind, TableKind::Table);
+    assert_eq!(t.engine.as_deref(), Some("InnoDB"));
+    assert_eq!(t.comment, "hello");
+    assert_eq!(t.auto_increment, Some(4));
+    assert!(t.data_length.is_some());
+    let created = t.created.expect("created");
+    assert_eq!(created.len(), "2026-12-22 14:03:00".len(), "{created}");
+    assert_eq!(
+        conn.count_rows("datadam_info", "odd name").await.unwrap(),
+        3
+    );
+
+    let v = conn
+        .table_properties("datadam_info", "v")
+        .await
+        .expect("view properties");
+    assert_eq!(v.kind, TableKind::View);
+    assert_eq!(v.data_length, None);
+    assert_eq!(v.engine, None);
+    assert_eq!(conn.count_rows("datadam_info", "v").await.unwrap(), 3);
+}
+
+/// MySQL 8 caches `information_schema.TABLES` statistics for a day by
+/// default; the properties must be fresh.
+#[tokio::test]
+async fn table_properties_are_fresh() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = db::connect(&cfg).await.expect("connect");
+    conn.execute(
+        "DROP DATABASE IF EXISTS datadam_fresh;
+         CREATE DATABASE datadam_fresh;
+         USE datadam_fresh;
+         CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY);",
+        None,
+        10,
+    )
+    .await
+    .expect("setup");
+    // Reading once fills the cache.
+    conn.table_properties("datadam_fresh", "t").await.unwrap();
+    conn.execute("INSERT INTO datadam_fresh.t VALUES (), (), ();", None, 10)
+        .await
+        .expect("insert");
+    let after = conn.table_properties("datadam_fresh", "t").await.unwrap();
+    assert_eq!(after.auto_increment, Some(4));
+}
