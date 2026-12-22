@@ -150,7 +150,7 @@ fn connection_rows<'a>(
             rows.push(indent(
                 1,
                 button(text("Try again").size(style::size::SMALL))
-                    .style(button::secondary)
+                    .style(style::secondary)
                     .on_press(Message::Do(Action::Connect(id)))
                     .into(),
             ));

@@ -154,8 +154,15 @@ pub struct ServerInfo {
 }
 
 impl ServerInfo {
+    /// `MariaDB 11.4.5`: MariaDB puts its name in the version too
+    /// (`11.4.5-MariaDB`); it is shown once.
     pub fn label(&self) -> String {
-        format!("{} {}", self.flavor.label(), self.version)
+        let flavor = self.flavor.label();
+        let version = match self.version.split_once(&format!("-{flavor}")) {
+            Some((number, rest)) => format!("{number}{rest}"),
+            None => self.version.clone(),
+        };
+        format!("{flavor} {version}")
     }
 }
 
@@ -269,5 +276,29 @@ mod tests {
         cells.sort_by(Cell::sort_cmp);
         let shown: Vec<String> = cells.iter().map(Cell::to_clipboard).collect();
         assert_eq!(shown, ["NULL", "-2.5", "9", "10", "1a", "A", "b"]);
+    }
+
+    #[test]
+    fn server_label_names_the_flavor_once() {
+        let info = |version: &str, flavor| super::ServerInfo {
+            version: version.into(),
+            flavor,
+        };
+        assert_eq!(
+            info("11.4.5-MariaDB", crate::config::DriverKind::MariaDb).label(),
+            "MariaDB 11.4.5"
+        );
+        assert_eq!(
+            info(
+                "10.11.6-MariaDB-0+deb12u1",
+                crate::config::DriverKind::MariaDb
+            )
+            .label(),
+            "MariaDB 10.11.6-0+deb12u1"
+        );
+        assert_eq!(
+            info("8.0.36", crate::config::DriverKind::MySql).label(),
+            "MySQL 8.0.36"
+        );
     }
 }

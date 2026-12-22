@@ -145,17 +145,19 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                 }
                 ConnectionMode::Normal => {}
             }
-            let label = button(title)
-                .style(style::toggle(active))
+            // The close button sits inside the tab.
+            let close = button(text("✕").size(style::size::SMALL))
+                .style(style::flat)
+                .padding([1, 4])
+                .on_press(Message::Do(Action::CloseTab(tab.id)));
+            let label = button(title.push(close))
+                .style(style::tab(active))
+                .padding(iced::Padding::from([4, 6]).left(10))
                 .on_press(Message::Do(Action::ActivateTab(tab.id)));
             // New tabs grow into place.
             let grow = app.motion.progress(Some(tab.opened), 250);
             let label = float(label).scale(anim::lerp(0.7, 1.0, grow));
-            let close = button(text("✖").size(style::size::SMALL))
-                .style(style::flat)
-                .padding([4, 6])
-                .on_press(Message::Do(Action::CloseTab(tab.id)));
-            mouse_area(row![label, close].spacing(1).align_y(Alignment::Center))
+            mouse_area(label)
                 .on_middle_press(Message::Do(Action::CloseTab(tab.id)))
                 .into()
         }))
@@ -219,7 +221,7 @@ fn password_prompt(prompt: &crate::app::PasswordPrompt) -> Element<'_, Message> 
             space().width(Fill),
             button("Connect").on_press(Message::PromptSubmit),
             button("Cancel")
-                .style(button::secondary)
+                .style(style::secondary)
                 .on_press(Message::PromptCancel),
         ]
         .spacing(8),
@@ -277,7 +279,7 @@ fn confirm_delete<'a>(app: &'a App, key: &'a crate::db::RowKey) -> Element<'a, M
                 })
                 .on_press_maybe((!busy).then_some(Message::ConfirmDelete)),
             button("Cancel")
-                .style(button::secondary)
+                .style(style::secondary)
                 .on_press_maybe((!busy).then_some(Message::CancelDelete)),
         ]
         .spacing(8),
@@ -343,7 +345,7 @@ fn confirm_run<'a>(app: &'a App, run: &'a PendingRun) -> Element<'a, Message> {
                 .style(style::caution_button)
                 .on_press(Message::ConfirmRun),
             button("Cancel")
-                .style(button::secondary)
+                .style(style::secondary)
                 .on_press(Message::CancelRun),
         ]
         .spacing(8),

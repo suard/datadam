@@ -3,8 +3,8 @@
 use iced::keyboard::{Key, key};
 use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{
-    button, center, column, container, pane_grid, pick_list, row, rule, scrollable, space, table,
-    text, text_editor, text_input, tooltip,
+    button, center, column, container, pane_grid, pick_list, responsive, row, rule, scrollable,
+    space, table, text, text_editor, text_input, tooltip,
 };
 use iced::{Alignment, Element, Fill};
 
@@ -88,7 +88,7 @@ fn copy_button<'a>(
     let (label, style): (&str, fn(&iced::Theme, button::Status) -> button::Style) = if just {
         ("✔ Copied", button::success)
     } else {
-        (label, button::secondary)
+        (label, style::secondary)
     };
     button(text(label).size(style::size::BODY))
         .style(style)
@@ -132,7 +132,7 @@ fn sql_tab<'a>(
         ),
         tooltip(
             button("⏩ Script")
-                .style(button::secondary)
+                .style(style::secondary)
                 .on_press_maybe((!busy).then_some(Message::Run {
                     tab: id,
                     script: true
@@ -255,7 +255,7 @@ fn edit_controls<'a>(app: &App, id: TabId, t: &'a DataTab) -> Element<'a, Messag
     let controls: Element<'a, Message> = match app.rows_editable(id) {
         Ok(_) => tooltip(
             button(text("+ Add row"))
-                .style(button::secondary)
+                .style(style::secondary)
                 .on_press_maybe((!t.query.running).then_some(Message::Do(Action::AddRow(id)))),
             tip("Double-click a row to edit it; right-click for more"),
             tooltip::Position::Bottom,
@@ -264,6 +264,7 @@ fn edit_controls<'a>(app: &App, id: TabId, t: &'a DataTab) -> Element<'a, Messag
         Err(reason) => text(reason)
             .size(style::size::SMALL)
             .style(style::weak_text)
+            .wrapping(text::Wrapping::None)
             .into(),
     };
     match badge {
@@ -427,7 +428,7 @@ fn query_results<'a>(
     if rs.has_rows() {
         bar = bar.push(
             button(text("Export…").size(style::size::BODY))
-                .style(button::secondary)
+                .style(style::secondary)
                 .padding([3, 8])
                 .on_press(Message::OpenExport(id)),
         );
@@ -439,15 +440,20 @@ fn query_results<'a>(
 
     let links = app.links(id);
     // The grid fades in and rises a few pixels.
-    let grid = container(result_grid(
-        id,
-        rs,
-        q.scroll,
-        sort,
-        editable,
-        app.selection_block(id),
-        &links,
-    ))
+    let scroll = q.scroll;
+    let selection = app.selection_block(id);
+    let grid = container(responsive(move |size| {
+        result_grid(
+            id,
+            rs,
+            scroll,
+            sort,
+            editable,
+            selection.clone(),
+            &links,
+            size.width,
+        )
+    }))
     .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
     .style(style::fade_in(appear));
 

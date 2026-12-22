@@ -296,7 +296,7 @@ impl ConnectionDialog {
         let buttons = row![
             focus::button(
                 button(test_label)
-                    .style(button::secondary)
+                    .style(style::secondary)
                     .on_press_maybe(test.clone()),
                 test,
             ),
@@ -307,7 +307,7 @@ impl ConnectionDialog {
             ),
             focus::button(
                 button("Cancel")
-                    .style(button::secondary)
+                    .style(style::secondary)
                     .on_press(DialogMessage::Cancel),
                 Some(DialogMessage::Cancel),
             ),

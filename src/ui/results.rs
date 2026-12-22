@@ -15,6 +15,8 @@ use crate::ui::style;
 use crate::worker::TabId;
 
 const ROW_HEIGHT: f32 = 24.0;
+/// Room kept free for the vertical scrollbar.
+const SCROLLBAR_ROOM: f32 = 14.0;
 const NUMBER_WIDTH: f32 = 52.0;
 const TEXT_SIZE: f32 = style::size::BODY;
 const CHAR_WIDTH: f32 = 8.0;
@@ -26,6 +28,7 @@ const MAX_COL_WIDTH: f32 = 360.0;
 const OVERSCAN: usize = 10;
 const MAX_INLINE_CHARS: usize = 200;
 
+#[allow(clippy::too_many_arguments)]
 pub fn result_grid<'a>(
     tab: TabId,
     rs: &'a ResultSet,
@@ -34,6 +37,7 @@ pub fn result_grid<'a>(
     editable: bool,
     selection: Option<Block>,
     links: &[Option<ColumnLink>],
+    available: f32,
 ) -> Element<'a, Message> {
     if !rs.has_rows() {
         let mut msg = format!("{} row(s) affected", rs.affected_rows);
@@ -44,7 +48,8 @@ pub fn result_grid<'a>(
     }
 
     let widths = column_widths(rs);
-    let total_width = NUMBER_WIDTH + widths.iter().sum::<f32>();
+    // Header and stripes reach the right edge, even when the columns don't.
+    let total_width = (NUMBER_WIDTH + widths.iter().sum::<f32>()).max(available - SCROLLBAR_ROOM);
 
     let header = row(std::iter::once(grid_cell(
         text("#").size(TEXT_SIZE).style(style::weak_text).into(),

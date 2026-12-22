@@ -454,7 +454,7 @@ impl RowEditor {
                         .style(style::caution_button)
                         .on_press_maybe(edit.is_some().then_some(RowEditorMessage::Save)),
                     button("Back")
-                        .style(button::secondary)
+                        .style(style::secondary)
                         .on_press(RowEditorMessage::Back),
                 ]
                 .spacing(8),
@@ -465,7 +465,7 @@ impl RowEditor {
                 space().width(Fill),
                 button(save_label).on_press_maybe(edit.is_some().then_some(RowEditorMessage::Save)),
                 button("Cancel")
-                    .style(button::secondary)
+                    .style(style::secondary)
                     .on_press(RowEditorMessage::Cancel),
             ]
             .spacing(8)

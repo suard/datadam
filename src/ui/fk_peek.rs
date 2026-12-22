@@ -187,7 +187,7 @@ pub fn view<'a>(app: &'a App, peek: &'a FkPeek) -> Element<'a, Message> {
         }
     };
     let open_table = button(text("Open table").size(style::size::BODY))
-        .style(button::secondary)
+        .style(style::secondary)
         .padding([3, 10])
         .on_press(Message::PeekOpenTable);
     let window = container(

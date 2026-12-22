@@ -105,7 +105,76 @@ pub fn toggle(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style 
         if active {
             button::primary(theme, status)
         } else {
-            button::secondary(theme, status)
+            secondary(theme, status)
+        }
+    }
+}
+
+/// The ordinary button next to a primary one: a quiet background and a
+/// border, with text as readable as the rest of the UI. (iced's own
+/// secondary button is a dark grey that looks disabled.)
+pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
+    let palette = theme.extended_palette();
+    let base = button::Style {
+        background: Some(Background::Color(palette.background.weak.color)),
+        text_color: palette.background.base.text,
+        border: Border {
+            color: palette.background.strong.color,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..button::Style::default()
+    };
+    match status {
+        button::Status::Active => base,
+        button::Status::Hovered => button::Style {
+            background: Some(Background::Color(palette.background.strong.color)),
+            ..base
+        },
+        button::Status::Pressed => button::Style {
+            background: Some(Background::Color(palette.primary.weak.color)),
+            text_color: palette.primary.weak.text,
+            ..base
+        },
+        button::Status::Disabled => button::Style {
+            background: Some(Background::Color(palette.background.base.color)),
+            text_color: weak_color(theme),
+            ..base
+        },
+    }
+}
+
+/// An editor tab: the active one in a soft accent, the others flat.
+pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let palette = theme.extended_palette();
+        let base = button::Style {
+            background: None,
+            text_color: palette.background.base.text,
+            border: Border {
+                color: palette.background.strong.color,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..button::Style::default()
+        };
+        if active {
+            return button::Style {
+                background: Some(Background::Color(palette.primary.weak.color)),
+                text_color: palette.primary.weak.text,
+                border: Border {
+                    color: palette.primary.base.color,
+                    ..base.border
+                },
+                ..base
+            };
+        }
+        match status {
+            button::Status::Hovered | button::Status::Pressed => button::Style {
+                background: Some(Background::Color(palette.background.weak.color)),
+                ..base
+            },
+            _ => base,
         }
     }
 }

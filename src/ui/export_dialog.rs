@@ -196,10 +196,10 @@ impl ExportDialog {
             space().width(Fill),
             button("Copy").on_press_maybe((!empty).then_some(ExportMessage::Copy)),
             button("Save…")
-                .style(button::secondary)
+                .style(style::secondary)
                 .on_press_maybe((!empty).then_some(ExportMessage::Save)),
             button("Cancel")
-                .style(button::secondary)
+                .style(style::secondary)
                 .on_press(ExportMessage::Cancel),
         ]
         .spacing(8);
