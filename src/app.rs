@@ -16,7 +16,9 @@ use crate::export::{self, Block};
 use crate::sql;
 use crate::ui;
 use crate::ui::anim::Motion;
-use crate::ui::connection_dialog::{ConnectionDialog, DialogAction, DialogMessage, TestState};
+use crate::ui::connection_dialog::{
+    ConnectionDialog, DialogAction, DialogMessage, TestState, name_input_id,
+};
 use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
 use crate::ui::results::{result_to_tsv, row_to_tsv};
 use crate::ui::row_editor::{FieldSpec, Mode, RowEditor, RowEditorAction, RowEditorMessage};
@@ -1718,6 +1720,14 @@ impl App {
         }
     }
 
+    fn open_dialog(&mut self, cfg: ConnectionConfig, is_new: bool) {
+        self.dialog = Some(ConnectionDialog::new(cfg, is_new));
+        self.dialog_opened = Some(self.motion.now);
+        // Also takes the focus from inputs behind the dialog.
+        self.tasks.push(operation::focus(name_input_id()));
+        self.animate(300);
+    }
+
     fn handle_dialog(&mut self, msg: DialogMessage) {
         let Some(dialog) = &mut self.dialog else {
             return;
@@ -2161,15 +2171,11 @@ impl App {
     fn handle_action(&mut self, action: Action) {
         match action {
             Action::NewConnection(kind) => {
-                self.dialog = Some(ConnectionDialog::new(ConnectionConfig::new(kind), true));
-                self.dialog_opened = Some(self.motion.now);
-                self.animate(300);
+                self.open_dialog(ConnectionConfig::new(kind), true);
             }
             Action::EditConnection(id) => {
                 if let Some(cfg) = self.config.get(id).cloned() {
-                    self.dialog = Some(ConnectionDialog::new(cfg, false));
-                    self.dialog_opened = Some(self.motion.now);
-                    self.animate(300);
+                    self.open_dialog(cfg, false);
                 }
             }
             Action::DeleteConnection(id) => {
