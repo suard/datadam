@@ -233,10 +233,10 @@ fn editor_binding(id: TabId, press: KeyPress) -> Option<Binding<Message>> {
         }));
     }
     if press.key == Key::Named(key::Named::Tab) {
-        // Tab indents; Shift+Tab is left to the app, which moves the pane.
-        return press
-            .modifiers
-            .is_empty()
+        // Tab indents; Shift+Tab, and Tab while the editor has no focus (iced
+        // asks for every key press), are left to the app, which moves the pane.
+        let focused = matches!(press.status, text_editor::Status::Focused { .. });
+        return (focused && press.modifiers.is_empty())
             .then(|| Binding::Sequence(vec![Binding::Insert(' '); 4]));
     }
     Binding::from_key_press(press)
@@ -771,12 +771,19 @@ mod tests {
 
     fn press(named: key::Named, modifiers: Modifiers) -> KeyPress {
         KeyPress {
+            status: Status::Focused { is_hovered: false },
+            ..unfocused(named, modifiers)
+        }
+    }
+
+    fn unfocused(named: key::Named, modifiers: Modifiers) -> KeyPress {
+        KeyPress {
             key: Key::Named(named),
             modified_key: Key::Named(named),
             physical_key: key::Physical::Code(key::Code::Tab),
             modifiers,
             text: Some("\t".into()),
-            status: Status::Focused { is_hovered: false },
+            status: Status::Active,
         }
     }
 
@@ -788,6 +795,13 @@ mod tests {
         };
         assert_eq!(steps.len(), 4);
         assert!(steps.iter().all(|b| matches!(b, Binding::Insert(' '))));
+    }
+
+    /// iced asks the binding for every key press, also without focus.
+    #[test]
+    fn tab_is_left_to_the_app_when_the_editor_has_no_focus() {
+        let binding = editor_binding(1, unfocused(key::Named::Tab, Modifiers::empty()));
+        assert!(binding.is_none(), "{binding:?}");
     }
 
     #[test]

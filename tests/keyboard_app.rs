@@ -359,3 +359,22 @@ fn a_connecting_connection_has_no_child_nodes() {
     let _ = app.update(Message::Toggle(Node::Conn(id)));
     assert_eq!(app.navigator_nodes(), vec![Node::Conn(id)]);
 }
+
+/// Through the real view: with a SQL tab on screen and nothing focused, Tab
+/// is not used by any widget (so the app moves the pane) and the SQL stays.
+#[test]
+fn tab_reaches_the_app_while_the_sql_editor_has_no_focus() {
+    let (app, _) = sql_tab(3);
+    let mut ui = iced_test::Simulator::with_size(
+        datadam::ui::style::settings(),
+        (1280.0, 800.0),
+        app.view(),
+    );
+    let status = ui.tap_key(Named::Tab);
+    assert_eq!(status, iced::event::Status::Ignored);
+    let sent: Vec<Message> = ui.into_messages().collect();
+    assert!(
+        !sent.iter().any(|m| matches!(m, Message::Editor(..))),
+        "{sent:?}"
+    );
+}
