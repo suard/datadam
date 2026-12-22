@@ -21,6 +21,9 @@ First version: **MySQL** and **MariaDB**.
   every time.
   They are stored in `~/.config/datadam/connections.json` (Linux; on macOS/Windows the
   default config directory).
+- **Keyboard control** of the connection dialog and popup menus: Tab, Shift+Tab, Up and Down
+  move between fields, Left and Right choose the type and mode, Space ticks a checkbox, Enter
+  saves (or presses the focused button) and Esc closes.
 - **Connection modes**: *Read only* refuses writing SQL (before anything is sent) and row
   edits, and runs every session as `SET SESSION TRANSACTION READ ONLY` so the server refuses
   what slips through. *Cautious* asks for confirmation, naming the connection, before SQL or

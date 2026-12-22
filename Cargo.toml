@@ -16,6 +16,8 @@ serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "macros", "time"] }
 
 [dev-dependencies]
+iced_test = "0.14"
+
 # Sets the Dock icon at runtime: macOS ignores window icons and only reads an
 # app bundle's icon, so a plain binary would show the generic "exec" icon.
 [target.'cfg(target_os = "macos")'.dependencies]

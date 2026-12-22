@@ -3,6 +3,7 @@
 pub mod anim;
 pub mod connection_dialog;
 pub mod export_dialog;
+pub mod focus;
 pub mod highlight;
 pub mod navigator;
 pub mod results;
@@ -41,9 +42,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .spacing(3);
 
     let mut layers = stack![column![menu_bar(), panes]];
-    if !app.toasts.is_empty() {
-        layers = layers.push(toasts(app));
-    }
+    // Always a layer, even when empty: widget state goes by position, so a
+    // toast that comes or goes would reset the focus in an open dialog.
+    layers = layers.push(if app.toasts.is_empty() {
+        space().into()
+    } else {
+        toasts(app)
+    });
     if let Some(dialog) = &app.dialog {
         let shown = app.motion.progress(app.dialog_opened, 260);
         layers = layers.push(modal(dialog.view(app.motion).map(Message::Dialog), shown));
@@ -649,19 +654,7 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
         .sum::<f32>()
         + 10.0;
 
-    let list = column(items.into_iter().map(|item| {
-        match item {
-            Item::Entry(label, message) => button(text(label).size(style::size::BODY))
-                .width(Fill)
-                .height(MENU_ITEM_HEIGHT)
-                .padding([5, 10])
-                .style(style::flat)
-                .on_press_maybe(message)
-                .into(),
-            Item::Separator => container(rule::horizontal(1)).padding([4, 4]).into(),
-        }
-    }));
-    let menu = container(list)
+    let menu = container(menu_list(items))
         .padding(4)
         .width(MENU_WIDTH)
         .style(style::popup);
@@ -686,6 +679,70 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
     .into()
 }
 
+/// The entries of a popup menu; the arrow keys and Enter work too.
+fn menu_list<'a>(items: Vec<Item>) -> Element<'a, Message> {
+    let list = column(items.into_iter().map(|item| match item {
+        Item::Entry(label, message) => {
+            let entry = button(text(label).size(style::size::BODY))
+                .width(Fill)
+                .height(MENU_ITEM_HEIGHT)
+                .padding([5, 10])
+                .style(style::flat)
+                .on_press_maybe(message.clone());
+            match message {
+                Some(m) => focus::button(entry, Some(m)),
+                None => entry.into(),
+            }
+        }
+        Item::Separator => container(rule::horizontal(1)).padding([4, 4]).into(),
+    }));
+    focus::scope(list, None)
+}
+
 fn check(on: bool) -> &'static str {
     if on { "✔ " } else { "    " }
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::keyboard::key::Named;
+    use iced_test::simulator;
+
+    use super::*;
+
+    /// The messages a menu with a disabled first entry sends for these keys.
+    fn menu_keys(keys: &[Named]) -> Vec<Message> {
+        let mut ui = simulator(menu_list(vec![
+            Item::Entry("Disabled".into(), None),
+            entry(
+                "MySQL",
+                Message::Do(Action::NewConnection(DriverKind::MySql)),
+            ),
+            Item::Separator,
+            entry(
+                "MariaDB",
+                Message::Do(Action::NewConnection(DriverKind::MariaDb)),
+            ),
+        ]));
+        for key in keys {
+            ui.tap_key(*key);
+        }
+        ui.into_messages().collect()
+    }
+
+    #[test]
+    fn arrow_down_and_enter_choose_the_first_enabled_menu_entry() {
+        assert!(matches!(
+            menu_keys(&[Named::ArrowDown, Named::Enter])[..],
+            [Message::Do(Action::NewConnection(DriverKind::MySql))]
+        ));
+    }
+
+    #[test]
+    fn arrow_up_wraps_to_the_last_menu_entry() {
+        assert!(matches!(
+            menu_keys(&[Named::ArrowUp, Named::Enter])[..],
+            [Message::Do(Action::NewConnection(DriverKind::MariaDb))]
+        ));
+    }
 }

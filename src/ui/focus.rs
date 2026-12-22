@@ -1,0 +1,429 @@
+//! Keyboard control for dialogs and menus. In iced only text fields can have
+//! the focus; [`button`], [`toggle`] and [`choice`] give it to other widgets,
+//! and a [`scope`] moves it with Tab and the arrow keys.
+
+use iced::advanced::widget::operation::{Focusable, TextInput};
+use iced::advanced::widget::{Id, Operation, Tree, tree};
+use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget};
+use iced::advanced::{layout, mouse, overlay, renderer};
+use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::{Border, Color, Element, Event, Length, Rectangle, Size, Vector};
+
+/// What a focused widget does with a key.
+enum Reaction<Message> {
+    Send(Message),
+    /// The key is for this widget, but there is nothing to do now.
+    Nothing,
+    /// Not for this widget: the [`scope`] may use it.
+    Pass,
+}
+
+enum Role<'a, Message> {
+    /// Can have the focus.
+    Stop {
+        enabled: bool,
+        on_key: Box<dyn Fn(Named) -> Reaction<Message> + 'a>,
+    },
+    /// Moves the focus between the stops and text fields inside it.
+    Scope { on_enter: Option<Message> },
+}
+
+struct Keys<'a, Message> {
+    content: Element<'a, Message>,
+    role: Role<'a, Message>,
+}
+
+/// A button: Space or Enter sends `message`. With `None` it keeps the focus
+/// but does nothing (e.g. while it is busy).
+pub fn button<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    stop(content, true, move |key| match key {
+        Named::Space | Named::Enter => match &message {
+            Some(m) => Reaction::Send(m.clone()),
+            None => Reaction::Nothing,
+        },
+        _ => Reaction::Pass,
+    })
+}
+
+/// A checkbox: Space sends `message`. With `None` it is disabled and skipped.
+pub fn toggle<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    stop(content, message.is_some(), move |key| {
+        match (key, &message) {
+            (Named::Space, Some(m)) => Reaction::Send(m.clone()),
+            _ => Reaction::Pass,
+        }
+    })
+}
+
+/// A row of options of which one is chosen. It is a single stop: Left and
+/// Right choose the option next to `selected`, wrapping around.
+pub fn choice<'a, T: Copy + PartialEq + 'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    options: &'a [T],
+    selected: T,
+    on_choose: impl Fn(T) -> Message + 'a,
+) -> Element<'a, Message> {
+    stop(content, true, move |key| {
+        let step = match key {
+            Named::ArrowRight => 1,
+            Named::ArrowLeft => options.len() - 1,
+            _ => return Reaction::Pass,
+        };
+        match options.iter().position(|o| *o == selected) {
+            Some(i) => Reaction::Send(on_choose(options[(i + step) % options.len()])),
+            None => Reaction::Nothing,
+        }
+    })
+}
+
+fn stop<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    enabled: bool,
+    on_key: impl Fn(Named) -> Reaction<Message> + 'a,
+) -> Element<'a, Message> {
+    Element::new(Keys {
+        content: content.into(),
+        role: Role::Stop {
+            enabled,
+            on_key: Box::new(on_key),
+        },
+    })
+}
+
+/// Tab, Shift+Tab and the arrow keys move the focus within `content`, never
+/// out of it. Enter sends `on_enter`, unless the focused widget uses it.
+pub fn scope<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    on_enter: Option<Message>,
+) -> Element<'a, Message> {
+    Element::new(Keys {
+        content: content.into(),
+        role: Role::Scope { on_enter },
+    })
+}
+
+#[derive(Default)]
+struct State {
+    focused: bool,
+    /// Draw the ring: only when focused with the keyboard, not by a click.
+    ring: bool,
+}
+
+impl Focusable for State {
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    fn focus(&mut self) {
+        self.focused = true;
+        self.ring = true;
+    }
+
+    fn unfocus(&mut self) {
+        self.focused = false;
+    }
+}
+
+/// Counts the stops and finds the focused one.
+#[derive(Default)]
+struct Find {
+    focused: Option<usize>,
+    total: usize,
+}
+
+impl Operation for Find {
+    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+        if state.is_focused() {
+            self.focused = Some(self.total);
+        }
+        self.total += 1;
+    }
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+}
+
+/// Focuses the stop at `target` and unfocuses all others.
+struct Focus {
+    target: usize,
+    current: usize,
+}
+
+impl Operation for Focus {
+    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+        if self.current == self.target {
+            state.focus();
+        } else {
+            state.unfocus();
+        }
+        self.current += 1;
+    }
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+}
+
+/// Selects the text of the stop at `target`, so typing replaces it. Runs after
+/// [`Focus`], because focusing a text field moves its cursor to the end.
+struct SelectText {
+    target: usize,
+    current: usize,
+}
+
+impl Operation for SelectText {
+    // A text field reports itself here just before it does as a focusable.
+    fn text_input(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn TextInput) {
+        if self.current == self.target {
+            state.select_all();
+        }
+    }
+
+    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, _state: &mut dyn Focusable) {
+        self.current += 1;
+    }
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+}
+
+/// Moves the focus one stop, wrapping around at the ends.
+fn move_focus(back: bool, mut operate: impl FnMut(&mut dyn Operation)) {
+    let mut find = Find::default();
+    operate(&mut find);
+    if find.total == 0 {
+        return;
+    }
+    let last = find.total - 1;
+    let target = match (find.focused, back) {
+        (None | Some(0), true) => last,
+        (Some(i), true) => i - 1,
+        (Some(i), false) if i < last => i + 1,
+        (_, false) => 0,
+    };
+    operate(&mut Focus { target, current: 0 });
+    operate(&mut SelectText { target, current: 0 });
+}
+
+impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        if let Role::Stop { enabled: false, .. } = self.role {
+            tree.state.downcast_mut::<State>().unfocus();
+        }
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Role::Stop { enabled: true, .. } = self.role {
+            let state = tree.state.downcast_mut::<State>();
+            operation.focusable(None, layout.bounds(), state);
+        }
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+
+        // A click moves the focus, like it does for text fields.
+        if let (Role::Stop { enabled, .. }, Event::Mouse(mouse::Event::ButtonPressed(_))) =
+            (&self.role, event)
+        {
+            let state = tree.state.downcast_mut::<State>();
+            state.focused = *enabled && cursor.is_over(layout.bounds());
+            state.ring = false;
+            shell.request_redraw();
+            return;
+        }
+
+        if shell.is_event_captured() {
+            return;
+        }
+        let Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(key),
+            modifiers,
+            repeat,
+            ..
+        }) = event
+        else {
+            return;
+        };
+        let back = *key == Named::Tab && *modifiers == Modifiers::SHIFT;
+        if !modifiers.is_empty() && !back {
+            return;
+        }
+        // Holding a key down may move around, but not press things repeatedly.
+        let held = *repeat && matches!(key, Named::Enter | Named::Space);
+
+        match &self.role {
+            Role::Stop { on_key, .. } => {
+                let state = tree.state.downcast_mut::<State>();
+                if !state.focused {
+                    return;
+                }
+                match on_key(*key) {
+                    Reaction::Pass => return,
+                    Reaction::Send(message) if !held => shell.publish(message),
+                    Reaction::Send(_) | Reaction::Nothing => {}
+                }
+                state.ring = true;
+            }
+            Role::Scope { on_enter } => match key {
+                Named::Tab
+                | Named::ArrowDown
+                | Named::ArrowRight
+                | Named::ArrowUp
+                | Named::ArrowLeft => {
+                    let back = back || matches!(key, Named::ArrowUp | Named::ArrowLeft);
+                    move_focus(back, |operation| {
+                        self.content.as_widget_mut().operate(
+                            &mut tree.children[0],
+                            layout,
+                            renderer,
+                            operation,
+                        );
+                    });
+                }
+                Named::Enter => match on_enter {
+                    Some(message) if !held => shell.publish(message.clone()),
+                    Some(_) => {}
+                    None => return,
+                },
+                _ => return,
+            },
+        }
+        shell.capture_event();
+        shell.request_redraw();
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+        let state = tree.state.downcast_ref::<State>();
+        if state.focused && state.ring {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds().expand(3),
+                    border: Border {
+                        color: theme.palette().primary,
+                        width: 1.5,
+                        radius: 5.0.into(),
+                    },
+                    ..renderer::Quad::default()
+                },
+                Color::TRANSPARENT,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
