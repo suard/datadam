@@ -17,6 +17,7 @@ use crate::db::{ColumnInfo, IndexInfo, TableKind};
 use crate::ui::anim::{self, Motion};
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
+use crate::ui::pane_click::pane_click;
 use crate::ui::results::result_grid;
 use crate::ui::{format, style};
 use crate::worker::TabId;
@@ -202,15 +203,21 @@ fn sql_tab<'a>(
             SqlPane::Editor => app.active_pane() == ActivePane::Editor,
             SqlPane::Results => app.active_pane() == ActivePane::Grid,
         };
-        pane_grid::Content::new(
+        let pane = match kind {
+            SqlPane::Editor => ActivePane::Editor,
+            SqlPane::Results => ActivePane::Grid,
+        };
+        pane_grid::Content::new(pane_click(
             container(body)
                 .padding(2)
                 .style(style::active_outline(active)),
-        )
+            Message::PaneClicked(pane),
+        ))
     })
     .on_resize(8, move |e| Message::SplitResized(id, e))
     .spacing(4);
 
+    let toolbar = pane_click(toolbar, Message::PaneClicked(ActivePane::Editor));
     column![toolbar, anim::progress_line(busy, motion), split]
         .spacing(4)
         .into()
@@ -339,13 +346,12 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
         app.tab(id)
             .and_then(|tab| app.table_estimate(tab.conn, &t.database, &t.table)),
     );
-    content
-        .push(
-            container(grid)
-                .padding(2)
-                .style(style::active_outline(app.active_pane() == ActivePane::Grid)),
-        )
-        .into()
+    let content = content.push(
+        container(grid)
+            .padding(2)
+            .style(style::active_outline(app.active_pane() == ActivePane::Grid)),
+    );
+    pane_click(content, Message::PaneClicked(ActivePane::Grid))
 }
 
 // ---------------------------------------------------------------------------

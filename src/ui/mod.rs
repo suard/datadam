@@ -8,6 +8,7 @@ pub mod focus;
 pub mod format;
 pub mod highlight;
 pub mod navigator;
+pub mod pane_click;
 pub mod results;
 pub mod row_editor;
 pub mod style;
@@ -34,7 +35,10 @@ const MENU_ITEM_HEIGHT: f32 = 30.0;
 pub fn view(app: &App) -> Element<'_, Message> {
     let panes = pane_grid(&app.panes, |_pane, kind, _maximized| {
         let body: Element<'_, Message> = match kind {
-            MainPane::Navigator => navigator::view(app),
+            MainPane::Navigator => pane_click::pane_click(
+                navigator::view(app),
+                Message::PaneClicked(ActivePane::Navigator),
+            ),
             MainPane::Center => center_pane(app),
             MainPane::Log => log_pane(app),
         };
