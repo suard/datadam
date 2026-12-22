@@ -148,3 +148,98 @@ fn esc_keeps_the_selection_unless_the_grid_is_active() {
     let _ = app.update(Message::Escape);
     assert!(selection(&app, tab).is_none());
 }
+
+fn cell(app: &App, tab: u64) -> ((usize, usize), (usize, usize)) {
+    let s = selection(app, tab).expect("a selection");
+    (s.anchor, s.focus)
+}
+
+fn grid_active(app: &mut App) {
+    let _ = app.update(Message::PaneClicked(ActivePane::Grid));
+}
+
+#[test]
+fn first_arrow_selects_the_top_left_cell() {
+    let (mut app, tab) = sql_tab(3);
+    grid_active(&mut app);
+    key(&mut app, Named::ArrowDown);
+    assert_eq!(cell(&app, tab), ((0, 0), (0, 0)));
+}
+
+#[test]
+fn arrows_move_the_cell_and_stop_at_the_edges() {
+    let (mut app, tab) = sql_tab(3);
+    grid_active(&mut app);
+    key(&mut app, Named::ArrowRight);
+    key(&mut app, Named::ArrowRight);
+    assert_eq!(cell(&app, tab), ((0, 1), (0, 1)));
+    key(&mut app, Named::ArrowRight);
+    assert_eq!(cell(&app, tab), ((0, 1), (0, 1)));
+    for _ in 0..5 {
+        key(&mut app, Named::ArrowDown);
+    }
+    assert_eq!(cell(&app, tab), ((2, 1), (2, 1)));
+    key(&mut app, Named::ArrowUp);
+    assert_eq!(cell(&app, tab), ((1, 1), (1, 1)));
+    for _ in 0..3 {
+        key(&mut app, Named::ArrowLeft);
+    }
+    assert_eq!(cell(&app, tab), ((1, 0), (1, 0)));
+}
+
+#[test]
+fn shift_arrow_extends_from_the_anchor() {
+    let (mut app, tab) = sql_tab(3);
+    grid_active(&mut app);
+    key(&mut app, Named::ArrowDown);
+    shift(&mut app, Named::ArrowDown);
+    shift(&mut app, Named::ArrowRight);
+    assert_eq!(cell(&app, tab), ((0, 0), (1, 1)));
+}
+
+#[test]
+fn arrow_after_a_new_result_starts_again() {
+    let (mut app, tab) = sql_tab(3);
+    grid_active(&mut app);
+    let _ = app.update(Message::CellPress {
+        tab,
+        row: 2,
+        col: 1,
+    });
+    let _ = app.update(Message::MouseReleased);
+    finish(&mut app, tab, result(3));
+    key(&mut app, Named::ArrowDown);
+    assert_eq!(cell(&app, tab), ((0, 0), (0, 0)));
+}
+
+#[test]
+fn arrows_do_nothing_when_the_navigator_is_active() {
+    let (mut app, tab) = sql_tab(3);
+    key(&mut app, Named::ArrowDown);
+    assert!(selection(&app, tab).is_none());
+}
+
+fn set_scroll(app: &mut App, tab: u64, height: f32) {
+    let t = app.tabs.iter_mut().find(|t| t.id == tab).unwrap();
+    if let datadam::app::TabKind::Sql(s) = &mut t.kind {
+        s.query.scroll.height = height;
+        s.query.scroll.width = 400.0;
+    }
+}
+
+#[test]
+fn moving_below_the_viewport_scrolls() {
+    let (mut app, tab) = sql_tab(3);
+    set_scroll(&mut app, tab, 48.0);
+    grid_active(&mut app);
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::ArrowDown);
+    let q = app.tab(tab).unwrap().kind.query().unwrap();
+    // Row 2 ends at 3 × 24 = 72; the 48 px viewport then starts at 24.
+    assert_eq!(q.scroll.y, 24.0);
+    key(&mut app, Named::ArrowUp);
+    key(&mut app, Named::ArrowUp);
+    let q = app.tab(tab).unwrap().kind.query().unwrap();
+    assert_eq!(q.scroll.y, 0.0);
+}

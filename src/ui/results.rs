@@ -14,10 +14,10 @@ use crate::ui::navigator::tip;
 use crate::ui::style;
 use crate::worker::TabId;
 
-const ROW_HEIGHT: f32 = 24.0;
+pub(crate) const ROW_HEIGHT: f32 = 24.0;
 /// Room kept free for the vertical scrollbar.
 const SCROLLBAR_ROOM: f32 = 14.0;
-const NUMBER_WIDTH: f32 = 52.0;
+pub(crate) const NUMBER_WIDTH: f32 = 52.0;
 const TEXT_SIZE: f32 = style::size::BODY;
 const CHAR_WIDTH: f32 = 8.0;
 const MIN_COL_WIDTH: f32 = 60.0;
@@ -241,7 +241,7 @@ fn cell_view(
 }
 
 /// Column widths estimated from the header and the first rows.
-fn column_widths(rs: &ResultSet) -> Vec<f32> {
+pub(crate) fn column_widths(rs: &ResultSet) -> Vec<f32> {
     rs.columns
         .iter()
         .enumerate()

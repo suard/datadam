@@ -107,6 +107,7 @@ pub struct GridScroll {
     pub x: f32,
     pub y: f32,
     pub height: f32,
+    pub width: f32,
 }
 
 #[derive(Default)]
@@ -1060,8 +1061,102 @@ impl App {
     fn nav_key(&mut self, key: key::Named, shift: bool) -> Task<Message> {
         match key {
             key::Named::Tab => self.move_pane(shift),
+            _ if self.active_pane() == ActivePane::Grid => self.grid_key(key, shift),
             _ => Task::none(),
         }
+    }
+
+    /// An arrow in the grid: moves the selected cell (Shift: only the focus
+    /// of the block) and scrolls it into view.
+    fn grid_key(&mut self, key: key::Named, shift: bool) -> Task<Message> {
+        use crate::ui::results::{NUMBER_WIDTH, ROW_HEIGHT, column_widths};
+        let Some(tab) = self.active_tab else {
+            return Task::none();
+        };
+        let Some(q) = self.active_query_mut() else {
+            return Task::none();
+        };
+        let Some(rs) = q.selected_result() else {
+            return Task::none();
+        };
+        let (rows, cols) = (rs.rows.len(), rs.columns.len());
+        if rows == 0 || cols == 0 {
+            return Task::none();
+        }
+        let widths = column_widths(rs);
+        let Some(sel) = q.selection else {
+            if matches!(
+                key,
+                key::Named::ArrowUp
+                    | key::Named::ArrowDown
+                    | key::Named::ArrowLeft
+                    | key::Named::ArrowRight
+            ) {
+                q.selection = Some(GridSelection {
+                    anchor: (0, 0),
+                    focus: (0, 0),
+                    dragging: false,
+                });
+            }
+            return Task::none();
+        };
+        let (row, col) = sel.focus;
+        let focus = match key {
+            key::Named::ArrowUp => (row.saturating_sub(1), col),
+            key::Named::ArrowDown => ((row + 1).min(rows - 1), col),
+            key::Named::ArrowLeft => (row, col.saturating_sub(1)),
+            key::Named::ArrowRight => (row, (col + 1).min(cols - 1)),
+            _ => return Task::none(),
+        };
+        q.selection = Some(GridSelection {
+            anchor: if shift { sel.anchor } else { focus },
+            focus,
+            dragging: false,
+        });
+
+        // Scroll the focus cell into view (not before the grid was measured).
+        let scroll = q.scroll;
+        let mut y = scroll.y;
+        if scroll.height > 0.0 {
+            let top = focus.0 as f32 * ROW_HEIGHT;
+            if top < y {
+                y = top;
+            } else if top + ROW_HEIGHT > y + scroll.height {
+                y = top + ROW_HEIGHT - scroll.height;
+            }
+        }
+        let mut x = scroll.x;
+        if scroll.width > 0.0 {
+            let left = NUMBER_WIDTH + widths[..focus.1].iter().sum::<f32>();
+            let right = left + widths[focus.1];
+            // The row numbers stay in view at the left edge.
+            if left - NUMBER_WIDTH < x {
+                x = left - NUMBER_WIDTH;
+            } else if right > x + scroll.width {
+                x = right - scroll.width;
+            }
+        }
+        if (x, y) == (scroll.x, scroll.y) {
+            return Task::none();
+        }
+        q.scroll.x = x;
+        q.scroll.y = y;
+        Task::batch([
+            operation::scroll_to(
+                grid_body_id(tab),
+                AbsoluteOffset {
+                    x: Some(x),
+                    y: Some(y),
+                },
+            ),
+            operation::scroll_to(
+                grid_header_id(tab),
+                AbsoluteOffset {
+                    x: Some(x),
+                    y: None,
+                },
+            ),
+        ])
     }
 
     fn active_query_mut(&mut self) -> Option<&mut QueryState> {
@@ -1881,6 +1976,7 @@ impl App {
                         x: offset.x,
                         y: offset.y,
                         height: viewport.bounds().height,
+                        width: viewport.bounds().width,
                     };
                 }
                 sync
