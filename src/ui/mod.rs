@@ -73,9 +73,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
             shown,
         ));
     }
-    if let Some((dialog, rs)) = app.export_source() {
+    if let Some((dialog, _)) = app.export_source() {
         let shown = app.motion.progress(app.export_opened, 260);
-        layers = layers.push(modal(dialog.view(rs).map(Message::Export), shown));
+        layers = layers.push(modal(dialog.view().map(Message::Export), shown));
     }
     if let Some(prompt) = &app.password_prompt {
         let shown = app.motion.progress(Some(prompt.opened), 220);

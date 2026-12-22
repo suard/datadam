@@ -1,7 +1,9 @@
 //! Dialog to export the selection or the whole result: pick a format,
 //! preview it, then copy it or save it to a file.
 
-use iced::widget::{button, checkbox, column, container, row, rule, space, text, text_input};
+use iced::widget::{
+    button, checkbox, column, container, row, rule, space, text, text_editor, text_input,
+};
 use iced::{Alignment, Element, Fill, Length};
 
 use crate::db::ResultSet;
@@ -32,6 +34,8 @@ pub struct ExportDialog {
     /// `QueryState::generation` when the dialog opened: the blocks above are
     /// only valid while the tab still shows those rows.
     pub generation: u64,
+    /// The first rows of the export, read-only: it can be selected and copied.
+    pub preview: text_editor::Content,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +44,8 @@ pub enum ExportMessage {
     Format(Format),
     Header(bool),
     Table(String),
+    /// Selecting or scrolling in the preview (edits are ignored).
+    Preview(text_editor::Action),
     Copy,
     Save,
     Cancel,
@@ -61,12 +67,12 @@ pub enum ExportAction {
 impl ExportDialog {
     pub fn new(
         tab: TabId,
+        rs: &ResultSet,
         selection: Option<Block>,
-        all: Block,
         table: String,
         file_stem: String,
     ) -> Self {
-        Self {
+        let mut dialog = Self {
             tab,
             scope: if selection.is_some() {
                 Scope::Selection
@@ -78,9 +84,26 @@ impl ExportDialog {
             table,
             file_stem,
             selection,
-            all,
+            all: Block::all(rs),
             generation: 0,
+            preview: text_editor::Content::new(),
+        };
+        dialog.refresh_preview(rs);
+        dialog
+    }
+
+    /// The first rows only, so a big export stays fast.
+    fn refresh_preview(&mut self, rs: &ResultSet) {
+        let block = self.block();
+        let head = Block {
+            rows: block.rows.start..block.rows.end.min(block.rows.start + PREVIEW_ROWS),
+            cols: block.cols.clone(),
+        };
+        let mut preview = export(rs, &head, self.format, &self.options());
+        if block.rows.len() > PREVIEW_ROWS {
+            preview.push_str(&format!("… {} more rows", block.rows.len() - PREVIEW_ROWS));
         }
+        self.preview = text_editor::Content::with_text(&preview);
     }
 
     fn block(&self) -> &Block {
@@ -107,6 +130,12 @@ impl ExportDialog {
             ExportMessage::Format(f) => self.format = f,
             ExportMessage::Header(h) => self.header = h,
             ExportMessage::Table(t) => self.table = t,
+            ExportMessage::Preview(action) => {
+                if !action.is_edit() {
+                    self.preview.perform(action);
+                }
+                return ExportAction::None;
+            }
             ExportMessage::Copy => {
                 let what = format!("{} as {}", self.block().size_label(), self.format.label());
                 return ExportAction::Copy(self.text(rs), what);
@@ -120,10 +149,12 @@ impl ExportDialog {
             }
             ExportMessage::Cancel => return ExportAction::Cancel,
         }
+        // Scope, format, header or table changed.
+        self.refresh_preview(rs);
         ExportAction::None
     }
 
-    pub fn view<'a>(&'a self, rs: &'a ResultSet) -> Element<'a, ExportMessage> {
+    pub fn view<'a>(&'a self) -> Element<'a, ExportMessage> {
         let scope_button = |scope: Scope, label: String, enabled: bool| {
             button(text(label))
                 .style(style::toggle(self.scope == scope))
@@ -174,22 +205,17 @@ impl ExportDialog {
             );
         }
 
-        // Preview: the first rows only, so a big export stays fast.
         let block = self.block();
-        let head = Block {
-            rows: block.rows.start..block.rows.end.min(block.rows.start + PREVIEW_ROWS),
-            cols: block.cols.clone(),
-        };
-        let mut preview = export(rs, &head, self.format, &self.options());
-        if block.rows.len() > PREVIEW_ROWS {
-            preview.push_str(&format!("… {} more rows", block.rows.len() - PREVIEW_ROWS));
-        }
-        let preview = container(text(preview).font(style::MONO).size(style::size::SMALL))
-            .padding(8)
-            .width(Fill)
-            .height(Length::Fixed(220.0))
-            .clip(true)
-            .style(style::pane);
+        let preview = container(
+            text_editor(&self.preview)
+                .on_action(ExportMessage::Preview)
+                .font(style::MONO)
+                .size(style::size::SMALL)
+                .height(Fill),
+        )
+        .height(Length::Fixed(220.0))
+        .clip(true)
+        .style(style::pane);
 
         let empty = block.is_empty();
         let buttons = row![
@@ -261,8 +287,7 @@ mod tests {
     }
 
     fn dialog(selection: Option<Block>) -> ExportDialog {
-        let rs = rs();
-        ExportDialog::new(1, selection, Block::all(&rs), "`d`.`t`".into(), "t".into())
+        ExportDialog::new(1, &rs(), selection, "`d`.`t`".into(), "t".into())
     }
 
     fn copied(d: &mut ExportDialog) -> String {
@@ -323,5 +348,27 @@ mod tests {
             ExportAction::Save { file_name, .. } => assert_eq!(file_name, "t.md"),
             _ => panic!("expected a save"),
         }
+    }
+
+    #[test]
+    fn the_preview_shows_the_export_and_follows_the_options() {
+        let mut d = dialog(None);
+        assert_eq!(d.preview.text(), "id,name\n1,Ada\n2,\n");
+        d.update(ExportMessage::Header(false), &rs());
+        assert_eq!(d.preview.text(), "1,Ada\n2,\n");
+    }
+
+    #[test]
+    fn the_preview_can_be_selected_but_not_edited() {
+        use iced::widget::text_editor::{Action, Edit};
+        let mut d = dialog(None);
+        let before = d.preview.text();
+        d.update(
+            ExportMessage::Preview(Action::Edit(Edit::Insert('x'))),
+            &rs(),
+        );
+        assert_eq!(d.preview.text(), before);
+        d.update(ExportMessage::Preview(Action::SelectAll), &rs());
+        assert_eq!(d.preview.selection().as_deref(), Some(before.as_str()));
     }
 }

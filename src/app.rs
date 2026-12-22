@@ -978,8 +978,7 @@ impl App {
             _ => ("`result`".to_string(), "result".to_string()),
         };
         let generation = t.kind.query().map_or(0, |q| q.generation);
-        let mut dialog =
-            ExportDialog::new(tab, self.selection_block(tab), Block::all(rs), table, stem);
+        let mut dialog = ExportDialog::new(tab, rs, self.selection_block(tab), table, stem);
         dialog.generation = generation;
         self.export_dialog = Some(dialog);
         self.export_opened = Some(self.motion.now);
