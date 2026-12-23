@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
+use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
     AppConfig, Cell, ConnId, ConnectionConfig, DriverKind, ForeignKey, PeekRow, ResultSet, RowEdit,
     RowKey, ServerInfo, TableInfo, TableProps, TableStructure,
@@ -111,6 +112,13 @@ pub struct FakeDatabase {
     pub sessions: Arc<Mutex<usize>>,
     /// When set, the next statement a session executes fails with it.
     pub session_error: Arc<Mutex<Option<DbError>>>,
+    /// When set, the next session fails to open with it.
+    pub open_error: Arc<Mutex<Option<DbError>>>,
+    /// When set, the next `in_transaction` check fails with it.
+    pub probe_error: Arc<Mutex<Option<DbError>>>,
+    /// What sessions report as the server's transaction state. They follow
+    /// begin, commit, rollback and the statements they run; a test may set it.
+    pub in_transaction: Arc<Mutex<bool>>,
 }
 
 impl Default for FakeDatabase {
@@ -124,6 +132,9 @@ impl Default for FakeDatabase {
             executed: Arc::default(),
             sessions: Arc::default(),
             session_error: Arc::default(),
+            open_error: Arc::default(),
+            probe_error: Arc::default(),
+            in_transaction: Arc::default(),
         }
     }
 }
@@ -221,11 +232,16 @@ impl Database for FakeDatabase {
     }
 
     async fn open_session(&self) -> Result<Arc<dyn Session>, DbError> {
+        if let Some(e) = self.open_error.lock().unwrap().take() {
+            return Err(e);
+        }
         *self.sessions.lock().unwrap() += 1;
         Ok(Arc::new(FakeSession {
             result: self.result.clone(),
             executed: self.executed.clone(),
             error: self.session_error.clone(),
+            probe_error: self.probe_error.clone(),
+            in_transaction: self.in_transaction.clone(),
         }))
     }
 }
@@ -235,6 +251,8 @@ struct FakeSession {
     result: ResultSet,
     executed: Arc<Mutex<Vec<String>>>,
     error: Arc<Mutex<Option<DbError>>>,
+    probe_error: Arc<Mutex<Option<DbError>>>,
+    in_transaction: Arc<Mutex<bool>>,
 }
 
 impl FakeSession {
@@ -244,6 +262,10 @@ impl FakeSession {
         }
         self.executed.lock().unwrap().push(sql.into());
         Ok(())
+    }
+
+    fn set_in_transaction(&self, open: bool) {
+        *self.in_transaction.lock().unwrap() = open;
     }
 }
 
@@ -256,22 +278,46 @@ impl Session for FakeSession {
         _max_rows: usize,
     ) -> Result<Vec<ResultSet>, DbError> {
         self.log(sql)?;
+        for range in sql::split_statements(sql) {
+            match sql::transaction_effect(&sql[range]) {
+                TxEffect::Begin => self.set_in_transaction(true),
+                TxEffect::Commit | TxEffect::Rollback | TxEffect::ImplicitCommit => {
+                    self.set_in_transaction(false);
+                }
+                TxEffect::None => {}
+            }
+        }
         Ok(vec![self.result.clone()])
     }
 
     async fn begin(&self) -> Result<(), DbError> {
-        self.log("START TRANSACTION")
+        self.log("START TRANSACTION")?;
+        self.set_in_transaction(true);
+        Ok(())
     }
 
     async fn commit(&self) -> Result<(), DbError> {
-        self.log("COMMIT")
+        self.log("COMMIT")?;
+        self.set_in_transaction(false);
+        Ok(())
     }
 
     async fn rollback(&self) -> Result<(), DbError> {
-        self.log("ROLLBACK")
+        self.log("ROLLBACK")?;
+        self.set_in_transaction(false);
+        Ok(())
+    }
+
+    async fn in_transaction(&self) -> Result<bool, DbError> {
+        if let Some(e) = self.probe_error.lock().unwrap().take() {
+            return Err(e);
+        }
+        Ok(*self.in_transaction.lock().unwrap())
     }
 
     async fn close(&self) -> Result<(), DbError> {
-        self.log("CLOSE")
+        self.log("CLOSE")?;
+        self.set_in_transaction(false);
+        Ok(())
     }
 }

@@ -97,6 +97,10 @@ pub trait Session: Send + Sync {
     async fn commit(&self) -> Result<(), DbError>;
     async fn rollback(&self) -> Result<(), DbError>;
 
+    /// Whether the server has a transaction open on this session, as it
+    /// says itself. Also a cheap check that the session still works.
+    async fn in_transaction(&self) -> Result<bool, DbError>;
+
     /// Rolls back what is still open and closes the connection.
     async fn close(&self) -> Result<(), DbError>;
 }

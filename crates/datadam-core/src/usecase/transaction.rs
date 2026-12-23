@@ -30,23 +30,45 @@ pub struct Transaction {
 pub enum TxNotice {
     /// `statement` committed the open transaction implicitly (DDL and the like).
     ImplicitCommit { statement: String },
+    /// A statement failed and the server rolled back the open transaction
+    /// (a deadlock, for one).
+    RolledBack,
+    /// The server ended the open transaction for a reason the script does
+    /// not show (`SET autocommit = 1`, for one).
+    Ended,
+}
+
+/// A finished run of a SQL tab.
+#[derive(Clone, Copy, Debug)]
+pub struct RunOutcome<'a> {
+    /// The tab asked for `START TRANSACTION` before the script.
+    pub began: bool,
+    pub script: &'a str,
+    /// The whole script ran; a failed run stopped at some statement.
+    pub ok: bool,
+    /// Whether the server says a transaction is open after the run, if it
+    /// could tell. The server's word beats what the script suggests.
+    pub in_transaction: Option<bool>,
 }
 
 impl Transaction {
     /// Whether the tab must start a transaction before running `script`.
     ///
     /// Only in manual-commit mode, on a connection that allows writes, when
-    /// nothing is open yet and the first statement that matters is one that
-    /// changes data inside a transaction. A script that starts its own
-    /// transaction, or begins with DDL (which commits anyway), gets none.
+    /// nothing is open yet and the first statement that matters changes data.
+    /// A script that starts its own transaction, sets transactions up, or
+    /// begins with DDL (which commits anyway) gets none.
     pub fn needs_begin(&self, commit: CommitMode, mode: ConnectionMode, script: &str) -> bool {
         if commit != CommitMode::Manual || !mode.allows_writes() || self.open {
             return false;
         }
         for range in sql::split_statements(script) {
             let stmt = &script[range];
+            if sql::configures_transactions(stmt) {
+                return false;
+            }
             match sql::transaction_effect(stmt) {
-                TxEffect::None if sql::is_write(stmt) => return true,
+                TxEffect::None if sql::changes_data(stmt) => return true,
                 TxEffect::None => {}
                 _ => return false,
             }
@@ -54,15 +76,80 @@ impl Transaction {
         false
     }
 
-    /// Follows `script` after it ran successfully. `began` says the tab sent
-    /// `START TRANSACTION` before it.
-    pub fn after_run(&mut self, began: bool, script: &str) -> Option<TxNotice> {
-        if began {
+    /// Follows a finished run.
+    pub fn after_run(&mut self, run: RunOutcome<'_>) -> Option<TxNotice> {
+        let was_open = self.open;
+        if run.began {
             self.start();
         }
+        let mut notice = if run.ok {
+            self.follow_script(run.script)
+        } else {
+            None
+        };
+        match run.in_transaction {
+            None => {}
+            Some(true) if !self.open => {
+                // Opened by something the app did not follow: autocommit
+                // off, or the user's BEGIN before the failing statement.
+                self.open = true;
+                self.statements = if run.ok {
+                    statements(run.script)
+                        .filter(|s| sql::changes_data(s))
+                        .count()
+                } else {
+                    0
+                };
+            }
+            Some(true) => {}
+            Some(false) if self.open => {
+                if notice.is_none() {
+                    notice = if run.ok {
+                        (was_open || run.began).then_some(TxNotice::Ended)
+                    } else {
+                        ended_by_failed_run(run.script, was_open)
+                    };
+                }
+                self.end();
+            }
+            Some(false) => {}
+        }
+        notice
+    }
+
+    /// Follows Commit or Rollback; `ok` says it succeeded. Returns whether
+    /// it failed and yet the server ended the transaction, which then was
+    /// rolled back.
+    pub fn after_end(&mut self, ok: bool, in_transaction: Option<bool>) -> bool {
+        match in_transaction {
+            Some(true) => false,
+            Some(false) => {
+                self.end();
+                !ok
+            }
+            None => {
+                if ok {
+                    self.end();
+                }
+                false
+            }
+        }
+    }
+
+    /// The transaction ended: committed, rolled back, or its session is gone.
+    pub fn end(&mut self) {
+        *self = Self::default();
+    }
+
+    fn start(&mut self) {
+        self.open = true;
+        self.statements = 0;
+    }
+
+    /// Follows a script that ran in full, statement by statement.
+    fn follow_script(&mut self, script: &str) -> Option<TxNotice> {
         let mut notice = None;
-        for range in sql::split_statements(script) {
-            let stmt = &script[range];
+        for stmt in statements(script) {
             match sql::transaction_effect(stmt) {
                 TxEffect::Begin => {
                     // Starting a transaction commits the one that is open.
@@ -79,7 +166,7 @@ impl Transaction {
                     self.end();
                 }
                 TxEffect::None => {
-                    if self.open && sql::is_write(stmt) {
+                    if self.open && sql::changes_data(stmt) {
                         self.statements += 1;
                     }
                 }
@@ -87,25 +174,27 @@ impl Transaction {
         }
         notice
     }
+}
 
-    /// Follows a run that failed. The server stops at the failing statement
-    /// and keeps what ran before it, so an open transaction stays open; one the
-    /// tab started for this run is open too.
-    pub fn after_failed_run(&mut self, began: bool) {
-        if began {
-            self.start();
+fn statements(script: &str) -> impl Iterator<Item = &str> {
+    sql::split_statements(script)
+        .into_iter()
+        .map(|r| &script[r])
+}
+
+/// Why a failed run ended a transaction that was open before it: DDL in the
+/// script commits even when it fails; a COMMIT or ROLLBACK of the user's
+/// needs no word; otherwise the server rolled it back.
+fn ended_by_failed_run(script: &str, was_open: bool) -> Option<TxNotice> {
+    let mut ended_by_user = false;
+    for stmt in statements(script) {
+        match sql::transaction_effect(stmt) {
+            TxEffect::ImplicitCommit => return was_open.then(|| implicit(stmt)),
+            TxEffect::Commit | TxEffect::Rollback => ended_by_user = true,
+            _ => {}
         }
     }
-
-    /// The transaction ended: committed, rolled back, or its session is gone.
-    pub fn end(&mut self) {
-        *self = Self::default();
-    }
-
-    fn start(&mut self) {
-        self.open = true;
-        self.statements = 0;
-    }
+    (was_open && !ended_by_user).then_some(TxNotice::RolledBack)
 }
 
 fn implicit(statement: &str) -> TxNotice {
@@ -130,6 +219,34 @@ mod tests {
         }
     }
 
+    /// A run whose transaction state the server did not report.
+    fn ran(began: bool, script: &str) -> RunOutcome<'_> {
+        RunOutcome {
+            began,
+            script,
+            ok: true,
+            in_transaction: None,
+        }
+    }
+
+    fn failed(began: bool, script: &str, in_transaction: Option<bool>) -> RunOutcome<'_> {
+        RunOutcome {
+            began,
+            script,
+            ok: false,
+            in_transaction,
+        }
+    }
+
+    fn reported(began: bool, script: &str, in_transaction: bool) -> RunOutcome<'_> {
+        RunOutcome {
+            began,
+            script,
+            ok: true,
+            in_transaction: Some(in_transaction),
+        }
+    }
+
     #[test]
     fn manual_mode_begins_before_the_first_write() {
         let tx = closed();
@@ -143,11 +260,17 @@ mod tests {
             Cautious,
             "SELECT 1; DELETE FROM t WHERE id = 1"
         ));
+        assert!(tx.needs_begin(
+            CommitMode::Manual,
+            Normal,
+            "SET @x = 1; UPDATE t SET a = @x WHERE id = 1"
+        ));
     }
 
     #[test]
-    fn reads_never_begin() {
+    fn reads_and_variables_never_begin() {
         assert!(!closed().needs_begin(CommitMode::Manual, Normal, "SELECT * FROM t"));
+        assert!(!closed().needs_begin(CommitMode::Manual, Normal, "SET @x = 1; SELECT @x"));
     }
 
     #[test]
@@ -171,39 +294,54 @@ mod tests {
     }
 
     #[test]
-    fn a_begun_run_opens_and_counts_its_writes() {
+    fn scripts_that_set_up_transactions_first_get_none() {
+        let tx = closed();
+        assert!(!tx.needs_begin(
+            CommitMode::Manual,
+            Normal,
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; START TRANSACTION; UPDATE t SET a = 1"
+        ));
+        assert!(!tx.needs_begin(
+            CommitMode::Manual,
+            Normal,
+            "SET autocommit = 0; UPDATE t SET a = 1 WHERE id = 1"
+        ));
+    }
+
+    #[test]
+    fn a_begun_run_opens_and_counts_its_data_changes() {
         let mut tx = closed();
-        let notice = tx.after_run(
+        let notice = tx.after_run(ran(
             true,
-            "UPDATE t SET a = 1 WHERE id = 1; SELECT 1; DELETE FROM t WHERE id = 2",
-        );
+            "UPDATE t SET a = 1 WHERE id = 1; SELECT 1; SET @x = 2; DELETE FROM t WHERE id = 2",
+        ));
         assert_eq!(notice, None);
         assert_eq!(tx, open(2));
-        tx.after_run(false, "INSERT INTO t VALUES (3)");
+        tx.after_run(reported(false, "INSERT INTO t VALUES (3)", true));
         assert_eq!(tx, open(3));
     }
 
     #[test]
     fn commit_and_rollback_typed_by_the_user_end_it() {
         let mut tx = open(2);
-        tx.after_run(false, "COMMIT");
+        tx.after_run(ran(false, "COMMIT"));
         assert_eq!(tx, closed());
         let mut tx = open(1);
-        tx.after_run(false, "rollback");
+        tx.after_run(reported(false, "rollback", false));
         assert_eq!(tx, closed());
     }
 
     #[test]
     fn begin_typed_by_the_user_opens_one_in_any_mode() {
         let mut tx = closed();
-        tx.after_run(false, "BEGIN; UPDATE t SET a = 1 WHERE id = 1");
+        tx.after_run(ran(false, "BEGIN; UPDATE t SET a = 1 WHERE id = 1"));
         assert_eq!(tx, open(1));
     }
 
     #[test]
     fn ddl_commits_the_open_transaction_and_says_so() {
         let mut tx = open(2);
-        let notice = tx.after_run(false, "ALTER TABLE t ADD c INT");
+        let notice = tx.after_run(reported(false, "ALTER TABLE t ADD c INT", false));
         assert_eq!(
             notice,
             Some(TxNotice::ImplicitCommit {
@@ -216,24 +354,121 @@ mod tests {
     #[test]
     fn ddl_without_an_open_transaction_says_nothing() {
         let mut tx = closed();
-        assert_eq!(tx.after_run(false, "CREATE TABLE t (id INT)"), None);
+        assert_eq!(tx.after_run(ran(false, "CREATE TABLE t (id INT)")), None);
     }
 
     #[test]
     fn begin_inside_an_open_transaction_commits_it() {
         let mut tx = open(1);
-        let notice = tx.after_run(false, "START TRANSACTION");
+        let notice = tx.after_run(ran(false, "START TRANSACTION"));
         assert!(matches!(notice, Some(TxNotice::ImplicitCommit { .. })));
         assert_eq!(tx, open(0));
     }
 
     #[test]
-    fn a_failed_begun_run_leaves_the_transaction_open() {
+    fn without_a_report_a_failed_begun_run_leaves_the_transaction_open() {
         let mut tx = closed();
-        tx.after_failed_run(true);
+        tx.after_run(failed(true, "UPDATE t SET a = 1", None));
         assert_eq!(tx, open(0));
         let mut tx = open(2);
-        tx.after_failed_run(false);
+        tx.after_run(failed(false, "UPDATE t SET a = 1", None));
+        assert_eq!(tx, open(2));
+    }
+
+    #[test]
+    fn the_server_ending_a_transaction_after_an_error_is_a_rollback() {
+        // A deadlock: InnoDB rolls back the whole transaction.
+        let mut tx = open(3);
+        let notice = tx.after_run(failed(
+            false,
+            "UPDATE t SET a = 1 WHERE id = 1",
+            Some(false),
+        ));
+        assert_eq!(notice, Some(TxNotice::RolledBack));
+        assert_eq!(tx, closed());
+    }
+
+    #[test]
+    fn failed_ddl_still_commits_the_open_transaction() {
+        let mut tx = open(2);
+        let notice = tx.after_run(failed(false, "DROP TABLE missing", Some(false)));
+        assert_eq!(
+            notice,
+            Some(TxNotice::ImplicitCommit {
+                statement: "DROP TABLE missing".into()
+            })
+        );
+        assert_eq!(tx, closed());
+    }
+
+    #[test]
+    fn a_failed_run_that_committed_first_ends_quietly() {
+        let mut tx = closed();
+        let notice = tx.after_run(failed(
+            true,
+            "UPDATE t SET a = 1 WHERE id = 1; COMMIT; UPDATE bogus SET a = 1",
+            Some(false),
+        ));
+        assert_eq!(notice, None);
+        assert_eq!(tx, closed());
+    }
+
+    #[test]
+    fn a_failed_begin_leaves_nothing_open() {
+        // The session could not be opened, so the tab's own START TRANSACTION never ran.
+        let mut tx = closed();
+        assert_eq!(
+            tx.after_run(failed(true, "UPDATE t SET a = 1", Some(false))),
+            None
+        );
+        assert_eq!(tx, closed());
+    }
+
+    #[test]
+    fn a_users_begin_before_a_failure_stays_open() {
+        let mut tx = closed();
+        tx.after_run(failed(
+            false,
+            "BEGIN; UPDATE a SET x = 1 WHERE id = 1; UPDATE bogus SET x = 1",
+            Some(true),
+        ));
+        assert!(tx.open);
+    }
+
+    #[test]
+    fn autocommit_off_opens_a_transaction_the_server_reports() {
+        let mut tx = closed();
+        tx.after_run(reported(
+            false,
+            "SET autocommit = 0; UPDATE t SET a = 1 WHERE id = 1",
+            true,
+        ));
+        assert_eq!(tx, open(1));
+    }
+
+    #[test]
+    fn the_server_ending_a_transaction_after_a_good_run_says_so() {
+        let mut tx = open(1);
+        let notice = tx.after_run(reported(false, "SET autocommit = 1", false));
+        assert_eq!(notice, Some(TxNotice::Ended));
+        assert_eq!(tx, closed());
+    }
+
+    #[test]
+    fn ending_follows_the_server() {
+        let mut tx = open(2);
+        assert!(!tx.after_end(true, None));
+        assert_eq!(tx, closed());
+
+        // The commit failed and the server rolled back (a deadlock at commit).
+        let mut tx = open(2);
+        assert!(tx.after_end(false, Some(false)));
+        assert_eq!(tx, closed());
+
+        let mut tx = open(2);
+        assert!(!tx.after_end(false, Some(true)));
+        assert_eq!(tx, open(2));
+        assert!(!tx.after_end(false, None));
         assert_eq!(tx, open(2));
     }
 }

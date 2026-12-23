@@ -437,6 +437,38 @@ fn top_level_words(statement: &str) -> Vec<String> {
     words
 }
 
+/// Whether a statement changes table data, the kind of change a transaction
+/// can roll back. Narrower than [`is_write`]: `SET`, `KILL`, DDL and the like
+/// are not counted. An executable comment counts, as it may hide anything.
+pub fn changes_data(statement: &str) -> bool {
+    if !is_write(statement) {
+        return false;
+    }
+    match top_level_words(statement).first() {
+        None => true,
+        Some(w) => {
+            matches!(
+                w.as_str(),
+                "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "LOAD" | "CALL" | "EXECUTE"
+            ) || READ_STARTS.contains(&w.as_str())
+        }
+    }
+}
+
+/// Whether a statement sets how transactions work: `SET [SESSION]
+/// TRANSACTION …` or `SET autocommit = …`. Such a statement must run outside
+/// a transaction the app starts on its own.
+pub fn configures_transactions(statement: &str) -> bool {
+    let words = top_level_words(statement);
+    if words.first().map(String::as_str) != Some("SET") {
+        return false;
+    }
+    words[1..].iter().any(|w| {
+        let name = w.trim_start_matches('@');
+        name == "TRANSACTION" || name.rsplit('.').next() == Some("AUTOCOMMIT")
+    })
+}
+
 /// What a statement does to an open transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxEffect {
@@ -631,6 +663,56 @@ mod tests {
             unbounded_writes(script),
             vec!["DELETE FROM u", "UPDATE v SET b = 2"]
         );
+    }
+
+    #[test]
+    fn only_data_changes_count_as_changing_data() {
+        for w in [
+            "INSERT INTO t VALUES (1)",
+            "update t set a = 1",
+            "DELETE FROM t WHERE id = 1",
+            "REPLACE INTO t VALUES (1)",
+            "LOAD DATA INFILE 'x' INTO TABLE t",
+            "CALL p()",
+            "WITH x AS (SELECT 1) DELETE FROM t",
+            "/*! DELETE FROM t */",
+        ] {
+            assert!(changes_data(w), "{w}");
+        }
+        for r in [
+            "SELECT * FROM t",
+            "SET @x = 1",
+            "SET NAMES utf8mb4",
+            "SHOW TABLES",
+            "USE shop",
+            "KILL 12",
+            "ALTER TABLE t ADD c INT",
+            "",
+        ] {
+            assert!(!changes_data(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn transaction_settings_are_recognised() {
+        for s in [
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET SESSION TRANSACTION READ WRITE",
+            "set autocommit = 0",
+            "SET @@autocommit = 0",
+            "SET @@session.autocommit = 1",
+            "SET SESSION autocommit = 0",
+        ] {
+            assert!(configures_transactions(s), "{s}");
+        }
+        for s in [
+            "SET @x = 1",
+            "SET NAMES utf8mb4",
+            "SELECT 'SET autocommit'",
+            "UPDATE t SET autocommit = 0",
+        ] {
+            assert!(!configures_transactions(s), "{s}");
+        }
     }
 
     #[test]
