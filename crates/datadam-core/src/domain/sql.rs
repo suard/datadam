@@ -406,9 +406,23 @@ pub fn unbounded_writes(sql: &str) -> Vec<&str> {
 }
 
 fn is_unbounded_write(statement: &str) -> bool {
-    // The words outside any parentheses, upper-cased.
+    let words = top_level_words(statement);
+    let kind = match words.first().map(String::as_str) {
+        // After a CTE the statement itself starts with its first verb.
+        Some("WITH") => words
+            .iter()
+            .map(String::as_str)
+            .find(|w| matches!(*w, "SELECT" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE")),
+        first => first,
+    };
+    matches!(kind, Some("UPDATE" | "DELETE")) && !words.iter().any(|w| w == "WHERE")
+}
+
+/// The words of `statement` outside any parentheses, upper-cased. Strings,
+/// quoted identifiers, comments and numbers are left out.
+fn top_level_words(statement: &str) -> Vec<String> {
     let mut depth = 0usize;
-    let mut words: Vec<String> = Vec::new();
+    let mut words = Vec::new();
     for tok in tokenize(statement) {
         let text = &statement[tok.range.clone()];
         match tok.kind {
@@ -420,15 +434,42 @@ fn is_unbounded_write(statement: &str) -> bool {
             _ => {}
         }
     }
-    let kind = match words.first().map(String::as_str) {
-        // After a CTE the statement itself starts with its first verb.
-        Some("WITH") => words
-            .iter()
-            .map(String::as_str)
-            .find(|w| matches!(*w, "SELECT" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE")),
-        first => first,
-    };
-    matches!(kind, Some("UPDATE" | "DELETE")) && !words.iter().any(|w| w == "WHERE")
+    words
+}
+
+/// What a statement does to an open transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxEffect {
+    /// Nothing: it runs inside the transaction (or outside one).
+    None,
+    /// `BEGIN` or `START TRANSACTION`.
+    Begin,
+    /// `COMMIT`.
+    Commit,
+    /// `ROLLBACK` (not to a savepoint).
+    Rollback,
+    /// A statement that MySQL and MariaDB commit implicitly, together with
+    /// whatever was open: DDL, `GRANT`, `LOCK TABLES` and the like.
+    ImplicitCommit,
+}
+
+/// How `statement` affects a transaction.
+pub fn transaction_effect(statement: &str) -> TxEffect {
+    let words = top_level_words(statement);
+    let word = |i: usize| words.get(i).map(String::as_str);
+    match word(0) {
+        // `BEGIN NOT ATOMIC` starts a compound statement, not a transaction.
+        Some("BEGIN") if word(1) != Some("NOT") => TxEffect::Begin,
+        Some("START") if word(1) == Some("TRANSACTION") => TxEffect::Begin,
+        Some("COMMIT") => TxEffect::Commit,
+        Some("ROLLBACK") if word(1) != Some("TO") && word(2) != Some("TO") => TxEffect::Rollback,
+        Some("CREATE" | "DROP") if word(1) == Some("TEMPORARY") => TxEffect::None,
+        Some(
+            "ALTER" | "CREATE" | "DROP" | "TRUNCATE" | "RENAME" | "GRANT" | "REVOKE" | "LOCK"
+            | "UNLOCK" | "ANALYZE" | "OPTIMIZE" | "REPAIR",
+        ) => TxEffect::ImplicitCommit,
+        _ => TxEffect::None,
+    }
 }
 
 #[cfg(test)]
@@ -590,5 +631,35 @@ mod tests {
             unbounded_writes(script),
             vec!["DELETE FROM u", "UPDATE v SET b = 2"]
         );
+    }
+
+    #[test]
+    fn transaction_statements_are_recognised() {
+        use TxEffect::*;
+        for (sql, effect) in [
+            ("BEGIN", Begin),
+            ("begin work", Begin),
+            ("START TRANSACTION", Begin),
+            ("start transaction read only", Begin),
+            ("COMMIT", Commit),
+            ("commit work", Commit),
+            ("ROLLBACK", Rollback),
+            ("ROLLBACK TO SAVEPOINT a", None),
+            ("SAVEPOINT a", None),
+            ("BEGIN NOT ATOMIC SELECT 1; END", None),
+            ("ALTER TABLE t ADD c INT", ImplicitCommit),
+            ("create table t (id int)", ImplicitCommit),
+            ("CREATE TEMPORARY TABLE t (id INT)", None),
+            ("DROP TABLE t", ImplicitCommit),
+            ("DROP TEMPORARY TABLE t", None),
+            ("TRUNCATE TABLE t", ImplicitCommit),
+            ("RENAME TABLE a TO b", ImplicitCommit),
+            ("GRANT SELECT ON *.* TO u", ImplicitCommit),
+            ("LOCK TABLES t WRITE", ImplicitCommit),
+            ("UPDATE t SET a = 1", None),
+            ("SELECT 'COMMIT'", None),
+        ] {
+            assert_eq!(transaction_effect(sql), effect, "{sql:?}");
+        }
     }
 }

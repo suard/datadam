@@ -6,3 +6,4 @@ pub mod fk_cache;
 pub mod passwords;
 pub mod rows;
 pub mod run;
+pub mod transaction;
