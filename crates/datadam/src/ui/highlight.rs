@@ -7,7 +7,7 @@ use iced::{Color, Font, Theme, color};
 
 use datadam_core::domain::sql::{LexState, TokenKind, tokenize_line};
 
-/// Line-by-line highlighter on top of [`crate::sql`]'s tokenizer. It remembers
+/// Line-by-line highlighter on top of [`datadam_core::domain::sql`]'s tokenizer. It remembers
 /// the lexer state at the start of every line, so block comments and strings
 /// that span lines are colored correctly.
 pub struct SqlHighlighter {

@@ -140,7 +140,8 @@ crates/
 └── datadam/             the iced app
     └── src/
         ├── main.rs      picks the adapters and starts the application
-        ├── app.rs       UI state, Message, update and subscriptions
+        ├── app/         UI state, Message and App::update, one module per topic
+        │                (grid, query, data, connections, peek, keys, …)
         ├── worker.rs    runs port calls as async tasks, off the UI thread
         └── ui/          layout, navigator, tabs, result grid, dialogs, styles
 ```

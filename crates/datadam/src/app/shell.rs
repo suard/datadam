@@ -1,0 +1,220 @@
+//! The window around the work: view, subscriptions, animation, toasts, the log,
+//! menus, the clipboard and quitting.
+
+use super::*;
+
+impl App {
+    pub(super) fn on_frame(&mut self) -> Task<Message> {
+        self.expire_toasts();
+        Task::none()
+    }
+
+    pub(super) fn dismiss_toast(&mut self, id: u64) -> Task<Message> {
+        if let Some(t) = self.toasts.iter_mut().find(|t| t.id == id) {
+            t.closing.get_or_insert(self.motion.now);
+        }
+        self.expire_toasts();
+        Task::none()
+    }
+
+    pub(super) fn toggle_animations(&mut self) -> Task<Message> {
+        self.motion.enabled = !self.motion.enabled;
+        let state = if self.motion.enabled { "on" } else { "off" };
+        self.toast(ToastKind::Info, format!("Animations {state}"), "");
+        Task::none()
+    }
+
+    pub(super) fn escape(&mut self) -> Task<Message> {
+        if self.menu.is_some() {
+            self.menu = None;
+        } else if self.fk_peek.is_some() {
+            self.fk_peek = None;
+        } else if self.dialog.is_some() {
+            self.dialog = None;
+        } else if self.password_prompt.is_some() {
+            return self.update(Message::PromptCancel);
+        } else if self.confirm_run.is_some() {
+            self.confirm_run = None;
+        } else if self.export_dialog.is_some() {
+            self.export_dialog = None;
+        } else if self.confirm_delete.is_some() && !self.deleting {
+            self.confirm_delete = None;
+        } else if self
+            .row_editor
+            .as_ref()
+            .is_some_and(|e| !matches!(e.status, crate::ui::row_editor::Status::Saving))
+        {
+            self.row_editor = None;
+        } else if self.active_pane() == ActivePane::Grid
+            && let Some(q) = self.active_query_mut()
+        {
+            q.selection = None;
+        }
+        Task::none()
+    }
+
+    pub(super) fn show_menu(&mut self, menu: Menu) -> Task<Message> {
+        self.fk_peek = None;
+        if let Menu::Table(conn, db, table) = &menu {
+            self.selected = Some(Node::Table(*conn, db.clone(), table.clone()));
+        }
+        // Right-click outside the selection selects that cell instead.
+        if let Menu::Cell { tab, row, col } = menu
+            && self
+                .selection_block(tab)
+                .is_none_or(|b| !b.contains(row, col))
+            && let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut())
+        {
+            q.selection = Some(GridSelection {
+                anchor: (row, col),
+                focus: (row, col),
+                dragging: false,
+            });
+        }
+        let at = self.pointer.position();
+        self.open_menu(menu, at);
+        Task::none()
+    }
+
+    pub(super) fn show_menu_at(&mut self, menu: Menu, at: Point) -> Task<Message> {
+        self.open_menu(menu, at);
+        Task::none()
+    }
+
+    pub(super) fn close_menu(&mut self) -> Task<Message> {
+        self.menu = None;
+        Task::none()
+    }
+
+    pub(super) fn set_theme(&mut self, theme: ThemeChoice) -> Task<Message> {
+        self.theme = theme;
+        Task::none()
+    }
+
+    pub(super) fn resize_panes(&mut self, e: pane_grid::ResizeEvent) -> Task<Message> {
+        self.panes.resize(e.split, e.ratio);
+        Task::none()
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        ui::view(self)
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![
+            window::close_requests().map(|_| Message::CloseRequested),
+            event::listen_with(shortcut),
+        ];
+        let waiting = self.is_busy() || !self.toasts.is_empty();
+        if self.motion.enabled && (waiting || self.motion.now < self.animate_until) {
+            // Draw every frame while something moves.
+            subs.push(window::frames().map(Message::Frame));
+        } else if waiting {
+            // Still update elapsed times and expire toasts, just less often.
+            subs.push(iced::time::every(Duration::from_millis(200)).map(Message::Frame));
+        }
+        Subscription::batch(subs)
+    }
+
+    /// Something is waiting for the worker (spinners need frames).
+    pub(super) fn is_busy(&self) -> bool {
+        self.tabs.iter().any(|t| t.kind.is_busy())
+            || self.conns.values().any(ConnState::is_busy)
+            || self
+                .dialog
+                .as_ref()
+                .is_some_and(|d| matches!(d.test, TestState::Running))
+    }
+
+    /// Keeps frames coming for a one-shot animation of `ms` milliseconds.
+    pub(super) fn animate(&mut self, ms: u64) {
+        let until = self.motion.now + Duration::from_millis(ms);
+        self.animate_until = self.animate_until.max(until);
+    }
+
+    pub(super) fn toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) {
+        let mut body: String = body.into();
+        if body.chars().count() > 220 {
+            body = body.chars().take(220).collect::<String>() + "…";
+        }
+        let ttl = match kind {
+            ToastKind::Error => Duration::from_secs(8),
+            _ => Duration::from_millis(3500),
+        };
+        self.toasts.push(Toast {
+            id: self.next_toast_id,
+            kind,
+            title: title.into(),
+            body,
+            born: self.motion.now,
+            ttl,
+            closing: None,
+        });
+        self.next_toast_id += 1;
+        // Too many: let the oldest one leave.
+        let open: Vec<usize> = (0..self.toasts.len())
+            .filter(|&i| self.toasts[i].closing.is_none())
+            .collect();
+        if open.len() > MAX_TOASTS {
+            self.toasts[open[0]].closing = Some(self.motion.now);
+        }
+    }
+
+    /// Starts the exit of expired toasts and drops the ones that are gone.
+    pub(super) fn expire_toasts(&mut self) {
+        let now = self.motion.now;
+        for t in &mut self.toasts {
+            if t.closing.is_none() && now.saturating_duration_since(t.born) >= t.ttl {
+                t.closing = Some(now);
+            }
+        }
+        let exit = Duration::from_millis(TOAST_EXIT_MS);
+        let animated = self.motion.enabled;
+        self.toasts.retain(|t| match t.closing {
+            Some(c) => animated && now.saturating_duration_since(c) < exit,
+            None => true,
+        });
+    }
+
+    pub(super) fn log(&mut self, msg: impl Into<String>) {
+        self.log_at = Some(self.motion.now);
+        self.animate(1500);
+        self.log.push(msg.into());
+        if self.log.len() > MAX_LOG {
+            self.log.remove(0);
+        }
+    }
+
+    pub(super) fn open_menu(&mut self, menu: Menu, at: Point) {
+        self.menu = Some(OpenMenu {
+            menu,
+            at,
+            opened: self.motion.now,
+        });
+        self.animate(200);
+    }
+
+    pub(super) fn copy(&mut self, text: String, what: &str) -> Task<Message> {
+        let chars = text.chars().count();
+        self.toast(
+            ToastKind::Info,
+            "Copied to clipboard",
+            format!("{what} · {chars} characters"),
+        );
+        iced::clipboard::write(text)
+    }
+
+    /// Disconnects everything, then quits.
+    pub(super) fn quit(&mut self) -> Task<Message> {
+        let ids: Vec<ConnId> = self.conns.keys().copied().collect();
+        let closing = ids
+            .into_iter()
+            .map(|id| Task::future(self.worker.run(Request::Disconnect(id))).discard());
+        Task::batch(closing).chain(iced::exit())
+    }
+}

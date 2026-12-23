@@ -1,0 +1,351 @@
+//! Worker responses: what the app does when a request comes back.
+
+use super::*;
+
+impl App {
+    pub(super) fn on_response(&mut self, resp: Response) -> Task<Message> {
+        self.handle_response(resp);
+        Task::none()
+    }
+
+    pub(super) fn handle_response(&mut self, resp: Response) {
+        match resp {
+            Response::ForeignKeys(conn, database, result) => {
+                if let Err(e) = &result {
+                    self.log(format!("Loading foreign keys of {database} failed: {e}"));
+                }
+                self.conns
+                    .entry(conn)
+                    .or_default()
+                    .fks
+                    .loaded(database, result);
+            }
+            Response::Referenced(id, result) => {
+                if let Some(peek) = &mut self.fk_peek {
+                    peek.loaded(id, result);
+                    self.animate(300);
+                }
+            }
+            Response::Connected(id, Ok(info)) => {
+                let name = self.conn_name(id);
+                self.log(format!("Connected to {name} ({})", info.label()));
+                if let Some(cfg) = self.config.get(id)
+                    && cfg.driver != info.flavor
+                {
+                    let msg = format!(
+                        "Note: {name} is configured as {} but the server is {}",
+                        cfg.driver.label(),
+                        info.flavor.label()
+                    );
+                    self.log(msg);
+                }
+                self.toast(
+                    ToastKind::Success,
+                    "Connected",
+                    format!("{name} · {}", info.label()),
+                );
+                let now = self.motion.now;
+                let state = self.conns.entry(id).or_default();
+                state.set_status(ConnStatus::Connected(info), now);
+                state.databases = Load::Loading;
+                let pending = std::mem::take(&mut state.pending);
+                self.send(Request::ListDatabases(id));
+                for req in pending {
+                    self.send(req);
+                }
+            }
+            Response::NeedPassword(id, reason) => {
+                let now = self.motion.now;
+                let state = self.conns.entry(id).or_default();
+                state.set_status(ConnStatus::Disconnected, now);
+                self.log(format!("{reason}; asking for the password"));
+                self.ask_password(
+                    id,
+                    format!("{reason}. The password is kept for this session only."),
+                );
+            }
+            Response::PasswordSaved(id, result) => {
+                if let Err(e) = result {
+                    let name = self.conn_name(id);
+                    self.log(format!("Password for {name} not saved: {e}"));
+                    self.toast(
+                        ToastKind::Error,
+                        "Password not saved",
+                        format!("{e}. It is kept for this session only."),
+                    );
+                }
+            }
+            Response::PasswordsMigrated(results) => {
+                let mut moved = 0;
+                let mut failed = None;
+                for (id, result) in results {
+                    match result {
+                        Ok(()) => {
+                            if let Some(mut cfg) = self.config.get(id).cloned() {
+                                cfg.legacy_password = None;
+                                self.config.upsert(cfg);
+                            }
+                            moved += 1;
+                        }
+                        Err(e) => failed = Some(e),
+                    }
+                }
+                if moved > 0 {
+                    self.save_config();
+                    self.log(format!(
+                        "Moved {moved} password(s) from the config file to the keychain"
+                    ));
+                    self.toast(
+                        ToastKind::Success,
+                        "Passwords moved to the keychain",
+                        format!("{moved} password(s) are no longer stored in plain text"),
+                    );
+                }
+                if let Some(e) = failed {
+                    self.log(format!("Passwords stay in the config file: {e}"));
+                    self.toast(
+                        ToastKind::Error,
+                        "Passwords still in plain text",
+                        format!("{e}. They are moved as soon as a keychain is available."),
+                    );
+                }
+            }
+            Response::Connected(id, Err(e)) => {
+                let name = self.conn_name(id);
+                self.log(format!("Connecting to {name} failed: {e}"));
+                self.toast(
+                    ToastKind::Error,
+                    format!("Could not connect to {name}"),
+                    e.clone(),
+                );
+                self.animate(900);
+                let now = self.motion.now;
+                let state = self.conns.entry(id).or_default();
+                state.set_status(ConnStatus::Failed(e.clone()), now);
+                self.drop_pending(id, &e);
+                self.fail_running_tabs(id, &e);
+            }
+            Response::Disconnected(id) => {
+                let name = self.conn_name(id);
+                self.log(format!("Disconnected from {name}"));
+                self.toast(ToastKind::Info, "Disconnected", name);
+                self.conns.insert(id, ConnState::default());
+                self.expanded.retain(|n| match n {
+                    Node::Conn(c) | Node::Db(c, _) | Node::Table(c, ..) => *c != id,
+                });
+            }
+            Response::TestResult(result) => {
+                if let Some(dialog) = &mut self.dialog {
+                    dialog.tested_at = Some(self.motion.now);
+                    self.animate_until = self
+                        .animate_until
+                        .max(self.motion.now + Duration::from_millis(600));
+                    dialog.test = match result {
+                        Ok(info) => TestState::Ok(info.label()),
+                        Err(e) => TestState::Failed(e),
+                    };
+                }
+            }
+            Response::Databases(id, result) => {
+                if let Err(e) = &result {
+                    self.log(format!("Loading databases failed: {e}"));
+                    self.toast(ToastKind::Error, "Loading databases failed", e.clone());
+                }
+                self.animate(800);
+                let now = self.motion.now;
+                let state = self.conns.entry(id).or_default();
+                state.databases_loaded = Some(now);
+                state.databases = match result {
+                    Ok(v) => Load::Ready(v),
+                    Err(e) => Load::Failed(e),
+                };
+            }
+            Response::Tables(id, db, result) => {
+                if let Err(e) = &result {
+                    self.log(format!("Loading tables of {db} failed: {e}"));
+                    self.toast(
+                        ToastKind::Error,
+                        format!("Loading tables of {db} failed"),
+                        e.clone(),
+                    );
+                }
+                self.animate(800);
+                let now = self.motion.now;
+                let state = self.conns.entry(id).or_default();
+                state.tables_loaded.insert(db.clone(), now);
+                state.tables.insert(
+                    db,
+                    match result {
+                        Ok(v) => Load::Ready(v),
+                        Err(e) => Load::Failed(e),
+                    },
+                );
+            }
+            Response::TableProps(tab, result) => {
+                if let Some(t) = self.tab_mut(tab)
+                    && let TabKind::Structure(s) = &mut t.kind
+                {
+                    s.props = match result {
+                        Ok(p) => Load::Ready(*p),
+                        Err(e) => Load::Failed(e),
+                    };
+                }
+            }
+            Response::RowCount(tab, result) => {
+                if let Some(t) = self.tab_mut(tab)
+                    && let TabKind::Structure(s) = &mut t.kind
+                {
+                    s.count = match result {
+                        Ok(rows) => CountState::Done {
+                            rows,
+                            at: jiff::ZonedDateTime::now().strftime("%H:%M").to_string(),
+                        },
+                        Err(e) => CountState::Failed(e),
+                    };
+                }
+                self.animate(600);
+            }
+            Response::Structure(tab, result) => {
+                let now = self.motion.now;
+                let active = self.active_tab == Some(tab);
+                let mut failed = None;
+                if let Some(t) = self.tab_mut(tab)
+                    && let TabKind::Data(d) = &mut t.kind
+                {
+                    d.structure = match result {
+                        Ok(v) => Load::Ready(v),
+                        Err(e) => Load::Failed(e),
+                    };
+                    return;
+                }
+                if let Some(t) = self.tab_mut(tab)
+                    && let TabKind::Structure(s) = &mut t.kind
+                {
+                    t.unseen = !active;
+                    s.loaded = Some(now);
+                    s.structure = match result {
+                        Ok(v) => {
+                            s.ddl = text_editor::Content::with_text(&v.ddl);
+                            Load::Ready(v)
+                        }
+                        Err(e) => {
+                            failed = Some((t.title.clone(), e.clone()));
+                            Load::Failed(e)
+                        }
+                    };
+                }
+                if let Some((title, e)) = failed {
+                    self.toast(ToastKind::Error, format!("Loading {title} failed"), e);
+                }
+                self.animate(600);
+            }
+            Response::RowFetched(tab, result) => {
+                let now = self.motion.now;
+                if let Some(editor) = &mut self.row_editor
+                    && editor.tab == tab
+                {
+                    editor.loaded(result, now);
+                    self.animate(900);
+                }
+            }
+            Response::EditDone { tab, edit, result } => {
+                let now = self.motion.now;
+                let was_delete = matches!(edit, datadam_core::domain::RowEdit::Delete { .. });
+                match result {
+                    Ok(_) => {
+                        let summary = edit.describe();
+                        self.log(summary.clone());
+                        if was_delete {
+                            self.confirm_delete = None;
+                            self.deleting = false;
+                        } else if self.row_editor.as_ref().is_some_and(|e| e.tab == tab) {
+                            self.row_editor = None;
+                        }
+                        self.toast(ToastKind::Success, "Saved", summary);
+                        self.handle_action(Action::ReloadData(tab));
+                    }
+                    Err(e) => {
+                        self.log(format!("Saving failed: {e}"));
+                        if was_delete {
+                            self.confirm_delete = None;
+                            self.deleting = false;
+                            self.toast(ToastKind::Error, "Delete failed", e);
+                        } else if let Some(editor) = &mut self.row_editor
+                            && editor.tab == tab
+                        {
+                            editor.save_failed(e, now);
+                        } else {
+                            self.toast(ToastKind::Error, "Saving failed", e);
+                        }
+                    }
+                }
+                self.animate(900);
+            }
+            Response::QueryDone { tab, sql, result } => {
+                let now = self.motion.now;
+                let active = self.active_tab == Some(tab);
+                let Some(t) = self.tab_mut(tab) else {
+                    return;
+                };
+                let title = t.title.clone();
+                t.unseen = !active;
+                // A data tab in view shows its new rows itself (e.g. after a
+                // sort click), so a success toast would only be noise.
+                let quiet = active && matches!(t.kind, TabKind::Data(_));
+                let Some(query) = t.kind.query_mut() else {
+                    return;
+                };
+                query.running = false;
+                query.finished = Some(now);
+                query.last_sql = sql;
+                query.scroll = GridScroll::default();
+                let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
+                let ms = elapsed.as_millis();
+                let (log_line, toast) = match result {
+                    Ok(sets) => {
+                        // Prefer showing the first set that has rows.
+                        query.selected = sets
+                            .iter()
+                            .position(|s| s.has_rows())
+                            .unwrap_or(sets.len().saturating_sub(1));
+                        let rows: usize = sets.iter().map(|s| s.rows.len()).sum();
+                        let affected: u64 = sets.iter().map(|s| s.affected_rows).sum();
+                        let summary = if sets.iter().any(|s| s.has_rows()) {
+                            format!("{rows} row(s)")
+                        } else {
+                            format!("{affected} row(s) affected")
+                        };
+                        let n = sets.len();
+                        query.sort = None;
+                        query.natural = None;
+                        query.set_results(sets);
+                        query.error = None;
+                        (
+                            format!("[{title}] {n} statement(s) executed in {ms} ms"),
+                            (
+                                ToastKind::Success,
+                                format!("Done: {title}"),
+                                format!("{n} statement(s) · {summary} · {ms} ms"),
+                            ),
+                        )
+                    }
+                    Err(e) => {
+                        query.error = Some(e.clone());
+                        query.set_results(Vec::new());
+                        (
+                            format!("[{title}] Error: {e}"),
+                            (ToastKind::Error, format!("Failed: {title}"), e),
+                        )
+                    }
+                };
+                self.tasks.push(reset_grid_scroll(tab));
+                self.log(log_line);
+                if !(quiet && toast.0 == ToastKind::Success) {
+                    self.toast(toast.0, toast.1, toast.2);
+                }
+                self.animate(1200);
+                self.load_fks_for_tab(tab);
+            }
+        }
+    }
+}

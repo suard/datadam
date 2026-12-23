@@ -1,0 +1,579 @@
+//! The app's UI state: connections, tabs, query results, menus and toasts.
+
+use super::*;
+
+#[derive(Default)]
+pub enum Load<T> {
+    #[default]
+    Idle,
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub enum ConnStatus {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected(ServerInfo),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub struct ConnState {
+    pub status: ConnStatus,
+    pub databases: Load<Vec<String>>,
+    pub tables: HashMap<String, Load<Vec<TableInfo>>>,
+    /// When `status` last changed (drives the "ping" on the status dot).
+    pub since: Option<Instant>,
+    /// When the database list arrived, and each table list (fade-in).
+    pub databases_loaded: Option<Instant>,
+    pub tables_loaded: HashMap<String, Instant>,
+    /// Foreign keys per database, loaded when a result needs them.
+    pub fks: FkCache,
+    /// Requests waiting for the connection to be established.
+    pub(super) pending: Vec<Request>,
+}
+
+impl ConnState {
+    pub fn database_names(&self) -> &[String] {
+        match &self.databases {
+            Load::Ready(v) => v,
+            _ => &[],
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        matches!(self.status, ConnStatus::Connected(_))
+    }
+
+    /// Connecting, or loading databases or tables.
+    pub fn is_busy(&self) -> bool {
+        matches!(self.status, ConnStatus::Connecting)
+            || matches!(self.databases, Load::Loading)
+            || self.tables.values().any(|t| matches!(t, Load::Loading))
+    }
+
+    pub(super) fn set_status(&mut self, status: ConnStatus, at: Instant) {
+        self.status = status;
+        self.since = Some(at);
+    }
+}
+
+/// Scroll position of a result grid, so only the visible rows get drawn.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GridScroll {
+    pub x: f32,
+    pub y: f32,
+    pub height: f32,
+    pub width: f32,
+}
+
+#[derive(Default)]
+pub struct QueryState {
+    pub running: bool,
+    pub started: Option<Instant>,
+    pub results: Vec<ResultSet>,
+    pub selected: usize,
+    pub error: Option<String>,
+    pub last_sql: String,
+    pub scroll: GridScroll,
+    /// When the last run finished (flash, count-up, fade-in, shake).
+    pub finished: Option<Instant>,
+    /// Client-side sort of the selected result (SQL tabs).
+    pub sort: Option<Sort>,
+    /// Rows of the selected result in the order the server sent them, kept
+    /// while it is sorted so the sort can be undone.
+    pub(super) natural: Option<Vec<Vec<Cell>>>,
+    /// Selected block of cells in the shown result.
+    pub selection: Option<GridSelection>,
+    /// Changes whenever the shown rows change (new run, result, sort), so
+    /// anything holding row/column positions can tell it is out of date.
+    pub generation: u64,
+}
+
+/// A block of selected cells: from where it started to where it ends now,
+/// as (row, column) of the shown (possibly sorted) result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridSelection {
+    pub anchor: (usize, usize),
+    pub focus: (usize, usize),
+    /// The mouse button is still down: entering a cell moves the focus.
+    pub dragging: bool,
+}
+
+impl GridSelection {
+    pub fn block(&self) -> Block {
+        Block::spanning(self.anchor, self.focus)
+    }
+}
+
+/// Sort on one result column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sort {
+    pub column: usize,
+    pub descending: bool,
+}
+
+/// Next step when a column header is clicked: ascending → descending → off.
+pub(super) fn next_sort(current: Option<Sort>, column: usize) -> Option<Sort> {
+    match current {
+        Some(s) if s.column == column && !s.descending => Some(Sort {
+            column,
+            descending: true,
+        }),
+        Some(s) if s.column == column => None,
+        _ => Some(Sort {
+            column,
+            descending: false,
+        }),
+    }
+}
+
+impl QueryState {
+    pub(super) fn start(&mut self) {
+        self.running = true;
+        self.started = Some(Instant::now());
+        self.error = None;
+        self.changed();
+    }
+
+    /// The shown rows changed: positions held elsewhere are no longer valid.
+    pub(super) fn changed(&mut self) {
+        self.selection = None;
+        self.generation += 1;
+    }
+
+    /// Shows result set `i` of a script, in server order.
+    pub(super) fn show_result(&mut self, i: usize) {
+        self.clear_sort();
+        self.selected = i;
+        self.changed();
+    }
+
+    /// Replaces the results with those of a finished run.
+    pub(super) fn set_results(&mut self, sets: Vec<ResultSet>) {
+        self.results = sets;
+        self.changed();
+    }
+
+    /// Index of the result that is shown.
+    pub(super) fn selected_index(&self) -> usize {
+        self.selected.min(self.results.len().saturating_sub(1))
+    }
+
+    /// Sorts the shown result on the client, or restores the server order.
+    pub(super) fn sort_by(&mut self, sort: Option<Sort>) {
+        let i = self.selected_index();
+        let Some(rs) = self.results.get_mut(i) else {
+            return;
+        };
+        let natural = self.natural.get_or_insert_with(|| rs.rows.clone());
+        rs.rows = natural.clone();
+        if let Some(s) = sort {
+            rs.rows.sort_by(|a, b| {
+                let ord = match (a.get(s.column), b.get(s.column)) {
+                    (Some(x), Some(y)) => x.sort_cmp(y),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if s.descending { ord.reverse() } else { ord }
+            });
+        } else {
+            self.natural = None;
+        }
+        self.sort = sort;
+        self.changed();
+    }
+
+    /// Forgets the client-side sort, putting the shown result back in server order.
+    pub(super) fn clear_sort(&mut self) {
+        if self.sort.is_some() {
+            self.sort_by(None);
+        }
+        self.sort = None;
+        self.natural = None;
+    }
+
+    pub fn selected_result(&self) -> Option<&ResultSet> {
+        self.results
+            .get(self.selected.min(self.results.len().saturating_sub(1)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlPane {
+    Editor,
+    Results,
+}
+
+pub struct SqlTab {
+    pub editor: text_editor::Content,
+    pub database: Option<String>,
+    pub max_rows: String,
+    /// Split between the editor (top) and the results (bottom).
+    pub split: pane_grid::State<SqlPane>,
+    pub query: QueryState,
+}
+
+pub struct DataTab {
+    pub database: String,
+    pub table: String,
+    pub filter: String,
+    pub order_by: String,
+    /// Column (by name) and direction picked by clicking a header; `None` when
+    /// ORDER BY was typed by hand or is empty.
+    pub sort: Option<(String, bool)>,
+    pub limit: String,
+    pub query: QueryState,
+    /// Columns and keys, to know whether and how rows can be edited.
+    pub structure: Load<TableStructure>,
+}
+
+impl DataTab {
+    /// Indexes (in the shown result) of the primary key columns, or why rows
+    /// of this table can't be edited.
+    pub fn key_columns(&self) -> Result<Vec<usize>, String> {
+        let structure = match &self.structure {
+            Load::Ready(s) => s,
+            Load::Failed(e) => {
+                return Err(format!("Read-only: loading the structure failed ({e})"));
+            }
+            Load::Idle | Load::Loading => return Err("Loading structure…".into()),
+        };
+        let rs = self
+            .query
+            .selected_result()
+            .ok_or_else(|| "Load the data first".to_string())?;
+        rows::key_columns(structure, rs)
+    }
+
+    pub fn editable(&self) -> bool {
+        self.key_columns().is_ok()
+    }
+
+    /// The primary key of a shown row.
+    pub fn row_key(&self, row: usize) -> Option<RowKey> {
+        let keys = self.key_columns().ok()?;
+        rows::row_key(self.query.selected_result()?, &keys, row)
+    }
+
+    /// The row editor's view of the table's columns.
+    pub(super) fn field_specs(&self) -> Option<Vec<FieldSpec>> {
+        match &self.structure {
+            Load::Ready(s) => Some(s.columns.iter().map(FieldSpec::from_column).collect()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructureView {
+    Columns,
+    Indexes,
+    Ddl,
+    Info,
+}
+
+/// The exact row count of a Structure tab's table.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum CountState {
+    #[default]
+    Idle,
+    Counting,
+    /// `at` is the local time of the count, `HH:MM`.
+    Done {
+        rows: u64,
+        at: String,
+    },
+    Failed(String),
+}
+
+pub struct StructureTab {
+    pub database: String,
+    pub table: String,
+    pub structure: Load<TableStructure>,
+    pub props: Load<TableProps>,
+    pub count: CountState,
+    pub view: StructureView,
+    /// Read-only editor that shows the DDL (selectable, with highlighting).
+    pub ddl: text_editor::Content,
+    /// When the structure arrived (fade-in).
+    pub loaded: Option<Instant>,
+}
+
+impl StructureTab {
+    /// Something is still on its way: the structure, the properties or the
+    /// exact count (so the tab shows a spinner and animations keep running).
+    pub fn is_loading(&self) -> bool {
+        matches!(self.structure, Load::Idle | Load::Loading)
+            || matches!(self.props, Load::Loading)
+            || self.count == CountState::Counting
+    }
+}
+
+pub enum TabKind {
+    Sql(SqlTab),
+    Data(DataTab),
+    Structure(StructureTab),
+}
+
+impl TabKind {
+    pub(super) fn query_mut(&mut self) -> Option<&mut QueryState> {
+        match self {
+            TabKind::Sql(s) => Some(&mut s.query),
+            TabKind::Data(d) => Some(&mut d.query),
+            TabKind::Structure(_) => None,
+        }
+    }
+
+    pub fn query(&self) -> Option<&QueryState> {
+        match self {
+            TabKind::Sql(s) => Some(&s.query),
+            TabKind::Data(d) => Some(&d.query),
+            TabKind::Structure(_) => None,
+        }
+    }
+
+    /// Waiting for the worker: a query, or the structure.
+    pub fn is_busy(&self) -> bool {
+        match self {
+            TabKind::Structure(s) => s.is_loading(),
+            _ => self.query().is_some_and(|q| q.running),
+        }
+    }
+}
+
+pub struct Tab {
+    pub id: TabId,
+    pub conn: ConnId,
+    pub title: String,
+    pub kind: TabKind,
+    pub opened: Instant,
+    /// Finished work the user has not looked at yet (tab is in the background).
+    pub unseen: bool,
+}
+
+/// A node in the navigator tree.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Node {
+    Conn(ConnId),
+    Db(ConnId, String),
+    Table(ConnId, String, String),
+}
+
+/// A popup menu: from the menu bar, or a context menu (right-click).
+#[derive(Debug, Clone)]
+pub enum Menu {
+    File,
+    Sql,
+    View,
+    NewConnection,
+    Conn(ConnId),
+    Db(ConnId, String),
+    Table(ConnId, String, String),
+    Cell { tab: TabId, row: usize, col: usize },
+}
+
+pub struct PasswordPrompt {
+    pub conn: ConnId,
+    pub name: String,
+    /// Why the password is asked.
+    pub reason: String,
+    pub input: String,
+    pub opened: Instant,
+}
+
+pub struct OpenMenu {
+    pub menu: Menu,
+    pub at: Point,
+    pub opened: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+/// A short notification in the bottom-right corner.
+pub struct Toast {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub title: String,
+    pub body: String,
+    pub born: Instant,
+    pub ttl: Duration,
+    /// Set when the toast starts sliding out.
+    pub closing: Option<Instant>,
+}
+
+/// Buttons that briefly show "Copied".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyTarget {
+    Result(TabId),
+    Ddl(TabId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainPane {
+    Navigator,
+    Center,
+    Log,
+}
+
+/// An entry in the "Database" pick list of a SQL editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbChoice(pub Option<String>);
+
+impl fmt::Display for DbChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.as_deref().unwrap_or("(none)"))
+    }
+}
+
+/// The pane the keyboard works in: Tab and Shift+Tab move between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivePane {
+    Navigator,
+    /// The SQL editor of the active (SQL) tab.
+    Editor,
+    /// The result grid of the active tab.
+    Grid,
+}
+
+/// SQL that changes data on a cautious connection, waiting for "Run anyway".
+pub struct PendingRun {
+    pub tab: TabId,
+    pub conn: ConnId,
+    pub database: Option<String>,
+    pub sql: String,
+    pub max_rows: usize,
+    /// The statements that write, for the confirmation.
+    pub writes: Vec<String>,
+    pub asked: Instant,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    pub(super) fn selection_block_any_direction() {
+        let sel = GridSelection {
+            anchor: (5, 3),
+            focus: (1, 1),
+            dragging: false,
+        };
+        assert_eq!(
+            sel.block(),
+            Block {
+                rows: 1..6,
+                cols: 1..4
+            }
+        );
+    }
+
+    #[test]
+    pub(super) fn sorting_clears_selection() {
+        let mut q = QueryState {
+            results: vec![ResultSet {
+                columns: vec![datadam_core::domain::ColumnMeta {
+                    name: "a".into(),
+                    type_name: "INT".into(),
+                    origin: None,
+                }],
+                rows: vec![vec![Cell::Text("2".into())], vec![Cell::Text("1".into())]],
+                truncated: false,
+                affected_rows: 0,
+                last_insert_id: None,
+                elapsed: Default::default(),
+            }],
+            selection: Some(GridSelection {
+                anchor: (0, 0),
+                focus: (1, 0),
+                dragging: false,
+            }),
+            ..QueryState::default()
+        };
+        q.sort_by(Some(Sort {
+            column: 0,
+            descending: false,
+        }));
+        assert_eq!(q.selection, None);
+        q.selection = Some(GridSelection {
+            anchor: (0, 0),
+            focus: (0, 0),
+            dragging: false,
+        });
+        q.start();
+        assert_eq!(q.selection, None, "a new run clears it too");
+    }
+
+    #[test]
+    pub(super) fn every_result_change_bumps_the_generation() {
+        let mut q = QueryState {
+            results: vec![ResultSet {
+                columns: vec![datadam_core::domain::ColumnMeta {
+                    name: "a".into(),
+                    type_name: "INT".into(),
+                    origin: None,
+                }],
+                rows: vec![vec![Cell::Text("1".into())]],
+                truncated: false,
+                affected_rows: 0,
+                last_insert_id: None,
+                elapsed: Default::default(),
+            }],
+            ..QueryState::default()
+        };
+        let mut seen = vec![q.generation];
+        q.sort_by(Some(Sort {
+            column: 0,
+            descending: true,
+        }));
+        seen.push(q.generation);
+        q.clear_sort();
+        seen.push(q.generation);
+        q.start();
+        seen.push(q.generation);
+        q.show_result(0);
+        seen.push(q.generation);
+        q.set_results(Vec::new());
+        seen.push(q.generation);
+        let mut unique = seen.clone();
+        unique.dedup();
+        assert_eq!(unique, seen, "each change gets a new generation: {seen:?}");
+    }
+
+    #[test]
+    pub(super) fn header_click_cycles_ascending_descending_off() {
+        let asc = Some(Sort {
+            column: 1,
+            descending: false,
+        });
+        let desc = Some(Sort {
+            column: 1,
+            descending: true,
+        });
+        assert_eq!(next_sort(None, 1), asc);
+        assert_eq!(next_sort(asc, 1), desc);
+        assert_eq!(next_sort(desc, 1), None);
+        // Another column starts over at ascending.
+        assert_eq!(
+            next_sort(desc, 2),
+            Some(Sort {
+                column: 2,
+                descending: false
+            })
+        );
+    }
+}

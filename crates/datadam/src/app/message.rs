@@ -1,0 +1,146 @@
+//! Messages: everything the UI and the worker tell the app.
+
+use super::*;
+
+/// Things the UI can ask for that change connections or tabs.
+#[derive(Debug, Clone)]
+pub enum Action {
+    NewConnection(DriverKind),
+    EditConnection(ConnId),
+    DeleteConnection(ConnId),
+    Connect(ConnId),
+    Disconnect(ConnId),
+    RefreshDatabases(ConnId),
+    LoadTables(ConnId, String),
+    OpenSql {
+        conn: ConnId,
+        database: Option<String>,
+        sql: String,
+    },
+    OpenData {
+        conn: ConnId,
+        database: String,
+        table: String,
+    },
+    OpenStructure {
+        conn: ConnId,
+        database: String,
+        table: String,
+    },
+    ReloadData(TabId),
+    EditRow(TabId, usize),
+    DuplicateRow(TabId, usize),
+    AddRow(TabId),
+    DeleteRow(TabId, usize),
+    ActivateTab(TabId),
+    CloseTab(TabId),
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Worker(Response),
+    /// Tab, an arrow key or Enter that no widget used.
+    NavKey {
+        key: key::Named,
+        shift: bool,
+    },
+    /// A click somewhere in a pane.
+    PaneClicked(ActivePane),
+    /// Redraws while something moves; carries the frame time.
+    Frame(Instant),
+    DismissToast(u64),
+    ToggleAnimations,
+    CloseRequested,
+    Escape,
+    Do(Action),
+    /// Opens a context menu at the mouse cursor.
+    ShowMenu(Menu),
+    /// Opens a menu at a fixed position (menu bar).
+    ShowMenuAt(Menu, Point),
+    CloseMenu,
+    SetTheme(ThemeChoice),
+    /// Copies text; the second field says what, for the notification.
+    Copy(String, String),
+    CopyDdl(TabId),
+    /// Count the rows of a Structure tab's table exactly.
+    CountRows(TabId),
+    CopyResult(TabId),
+    PaneResized(pane_grid::ResizeEvent),
+    Toggle(Node),
+    Select(Node),
+    Editor(TabId, text_editor::Action),
+    Ddl(TabId, text_editor::Action),
+    Run {
+        tab: TabId,
+        script: bool,
+    },
+    /// Ctrl+Enter / Ctrl+Shift+Enter outside the editor: runs in the active tab.
+    RunActive {
+        script: bool,
+    },
+    SetDatabase(TabId, DbChoice),
+    MaxRows(TabId, String),
+    Filter(TabId, String),
+    OrderBy(TabId, String),
+    Limit(TabId, String),
+    SelectResult(TabId, usize),
+    /// Click on a result column header: sort ascending, descending, then off.
+    SortColumn(TabId, usize),
+    StructureView(TabId, StructureView),
+    SplitResized(TabId, pane_grid::ResizeEvent),
+    GridScrolled(TabId, scrollable::Viewport),
+    /// The header row of a grid was scrolled (horizontal offset).
+    GridHeaderScrolled(TabId, f32),
+    Dialog(DialogMessage),
+    RowEditor(RowEditorMessage),
+    PromptInput(String),
+    PromptSubmit,
+    PromptCancel,
+    /// The user confirmed deleting the row in `App::confirm_delete`.
+    ConfirmDelete,
+    CancelDelete,
+    /// Mouse down on a result cell: starts (or with Shift extends) a selection.
+    CellPress {
+        tab: TabId,
+        row: usize,
+        col: usize,
+    },
+    /// The mouse entered a result cell (extends a selection while dragging).
+    CellEnter {
+        tab: TabId,
+        row: usize,
+        col: usize,
+    },
+    /// The left mouse button went up anywhere.
+    MouseReleased,
+    /// Click on a row number: selects the whole row.
+    RowPress {
+        tab: TabId,
+        row: usize,
+    },
+    ModifiersChanged(keyboard::Modifiers),
+    /// Cmd/Ctrl+A outside text fields: select the whole result.
+    SelectAll,
+    /// Cmd/Ctrl+C outside text fields: copy the selection as TSV.
+    CopySelection,
+    /// Shows the row a foreign key cell refers to.
+    PeekCell {
+        tab: TabId,
+        row: usize,
+        col: usize,
+    },
+    /// Follows the foreign key in column `n` of the row shown in the peek.
+    PeekFollow(usize),
+    PeekBack,
+    PeekClose,
+    /// Opens the peeked row's table, filtered on that row.
+    PeekOpenTable,
+    /// Opens the export dialog for a tab's shown result.
+    OpenExport(TabId),
+    Export(ExportMessage),
+    /// The export file was written (`None`: the save dialog was cancelled).
+    ExportSaved(Result<Option<std::path::PathBuf>, String>),
+    /// Run the SQL in `App::confirm_run` (cautious connection).
+    ConfirmRun,
+    CancelRun,
+}

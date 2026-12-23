@@ -1,0 +1,178 @@
+//! The SQL editor: running SQL under the connection's mode.
+
+use super::*;
+
+/// Decides which SQL to run (like DBeaver):
+/// selection > statement under the cursor > everything (for a script).
+pub(super) fn sql_to_run(editor: &text_editor::Content, script: bool) -> Option<String> {
+    let text = editor.text();
+    let picked = if script {
+        text
+    } else if let Some(selection) = editor.selection().filter(|s| !s.trim().is_empty()) {
+        selection
+    } else {
+        let range = sql::statement_at(&text, cursor_offset(editor))?;
+        text[range].to_string()
+    };
+    // Run nothing if there are only comments or whitespace.
+    if sql::split_statements(&picked).is_empty() {
+        return None;
+    }
+    Some(picked.trim().to_string())
+}
+
+/// Byte offset of the editor cursor in `editor.text()`.
+pub(super) fn cursor_offset(editor: &text_editor::Content) -> usize {
+    use iced::advanced::text::editor::LineEnding;
+
+    let position = editor.cursor().position;
+    let mut offset = 0;
+    for (i, line) in editor.lines().enumerate() {
+        if i == position.line {
+            return offset + position.column.min(line.text.len());
+        }
+        let ending = if line.ending == LineEnding::None {
+            LineEnding::default()
+        } else {
+            line.ending
+        };
+        offset += line.text.len() + ending.as_str().len();
+    }
+    offset
+}
+
+impl App {
+    pub(super) fn editor_action(
+        &mut self,
+        tab: TabId,
+        action: text_editor::Action,
+    ) -> Task<Message> {
+        if let Some(Tab {
+            kind: TabKind::Sql(s),
+            ..
+        }) = self.tab_mut(tab)
+        {
+            s.editor.perform(action);
+        }
+        Task::none()
+    }
+
+    pub(super) fn set_database(&mut self, tab: TabId, choice: DbChoice) -> Task<Message> {
+        if let Some(Tab {
+            kind: TabKind::Sql(s),
+            ..
+        }) = self.tab_mut(tab)
+        {
+            s.database = choice.0;
+        }
+        Task::none()
+    }
+
+    pub(super) fn set_max_rows(&mut self, tab: TabId, v: String) -> Task<Message> {
+        if let Some(Tab {
+            kind: TabKind::Sql(s),
+            ..
+        }) = self.tab_mut(tab)
+        {
+            s.max_rows = digits(v);
+        }
+        Task::none()
+    }
+
+    pub(super) fn run_confirmed(&mut self) -> Task<Message> {
+        if let Some(p) = self.confirm_run.take() {
+            self.start_run(p.tab, p.conn, p.database, p.sql, p.max_rows);
+        }
+        Task::none()
+    }
+
+    pub(super) fn run_cancelled(&mut self) -> Task<Message> {
+        self.confirm_run = None;
+        Task::none()
+    }
+
+    pub(super) fn resize_split(&mut self, tab: TabId, e: pane_grid::ResizeEvent) -> Task<Message> {
+        if let Some(Tab {
+            kind: TabKind::Sql(s),
+            ..
+        }) = self.tab_mut(tab)
+        {
+            s.split.resize(e.split, e.ratio);
+        }
+        Task::none()
+    }
+
+    pub(super) fn run_sql(&mut self, tab: TabId, script: bool) -> Task<Message> {
+        let Some(t) = self.tab_mut(tab) else {
+            return Task::none();
+        };
+        let conn = t.conn;
+        let TabKind::Sql(s) = &mut t.kind else {
+            return Task::none();
+        };
+        if s.query.running {
+            return Task::none();
+        }
+        let Some(sql) = sql_to_run(&s.editor, script) else {
+            return Task::none();
+        };
+        let database = s.database.clone();
+        let max_rows = parse_limit(&s.max_rows, DEFAULT_MAX_ROWS);
+        match decide_run(self.mode(conn), &sql) {
+            RunDecision::Refuse { statement } => {
+                // Refuse the whole run: nothing is sent to the server.
+                if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+                    s.query.start();
+                }
+                let e = format!(
+                    "Connection is read only; nothing was run. This statement may change data: {}",
+                    one_line(&statement, 120)
+                );
+                self.handle_response(Response::QueryDone {
+                    tab,
+                    sql,
+                    result: Err(e),
+                });
+            }
+            RunDecision::Confirm { writes } => {
+                self.confirm_run = Some(PendingRun {
+                    tab,
+                    conn,
+                    database,
+                    sql,
+                    max_rows,
+                    writes,
+                    asked: self.motion.now,
+                });
+                self.animate(300);
+            }
+            RunDecision::Run => self.start_run(tab, conn, database, sql, max_rows),
+        }
+        Task::none()
+    }
+
+    pub(super) fn start_run(
+        &mut self,
+        tab: TabId,
+        conn: ConnId,
+        database: Option<String>,
+        sql: String,
+        max_rows: usize,
+    ) {
+        let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+            return;
+        };
+        if s.query.running {
+            return;
+        }
+        s.query.start();
+        let req = Request::Execute {
+            conn,
+            tab,
+            database,
+            sql,
+            max_rows,
+        };
+        self.dispatch(conn, req);
+    }
+}

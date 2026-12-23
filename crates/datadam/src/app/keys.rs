@@ -1,0 +1,321 @@
+//! Keyboard: moving between panes, arrow keys in the navigator and the grid,
+//! and the global shortcuts.
+
+use super::*;
+
+/// Global keyboard shortcuts, for keys no focused widget used.
+pub(super) fn shortcut(
+    event: Event,
+    status: event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    let (key, modifiers) = match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => (key, modifiers),
+        Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+            return Some(Message::ModifiersChanged(m));
+        }
+        Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+            return Some(Message::MouseReleased);
+        }
+        _ => return None,
+    };
+    let free = status == event::Status::Ignored;
+    match key.as_ref() {
+        keyboard::Key::Character("a") if modifiers.command() && free => {
+            return Some(Message::SelectAll);
+        }
+        keyboard::Key::Character("c") if modifiers.command() && free => {
+            return Some(Message::CopySelection);
+        }
+        _ => {}
+    }
+    match key {
+        keyboard::Key::Named(key::Named::Escape) => Some(Message::Escape),
+        keyboard::Key::Named(
+            named @ (key::Named::Tab
+            | key::Named::ArrowUp
+            | key::Named::ArrowDown
+            | key::Named::ArrowLeft
+            | key::Named::ArrowRight
+            | key::Named::Enter),
+        ) if free && !modifiers.command() && !modifiers.control() && !modifiers.alt() => {
+            Some(Message::NavKey {
+                key: named,
+                shift: modifiers.shift(),
+            })
+        }
+        keyboard::Key::Named(key::Named::Enter)
+            if modifiers.command() && status == event::Status::Ignored =>
+        {
+            Some(Message::RunActive {
+                script: modifiers.shift(),
+            })
+        }
+        _ => None,
+    }
+}
+
+impl App {
+    pub(super) fn pane_clicked(&mut self, pane: ActivePane) -> Task<Message> {
+        self.pane = pane;
+        Task::none()
+    }
+
+    pub(super) fn set_modifiers(&mut self, m: keyboard::Modifiers) -> Task<Message> {
+        self.modifiers = m;
+        Task::none()
+    }
+
+    /// A dialog or confirmation is open: shortcuts for the main window wait.
+    pub(super) fn modal_open(&self) -> bool {
+        self.dialog.is_some()
+            || self.row_editor.is_some()
+            || self.export_dialog.is_some()
+            || self.password_prompt.is_some()
+            || self.confirm_run.is_some()
+            || self.confirm_delete.is_some()
+    }
+
+    /// The panes Tab moves through, in order: the navigator, the SQL editor
+    /// (SQL tab) and the result grid (when the active tab shows rows).
+    pub fn pane_order(&self) -> Vec<ActivePane> {
+        let mut order = vec![ActivePane::Navigator];
+        let Some(tab) = self.active_tab.and_then(|id| self.tab(id)) else {
+            return order;
+        };
+        if matches!(tab.kind, TabKind::Sql(_)) {
+            order.push(ActivePane::Editor);
+        }
+        if tab
+            .kind
+            .query()
+            .and_then(QueryState::selected_result)
+            .is_some_and(|rs| rs.has_rows() && !rs.rows.is_empty())
+        {
+            order.push(ActivePane::Grid);
+        }
+        order
+    }
+
+    /// Where the keyboard works: the navigator when the pane last chosen is
+    /// not there (anymore) in the active tab.
+    pub fn active_pane(&self) -> ActivePane {
+        if self.pane_order().contains(&self.pane) {
+            self.pane
+        } else {
+            ActivePane::Navigator
+        }
+    }
+
+    /// Tab / Shift+Tab: the next or previous pane. Takes the text focus away
+    /// from any field, and gives it to the editor when that is the new pane.
+    pub(super) fn move_pane(&mut self, back: bool) -> Task<Message> {
+        let order = self.pane_order();
+        let at = order
+            .iter()
+            .position(|p| *p == self.active_pane())
+            .unwrap_or(0);
+        let next = if back {
+            (at + order.len() - 1) % order.len()
+        } else {
+            (at + 1) % order.len()
+        };
+        self.pane = order[next];
+        let unfocus = iced::advanced::widget::operate(
+            iced::advanced::widget::operation::focusable::unfocus(),
+        );
+        match (self.pane, self.active_tab) {
+            (ActivePane::Editor, Some(tab)) => {
+                unfocus.chain(operation::focus(ui::tabs::editor_id(tab)))
+            }
+            _ => unfocus,
+        }
+    }
+
+    pub(super) fn nav_key(&mut self, key: key::Named, shift: bool) -> Task<Message> {
+        match key {
+            key::Named::Tab => self.move_pane(shift),
+            _ if self.active_pane() == ActivePane::Grid => self.grid_key(key, shift),
+            _ if self.active_pane() == ActivePane::Navigator => self.navigator_key(key),
+            _ => Task::none(),
+        }
+    }
+
+    /// The navigator's items in the order it shows them: connections, the
+    /// databases of an expanded connection, the tables of an expanded
+    /// database. Lines that only say something (loading, errors) are not items.
+    pub fn navigator_nodes(&self) -> Vec<Node> {
+        let mut nodes = Vec::new();
+        for cfg in &self.config.connections {
+            let conn = Node::Conn(cfg.id);
+            let open = self.expanded.contains(&conn);
+            nodes.push(conn);
+            let Some(state) = self.conns.get(&cfg.id) else {
+                continue;
+            };
+            if !open || !matches!(state.status, ConnStatus::Connected(_)) {
+                continue;
+            }
+            let Load::Ready(dbs) = &state.databases else {
+                continue;
+            };
+            for db in dbs {
+                let node = Node::Db(cfg.id, db.clone());
+                let open = self.expanded.contains(&node);
+                nodes.push(node);
+                if let (true, Some(Load::Ready(tables))) = (open, state.tables.get(db)) {
+                    nodes.extend(
+                        tables
+                            .iter()
+                            .map(|t| Node::Table(cfg.id, db.clone(), t.name.clone())),
+                    );
+                }
+            }
+        }
+        nodes
+    }
+
+    /// An arrow or Enter in the navigator.
+    pub(super) fn navigator_key(&mut self, key: key::Named) -> Task<Message> {
+        let nodes = self.navigator_nodes();
+        if nodes.is_empty() {
+            return Task::none();
+        }
+        let at = self
+            .selected
+            .as_ref()
+            .and_then(|s| nodes.iter().position(|n| n == s));
+        let Some(at) = at else {
+            // Nothing (visible) selected: any key starts at the top.
+            self.select(nodes[0].clone());
+            return ui::navigator::reveal_selected();
+        };
+        let node = nodes[at].clone();
+        let parent = parent_of(&node);
+        let expandable = !matches!(node, Node::Table(..));
+        let open = self.expanded.contains(&node);
+        match key {
+            key::Named::ArrowUp => self.select(nodes[at.saturating_sub(1)].clone()),
+            key::Named::ArrowDown => self.select(nodes[(at + 1).min(nodes.len() - 1)].clone()),
+            key::Named::ArrowRight if expandable && !open => self.toggle(node),
+            key::Named::ArrowRight => {
+                // Into the first child, if it is shown.
+                if let Some(next) = nodes.get(at + 1)
+                    && parent_of(next).as_ref() == Some(&node)
+                {
+                    self.select(next.clone());
+                }
+            }
+            key::Named::ArrowLeft if expandable && open => self.toggle(node),
+            key::Named::ArrowLeft => {
+                if let Some(p) = parent {
+                    self.select(p);
+                }
+            }
+            key::Named::Enter => match node {
+                Node::Table(conn, database, table) => self.handle_action(Action::OpenData {
+                    conn,
+                    database,
+                    table,
+                }),
+                other => self.toggle(other),
+            },
+            _ => {}
+        }
+        // Rows can come or go (expanding), so look where it is after the view.
+        ui::navigator::reveal_selected()
+    }
+
+    /// An arrow in the grid: moves the selected cell (Shift: only the focus
+    /// of the block) and scrolls it into view.
+    pub(super) fn grid_key(&mut self, key: key::Named, shift: bool) -> Task<Message> {
+        use crate::ui::results::{NUMBER_WIDTH, ROW_HEIGHT, column_widths};
+        let Some(tab) = self.active_tab else {
+            return Task::none();
+        };
+        let Some(q) = self.active_query_mut() else {
+            return Task::none();
+        };
+        let Some(rs) = q.selected_result() else {
+            return Task::none();
+        };
+        let (rows, cols) = (rs.rows.len(), rs.columns.len());
+        if rows == 0 || cols == 0 {
+            return Task::none();
+        }
+        let widths = column_widths(rs);
+        let Some(sel) = q.selection else {
+            if matches!(
+                key,
+                key::Named::ArrowUp
+                    | key::Named::ArrowDown
+                    | key::Named::ArrowLeft
+                    | key::Named::ArrowRight
+            ) {
+                q.selection = Some(GridSelection {
+                    anchor: (0, 0),
+                    focus: (0, 0),
+                    dragging: false,
+                });
+            }
+            return Task::none();
+        };
+        let (row, col) = sel.focus;
+        let focus = match key {
+            key::Named::ArrowUp => (row.saturating_sub(1), col),
+            key::Named::ArrowDown => ((row + 1).min(rows - 1), col),
+            key::Named::ArrowLeft => (row, col.saturating_sub(1)),
+            key::Named::ArrowRight => (row, (col + 1).min(cols - 1)),
+            _ => return Task::none(),
+        };
+        q.selection = Some(GridSelection {
+            anchor: if shift { sel.anchor } else { focus },
+            focus,
+            dragging: false,
+        });
+
+        // Scroll the focus cell into view (not before the grid was measured).
+        let scroll = q.scroll;
+        let mut y = scroll.y;
+        if scroll.height > 0.0 {
+            let top = focus.0 as f32 * ROW_HEIGHT;
+            if top < y {
+                y = top;
+            } else if top + ROW_HEIGHT > y + scroll.height {
+                y = top + ROW_HEIGHT - scroll.height;
+            }
+        }
+        let mut x = scroll.x;
+        if scroll.width > 0.0 {
+            let left = NUMBER_WIDTH + widths[..focus.1].iter().sum::<f32>();
+            let right = left + widths[focus.1];
+            // The row numbers stay in view at the left edge.
+            if left - NUMBER_WIDTH < x {
+                x = left - NUMBER_WIDTH;
+            } else if right > x + scroll.width {
+                x = right - scroll.width;
+            }
+        }
+        if (x, y) == (scroll.x, scroll.y) {
+            return Task::none();
+        }
+        q.scroll.x = x;
+        q.scroll.y = y;
+        Task::batch([
+            operation::scroll_to(
+                grid_body_id(tab),
+                AbsoluteOffset {
+                    x: Some(x),
+                    y: Some(y),
+                },
+            ),
+            operation::scroll_to(
+                grid_header_id(tab),
+                AbsoluteOffset {
+                    x: Some(x),
+                    y: None,
+                },
+            ),
+        ])
+    }
+}
