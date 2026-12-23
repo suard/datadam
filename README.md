@@ -54,6 +54,9 @@ First version: **MySQL** and **MariaDB**.
   the SQL shown before you save. The row is fetched again in full, so long values are never
   written back truncated. Each save is one parameterized statement matched on the primary
   key; tables without a primary key, views and binary columns are read-only.
+  Boolean columns (`tinyint(1)`) get a checkbox; `DATE`, `TIME`, `DATETIME` and `TIMESTAMP`
+  columns get a 📅 button that opens a calendar and time picker. You can always type the
+  value by hand as well.
 - **Sort by clicking a column header**: ascending, descending, then off. In the data viewer
   this sets `ORDER BY` and reloads, so it holds beyond the row limit; in SQL results it sorts
   the fetched rows (numbers by value, `NULL` first).

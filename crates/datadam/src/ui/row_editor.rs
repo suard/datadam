@@ -12,6 +12,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Length};
 
 use crate::ui::anim::{self, Motion};
+use crate::ui::date_picker::{self, DatePicker, PickerMessage};
 use crate::ui::navigator::tip;
 use crate::ui::style;
 use crate::worker::TabId;
@@ -19,7 +20,7 @@ use datadam_core::domain::dialect::preview_sql;
 use datadam_core::domain::{Cell, EditValue, RowEdit, RowKey};
 use datadam_core::usecase::rows::{FieldInput, build_edit};
 
-pub use datadam_core::usecase::rows::{FieldSpec, Mode};
+pub use datadam_core::usecase::rows::{FieldSpec, InputKind, Mode};
 
 struct Field {
     /// Single-line value, or `None` when the multi-line editor holds it.
@@ -85,6 +86,10 @@ pub struct RowEditor {
     cautious: Option<String>,
     /// Save was pressed on a cautious connection; waiting for "Save anyway".
     confirming: bool,
+    /// The date or time popup of one field.
+    picker: Option<DatePicker>,
+    /// When the popup opened (it fades in).
+    pub picker_opened: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +97,11 @@ pub enum RowEditorMessage {
     Line(usize, String),
     Editor(usize, text_editor::Action),
     Null(usize, bool),
+    /// The checkbox of a boolean field.
+    Bool(usize, bool),
+    /// Opens the date or time popup of a field.
+    OpenPicker(usize),
+    Picker(PickerMessage),
     Save,
     /// Back from the "you are about to change data" confirmation.
     Back,
@@ -149,6 +159,8 @@ impl RowEditor {
             failed_at: None,
             cautious: None,
             confirming: false,
+            picker: None,
+            picker_opened: None,
         }
     }
 
@@ -218,6 +230,51 @@ impl RowEditor {
         self.specs[i].writable()
     }
 
+    /// The checkbox state of a boolean field showing one: its value is 0, 1
+    /// or empty. Any other value keeps the text field.
+    pub fn checkbox(&self, i: usize) -> Option<bool> {
+        let (spec, f) = (self.specs.get(i)?, self.fields.get(i)?);
+        if spec.input != InputKind::Bool || !spec.writable() || f.editor.is_some() {
+            return None;
+        }
+        match f.line.as_deref()? {
+            "1" => Some(true),
+            "0" | "" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The popup kind for a field that gets one.
+    fn picker_kind(&self, i: usize) -> Option<date_picker::Kind> {
+        let spec = self.specs.get(i)?;
+        if !spec.writable() || self.fields.get(i)?.editor.is_some() {
+            return None;
+        }
+        match spec.input {
+            InputKind::Date => Some(date_picker::Kind::Date),
+            InputKind::Time => Some(date_picker::Kind::Time),
+            InputKind::DateTime => Some(date_picker::Kind::DateTime),
+            InputKind::Text | InputKind::Bool => None,
+        }
+    }
+
+    /// The open date or time popup.
+    pub fn picker(&self) -> Option<&DatePicker> {
+        self.picker.as_ref()
+    }
+
+    /// Closes the popup; returns whether one was open (Esc closes it first).
+    pub fn close_picker(&mut self) -> bool {
+        self.picker.take().is_some()
+    }
+
+    /// The open popup, for the layer above the dialog.
+    pub fn picker_view(&self) -> Option<Element<'_, RowEditorMessage>> {
+        let p = self.picker.as_ref()?;
+        let name = &self.specs[p.field].name;
+        Some(p.view(name, now().date()).map(RowEditorMessage::Picker))
+    }
+
     /// The edit to save, or `None` when there is nothing to save.
     pub fn edit(&self) -> Option<RowEdit> {
         let fields: Vec<_> = self
@@ -242,15 +299,50 @@ impl RowEditor {
             RowEditorMessage::Line(..)
             | RowEditorMessage::Editor(..)
             | RowEditorMessage::Null(..)
+            | RowEditorMessage::Bool(..)
                 if self.confirming =>
             {
                 self.confirming = false;
                 return self.update(message);
             }
             RowEditorMessage::Line(i, v) => {
+                if let Some(p) = &mut self.picker
+                    && p.field == i
+                {
+                    p.sync(&v);
+                }
                 if let Some(f) = self.fields.get_mut(i) {
                     f.line = Some(v);
                     f.null = false;
+                }
+            }
+            RowEditorMessage::Bool(i, on) => {
+                if let Some(f) = self.fields.get_mut(i) {
+                    f.line = Some(if on { "1" } else { "0" }.into());
+                    f.null = false;
+                }
+            }
+            RowEditorMessage::OpenPicker(i) => {
+                if let Some(kind) = self.picker_kind(i) {
+                    let text = self.fields[i].text();
+                    self.picker = Some(DatePicker::open(i, kind, &text, now()));
+                    self.picker_opened = Some(Instant::now());
+                }
+            }
+            RowEditorMessage::Picker(m) => {
+                if let Some(p) = &mut self.picker {
+                    let field = p.field;
+                    let out = p.update(m, now());
+                    if let Some(text) = out.text
+                        && let Some(f) = self.fields.get_mut(field)
+                    {
+                        f.line = Some(text);
+                        f.null = false;
+                        self.confirming = false;
+                    }
+                    if out.close {
+                        self.picker = None;
+                    }
                 }
             }
             RowEditorMessage::Editor(i, action) => {
@@ -513,17 +605,55 @@ impl RowEditor {
                 .height(Length::Fixed(110.0))
                 .font(style::MONO)
                 .into()
+        } else if let Some(on) = self.checkbox(i) {
+            // Unset (NULL, or the default when adding) shows as a note.
+            let unset = f.null || f.line.as_deref() == Some("");
+            row![
+                checkbox(on && !f.null)
+                    .on_toggle(move |v| RowEditorMessage::Bool(i, v))
+                    .size(16),
+                text(if unset { placeholder } else { String::new() })
+                    .size(style::size::SMALL)
+                    .style(style::weak_text),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Fill)
+            .padding([5, 0])
+            .into()
         } else {
             let value = if f.null {
                 ""
             } else {
                 f.line.as_deref().unwrap_or("")
             };
-            text_input(&placeholder, value)
+            let line = text_input(&placeholder, value)
                 .on_input(move |v| RowEditorMessage::Line(i, v))
                 .on_submit(RowEditorMessage::Save)
-                .width(Fill)
-                .into()
+                .width(Fill);
+            match self.picker_kind(i) {
+                Some(kind) => {
+                    let hint = match kind {
+                        date_picker::Kind::Date => "Pick a date",
+                        date_picker::Kind::Time => "Pick a time",
+                        date_picker::Kind::DateTime => "Pick a date and time",
+                    };
+                    row![
+                        line,
+                        tooltip(
+                            button(text("📅").size(style::size::SMALL))
+                                .style(style::secondary)
+                                .on_press(RowEditorMessage::OpenPicker(i)),
+                            tip(hint.to_string()),
+                            tooltip::Position::Top,
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into()
+                }
+                None => line.into(),
+            }
         };
 
         let null: Element<'_, RowEditorMessage> = if spec.nullable && !spec.binary {
@@ -545,6 +675,10 @@ impl RowEditor {
             })
             .into()
     }
+}
+
+fn now() -> jiff::civil::DateTime {
+    jiff::ZonedDateTime::now().datetime()
 }
 
 /// Shifts content horizontally (negative = left) without changing its size.
@@ -574,6 +708,7 @@ mod tests {
             default: None,
             binary: false,
             long_text: false,
+            input: InputKind::Text,
         }
     }
 
@@ -675,6 +810,112 @@ mod tests {
             e.update(RowEditorMessage::Save),
             RowEditorAction::Save(RowEdit::Insert { .. })
         ));
+    }
+
+    fn typed(name: &str, input: InputKind) -> FieldSpec {
+        FieldSpec {
+            input,
+            nullable: true,
+            ..spec(name, true)
+        }
+    }
+
+    /// An edit dialog for `id`, a boolean `ok` and a datetime `at`.
+    fn typed_editor(ok: &str, at: Cell) -> RowEditor {
+        let mut e = RowEditor::new(
+            1,
+            "d".into(),
+            "t".into(),
+            vec![
+                spec("id", false),
+                typed("ok", InputKind::Bool),
+                typed("at", InputKind::DateTime),
+            ],
+            Mode::Edit(key()),
+        );
+        e.loaded(
+            Ok(vec![Cell::Text("7".into()), Cell::Text(ok.into()), at]),
+            Instant::now(),
+        );
+        e
+    }
+
+    fn set(e: &RowEditor) -> Vec<(String, EditValue)> {
+        match e.edit() {
+            Some(RowEdit::Update { set, .. }) => set,
+            other => panic!("expected an update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_boolean_gets_a_checkbox_that_writes_0_or_1() {
+        let mut e = typed_editor("0", Cell::Null);
+        assert_eq!(e.checkbox(1), Some(false));
+        e.update(RowEditorMessage::Bool(1, true));
+        assert_eq!(e.checkbox(1), Some(true));
+        assert_eq!(set(&e), [("ok".into(), EditValue::Text("1".into()))]);
+        e.update(RowEditorMessage::Bool(1, false));
+        assert_eq!(e.edit(), None, "back to 0 = unchanged");
+    }
+
+    #[test]
+    fn a_boolean_holding_another_value_keeps_the_text_field() {
+        let e = typed_editor("2", Cell::Null);
+        assert_eq!(e.checkbox(1), None);
+        assert_eq!(e.checkbox(2), None, "not a boolean");
+    }
+
+    #[test]
+    fn the_picker_writes_into_the_field() {
+        let mut e = typed_editor("0", Cell::Text("2025-02-03 04:05:06".into()));
+        e.update(RowEditorMessage::OpenPicker(2));
+        assert_eq!(e.picker().map(|p| p.field), Some(2));
+        e.update(RowEditorMessage::Picker(PickerMessage::Day(
+            jiff::civil::date(2025, 2, 14),
+        )));
+        assert_eq!(
+            set(&e),
+            [("at".into(), EditValue::Text("2025-02-14 04:05:06".into()))]
+        );
+        e.update(RowEditorMessage::Picker(PickerMessage::Done));
+        assert!(e.picker().is_none());
+    }
+
+    #[test]
+    fn picking_for_a_null_field_clears_null() {
+        let mut e = typed_editor("0", Cell::Null);
+        e.update(RowEditorMessage::OpenPicker(2));
+        e.update(RowEditorMessage::Picker(PickerMessage::Day(
+            jiff::civil::date(2026, 1, 2),
+        )));
+        assert_eq!(
+            set(&e),
+            [("at".into(), EditValue::Text("2026-01-02 00:00:00".into()))]
+        );
+    }
+
+    #[test]
+    fn typing_in_the_field_moves_the_open_picker() {
+        let mut e = typed_editor("0", Cell::Null);
+        e.update(RowEditorMessage::OpenPicker(2));
+        e.update(RowEditorMessage::Line(2, "2024-07-01 08:30:00".into()));
+        assert_eq!(e.picker().unwrap().month_label(), "July 2024");
+    }
+
+    #[test]
+    fn only_date_and_time_fields_open_a_picker() {
+        let mut e = typed_editor("0", Cell::Null);
+        e.update(RowEditorMessage::OpenPicker(1));
+        assert!(e.picker().is_none());
+    }
+
+    #[test]
+    fn escape_closes_the_picker_first() {
+        let mut e = typed_editor("0", Cell::Null);
+        assert!(!e.close_picker());
+        e.update(RowEditorMessage::OpenPicker(2));
+        assert!(e.close_picker());
+        assert!(e.picker().is_none());
     }
 
     /// A table with many columns still shows Save and Cancel.

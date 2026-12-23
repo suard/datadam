@@ -41,6 +41,8 @@ impl App {
             self.export_dialog = None;
         } else if self.confirm_delete.is_some() && !self.deleting {
             self.confirm_delete = None;
+        } else if self.row_editor.as_mut().is_some_and(|e| e.close_picker()) {
+            // The date picker closes first; the dialog stays.
         } else if self
             .row_editor
             .as_ref()

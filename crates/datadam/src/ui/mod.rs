@@ -2,6 +2,7 @@
 
 pub mod anim;
 pub mod connection_dialog;
+pub mod date_picker;
 pub mod export_dialog;
 pub mod fk_peek;
 pub mod focus;
@@ -72,6 +73,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
             editor.view(app.motion).map(Message::RowEditor),
             shown,
         ));
+        if let Some(picker) = editor.picker_view() {
+            let shown = app.motion.progress(editor.picker_opened, 260);
+            layers = layers.push(modal(picker.map(Message::RowEditor), shown));
+        }
     }
     if let Some((dialog, _)) = app.export_source() {
         let shown = app.motion.progress(app.export_opened, 260);

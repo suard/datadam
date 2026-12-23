@@ -42,7 +42,16 @@ impl App {
         let Some(editor) = &mut self.row_editor else {
             return Task::none();
         };
-        match editor.update(msg) {
+        let had_picker = editor.picker().is_some();
+        let action = editor.update(msg);
+        if !had_picker && editor.picker().is_some() {
+            editor.picker_opened = Some(self.motion.now);
+            self.animate(260);
+        }
+        let Some(editor) = &mut self.row_editor else {
+            return Task::none();
+        };
+        match action {
             RowEditorAction::None => {}
             RowEditorAction::Cancel => self.row_editor = None,
             RowEditorAction::Save(edit) => {
