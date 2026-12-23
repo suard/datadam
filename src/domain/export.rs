@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::db::{Cell, ResultSet};
+use crate::domain::{Cell, ResultSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -242,8 +242,8 @@ fn json(names: &[&str], rows: &[Vec<Option<&str>>]) -> String {
 }
 
 fn sql_insert(names: &[&str], rows: &[&[Cell]], table: &str) -> String {
-    use crate::db::EditValue;
-    use crate::db::mysql::{literal, quote_ident};
+    use super::dialect::{literal, quote_ident};
+    use crate::domain::EditValue;
     let columns = names
         .iter()
         .map(|n| quote_ident(n))
@@ -312,7 +312,7 @@ fn html(names: &[&str], rows: &[Vec<Option<&str>>], header: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::ColumnMeta;
+    use crate::domain::ColumnMeta;
 
     fn rs() -> ResultSet {
         let col = |n: &str| ColumnMeta {

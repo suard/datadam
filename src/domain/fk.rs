@@ -1,6 +1,6 @@
 //! Which result columns are foreign keys, and which row a value refers to.
 
-use crate::db::{Cell, ColumnMeta, ForeignKey, RowKey};
+use crate::domain::{Cell, ColumnMeta, ForeignKey, RowKey};
 
 /// A result column that is (part of) a foreign key whose columns are all in
 /// the result.
@@ -73,7 +73,7 @@ pub fn link_columns<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::ColumnOrigin;
+    use crate::domain::ColumnOrigin;
 
     fn col(name: &str, table: &str, column: &str) -> ColumnMeta {
         ColumnMeta {

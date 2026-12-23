@@ -3,10 +3,11 @@
 pub mod app;
 pub mod config;
 pub mod db;
-pub mod export;
-pub mod fk;
+pub mod domain;
 pub mod platform;
 pub mod secrets;
-pub mod sql;
 pub mod ui;
 pub mod worker;
+
+// Kept at their old paths while the rest of the app moves over.
+pub use domain::{export, fk, sql};

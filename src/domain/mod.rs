@@ -1,0 +1,14 @@
+//! The domain: plain data and pure rules. Nothing in here talks to the outside
+//! world (no UI, no database driver, no keychain, no file system).
+
+pub mod connection;
+pub mod dialect;
+pub mod edit;
+pub mod export;
+pub mod fk;
+pub mod model;
+pub mod sql;
+
+pub use connection::*;
+pub use edit::{EditValue, RowEdit, RowKey};
+pub use model::*;
