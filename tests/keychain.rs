@@ -7,7 +7,8 @@
 //! DATADAM_TEST_KEYCHAIN=1 cargo test --test keychain
 //! ```
 
-use datadam::secrets;
+use datadam::ports::SecretStore;
+use datadam::secrets::KeyringStore;
 
 #[test]
 fn keychain_round_trip() {
@@ -15,18 +16,19 @@ fn keychain_round_trip() {
         eprintln!("DATADAM_TEST_KEYCHAIN not set — test skipped");
         return;
     }
+    let secrets = KeyringStore;
     // An id no real connection has.
     let id = u64::MAX - std::process::id() as u64;
-    assert_eq!(secrets::get(id).unwrap(), None);
-    secrets::set(id, "s3cret 'with' quotes").unwrap();
+    assert_eq!(secrets.get(id).unwrap(), None);
+    secrets.set(id, "s3cret 'with' quotes").unwrap();
     assert_eq!(
-        secrets::get(id).unwrap().as_deref(),
+        secrets.get(id).unwrap().as_deref(),
         Some("s3cret 'with' quotes")
     );
-    secrets::set(id, "changed").unwrap();
-    assert_eq!(secrets::get(id).unwrap().as_deref(), Some("changed"));
-    secrets::delete(id).unwrap();
-    assert_eq!(secrets::get(id).unwrap(), None);
+    secrets.set(id, "changed").unwrap();
+    assert_eq!(secrets.get(id).unwrap().as_deref(), Some("changed"));
+    secrets.delete(id).unwrap();
+    assert_eq!(secrets.get(id).unwrap(), None);
     // Deleting again is fine.
-    secrets::delete(id).unwrap();
+    secrets.delete(id).unwrap();
 }

@@ -1,9 +1,24 @@
+use std::sync::Arc;
+
 use datadam::app::App;
+use datadam::config::FileConfigStore;
+use datadam::db::mysql::MySqlConnector;
+use datadam::ports::Ports;
+use datadam::secrets::KeyringStore;
 use datadam::ui::style;
 use iced::{Size, window};
 
+/// The adapters the app runs with: the only place they are chosen.
+fn ports() -> Ports {
+    Ports {
+        connector: Arc::new(MySqlConnector),
+        secrets: Arc::new(KeyringStore),
+        config: Arc::new(FileConfigStore::system()),
+    }
+}
+
 fn main() -> iced::Result {
-    iced::application(App::new, App::update, App::view)
+    iced::application(|| App::new(ports()), App::update, App::view)
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, key};
@@ -17,6 +18,7 @@ use crate::db::{
 use crate::domain::dialect;
 use crate::export::{self, Block};
 use crate::fk::ColumnLink;
+use crate::ports::{ConfigStore, Ports};
 use crate::sql;
 use crate::ui;
 use crate::ui::anim::Motion;
@@ -660,6 +662,8 @@ pub struct PendingRun {
 
 pub struct App {
     worker: Worker,
+    /// Where the saved connections are kept.
+    config_store: Arc<dyn ConfigStore>,
     /// Worker tasks queued during the current `update`.
     tasks: Vec<Task<Message>>,
     pub config: AppConfig,
@@ -732,7 +736,7 @@ fn digits(text: String) -> String {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(ports: Ports) -> Self {
         let panes = pane_grid::State::with_configuration(Configuration::Split {
             axis: Axis::Vertical,
             ratio: 0.22,
@@ -745,9 +749,10 @@ impl App {
             }),
         });
         let mut app = Self {
-            worker: Worker::new(),
+            worker: Worker::new(ports.connector, ports.secrets),
             tasks: Vec::new(),
-            config: AppConfig::load(),
+            config: ports.config.load(),
+            config_store: ports.config,
             conns: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
@@ -783,8 +788,8 @@ impl App {
             log_at: None,
             pane: ActivePane::Navigator,
         };
-        if let Some(path) = AppConfig::path() {
-            app.log(format!("Config: {}", path.display()));
+        if let Some(location) = app.config_store.location() {
+            app.log(format!("Config: {location}"));
         }
         app.migrate_passwords();
         app
@@ -1232,7 +1237,7 @@ impl App {
     }
 
     fn save_config(&mut self) {
-        if let Err(e) = self.config.save() {
+        if let Err(e) = self.config_store.save(&self.config) {
             self.log(format!("Saving failed: {e:#}"));
         }
     }
@@ -2985,13 +2990,6 @@ impl App {
     }
 }
 
-impl Default for App {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Scrolls a result grid (body and header) back to the top-left.
 pub fn password_prompt_id() -> Id {
     Id::from("password-prompt")
 }

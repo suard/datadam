@@ -8,7 +8,9 @@
 //! ```
 
 use datadam::config::{ConnectionConfig, ConnectionMode, DriverKind};
-use datadam::db::{self, Cell, ColumnOrigin, EditValue, RowEdit, RowKey, TableKind};
+use datadam::db::mysql::MySqlConnector;
+use datadam::db::{Cell, ColumnOrigin, EditValue, RowEdit, RowKey, TableKind};
+use datadam::ports::Connector;
 
 fn config() -> Option<ConnectionConfig> {
     let port = std::env::var("DATADAM_TEST_PORT").ok()?.parse().ok()?;
@@ -26,7 +28,7 @@ async fn end_to_end() {
         eprintln!("DATADAM_TEST_PORT not set — test skipped");
         return;
     };
-    let conn = db::connect(&cfg).await.expect("connect");
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
     eprintln!("Server: {}", conn.server_info().label());
 
     // Set up the schema (several statements at once).
@@ -207,7 +209,7 @@ async fn read_only_session_refuses_writes() {
         eprintln!("DATADAM_TEST_PORT not set — test skipped");
         return;
     };
-    let rw = db::connect(&cfg).await.expect("connect");
+    let rw = MySqlConnector.connect(&cfg).await.expect("connect");
     rw.execute(
         "CREATE DATABASE IF NOT EXISTS datadam_ro;
          CREATE TABLE IF NOT EXISTS datadam_ro.t (id INT PRIMARY KEY);
@@ -219,7 +221,10 @@ async fn read_only_session_refuses_writes() {
     .expect("setup");
 
     cfg.mode = ConnectionMode::ReadOnly;
-    let ro = db::connect(&cfg).await.expect("connect read-only");
+    let ro = MySqlConnector
+        .connect(&cfg)
+        .await
+        .expect("connect read-only");
     let sets = ro
         .execute("SELECT COUNT(*) FROM t", Some("datadam_ro"), 10)
         .await
@@ -255,7 +260,7 @@ async fn foreign_keys_and_referenced_row() {
         eprintln!("DATADAM_TEST_PORT not set — test skipped");
         return;
     };
-    let conn = db::connect(&cfg).await.expect("connect");
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
     conn.execute(
         "DROP DATABASE IF EXISTS datadam_fk;
          CREATE DATABASE datadam_fk;
@@ -339,7 +344,7 @@ async fn table_properties_and_count() {
         eprintln!("DATADAM_TEST_PORT not set — test skipped");
         return;
     };
-    let conn = db::connect(&cfg).await.expect("connect");
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
     conn.execute(
         "DROP DATABASE IF EXISTS datadam_info;
          CREATE DATABASE datadam_info;
@@ -388,7 +393,7 @@ async fn table_properties_are_fresh() {
         eprintln!("DATADAM_TEST_PORT not set — test skipped");
         return;
     };
-    let conn = db::connect(&cfg).await.expect("connect");
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
     conn.execute(
         "DROP DATABASE IF EXISTS datadam_fresh;
          CREATE DATABASE datadam_fresh;

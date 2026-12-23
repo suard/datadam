@@ -8,13 +8,7 @@ use datadam::ui::fk_peek::PeekState;
 use datadam::worker::Response;
 
 fn app() -> App {
-    static HOME: std::sync::Once = std::sync::Once::new();
-    HOME.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("datadam-fk-app-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        unsafe { std::env::set_var("HOME", dir) };
-    });
-    App::new()
+    App::new(datadam::testing::ports())
 }
 
 fn add_conn(app: &mut App) -> ConnId {

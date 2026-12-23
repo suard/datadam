@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use crate::config::{ConnId, ConnectionConfig, ConnectionMode};
 use crate::db::{
-    self, Cell, Connection, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo,
-    TableProps, TableStructure,
+    Cell, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableProps,
+    TableStructure,
 };
-use crate::secrets;
+use crate::ports::{Connector, Database, SecretStore};
 use crate::usecase::run::check_table_select;
 
 pub type TabId = u64;
@@ -132,25 +132,45 @@ pub enum Response {
     },
 }
 
-type ConnMap = Arc<Mutex<HashMap<ConnId, Arc<dyn Connection>>>>;
+type ConnMap = Arc<Mutex<HashMap<ConnId, Arc<dyn Database>>>>;
 
 /// How long closing a connection may take before we give up on it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Owns the open connections. [`Worker::run`] turns a [`Request`] into a
 /// future that the UI runtime executes off the UI thread.
-#[derive(Default)]
 pub struct Worker {
     conns: ConnMap,
+    connector: Arc<dyn Connector>,
+    secrets: Arc<dyn SecretStore>,
+}
+
+/// What a request runs with.
+#[derive(Clone)]
+struct Env {
+    conns: ConnMap,
+    connector: Arc<dyn Connector>,
+    secrets: Arc<dyn SecretStore>,
 }
 
 impl Worker {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(connector: Arc<dyn Connector>, secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            conns: ConnMap::default(),
+            connector,
+            secrets,
+        }
     }
 
     pub fn run(&self, req: Request) -> impl Future<Output = Response> + Send + 'static {
-        handle(req, self.conns.clone())
+        handle(
+            req,
+            Env {
+                conns: self.conns.clone(),
+                connector: self.connector.clone(),
+                secrets: self.secrets.clone(),
+            },
+        )
     }
 }
 
@@ -163,14 +183,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 
 /// Fills in the password from the keychain; no saved password means none.
 async fn with_keychain_password(
+    secrets: &Arc<dyn SecretStore>,
     mut cfg: ConnectionConfig,
     from_keychain: bool,
 ) -> Result<ConnectionConfig, String> {
     if from_keychain {
         let id = cfg.id;
-        cfg.password = blocking(move || secrets::get(id))
-            .await?
-            .unwrap_or_default();
+        let secrets = secrets.clone();
+        cfg.password = blocking(move || secrets.get(id)).await?.unwrap_or_default();
     }
     Ok(cfg)
 }
@@ -179,7 +199,7 @@ fn err(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
-fn get(conns: &ConnMap, id: ConnId) -> Result<Arc<dyn Connection>, String> {
+fn get(conns: &ConnMap, id: ConnId) -> Result<Arc<dyn Database>, String> {
     conns
         .lock()
         .unwrap()
@@ -188,15 +208,20 @@ fn get(conns: &ConnMap, id: ConnId) -> Result<Arc<dyn Connection>, String> {
         .ok_or_else(|| "Not connected".to_string())
 }
 
-async fn handle(req: Request, conns: ConnMap) -> Response {
+async fn handle(req: Request, env: Env) -> Response {
+    let Env {
+        conns,
+        connector,
+        secrets,
+    } = env;
     match req {
         Request::Connect { cfg, from_keychain } => {
             let id = cfg.id;
-            let cfg = match with_keychain_password(cfg, from_keychain).await {
+            let cfg = match with_keychain_password(&secrets, cfg, from_keychain).await {
                 Ok(cfg) => cfg,
                 Err(e) => return Response::NeedPassword(id, e),
             };
-            let result = db::connect(&cfg).await.map_err(err).map(|c| {
+            let result = connector.connect(&cfg).await.map_err(err).map(|c| {
                 let info = c.server_info().clone();
                 conns.lock().unwrap().insert(cfg.id, c);
                 info
@@ -211,13 +236,13 @@ async fn handle(req: Request, conns: ConnMap) -> Response {
             Response::Disconnected(id)
         }
         Request::TestConnection { cfg, from_keychain } => {
-            let cfg = match with_keychain_password(cfg, from_keychain).await {
+            let cfg = match with_keychain_password(&secrets, cfg, from_keychain).await {
                 Ok(cfg) => cfg,
                 Err(e) => {
                     return Response::TestResult(Err(format!("{e}; type the password to test")));
                 }
             };
-            let result = match db::connect(&cfg).await {
+            let result = match connector.connect(&cfg).await {
                 Ok(c) => {
                     let info = c.server_info().clone();
                     let _ = tokio::time::timeout(CLOSE_TIMEOUT, c.close()).await;
@@ -229,8 +254,8 @@ async fn handle(req: Request, conns: ConnMap) -> Response {
         }
         Request::SavePassword(id, password) => {
             let result = blocking(move || match password {
-                Some(p) if !p.is_empty() => secrets::set(id, &p),
-                _ => secrets::delete(id),
+                Some(p) if !p.is_empty() => secrets.set(id, &p),
+                _ => secrets.delete(id),
             })
             .await;
             Response::PasswordSaved(id, result)
@@ -239,7 +264,7 @@ async fn handle(req: Request, conns: ConnMap) -> Response {
             let results = blocking(move || {
                 passwords
                     .into_iter()
-                    .map(|(id, p)| (id, secrets::set(id, &p)))
+                    .map(|(id, p)| (id, secrets.set(id, &p)))
                     .collect()
             })
             .await;
@@ -381,5 +406,89 @@ async fn handle(req: Request, conns: ConnMap) -> Response {
             };
             Response::EditDone { tab, edit, result }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::DriverKind;
+    use crate::testing::{FakeConnector, FakeDatabase, MemorySecrets};
+
+    fn worker(db: &Arc<FakeDatabase>) -> (Worker, Arc<FakeConnector>, Arc<MemorySecrets>) {
+        let connector = Arc::new(FakeConnector::to(db.clone()));
+        let secrets = Arc::new(MemorySecrets::default());
+        let worker = Worker::new(connector.clone(), secrets.clone());
+        (worker, connector, secrets)
+    }
+
+    async fn connect(worker: &Worker, cfg: &ConnectionConfig) {
+        let resp = worker
+            .run(Request::Connect {
+                cfg: cfg.clone(),
+                from_keychain: true,
+            })
+            .await;
+        assert!(matches!(resp, Response::Connected(_, Ok(_))), "{resp:?}");
+    }
+
+    #[tokio::test]
+    async fn connect_takes_the_password_from_the_keychain() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, connector, secrets) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        secrets.set(cfg.id, "from keychain").unwrap();
+        connect(&worker, &cfg).await;
+        assert_eq!(
+            connector.connects.lock().unwrap()[0].password,
+            "from keychain"
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_before_connecting_fail() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let resp = worker.run(Request::ListDatabases(1)).await;
+        assert!(matches!(resp, Response::Databases(1, Err(e)) if e == "Not connected"));
+    }
+
+    #[tokio::test]
+    async fn table_filter_that_starts_a_statement_is_not_sent() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        let select = |filter: &str| Request::SelectTable {
+            conn: cfg.id,
+            tab: 1,
+            database: "shop".into(),
+            table: "orders".into(),
+            filter: filter.into(),
+            order_by: String::new(),
+            limit: 10,
+            mode: ConnectionMode::Normal,
+        };
+        let resp = worker.run(select("1; DROP TABLE orders")).await;
+        assert!(matches!(resp, Response::QueryDone { result: Err(_), .. }));
+        assert!(db.executed.lock().unwrap().is_empty());
+
+        let resp = worker.run(select("id = 1")).await;
+        assert!(matches!(resp, Response::QueryDone { result: Ok(_), .. }));
+        assert_eq!(
+            *db.executed.lock().unwrap(),
+            ["SELECT * FROM shop.orders WHERE id = 1 LIMIT 10"]
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_an_empty_password_removes_it() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, secrets) = worker(&db);
+        secrets.set(7, "old").unwrap();
+        worker
+            .run(Request::SavePassword(7, Some(String::new())))
+            .await;
+        assert_eq!(secrets.get(7).unwrap(), None);
     }
 }

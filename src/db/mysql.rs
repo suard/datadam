@@ -3,6 +3,7 @@
 //! Both servers speak the same wire protocol, so one implementation is enough.
 //! After connecting we use `VERSION()` to detect which flavor it really is.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -14,17 +15,31 @@ use mysql_async::{
 };
 
 use super::{
-    Cell, ColumnInfo, ColumnMeta, ColumnOrigin, Connection, EditValue, ForeignKey, IndexInfo,
-    PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableKind, TableProps,
-    TableStructure,
+    Cell, ColumnInfo, ColumnMeta, ColumnOrigin, EditValue, ForeignKey, IndexInfo, PeekRow,
+    ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableKind, TableProps, TableStructure,
 };
 use crate::config::{ConnectionConfig, ConnectionMode, DriverKind};
 pub use crate::domain::dialect::{edit_sql, literal, preview_sql, quote_ident};
 use crate::domain::dialect::{key_parts, table_ref};
+use crate::ports::{Connector, Database};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BINARY_CHARSET: u16 = 63;
 const MAX_CELL_CHARS: usize = 10_000;
+
+/// Opens MySQL and MariaDB connections.
+pub struct MySqlConnector;
+
+#[async_trait]
+impl Connector for MySqlConnector {
+    async fn connect(&self, cfg: &ConnectionConfig) -> Result<Arc<dyn Database>> {
+        match cfg.driver {
+            DriverKind::MySql | DriverKind::MariaDb => {
+                Ok(Arc::new(MySqlConnection::connect(cfg).await?))
+            }
+        }
+    }
+}
 
 pub struct MySqlConnection {
     pool: Pool,
@@ -83,7 +98,7 @@ impl MySqlConnection {
 }
 
 #[async_trait]
-impl Connection for MySqlConnection {
+impl Database for MySqlConnection {
     fn server_info(&self) -> &ServerInfo {
         &self.info
     }
