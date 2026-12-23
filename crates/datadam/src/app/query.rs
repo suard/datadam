@@ -132,6 +132,7 @@ impl App {
                     tab,
                     sql,
                     result: Err(e),
+                    lost_session: false,
                 });
             }
             RunDecision::Confirm { writes, unbounded } => {
@@ -160,19 +161,23 @@ impl App {
         sql: String,
         max_rows: usize,
     ) {
+        let mode = self.mode(conn);
         let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
             return;
         };
-        if s.query.running {
+        if s.query.running || s.ending.is_some() {
             return;
         }
         s.query.start();
+        let begin = s.tx.needs_begin(s.commit_mode, mode, &sql);
+        s.began = begin;
         let req = Request::Execute {
             conn,
             tab,
             database,
             sql,
             max_rows,
+            begin,
         };
         self.dispatch(conn, req);
     }

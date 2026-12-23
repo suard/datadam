@@ -51,6 +51,7 @@ use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::passwords::{self, KeychainChange};
 use datadam_core::usecase::rows;
 use datadam_core::usecase::run::{RunDecision, decide_run};
+use datadam_core::usecase::transaction::{CommitMode, Transaction, TxNotice};
 
 mod actions;
 mod connections;
@@ -66,6 +67,7 @@ mod responses;
 mod shell;
 mod state;
 mod structure;
+mod transactions;
 
 use grid::{TakeAt, reset_grid_scroll};
 use keys::shortcut;
@@ -114,6 +116,9 @@ pub struct App {
     /// Asks for a connection's password when the keychain can't provide it.
     pub password_prompt: Option<PasswordPrompt>,
     pub confirm_run: Option<PendingRun>,
+    /// Closing a tab, disconnecting or quiting would roll back open
+    /// transactions: waiting for the user's go-ahead.
+    pub confirm_discard: Option<PendingDiscard>,
     /// Shift/Cmd state, for Shift+click in the result grid.
     modifiers: keyboard::Modifiers,
     /// Whether the Dock icon has been set (macOS; done once the app runs).
@@ -190,6 +195,7 @@ impl App {
             icon_set: false,
             password_prompt: None,
             confirm_run: None,
+            confirm_discard: None,
             modifiers: keyboard::Modifiers::default(),
             log: Vec::new(),
             panes,
@@ -296,7 +302,7 @@ impl App {
             Message::Frame(_) => self.on_frame(),
             Message::DismissToast(id) => self.dismiss_toast(id),
             Message::ToggleAnimations => self.toggle_animations(),
-            Message::CloseRequested => self.quit(),
+            Message::CloseRequested => self.request_quit(),
             Message::NavKey { key, shift } => self.nav_key(key, shift),
             Message::PaneClicked(pane) => self.pane_clicked(pane),
             Message::Escape => self.escape(),
@@ -349,6 +355,10 @@ impl App {
             Message::ConfirmDelete => self.delete_confirmed(),
             Message::CancelDelete => self.delete_cancelled(),
             Message::ConfirmRun => self.run_confirmed(),
+            Message::ToggleCommitMode(tab) => self.toggle_commit_mode(tab),
+            Message::EndTransaction { tab, commit } => self.end_transaction(tab, commit),
+            Message::ConfirmDiscard => self.discard_confirmed(),
+            Message::CancelDiscard => self.discard_cancelled(),
             Message::CancelRun => self.run_cancelled(),
             Message::SortColumn(tab, column) => self.sort_column(tab, column),
             Message::StructureView(tab, view) => self.set_structure_view(tab, view),

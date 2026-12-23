@@ -73,6 +73,7 @@ impl App {
             || self.export_dialog.is_some()
             || self.password_prompt.is_some()
             || self.confirm_run.is_some()
+            || self.confirm_discard.is_some()
             || self.confirm_delete.is_some()
     }
 

@@ -50,6 +50,7 @@ fn finish(app: &mut App, tab: u64, rs: ResultSet) {
         tab,
         sql: "SELECT 1".into(),
         result: Ok(vec![rs]),
+        lost_session: false,
     }));
 }
 

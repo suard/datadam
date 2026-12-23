@@ -214,6 +214,13 @@ pub struct SqlTab {
     /// Split between the editor (top) and the results (bottom).
     pub split: pane_grid::State<SqlPane>,
     pub query: QueryState,
+    pub commit_mode: CommitMode,
+    /// The transaction on the tab's session.
+    pub tx: Transaction,
+    /// The run in flight was preceded by `START TRANSACTION`.
+    pub began: bool,
+    /// A commit (`true`) or rollback (`false`) waiting for the server.
+    pub ending: Option<bool>,
 }
 
 pub struct DataTab {
@@ -448,6 +455,14 @@ pub enum ActivePane {
     Editor,
     /// The result grid of the active tab.
     Grid,
+}
+
+/// Something that would drop open transactions, waiting for "Roll back".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingDiscard {
+    CloseTab(TabId),
+    Disconnect(ConnId),
+    Quit,
 }
 
 /// SQL waiting for "Run anyway": it changes data on a cautious connection, or

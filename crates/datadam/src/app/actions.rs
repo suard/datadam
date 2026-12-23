@@ -36,7 +36,11 @@ impl App {
                 self.expanded.insert(Node::Conn(id));
                 self.start_connect(id);
             }
-            Action::Disconnect(id) => self.send(Request::Disconnect(id)),
+            Action::Disconnect(id) => {
+                if !self.ask_before_discard(PendingDiscard::Disconnect(id)) {
+                    self.send(Request::Disconnect(id));
+                }
+            }
             Action::RefreshDatabases(id) => {
                 let state = self.conns.entry(id).or_default();
                 state.databases = Load::Loading;
@@ -89,6 +93,10 @@ impl App {
                         max_rows: DEFAULT_MAX_ROWS.to_string(),
                         split,
                         query: QueryState::default(),
+                        commit_mode: CommitMode::default(),
+                        tx: Transaction::default(),
+                        began: false,
+                        ending: None,
                     }),
                 );
                 // Make sure the connection (and so the database list) is there.
@@ -198,16 +206,26 @@ impl App {
                 }
             }
             Action::CloseTab(id) => {
-                self.fk_peek = None;
-                if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
-                    self.tabs.remove(pos);
-                    if self.active_tab == Some(id) {
-                        self.active_tab = self
-                            .tabs
-                            .get(pos.min(self.tabs.len().saturating_sub(1)))
-                            .map(|t| t.id);
-                    }
+                if !self.ask_before_discard(PendingDiscard::CloseTab(id)) {
+                    self.close_tab(id);
                 }
+            }
+        }
+    }
+
+    /// Closes a tab, and its session (rolling back what is open).
+    pub(super) fn close_tab(&mut self, id: TabId) {
+        if matches!(self.tab(id).map(|t| &t.kind), Some(TabKind::Sql(_))) {
+            self.send(Request::CloseSession(id));
+        }
+        self.fk_peek = None;
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
+            self.tabs.remove(pos);
+            if self.active_tab == Some(id) {
+                self.active_tab = self
+                    .tabs
+                    .get(pos.min(self.tabs.len().saturating_sub(1)))
+                    .map(|t| t.id);
             }
         }
     }

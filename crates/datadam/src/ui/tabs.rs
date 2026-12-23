@@ -19,8 +19,9 @@ use crate::ui::pane_click::pane_click;
 use crate::ui::results::result_grid;
 use crate::ui::{format, style};
 use crate::worker::TabId;
-use datadam_core::domain::DriverKind;
 use datadam_core::domain::{ColumnInfo, IndexInfo, TableKind};
+use datadam_core::domain::{ConnectionMode, DriverKind};
+use datadam_core::usecase::transaction::CommitMode;
 
 pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
     let mut content = column![
@@ -102,6 +103,59 @@ fn copy_button<'a>(
 // SQL editor
 // ---------------------------------------------------------------------------
 
+/// The commit mode switch, and while a transaction is open its size with
+/// Commit and Rollback.
+fn transaction_controls<'a>(id: TabId, t: &'a SqlTab, motion: Motion) -> Element<'a, Message> {
+    let busy = t.query.running || t.ending.is_some();
+    if t.tx.open {
+        let hint = match t.tx.statements {
+            1 => "A transaction is open; 1 statement changed data.".to_string(),
+            n => format!("A transaction is open; {n} statements changed data."),
+        };
+        let count = tooltip(
+            text(format!("Uncommitted: {}", t.tx.statements)).style(style::caution_text),
+            tip(hint),
+            tooltip::Position::Bottom,
+        );
+        let commit = busy_label(t.ending == Some(true), "Commit", "Committing…", motion);
+        let rollback = busy_label(t.ending == Some(false), "Rollback", "Rolling back…", motion);
+        return row![
+            count,
+            button(commit).on_press_maybe((!busy).then_some(Message::EndTransaction {
+                tab: id,
+                commit: true
+            })),
+            button(rollback)
+                .style(style::secondary)
+                .on_press_maybe((!busy).then_some(Message::EndTransaction {
+                    tab: id,
+                    commit: false
+                })),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into();
+    }
+    let (label, hint) = match t.commit_mode {
+        CommitMode::Manual => (
+            "Manual commit",
+            "Changes wait for Commit or Rollback. Click for auto-commit.",
+        ),
+        CommitMode::Auto => (
+            "Auto-commit",
+            "Every statement commits at once. Click for manual commit.",
+        ),
+    };
+    tooltip(
+        button(label)
+            .style(style::secondary)
+            .on_press_maybe((!busy).then_some(Message::ToggleCommitMode(id))),
+        tip(hint),
+        tooltip::Position::Bottom,
+    )
+    .into()
+}
+
 fn sql_tab<'a>(
     app: &'a App,
     id: TabId,
@@ -146,7 +200,7 @@ fn sql_tab<'a>(
         pick_list(databases, Some(DbChoice(t.database.clone())), move |c| {
             Message::SetDatabase(id, c)
         })
-        .width(200),
+        .width(170),
         text("Max rows:"),
         text_input("", &t.max_rows)
             .on_input(move |v| Message::MaxRows(id, v))
@@ -156,10 +210,14 @@ fn sql_tab<'a>(
     .height(32)
     .align_y(Alignment::Center);
 
-    if let Some(badge) = app
-        .tab(id)
-        .and_then(|tab| style::mode_badge(app.mode(tab.conn)))
-    {
+    let conn_mode = app.tab(id).map(|tab| app.mode(tab.conn));
+    if conn_mode.is_some_and(ConnectionMode::allows_writes) {
+        toolbar = toolbar
+            .push(rule::vertical(1))
+            .push(transaction_controls(id, t, motion));
+    }
+
+    if let Some(badge) = conn_mode.and_then(style::mode_badge) {
         toolbar = toolbar.push(rule::vertical(1)).push(badge);
     }
 

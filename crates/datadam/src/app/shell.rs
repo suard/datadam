@@ -35,6 +35,8 @@ impl App {
             return self.update(Message::PromptCancel);
         } else if self.confirm_run.is_some() {
             self.confirm_run = None;
+        } else if self.confirm_discard.is_some() {
+            self.confirm_discard = None;
         } else if self.export_dialog.is_some() {
             self.export_dialog = None;
         } else if self.confirm_delete.is_some() && !self.deleting {
@@ -210,6 +212,14 @@ impl App {
     }
 
     /// Disconnects everything, then quits.
+    /// Quits, after asking when that would roll back open transactions.
+    pub(super) fn request_quit(&mut self) -> Task<Message> {
+        if self.ask_before_discard(PendingDiscard::Quit) {
+            return Task::none();
+        }
+        self.quit()
+    }
+
     pub(super) fn quit(&mut self) -> Task<Message> {
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();
         let closing = ids

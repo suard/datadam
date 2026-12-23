@@ -1,0 +1,256 @@
+//! Transactions per SQL tab (manual-commit mode), driven through
+//! `App::update` with worker responses fed in directly.
+
+use datadam::app::{Action, App, Message, SqlTab, TabKind};
+use datadam::worker::Response;
+use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind, ServerInfo};
+use datadam_core::usecase::transaction::CommitMode;
+
+/// A connected app in `mode` with a SQL tab holding `sql`.
+fn sql_tab_with_mode(sql: &str, mode: ConnectionMode) -> (App, u64) {
+    let mut app = App::new(datadam_core::testing::ports());
+    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
+    c.name = "Shop".into();
+    c.password = "secret".into();
+    c.mode = mode;
+    let id = c.id;
+    app.config.upsert(c);
+    let _ = app.update(Message::Worker(Response::Connected(
+        id,
+        Ok(ServerInfo {
+            version: "11.4.5-MariaDB".into(),
+            flavor: DriverKind::MariaDb,
+        }),
+    )));
+    let _ = app.update(Message::Do(Action::OpenSql {
+        conn: id,
+        database: None,
+        sql: sql.into(),
+    }));
+    let tab = app.active_tab.unwrap();
+    (app, tab)
+}
+
+fn sql_tab(sql: &str) -> (App, u64) {
+    sql_tab_with_mode(sql, ConnectionMode::Normal)
+}
+
+fn sql(app: &App, tab: u64) -> &SqlTab {
+    match &app.tab(tab).expect("tab").kind {
+        TabKind::Sql(s) => s,
+        _ => panic!("not a SQL tab"),
+    }
+}
+
+fn conn(app: &App, tab: u64) -> u64 {
+    app.tab(tab).unwrap().conn
+}
+
+/// Runs the whole editor and feeds back a successful result for `sql`.
+fn run_ok(app: &mut App, tab: u64, sql: &str) {
+    let _ = app.update(Message::Run { tab, script: true });
+    let _ = app.update(Message::Worker(Response::QueryDone {
+        tab,
+        sql: sql.into(),
+        result: Ok(vec![]),
+        lost_session: false,
+    }));
+}
+
+/// Replaces the editor's text, as typing would.
+fn set_editor(app: &mut App, tab: u64, text: &str) {
+    use iced::widget::text_editor::{Action, Edit};
+    let _ = app.update(Message::Editor(tab, Action::SelectAll));
+    let _ = app.update(Message::Editor(
+        tab,
+        Action::Edit(Edit::Paste(std::sync::Arc::new(text.to_string()))),
+    ));
+}
+
+/// A tab whose last run opened a transaction with one write.
+fn open_transaction() -> (App, u64) {
+    let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
+    run_ok(&mut app, tab, "UPDATE t SET a = 1 WHERE id = 1");
+    assert!(sql(&app, tab).tx.open);
+    (app, tab)
+}
+
+#[test]
+fn a_new_tab_is_in_manual_commit_mode() {
+    let (app, tab) = sql_tab("SELECT 1");
+    assert_eq!(sql(&app, tab).commit_mode, CommitMode::Manual);
+}
+
+#[test]
+fn a_write_in_manual_mode_opens_a_transaction() {
+    let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
+    let _ = app.update(Message::Run { tab, script: true });
+    assert!(sql(&app, tab).began, "asks the worker to begin first");
+    let _ = app.update(Message::Worker(Response::QueryDone {
+        tab,
+        sql: "UPDATE t SET a = 1 WHERE id = 1".into(),
+        result: Ok(vec![]),
+        lost_session: false,
+    }));
+    let s = sql(&app, tab);
+    assert!(s.tx.open);
+    assert_eq!(s.tx.statements, 1);
+    assert!(!s.began);
+}
+
+#[test]
+fn a_read_opens_nothing() {
+    let (mut app, tab) = sql_tab("SELECT * FROM t");
+    let _ = app.update(Message::Run { tab, script: true });
+    assert!(!sql(&app, tab).began);
+}
+
+#[test]
+fn auto_commit_mode_opens_nothing() {
+    let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
+    let _ = app.update(Message::ToggleCommitMode(tab));
+    assert_eq!(sql(&app, tab).commit_mode, CommitMode::Auto);
+    run_ok(&mut app, tab, "UPDATE t SET a = 1 WHERE id = 1");
+    assert!(!sql(&app, tab).tx.open);
+}
+
+#[test]
+fn the_mode_does_not_change_while_a_transaction_is_open() {
+    let (mut app, tab) = open_transaction();
+    let _ = app.update(Message::ToggleCommitMode(tab));
+    assert_eq!(sql(&app, tab).commit_mode, CommitMode::Manual);
+}
+
+#[test]
+fn a_read_only_connection_opens_nothing() {
+    let (mut app, tab) = sql_tab_with_mode("SELECT 1", ConnectionMode::ReadOnly);
+    let _ = app.update(Message::Run { tab, script: true });
+    assert!(!sql(&app, tab).began);
+}
+
+#[test]
+fn commit_ends_the_transaction_once_the_server_confirms() {
+    let (mut app, tab) = open_transaction();
+    let _ = app.update(Message::EndTransaction { tab, commit: true });
+    assert_eq!(sql(&app, tab).ending, Some(true));
+    assert!(
+        sql(&app, tab).tx.open,
+        "still open until the server answers"
+    );
+    let _ = app.update(Message::Worker(Response::TransactionEnded {
+        tab,
+        commit: true,
+        result: Ok(()),
+    }));
+    assert!(!sql(&app, tab).tx.open);
+    assert_eq!(sql(&app, tab).ending, None);
+}
+
+#[test]
+fn a_failed_rollback_keeps_the_transaction() {
+    let (mut app, tab) = open_transaction();
+    let _ = app.update(Message::EndTransaction { tab, commit: false });
+    let _ = app.update(Message::Worker(Response::TransactionEnded {
+        tab,
+        commit: false,
+        result: Err("lock wait timeout".into()),
+    }));
+    assert!(sql(&app, tab).tx.open);
+}
+
+#[test]
+fn ddl_reports_the_implicit_commit() {
+    let (mut app, tab) = open_transaction();
+    let ddl = "ALTER TABLE t ADD c INT";
+    set_editor(&mut app, tab, ddl);
+    run_ok(&mut app, tab, ddl);
+    assert!(!sql(&app, tab).tx.open);
+    assert!(
+        app.log
+            .iter()
+            .any(|l| l.contains("committed the open transaction")),
+        "{:?}",
+        app.log
+    );
+}
+
+#[test]
+fn a_lost_session_ends_the_transaction() {
+    let (mut app, tab) = open_transaction();
+    let _ = app.update(Message::Run { tab, script: true });
+    let _ = app.update(Message::Worker(Response::QueryDone {
+        tab,
+        sql: "UPDATE t SET a = 1 WHERE id = 1".into(),
+        result: Err("connection lost".into()),
+        lost_session: true,
+    }));
+    assert!(!sql(&app, tab).tx.open);
+    assert!(
+        app.log.iter().any(|l| l.contains("rolled back")),
+        "{:?}",
+        app.log
+    );
+}
+
+#[test]
+fn closing_a_tab_with_an_open_transaction_asks_first() {
+    let (mut app, tab) = open_transaction();
+    let _ = app.update(Message::Do(Action::CloseTab(tab)));
+    assert!(app.confirm_discard.is_some());
+    assert!(app.tab(tab).is_some());
+    let _ = app.update(Message::CancelDiscard);
+    assert!(app.confirm_discard.is_none());
+    assert!(app.tab(tab).is_some());
+
+    let _ = app.update(Message::Do(Action::CloseTab(tab)));
+    let _ = app.update(Message::ConfirmDiscard);
+    assert!(app.confirm_discard.is_none());
+    assert!(app.tab(tab).is_none());
+}
+
+#[test]
+fn closing_a_tab_without_a_transaction_does_not_ask() {
+    let (mut app, tab) = sql_tab("SELECT 1");
+    let _ = app.update(Message::Do(Action::CloseTab(tab)));
+    assert!(app.confirm_discard.is_none());
+    assert!(app.tab(tab).is_none());
+}
+
+#[test]
+fn disconnecting_with_an_open_transaction_asks_first() {
+    let (mut app, tab) = open_transaction();
+    let id = conn(&app, tab);
+    let _ = app.update(Message::Do(Action::Disconnect(id)));
+    assert!(app.confirm_discard.is_some());
+    let _ = app.update(Message::ConfirmDiscard);
+    let _ = app.update(Message::Worker(Response::Disconnected(id)));
+    assert!(!sql(&app, tab).tx.open);
+}
+
+#[test]
+fn quitting_with_an_open_transaction_asks_first_and_escape_cancels() {
+    let (mut app, tab) = open_transaction();
+    let _ = app.update(Message::CloseRequested);
+    assert!(app.confirm_discard.is_some());
+    let _ = app.update(Message::Escape);
+    assert!(app.confirm_discard.is_none());
+    assert!(sql(&app, tab).tx.open);
+}
+
+fn simulator(app: &App) -> iced_test::Simulator<'_, Message> {
+    iced_test::Simulator::with_size(datadam::ui::style::settings(), (1280.0, 800.0), app.view())
+}
+
+#[test]
+fn the_toolbar_shows_the_mode_and_the_open_transaction() {
+    let (app, _) = sql_tab("SELECT 1");
+    let mut ui = simulator(&app);
+    assert!(ui.find("Manual commit").is_ok());
+    assert!(ui.find("Commit").is_err());
+
+    let (app, _) = open_transaction();
+    let mut ui = simulator(&app);
+    assert!(ui.find("Uncommitted: 1").is_ok());
+    assert!(ui.find("Commit").is_ok());
+    assert!(ui.find("Rollback").is_ok());
+}

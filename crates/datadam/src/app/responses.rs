@@ -125,7 +125,16 @@ impl App {
                 self.drop_pending(id, &e);
                 self.fail_running_tabs(id, &e);
             }
+            Response::TransactionEnded {
+                tab,
+                commit,
+                result,
+            } => {
+                self.transaction_ended(tab, commit, result);
+            }
+            Response::SessionClosed(_) => {}
             Response::Disconnected(id) => {
+                self.end_transactions_of(id);
                 let name = self.conn_name(id);
                 self.log(format!("Disconnected from {name}"));
                 self.toast(ToastKind::Info, "Disconnected", name);
@@ -281,7 +290,13 @@ impl App {
                 }
                 self.animate(900);
             }
-            Response::QueryDone { tab, sql, result } => {
+            Response::QueryDone {
+                tab,
+                sql,
+                result,
+                lost_session,
+            } => {
+                self.follow_transaction(tab, &sql, result.is_ok(), lost_session);
                 let now = self.motion.now;
                 let active = self.active_tab == Some(tab);
                 let Some(t) = self.tab_mut(tab) else {

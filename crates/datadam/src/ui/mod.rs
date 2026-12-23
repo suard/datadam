@@ -22,8 +22,8 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Point, Vector};
 
 use crate::app::{
-    Action, ActivePane, App, MainPane, Menu, Message, OpenMenu, PendingRun, TOAST_EXIT_MS,
-    ThemeChoice, Toast,
+    Action, ActivePane, App, MainPane, Menu, Message, OpenMenu, PendingDiscard, PendingRun,
+    TOAST_EXIT_MS, ThemeChoice, Toast,
 };
 use datadam_core::domain::dialect::quote_ident;
 use datadam_core::domain::{ConnectionMode, DriverKind};
@@ -84,6 +84,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if let Some(run) = &app.confirm_run {
         let shown = app.motion.progress(Some(run.asked), 220);
         layers = layers.push(modal(confirm_run(app, run), shown));
+    }
+    if let Some(what) = app.confirm_discard {
+        layers = layers.push(modal(confirm_discard(app, what), 1.0));
     }
     if let Some((_, key, asked)) = &app.confirm_delete {
         let shown = app.motion.progress(Some(*asked), 220);
@@ -396,6 +399,60 @@ fn statement_list<'a>(statements: &'a [String]) -> Element<'a, Message> {
         .padding(8)
         .width(Fill)
         .style(style::pane)
+        .into()
+}
+
+/// Asks before closing a tab, disconnecting or quitting rolls back open
+/// transactions.
+fn confirm_discard<'a>(app: &'a App, what: PendingDiscard) -> Element<'a, Message> {
+    let tabs = app.open_transactions(what);
+    let (title, action) = match what {
+        PendingDiscard::CloseTab(_) => ("Close the tab?", "Roll back and close"),
+        PendingDiscard::Disconnect(_) => ("Disconnect?", "Roll back and disconnect"),
+        PendingDiscard::Quit => ("Quit Datadam?", "Roll back and quit"),
+    };
+    let note = match tabs.len() {
+        1 => {
+            "A transaction is still open. Its changes are lost unless you commit first.".to_string()
+        }
+        n => format!(
+            "{n} transactions are still open. Their changes are lost unless you commit first."
+        ),
+    };
+    let mut list = column![].spacing(4);
+    for id in &tabs {
+        if let Some(t) = app.tab(*id) {
+            let statements = match &t.kind {
+                crate::app::TabKind::Sql(s) => s.tx.statements,
+                _ => 0,
+            };
+            let what = match statements {
+                1 => "1 statement".to_string(),
+                n => format!("{n} statements"),
+            };
+            list = list.push(text(format!("{} · {what}", t.title)).size(style::size::SMALL));
+        }
+    }
+    let content = column![
+        text(title).size(style::size::TITLE).font(style::BOLD),
+        caution_note(note),
+        container(list).padding(8).width(Fill).style(style::pane),
+        row![
+            space().width(Fill),
+            button(action)
+                .style(style::caution_button)
+                .on_press(Message::ConfirmDiscard),
+            button("Cancel")
+                .style(style::secondary)
+                .on_press(Message::CancelDiscard),
+        ]
+        .spacing(8),
+    ]
+    .spacing(10);
+    container(content)
+        .padding(16)
+        .width(560)
+        .style(style::popup)
         .into()
 }
 

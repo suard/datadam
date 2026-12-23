@@ -41,6 +41,13 @@ First version: **MySQL** and **MariaDB**.
 - **SQL editor** with syntax highlighting, a choice of default database and a row limit.
   - `Ctrl+Enter`: the selection, or else the statement under the cursor (like DBeaver)
   - `Ctrl+Shift+Enter`: the whole script; each statement gets its own result tab
+  - **Transactions per tab**: every SQL tab has its own database session. In *Manual commit*
+    (the default, toggle in the toolbar) the first run that changes data opens a
+    transaction; the toolbar then shows *Uncommitted: N* with Commit and Rollback. Reads
+    never open one, and your own `BEGIN` / `COMMIT` work across runs too. DDL such as
+    `ALTER TABLE` commits the open transaction implicitly; the log says so. Closing the
+    tab, disconnecting or quitting with an open transaction asks first (and rolls back).
+    Row edits in the data viewer are committed right away, outside the tab's transaction.
 - **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`.
 - **Edit, add, duplicate and delete rows** in the data viewer: double-click a row (or
   right-click → Edit row…) to open it in a form, with a NULL checkbox per nullable column and
@@ -177,9 +184,6 @@ keychain or file-system crate, so such an import does not compile.
 
 ## Known limitations / roadmap
 
-- [ ] Queries run on a connection pool in autocommit mode, so transactions across
-      several runs (`BEGIN` … `COMMIT` in separate runs) are not reliable.
-      Fix: a dedicated connection per editor tab plus a manual commit button.
 - [ ] Cancelling a running query (`KILL QUERY <id>`).
 - [ ] Resizable columns in the result grid.
 - [ ] Import (CSV, SQL).

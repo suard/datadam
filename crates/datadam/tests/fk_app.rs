@@ -58,6 +58,7 @@ fn orders_tab(app: &mut App, id: ConnId) -> u64 {
             last_insert_id: None,
             elapsed: std::time::Duration::ZERO,
         }]),
+        lost_session: false,
     }));
     tab
 }

@@ -143,4 +143,14 @@ pub enum Message {
     /// Run the SQL in `App::confirm_run` (after the user confirmed).
     ConfirmRun,
     CancelRun,
+    /// Switch a SQL tab between auto-commit and manual commit.
+    ToggleCommitMode(TabId),
+    /// Commit (`commit`) or roll back a SQL tab's transaction.
+    EndTransaction {
+        tab: TabId,
+        commit: bool,
+    },
+    /// Go ahead with `App::confirm_discard`, rolling back open transactions.
+    ConfirmDiscard,
+    CancelDiscard,
 }
