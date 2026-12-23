@@ -12,7 +12,7 @@ use datadam_core::domain::{
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode};
 use datadam_core::error::DbError;
-use datadam_core::ports::{Connector, Database, SecretStore};
+use datadam_core::ports::{Connector, Database, SecretStore, Session};
 use datadam_core::usecase::run::check_table_select;
 
 pub type TabId = u64;
@@ -56,13 +56,23 @@ pub enum Request {
         database: String,
         table: String,
     },
+    /// Runs SQL from a SQL tab on that tab's own session (opened on first
+    /// use); with `begin` a transaction is started first.
     Execute {
         conn: ConnId,
         tab: TabId,
         database: Option<String>,
         sql: String,
         max_rows: usize,
+        begin: bool,
     },
+    /// Commits (`commit`) or rolls back the transaction of a tab's session.
+    EndTransaction {
+        tab: TabId,
+        commit: bool,
+    },
+    /// Closes a tab's session, rolling back what is open.
+    CloseSession(TabId),
     /// Loads table data; the driver builds the SELECT itself.
     SelectTable {
         conn: ConnId,
@@ -122,7 +132,16 @@ pub enum Response {
         tab: TabId,
         sql: String,
         result: Result<Vec<ResultSet>, String>,
+        /// The tab's session dropped (and with it any open transaction); the
+        /// next run opens a new one.
+        lost_session: bool,
     },
+    TransactionEnded {
+        tab: TabId,
+        commit: bool,
+        result: Result<(), String>,
+    },
+    SessionClosed(TabId),
     RowFetched(TabId, Result<Vec<Cell>, String>),
     ForeignKeys(ConnId, String, Result<Vec<ForeignKey>, String>),
     Referenced(u64, Result<Option<PeekRow>, String>),
@@ -134,6 +153,8 @@ pub enum Response {
 }
 
 type ConnMap = Arc<Mutex<HashMap<ConnId, Arc<dyn Database>>>>;
+/// The session of each SQL tab, with the connection it belongs to.
+type SessionMap = Arc<Mutex<HashMap<TabId, (ConnId, Arc<dyn Session>)>>>;
 
 /// How long closing a connection may take before we give up on it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -142,6 +163,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// future that the UI runtime executes off the UI thread.
 pub struct Worker {
     conns: ConnMap,
+    sessions: SessionMap,
     connector: Arc<dyn Connector>,
     secrets: Arc<dyn SecretStore>,
 }
@@ -150,6 +172,7 @@ pub struct Worker {
 #[derive(Clone)]
 struct Env {
     conns: ConnMap,
+    sessions: SessionMap,
     connector: Arc<dyn Connector>,
     secrets: Arc<dyn SecretStore>,
 }
@@ -158,6 +181,7 @@ impl Worker {
     pub fn new(connector: Arc<dyn Connector>, secrets: Arc<dyn SecretStore>) -> Self {
         Self {
             conns: ConnMap::default(),
+            sessions: SessionMap::default(),
             connector,
             secrets,
         }
@@ -168,6 +192,7 @@ impl Worker {
             req,
             Env {
                 conns: self.conns.clone(),
+                sessions: self.sessions.clone(),
                 connector: self.connector.clone(),
                 secrets: self.secrets.clone(),
             },
@@ -212,9 +237,52 @@ fn get(conns: &ConnMap, id: ConnId) -> Result<Arc<dyn Database>, String> {
         .ok_or_else(|| "Not connected".to_string())
 }
 
+/// The tab's session on `conn`, opened if it has none (or one on another
+/// connection, which is closed first).
+async fn session(
+    conns: &ConnMap,
+    sessions: &SessionMap,
+    conn: ConnId,
+    tab: TabId,
+) -> Result<Arc<dyn Session>, DbError> {
+    let existing = sessions.lock().unwrap().get(&tab).cloned();
+    match existing {
+        Some((c, s)) if c == conn => return Ok(s),
+        Some((_, old)) => {
+            sessions.lock().unwrap().remove(&tab);
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, old.close()).await;
+        }
+        None => {}
+    }
+    let db = get(conns, conn).map_err(DbError::Unreachable)?;
+    let s = db.open_session().await?;
+    sessions.lock().unwrap().insert(tab, (conn, s.clone()));
+    Ok(s)
+}
+
+/// Closes and forgets the sessions `which` picks.
+async fn close_sessions(sessions: &SessionMap, which: impl Fn(TabId, ConnId) -> bool) {
+    let closing: Vec<Arc<dyn Session>> = {
+        let mut map = sessions.lock().unwrap();
+        let tabs: Vec<TabId> = map
+            .iter()
+            .filter(|(t, (c, _))| which(**t, *c))
+            .map(|(t, _)| *t)
+            .collect();
+        tabs.iter()
+            .filter_map(|t| map.remove(t))
+            .map(|(_, s)| s)
+            .collect()
+    };
+    for s in closing {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, s.close()).await;
+    }
+}
+
 async fn handle(req: Request, env: Env) -> Response {
     let Env {
         conns,
+        sessions,
         connector,
         secrets,
     } = env;
@@ -233,6 +301,7 @@ async fn handle(req: Request, env: Env) -> Response {
             Response::Connected(cfg.id, result)
         }
         Request::Disconnect(id) => {
+            close_sessions(&sessions, |_, c| c == id).await;
             let conn = conns.lock().unwrap().remove(&id);
             if let Some(conn) = conn {
                 let _ = tokio::time::timeout(CLOSE_TIMEOUT, conn.close()).await;
@@ -337,15 +406,43 @@ async fn handle(req: Request, env: Env) -> Response {
             database,
             sql,
             max_rows,
+            begin,
         } => {
-            let result = match get(&conns, conn) {
-                Ok(c) => c
-                    .execute(&sql, database.as_deref(), max_rows)
-                    .await
-                    .map_err(err),
-                Err(e) => Err(e),
+            let result = async {
+                let s = session(&conns, &sessions, conn, tab).await?;
+                if begin {
+                    s.begin().await?;
+                }
+                s.execute(&sql, database.as_deref(), max_rows).await
+            }
+            .await;
+            let lost_session = matches!(result, Err(DbError::Unreachable(_)));
+            if lost_session {
+                close_sessions(&sessions, |t, _| t == tab).await;
+            }
+            Response::QueryDone {
+                tab,
+                sql,
+                result: result.map_err(err),
+                lost_session,
+            }
+        }
+        Request::EndTransaction { tab, commit } => {
+            let s = sessions.lock().unwrap().get(&tab).map(|(_, s)| s.clone());
+            let result = match s {
+                Some(s) if commit => s.commit().await.map_err(err),
+                Some(s) => s.rollback().await.map_err(err),
+                None => Err("No open transaction: the tab has no session".to_string()),
             };
-            Response::QueryDone { tab, sql, result }
+            Response::TransactionEnded {
+                tab,
+                commit,
+                result,
+            }
+        }
+        Request::CloseSession(tab) => {
+            close_sessions(&sessions, |t, _| t == tab).await;
+            Response::SessionClosed(tab)
         }
         Request::SelectTable {
             conn,
@@ -368,7 +465,12 @@ async fn handle(req: Request, env: Env) -> Response {
                 }
                 Err(e) => (String::new(), Err(e)),
             };
-            Response::QueryDone { tab, sql, result }
+            Response::QueryDone {
+                tab,
+                sql,
+                result,
+                lost_session: false,
+            }
         }
         Request::FetchRow {
             conn,
@@ -497,5 +599,150 @@ mod tests {
             .run(Request::SavePassword(7, Some(String::new())))
             .await;
         assert_eq!(secrets.get(7).unwrap(), None);
+    }
+
+    fn execute(conn: ConnId, tab: TabId, sql: &str, begin: bool) -> Request {
+        Request::Execute {
+            conn,
+            tab,
+            database: None,
+            sql: sql.into(),
+            max_rows: 10,
+            begin,
+        }
+    }
+
+    fn executed(db: &FakeDatabase) -> Vec<String> {
+        db.executed.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_tab_keeps_its_session_between_runs() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
+        worker.run(execute(cfg.id, 1, "SELECT 2", false)).await;
+        assert_eq!(*db.sessions.lock().unwrap(), 1);
+        worker.run(execute(cfg.id, 2, "SELECT 3", false)).await;
+        assert_eq!(*db.sessions.lock().unwrap(), 2);
+        assert_eq!(executed(&db), ["SELECT 1", "SELECT 2", "SELECT 3"]);
+    }
+
+    #[tokio::test]
+    async fn begin_starts_a_transaction_before_the_sql() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        let resp = worker
+            .run(execute(cfg.id, 1, "DELETE FROM t WHERE id = 1", true))
+            .await;
+        assert!(matches!(
+            resp,
+            Response::QueryDone {
+                result: Ok(_),
+                lost_session: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            executed(&db),
+            ["START TRANSACTION", "DELETE FROM t WHERE id = 1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_and_rollback_end_the_tab_transaction() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        worker
+            .run(execute(cfg.id, 1, "DELETE FROM t WHERE id = 1", true))
+            .await;
+        let resp = worker
+            .run(Request::EndTransaction {
+                tab: 1,
+                commit: true,
+            })
+            .await;
+        assert!(matches!(
+            resp,
+            Response::TransactionEnded {
+                tab: 1,
+                commit: true,
+                result: Ok(())
+            }
+        ));
+        worker
+            .run(Request::EndTransaction {
+                tab: 1,
+                commit: false,
+            })
+            .await;
+        assert_eq!(executed(&db)[2..], ["COMMIT", "ROLLBACK"]);
+    }
+
+    #[tokio::test]
+    async fn ending_a_transaction_without_a_session_fails() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let resp = worker
+            .run(Request::EndTransaction {
+                tab: 9,
+                commit: true,
+            })
+            .await;
+        assert!(matches!(
+            resp,
+            Response::TransactionEnded { result: Err(_), .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_rolls_back_and_frees_it() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
+        worker.run(Request::CloseSession(1)).await;
+        assert_eq!(executed(&db).last().unwrap(), "CLOSE");
+        worker.run(execute(cfg.id, 1, "SELECT 2", false)).await;
+        assert_eq!(*db.sessions.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn disconnecting_closes_the_sessions_of_that_connection() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
+        worker.run(Request::Disconnect(cfg.id)).await;
+        assert_eq!(executed(&db).last().unwrap(), "CLOSE");
+    }
+
+    #[tokio::test]
+    async fn a_lost_session_is_reported_and_replaced() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
+        *db.session_error.lock().unwrap() = Some(DbError::Unreachable("gone".into()));
+        let resp = worker.run(execute(cfg.id, 1, "SELECT 2", false)).await;
+        assert!(matches!(
+            resp,
+            Response::QueryDone {
+                result: Err(_),
+                lost_session: true,
+                ..
+            }
+        ));
+        worker.run(execute(cfg.id, 1, "SELECT 3", false)).await;
+        assert_eq!(*db.sessions.lock().unwrap(), 2);
     }
 }
