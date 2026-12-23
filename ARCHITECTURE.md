@@ -1,0 +1,64 @@
+# Architecture
+
+Datadam uses ports and adapters (hexagonal) as a Cargo workspace. The crate
+layout is in the [README](README.md#architecture); why it is built this way
+is in [docs/architecture/hexagonal-advice.md](docs/architecture/hexagonal-advice.md).
+This file holds the rules that keep the structure intact. Read it before you
+add a crate, a dependency or a new kind of I/O.
+
+## The crates in one line each
+
+- `datadam-core`: domain types, use cases and ports. No UI, no driver, no I/O.
+- `datadam-mysql`: `Database` and `Connector` for MySQL and MariaDB.
+- `datadam-infra`: `SecretStore` (OS keychain) and `ConfigStore` (JSON file).
+- `datadam`: the iced app. It owns the UI state and wires the adapters in
+  `main.rs`.
+
+## Invariants
+
+These hold everywhere. A change that breaks one needs agreement in review
+first, and an update to this file.
+
+1. **The core does no I/O and knows no framework.** `datadam-core` depends
+   only on `async-trait`, `serde` (derives) and `thiserror`. No iced, database
+   driver, keychain, file system or tokio. Its `Cargo.toml` enforces this:
+   such an import does not compile.
+2. **Dependencies point inward.** The adapters and the app depend on the core.
+   The core depends on none of them, and adapters do not depend on each other.
+3. **Ports speak domain types.** A trait in `ports.rs` takes and returns types
+   from `datadam_core::domain` and errors from `datadam_core::error`, never a
+   `mysql_async`, `keyring` or iced type.
+4. **A business rule lives in a use case and has a unit test there.** If the
+   answer to "may the user do this?" or "what happens next?" does not depend
+   on how it looks on screen, it belongs in `datadam_core::usecase`. The app
+   only turns the outcome into UI state.
+5. **`App::update` is the only place UI state changes.** Message handlers live
+   in `crates/datadam/src/app/`, one module per topic. I/O never runs in
+   `update`: it goes to the worker and comes back as a message.
+6. **Only `main.rs` picks the adapters.** The worker and the app receive them
+   as `Arc<dyn …>` and never name a concrete adapter.
+7. **Errors are typed at the core boundary.** Adapters may use `anyhow`
+   inside but return `DbError`, `SecretError` or `ConfigError` through a port.
+
+## Where does my change go?
+
+| I want to… | Put it in |
+|---|---|
+| add or change a rule (modes, row edits, validation) | `datadam-core/src/usecase/`, with unit tests |
+| add a field or type the whole app shares | `datadam-core/src/domain/` |
+| ask the database something new | a method on `Database` in `ports.rs`, implemented in `datadam-mysql`, faked in `testing.rs` |
+| talk to a new outside system | a new port in `ports.rs`, an adapter in `datadam-infra` (or a new crate), wired in `main.rs` |
+| change what is on screen | `crates/datadam/src/ui/` |
+| react to a click or key | the topic module in `crates/datadam/src/app/` |
+| add a database driver | a new adapter crate next to `datadam-mysql` |
+
+## Testing
+
+- Use cases and domain: unit tests in `datadam-core`, using the in-memory fakes
+  in `testing.rs` (`test-support` feature for other crates).
+- Adapters: integration tests in their own crate, skipped unless their
+  environment variables are set (see the README).
+- UI: `iced_test` simulator tests in `crates/datadam/tests/`.
+
+`cargo test --workspace` and `cargo clippy --workspace --all-targets` are
+green before every merge.

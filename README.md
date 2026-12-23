@@ -122,7 +122,8 @@ DATADAM_TEST_KEYCHAIN=1 cargo test -p datadam-infra --test keychain
 Ports and adapters (hexagonal), as a Cargo workspace. The core holds the domain
 types, the business rules and the traits (ports) the rules need; everything
 that talks to the outside world is an adapter around it. The reasoning is in
-[docs/architecture/hexagonal-advice.md](docs/architecture/hexagonal-advice.md).
+[docs/architecture/hexagonal-advice.md](docs/architecture/hexagonal-advice.md);
+the rules to follow are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ```
 crates/

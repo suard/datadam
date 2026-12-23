@@ -1,7 +1,11 @@
 # Advice: moving Datadam to a hexagonal architecture
 
-Status: proposal, for discussion with the team. Written December 2026, against
-`main` at `5b73b99`.
+Status: **implemented** in PR #2 (`1827b32`, 23 December 2026). This document
+is kept as the reasoning behind the structure. It describes the code as it was
+before the migration (`main` at `5b73b99`), so paths such as `src/app.rs` no
+longer exist. For the current layout see the
+[README](../../README.md#architecture); for the rules to follow see
+[ARCHITECTURE.md](../../ARCHITECTURE.md).
 
 ## Summary
 
@@ -287,8 +291,8 @@ stick.
 
 ## Rules for contributors
 
-Kept in this document (later in an `ARCHITECTURE.md`, as rust-analyzer does
-with its architecture invariants):
+These now live in [ARCHITECTURE.md](../../ARCHITECTURE.md) as the project's
+invariants, as rust-analyzer does with its architecture document:
 
 - Core never imports iced, a database driver, the keychain or the file system.
 - A port takes and returns domain types, never driver or UI types.
