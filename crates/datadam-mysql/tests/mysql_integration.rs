@@ -599,3 +599,49 @@ async fn a_failing_later_statement_fails_the_script() {
     // The connection is fine afterwards.
     assert_eq!(conn.execute("SELECT 3", None, 1).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn a_fetched_row_shows_dates_as_the_grid_does() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    conn.execute(
+        "DROP DATABASE IF EXISTS datadam_dates;
+         CREATE DATABASE datadam_dates;
+         CREATE TABLE datadam_dates.t (id INT PRIMARY KEY, d DATE, dt DATETIME, t TIME);
+         INSERT INTO datadam_dates.t VALUES (1, '2025-02-03', '2025-02-03 04:05:06', '07:08:09');",
+        None,
+        10,
+    )
+    .await
+    .expect("setup");
+    let key = datadam_core::domain::RowKey(vec![("id".into(), "1".into())]);
+    let row = conn.fetch_row("datadam_dates", "t", &key).await.unwrap();
+    let grid = conn
+        .execute("SELECT * FROM datadam_dates.t", None, 1)
+        .await
+        .unwrap();
+    let text = |cells: &[Cell]| -> Vec<String> {
+        cells
+            .iter()
+            .map(|c| match c {
+                Cell::Text(s) => s.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    };
+    assert_eq!(
+        text(&row),
+        ["1", "2025-02-03", "2025-02-03 04:05:06", "07:08:09"]
+    );
+    assert_eq!(
+        text(&row),
+        text(&grid[0].rows[0]),
+        "fetched row matches the grid"
+    );
+    conn.execute("DROP DATABASE datadam_dates", None, 1)
+        .await
+        .unwrap();
+}

@@ -661,12 +661,17 @@ fn convert_row(row: Row, columns: &[Column], truncate: bool) -> Vec<Cell> {
         .enumerate()
         .map(|(i, v)| {
             let binary = columns.get(i).is_some_and(is_binary_column);
-            convert_value(v, binary, truncate)
+            let date_only = columns
+                .get(i)
+                .is_some_and(|c| c.column_type() == ColumnType::MYSQL_TYPE_DATE);
+            convert_value(v, binary, truncate, date_only)
         })
         .collect()
 }
 
-fn convert_value(value: Value, binary: bool, truncate: bool) -> Cell {
+/// `date_only` (a DATE column) leaves out the zero time the binary protocol
+/// sends with a date, so a fetched row reads as the grid shows it.
+fn convert_value(value: Value, binary: bool, truncate: bool, date_only: bool) -> Cell {
     match value {
         Value::NULL => Cell::Null,
         Value::Bytes(bytes) => {
@@ -687,6 +692,9 @@ fn convert_value(value: Value, binary: bool, truncate: bool) -> Cell {
         Value::UInt(u) => Cell::Text(u.to_string()),
         Value::Float(f) => Cell::Text(f.to_string()),
         Value::Double(d) => Cell::Text(d.to_string()),
+        Value::Date(y, mo, d, 0, 0, 0, 0) if date_only => {
+            Cell::Text(format!("{y:04}-{mo:02}-{d:02}"))
+        }
         Value::Date(y, mo, d, h, mi, s, us) => Cell::Text(if us > 0 {
             format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}.{us:06}")
         } else {
@@ -852,23 +860,42 @@ mod tests {
     #[test]
     fn formats_values() {
         assert!(matches!(
-            convert_value(Value::NULL, false, true),
+            convert_value(Value::NULL, false, true, false),
             Cell::Null
         ));
-        match convert_value(Value::Bytes(b"hello".to_vec()), false, true) {
+        match convert_value(Value::Bytes(b"hello".to_vec()), false, true, false) {
             Cell::Text(s) => assert_eq!(s, "hello"),
             other => panic!("unexpected: {other:?}"),
         }
-        match convert_value(Value::Bytes(vec![0xff, 0x00]), false, true) {
+        match convert_value(Value::Bytes(vec![0xff, 0x00]), false, true, false) {
             Cell::Binary { len, preview } => {
                 assert_eq!(len, 2);
                 assert_eq!(preview, "0xFF00");
             }
             other => panic!("unexpected: {other:?}"),
         }
-        match convert_value(Value::Time(true, 1, 2, 3, 4, 0), false, true) {
+        match convert_value(Value::Time(true, 1, 2, 3, 4, 0), false, true, false) {
             Cell::Text(s) => assert_eq!(s, "-26:03:04"),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    fn cell_of(value: Value, ty: ColumnType) -> Cell {
+        convert_value(value, false, true, ty == ColumnType::MYSQL_TYPE_DATE)
+    }
+
+    /// The binary protocol (used to fetch a row) sends a DATE as a date
+    /// with a zero time; it must read as the grid shows it.
+    #[test]
+    fn dates_read_without_a_time() {
+        let date = Value::Date(2025, 2, 3, 0, 0, 0, 0);
+        assert!(matches!(
+            cell_of(date.clone(), ColumnType::MYSQL_TYPE_DATE),
+            Cell::Text(s) if s == "2025-02-03"
+        ));
+        assert!(matches!(
+            cell_of(date, ColumnType::MYSQL_TYPE_DATETIME),
+            Cell::Text(s) if s == "2025-02-03 00:00:00"
+        ));
     }
 }
