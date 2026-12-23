@@ -108,12 +108,22 @@ fn copy_button<'a>(
 fn transaction_controls<'a>(id: TabId, t: &'a SqlTab, motion: Motion) -> Element<'a, Message> {
     let busy = t.query.running || t.ending.is_some();
     if t.tx.open {
-        let hint = match t.tx.statements {
-            1 => "A transaction is open; 1 statement changed data.".to_string(),
-            n => format!("A transaction is open; {n} statements changed data."),
+        let (label, hint) = match t.tx.statements {
+            0 => (
+                "Transaction open".to_string(),
+                "A transaction is open; nothing changed data yet.".to_string(),
+            ),
+            1 => (
+                "Uncommitted: 1".to_string(),
+                "A transaction is open; 1 statement changed data.".to_string(),
+            ),
+            n => (
+                format!("Uncommitted: {n}"),
+                format!("A transaction is open; {n} statements changed data."),
+            ),
         };
         let count = tooltip(
-            text(format!("Uncommitted: {}", t.tx.statements)).style(style::caution_text),
+            text(label).style(style::caution_text),
             tip(hint),
             tooltip::Position::Bottom,
         );

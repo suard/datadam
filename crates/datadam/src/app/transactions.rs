@@ -14,7 +14,10 @@ impl App {
                 PendingDiscard::Disconnect(conn) => t.conn == conn,
                 PendingDiscard::Quit => true,
             })
-            .filter(|t| matches!(&t.kind, TabKind::Sql(s) if s.tx.open))
+            // A first write still running will open one too.
+            .filter(
+                |t| matches!(&t.kind, TabKind::Sql(s) if s.tx.open || (s.began && s.query.running)),
+            )
             .map(|t| t.id)
             .collect()
     }
@@ -48,6 +51,7 @@ impl App {
     pub(super) fn toggle_commit_mode(&mut self, tab: TabId) -> Task<Message> {
         if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind)
             && !s.tx.open
+            && !s.query.running
         {
             s.commit_mode = match s.commit_mode {
                 CommitMode::Auto => CommitMode::Manual,
@@ -74,6 +78,7 @@ impl App {
         tab: TabId,
         commit: bool,
         result: Result<(), String>,
+        in_transaction: Option<bool>,
     ) {
         let Some(t) = self.tab_mut(tab) else {
             return;
@@ -83,10 +88,10 @@ impl App {
             return;
         };
         s.ending = None;
+        let rolled_back = s.tx.after_end(result.is_ok(), in_transaction);
         let verb = if commit { "Committed" } else { "Rolled back" };
         match result {
             Ok(()) => {
-                s.tx.end();
                 self.log(format!("[{title}] {verb}"));
                 self.toast(ToastKind::Success, verb, title);
             }
@@ -96,14 +101,32 @@ impl App {
                 } else {
                     "Rollback failed"
                 };
-                self.log(format!("[{title}] {what}: {e}"));
-                self.toast(ToastKind::Error, what, e);
+                if rolled_back {
+                    self.log(format!(
+                        "[{title}] {what}: {e}; the server rolled back the transaction"
+                    ));
+                    self.toast(
+                        ToastKind::Error,
+                        what,
+                        format!("{e}. The server rolled back the transaction."),
+                    );
+                } else {
+                    self.log(format!("[{title}] {what}: {e}"));
+                    self.toast(ToastKind::Error, what, e);
+                }
             }
         }
     }
 
     /// Follows a finished run of a SQL tab in its transaction state.
-    pub(super) fn follow_transaction(&mut self, tab: TabId, sql: &str, ok: bool, lost: bool) {
+    pub(super) fn follow_transaction(
+        &mut self,
+        tab: TabId,
+        sql: &str,
+        ok: bool,
+        lost: bool,
+        in_transaction: Option<bool>,
+    ) {
         let Some(t) = self.tab_mut(tab) else {
             return;
         };
@@ -116,11 +139,13 @@ impl App {
         let notice = if lost {
             s.tx.end();
             None
-        } else if ok {
-            s.tx.after_run(began, sql)
         } else {
-            s.tx.after_failed_run(began);
-            None
+            s.tx.after_run(RunOutcome {
+                began,
+                script: sql,
+                ok,
+                in_transaction,
+            })
         };
         if lost && was_open {
             self.log(format!(
@@ -132,16 +157,39 @@ impl App {
                 "The connection was lost; nothing of the open transaction was kept.",
             );
         }
-        if let Some(TxNotice::ImplicitCommit { statement }) = notice {
-            let statement = one_line(&statement, 60);
-            self.log(format!(
-                "[{title}] {statement} committed the open transaction"
-            ));
-            self.toast(
-                ToastKind::Info,
-                "Transaction committed",
-                format!("{statement} commits implicitly, so the open transaction was committed."),
-            );
+        match notice {
+            Some(TxNotice::ImplicitCommit { statement }) => {
+                let statement = one_line(&statement, 60);
+                self.log(format!(
+                    "[{title}] {statement} committed the open transaction"
+                ));
+                self.toast(
+                    ToastKind::Info,
+                    "Transaction committed",
+                    format!(
+                        "{statement} commits implicitly, so the open transaction was committed."
+                    ),
+                );
+            }
+            Some(TxNotice::RolledBack) => {
+                self.log(format!(
+                    "[{title}] A statement failed and the server rolled back the open transaction"
+                ));
+                self.toast(
+                    ToastKind::Error,
+                    "Transaction rolled back",
+                    "A statement failed (a deadlock, for one) and the server rolled back the open transaction.",
+                );
+            }
+            Some(TxNotice::Ended) => {
+                self.log(format!("[{title}] The server ended the open transaction"));
+                self.toast(
+                    ToastKind::Info,
+                    "Transaction ended",
+                    "The server ended the open transaction (SET autocommit = 1 commits, for one).",
+                );
+            }
+            None => {}
         }
     }
 

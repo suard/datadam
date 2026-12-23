@@ -133,6 +133,7 @@ impl App {
                     sql,
                     result: Err(e),
                     lost_session: false,
+                    in_transaction: None,
                 });
             }
             RunDecision::Confirm { writes, unbounded } => {

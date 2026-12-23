@@ -129,8 +129,9 @@ impl App {
                 tab,
                 commit,
                 result,
+                in_transaction,
             } => {
-                self.transaction_ended(tab, commit, result);
+                self.transaction_ended(tab, commit, result, in_transaction);
             }
             Response::SessionClosed(_) => {}
             Response::Disconnected(id) => {
@@ -295,8 +296,9 @@ impl App {
                 sql,
                 result,
                 lost_session,
+                in_transaction,
             } => {
-                self.follow_transaction(tab, &sql, result.is_ok(), lost_session);
+                self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
                 let now = self.motion.now;
                 let active = self.active_tab == Some(tab);
                 let Some(t) = self.tab_mut(tab) else {

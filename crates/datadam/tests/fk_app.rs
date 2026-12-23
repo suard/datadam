@@ -59,6 +59,7 @@ fn orders_tab(app: &mut App, id: ConnId) -> u64 {
             elapsed: std::time::Duration::ZERO,
         }]),
         lost_session: false,
+        in_transaction: None,
     }));
     tab
 }

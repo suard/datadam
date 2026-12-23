@@ -54,6 +54,7 @@ fn run_ok(app: &mut App, tab: u64, sql: &str) {
         sql: sql.into(),
         result: Ok(vec![]),
         lost_session: false,
+        in_transaction: None,
     }));
 }
 
@@ -91,6 +92,7 @@ fn a_write_in_manual_mode_opens_a_transaction() {
         sql: "UPDATE t SET a = 1 WHERE id = 1".into(),
         result: Ok(vec![]),
         lost_session: false,
+        in_transaction: None,
     }));
     let s = sql(&app, tab);
     assert!(s.tx.open);
@@ -141,6 +143,7 @@ fn commit_ends_the_transaction_once_the_server_confirms() {
         tab,
         commit: true,
         result: Ok(()),
+        in_transaction: None,
     }));
     assert!(!sql(&app, tab).tx.open);
     assert_eq!(sql(&app, tab).ending, None);
@@ -154,6 +157,7 @@ fn a_failed_rollback_keeps_the_transaction() {
         tab,
         commit: false,
         result: Err("lock wait timeout".into()),
+        in_transaction: None,
     }));
     assert!(sql(&app, tab).tx.open);
 }
@@ -183,6 +187,7 @@ fn a_lost_session_ends_the_transaction() {
         sql: "UPDATE t SET a = 1 WHERE id = 1".into(),
         result: Err("connection lost".into()),
         lost_session: true,
+        in_transaction: None,
     }));
     assert!(!sql(&app, tab).tx.open);
     assert!(
@@ -253,4 +258,104 @@ fn the_toolbar_shows_the_mode_and_the_open_transaction() {
     assert!(ui.find("Uncommitted: 1").is_ok());
     assert!(ui.find("Commit").is_ok());
     assert!(ui.find("Rollback").is_ok());
+}
+
+/// Feeds back a finished run of `sql` with what the server said.
+fn run_done(app: &mut App, tab: u64, sql: &str, ok: bool, in_transaction: Option<bool>) {
+    let _ = app.update(Message::Worker(Response::QueryDone {
+        tab,
+        sql: sql.into(),
+        result: if ok { Ok(vec![]) } else { Err("failed".into()) },
+        lost_session: false,
+        in_transaction,
+    }));
+}
+
+#[test]
+fn closing_a_tab_during_its_first_write_asks_first() {
+    let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
+    let _ = app.update(Message::Run { tab, script: true });
+    let _ = app.update(Message::Do(Action::CloseTab(tab)));
+    assert!(app.confirm_discard.is_some());
+}
+
+#[test]
+fn the_server_rolling_back_after_an_error_is_reported() {
+    let (mut app, tab) = open_transaction();
+    let w = "UPDATE t SET a = 2 WHERE id = 2";
+    set_editor(&mut app, tab, w);
+    let _ = app.update(Message::Run { tab, script: true });
+    // A deadlock: InnoDB rolled back the whole transaction.
+    run_done(&mut app, tab, w, false, Some(false));
+    assert!(!sql(&app, tab).tx.open);
+    assert!(
+        app.log.iter().any(|l| l.contains("rolled back")),
+        "{:?}",
+        app.log
+    );
+}
+
+#[test]
+fn a_session_that_could_not_open_leaves_no_transaction() {
+    let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
+    let _ = app.update(Message::Run { tab, script: true });
+    run_done(
+        &mut app,
+        tab,
+        "UPDATE t SET a = 1 WHERE id = 1",
+        false,
+        Some(false),
+    );
+    assert!(!sql(&app, tab).tx.open);
+    let _ = app.update(Message::ToggleCommitMode(tab));
+    assert_eq!(sql(&app, tab).commit_mode, CommitMode::Auto);
+}
+
+#[test]
+fn a_users_begin_in_auto_mode_shows_the_transaction() {
+    let script = "BEGIN; UPDATE t SET a = 1 WHERE id = 1; UPDATE nope SET a = 1";
+    let (mut app, tab) = sql_tab(script);
+    let _ = app.update(Message::ToggleCommitMode(tab));
+    let _ = app.update(Message::Run { tab, script: true });
+    assert!(!sql(&app, tab).began);
+    run_done(&mut app, tab, script, false, Some(true));
+    assert!(sql(&app, tab).tx.open);
+    let _ = app.update(Message::Do(Action::CloseTab(tab)));
+    assert!(app.confirm_discard.is_some(), "asks before rolling it back");
+}
+
+#[test]
+fn a_failed_commit_the_server_rolled_back_ends_the_transaction() {
+    let (mut app, tab) = open_transaction();
+    let _ = app.update(Message::EndTransaction { tab, commit: true });
+    let _ = app.update(Message::Worker(Response::TransactionEnded {
+        tab,
+        commit: true,
+        result: Err("Deadlock found".into()),
+        in_transaction: Some(false),
+    }));
+    assert!(!sql(&app, tab).tx.open);
+    assert!(
+        app.log.iter().any(|l| l.contains("rolled back")),
+        "{:?}",
+        app.log
+    );
+}
+
+#[test]
+fn the_mode_does_not_change_while_a_run_is_in_flight() {
+    let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
+    let _ = app.update(Message::Run { tab, script: true });
+    let _ = app.update(Message::ToggleCommitMode(tab));
+    assert_eq!(sql(&app, tab).commit_mode, CommitMode::Manual);
+}
+
+#[test]
+fn a_transaction_without_changes_says_it_is_open() {
+    let (mut app, tab) = sql_tab("BEGIN");
+    run_ok(&mut app, tab, "BEGIN");
+    assert!(sql(&app, tab).tx.open);
+    let mut ui = simulator(&app);
+    assert!(ui.find("Transaction open").is_ok());
+    assert!(ui.find("Commit").is_ok());
 }

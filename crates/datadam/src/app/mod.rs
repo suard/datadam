@@ -51,7 +51,7 @@ use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::passwords::{self, KeychainChange};
 use datadam_core::usecase::rows;
 use datadam_core::usecase::run::{RunDecision, decide_run};
-use datadam_core::usecase::transaction::{CommitMode, Transaction, TxNotice};
+use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, TxNotice};
 
 mod actions;
 mod connections;
