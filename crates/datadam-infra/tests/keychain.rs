@@ -4,11 +4,11 @@
 //! an entry in the user's keychain:
 //!
 //! ```sh
-//! DATADAM_TEST_KEYCHAIN=1 cargo test --test keychain
+//! DATADAM_TEST_KEYCHAIN=1 cargo test -p datadam-infra --test keychain
 //! ```
 
-use datadam::secrets::KeyringStore;
 use datadam_core::ports::SecretStore;
+use datadam_infra::KeyringStore;
 
 #[test]
 fn keychain_round_trip() {

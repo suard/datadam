@@ -10,6 +10,8 @@ edition = "2024"
 
 [workspace.dependencies]
 datadam-core = { path = "crates/datadam-core" }
+datadam-infra = { path = "crates/datadam-infra" }
+datadam-mysql = { path = "crates/datadam-mysql" }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 directories = "6.0.0"

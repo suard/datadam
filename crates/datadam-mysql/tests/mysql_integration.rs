@@ -4,13 +4,14 @@
 //!
 //! ```sh
 //! docker run -d -e MARIADB_ROOT_PASSWORD=secret -p 3307:3306 mariadb:11
-//! DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test --test mysql_integration
+//! DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
 //! ```
 
-use datadam::db::mysql::MySqlConnector;
 use datadam_core::domain::{Cell, ColumnOrigin, EditValue, RowEdit, RowKey, TableKind};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
+use datadam_core::error::DbError;
 use datadam_core::ports::Connector;
+use datadam_mysql::MySqlConnector;
 
 fn config() -> Option<ConnectionConfig> {
     let port = std::env::var("DATADAM_TEST_PORT").ok()?.parse().ok()?;
@@ -190,12 +191,16 @@ async fn end_to_end() {
     assert_eq!(conn.apply_edit(&delete).await.unwrap(), 1);
     let err = conn.apply_edit(&delete).await.unwrap_err();
     assert!(format!("{err:#}").contains("not found"));
-    assert!(conn.apply_edit(&update("Gone")).await.is_err());
-    assert!(
+    assert!(matches!(err, DbError::NotFound(_)), "{err:?}");
+    assert!(matches!(
+        conn.apply_edit(&update("Gone")).await,
+        Err(DbError::NotFound(_))
+    ));
+    assert!(matches!(
         conn.fetch_row("datadam_test", "customer", &id_key("4"))
-            .await
-            .is_err()
-    );
+            .await,
+        Err(DbError::NotFound(_))
+    ));
 
     conn.execute("DROP DATABASE datadam_test", None, 10)
         .await
@@ -411,4 +416,31 @@ async fn table_properties_are_fresh() {
         .expect("insert");
     let after = conn.table_properties("datadam_fresh", "t").await.unwrap();
     assert_eq!(after.auto_increment, Some(4));
+}
+
+#[tokio::test]
+async fn errors_say_what_went_wrong() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let mut wrong = cfg.clone();
+    wrong.password = "not the password".into();
+    let err = MySqlConnector.connect(&wrong).await.err().expect("refused");
+    assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
+
+    let mut nowhere = cfg.clone();
+    nowhere.port = 1;
+    let err = MySqlConnector
+        .connect(&nowhere)
+        .await
+        .err()
+        .expect("unreachable");
+    assert!(matches!(err, DbError::Unreachable(_)), "{err:?}");
+
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let err = conn.execute("SELEC 1", None, 10).await.unwrap_err();
+    assert!(matches!(err, DbError::Query(_)), "{err:?}");
+
+    conn.close().await.unwrap();
 }

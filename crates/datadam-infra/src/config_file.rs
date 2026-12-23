@@ -1,11 +1,11 @@
 //! Saved connections as JSON in the OS config directory. Passwords are not
-//! in it: they live in the OS keychain (see [`crate::secrets`]).
+//! in it: they live in the OS keychain (see [`crate::keychain`]).
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-pub use datadam_core::domain::connection::*;
+use datadam_core::domain::AppConfig;
 use datadam_core::error::ConfigError;
 use datadam_core::ports::ConfigStore;
 

@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
 use datadam::app::App;
-use datadam::config::FileConfigStore;
-use datadam::db::mysql::MySqlConnector;
-use datadam::secrets::KeyringStore;
 use datadam::ui::style;
 use datadam_core::ports::Ports;
+use datadam_infra::{FileConfigStore, KeyringStore};
+use datadam_mysql::MySqlConnector;
 use iced::{Size, window};
 
 /// The adapters the app runs with: the only place they are chosen.

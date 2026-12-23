@@ -5,15 +5,11 @@ edition.workspace = true
 
 [dependencies]
 datadam-core.workspace = true
-anyhow.workspace = true
-async-trait.workspace = true
-directories.workspace = true
+datadam-infra.workspace = true
+datadam-mysql.workspace = true
 iced.workspace = true
 jiff.workspace = true
-keyring.workspace = true
-mysql_async.workspace = true
 rfd.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

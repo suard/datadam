@@ -852,20 +852,16 @@ dependencies = [
 name = "datadam"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "async-trait",
  "datadam-core",
- "directories",
+ "datadam-infra",
+ "datadam-mysql",
  "iced",
  "iced_test",
  "jiff",
- "keyring",
- "mysql_async",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "rfd",
- "serde_json",
  "tokio",
 ]
 
@@ -877,6 +873,28 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "datadam-infra"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "datadam-core",
+ "directories",
+ "keyring",
+ "serde_json",
+]
+
+[[package]]
+name = "datadam-mysql"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "datadam-core",
+ "mysql_async",
+ "tokio",
 ]
 
 [[package]]
