@@ -1,0 +1,27 @@
+[package]
+name = "datadam"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+datadam-core.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+directories.workspace = true
+iced.workspace = true
+jiff.workspace = true
+keyring.workspace = true
+mysql_async.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+datadam-core = { workspace = true, features = ["test-support"] }
+iced_test.workspace = true
+# Sets the Dock icon at runtime: macOS ignores window icons and only reads an
+# app bundle's icon, so a plain binary would show the generic "exec" icon.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }

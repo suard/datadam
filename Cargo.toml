@@ -1,27 +1,25 @@
-[package]
-name = "datadam"
+# A virtual manifest: every crate lives in crates/. See
+# docs/architecture/hexagonal-advice.md for what goes where.
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+datadam-core = { path = "crates/datadam-core" }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 directories = "6.0.0"
 iced = { version = "0.14", features = ["tokio", "advanced", "canvas"] }
+iced_test = "0.14"
 jiff = "1.1.1"
 keyring = "4.2"
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "default-rustls-ring"] }
 rfd = "0.18"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+thiserror = "2"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "macros", "time"] }
-
-[dev-dependencies]
-iced_test = "0.14"
-
-# Sets the Dock icon at runtime: macOS ignores window icons and only reads an
-# app bundle's icon, so a plain binary would show the generic "exec" icon.
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
