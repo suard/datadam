@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::*;
 use mysql_async::{
-    Column, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value,
+    Column, Conn, Opts, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value,
 };
 
 use datadam_core::domain::dialect::{edit_sql, key_parts, quote_ident, table_ref};
@@ -21,7 +21,7 @@ use datadam_core::domain::{
     TableKind, TableProps, TableStructure,
 };
 use datadam_core::error::DbError;
-use datadam_core::ports::{Connector, Database};
+use datadam_core::ports::{Connector, Database, Session};
 
 /// A row of `information_schema.TABLES`: name, type, engine, rows, comment.
 type TableRow = (String, String, Option<String>, Option<u64>, Option<String>);
@@ -51,6 +51,9 @@ impl Connector for MySqlConnector {
 
 pub struct MySqlConnection {
     pool: Pool,
+    /// For sessions, which open a connection of their own with the same
+    /// settings (read-only mode included).
+    opts: Opts,
     info: ServerInfo,
 }
 
@@ -77,7 +80,8 @@ impl MySqlConnection {
             ));
         }
 
-        let pool = Pool::new(builder);
+        let opts = Opts::from(builder);
+        let pool = Pool::new(opts.clone());
         let version: String = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let mut conn = pool.get_conn().await?;
             let v: Option<String> = conn.query_first("SELECT VERSION()").await?;
@@ -100,6 +104,7 @@ impl MySqlConnection {
 
         Ok(Self {
             pool,
+            opts,
             info: ServerInfo { version, flavor },
         })
     }
@@ -296,49 +301,7 @@ impl MySqlConnection {
         max_rows: usize,
     ) -> Result<Vec<ResultSet>> {
         let mut conn = self.pool.get_conn().await?;
-        if let Some(db) = database.filter(|d| !d.is_empty()) {
-            conn.query_drop(format!("USE {}", quote_ident(db))).await?;
-        }
-
-        let mut mark = Instant::now();
-        let mut result = conn.query_iter(sql).await?;
-        let mut sets = Vec::new();
-
-        // `columns()` is `Some` as long as an (unread) result set is pending, even
-        // for statements without rows. `is_empty()` is no use here: it already
-        // returns `true` before the last OK set has been read.
-        while let Some(raw_columns) = result.columns() {
-            let columns: Vec<ColumnMeta> = raw_columns.iter().map(column_meta).collect();
-            // Read these before `reduce`, because after it the next set is already pending.
-            let affected_rows = result.affected_rows();
-            let last_insert_id = result.last_insert_id().filter(|id| *id != 0);
-
-            let (rows, truncated) = result
-                .reduce(
-                    (Vec::new(), false),
-                    |(mut rows, mut truncated), row: Row| {
-                        if rows.len() < max_rows {
-                            rows.push(convert_row(row, &raw_columns, true));
-                        } else {
-                            truncated = true;
-                        }
-                        (rows, truncated)
-                    },
-                )
-                .await?;
-
-            let now = Instant::now();
-            sets.push(ResultSet {
-                columns,
-                rows,
-                truncated,
-                affected_rows,
-                last_insert_id,
-                elapsed: now - mark,
-            });
-            mark = now;
-        }
-        Ok(sets)
+        run_sql(&mut conn, sql, database, max_rows).await
     }
 
     fn select_sql(
@@ -582,6 +545,15 @@ impl Database for MySqlConnection {
     async fn close(&self) -> Result<(), DbError> {
         self.close_raw().await.map_err(db_error)
     }
+
+    async fn open_session(&self) -> Result<Arc<dyn Session>, DbError> {
+        let conn = Conn::new(self.opts.clone())
+            .await
+            .map_err(|e| db_error(e.into()))?;
+        Ok(Arc::new(MySqlSession {
+            conn: tokio::sync::Mutex::new(Some(conn)),
+        }))
+    }
 }
 
 /// Something a statement expected is not there.
@@ -735,6 +707,114 @@ fn binary_cell(bytes: &[u8]) -> Cell {
     Cell::Binary {
         len: bytes.len(),
         preview,
+    }
+}
+
+/// Runs `sql` on `conn`, after `USE database` if one is given.
+async fn run_sql(
+    conn: &mut Conn,
+    sql: &str,
+    database: Option<&str>,
+    max_rows: usize,
+) -> Result<Vec<ResultSet>> {
+    if let Some(db) = database.filter(|d| !d.is_empty()) {
+        conn.query_drop(format!("USE {}", quote_ident(db))).await?;
+    }
+
+    let mut mark = Instant::now();
+    let mut result = conn.query_iter(sql).await?;
+    let mut sets = Vec::new();
+
+    // `columns()` is `Some` as long as an (unread) result set is pending, even
+    // for statements without rows. `is_empty()` is no use here: it already
+    // returns `true` before the last OK set has been read.
+    while let Some(raw_columns) = result.columns() {
+        let columns: Vec<ColumnMeta> = raw_columns.iter().map(column_meta).collect();
+        // Read these before `reduce`, because after it the next set is already pending.
+        let affected_rows = result.affected_rows();
+        let last_insert_id = result.last_insert_id().filter(|id| *id != 0);
+
+        let (rows, truncated) = result
+            .reduce(
+                (Vec::new(), false),
+                |(mut rows, mut truncated), row: Row| {
+                    if rows.len() < max_rows {
+                        rows.push(convert_row(row, &raw_columns, true));
+                    } else {
+                        truncated = true;
+                    }
+                    (rows, truncated)
+                },
+            )
+            .await?;
+
+        let now = Instant::now();
+        sets.push(ResultSet {
+            columns,
+            rows,
+            truncated,
+            affected_rows,
+            last_insert_id,
+            elapsed: now - mark,
+        });
+        mark = now;
+    }
+    Ok(sets)
+}
+
+/// A connection of its own for one SQL tab, outside the pool, so nothing
+/// resets it between runs.
+pub struct MySqlSession {
+    conn: tokio::sync::Mutex<Option<Conn>>,
+}
+
+impl MySqlSession {
+    async fn with_conn<T>(
+        &self,
+        f: impl AsyncFnOnce(&mut Conn) -> Result<T>,
+    ) -> Result<T, DbError> {
+        let mut guard = self.conn.lock().await;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| DbError::Unreachable("The session is closed".into()))?;
+        f(conn).await.map_err(db_error)
+    }
+}
+
+#[async_trait]
+impl Session for MySqlSession {
+    async fn execute(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        max_rows: usize,
+    ) -> Result<Vec<ResultSet>, DbError> {
+        self.with_conn(async |c| run_sql(c, sql, database, max_rows).await)
+            .await
+    }
+
+    async fn begin(&self) -> Result<(), DbError> {
+        self.with_conn(async |c| Ok(c.query_drop("START TRANSACTION").await?))
+            .await
+    }
+
+    async fn commit(&self) -> Result<(), DbError> {
+        self.with_conn(async |c| Ok(c.query_drop("COMMIT").await?))
+            .await
+    }
+
+    async fn rollback(&self) -> Result<(), DbError> {
+        self.with_conn(async |c| Ok(c.query_drop("ROLLBACK").await?))
+            .await
+    }
+
+    async fn close(&self) -> Result<(), DbError> {
+        let Some(mut conn) = self.conn.lock().await.take() else {
+            return Ok(());
+        };
+        // The server rolls back on disconnect too; saying it first is clearer.
+        let _ = conn.query_drop("ROLLBACK").await;
+        conn.disconnect().await.map_err(|e| db_error(e.into()))
     }
 }
 

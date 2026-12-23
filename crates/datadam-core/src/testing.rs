@@ -11,7 +11,7 @@ use crate::domain::{
     RowKey, ServerInfo, TableInfo, TableProps, TableStructure,
 };
 use crate::error::{ConfigError, DbError, SecretError};
-use crate::ports::{ConfigStore, Connector, Database, Ports, SecretStore};
+use crate::ports::{ConfigStore, Connector, Database, Ports, SecretStore, Session};
 
 /// Fakes for every port: no saved connections, no saved passwords, and no
 /// server to connect to.
@@ -101,11 +101,16 @@ impl Connector for FakeConnector {
 }
 
 /// A database that answers every query with `result` and remembers the SQL
-/// it was sent.
+/// it was sent, through sessions too (which also log `START TRANSACTION`,
+/// `COMMIT`, `ROLLBACK` and `CLOSE`).
 pub struct FakeDatabase {
     info: ServerInfo,
     pub result: ResultSet,
-    pub executed: Mutex<Vec<String>>,
+    pub executed: Arc<Mutex<Vec<String>>>,
+    /// Sessions opened so far.
+    pub sessions: Arc<Mutex<usize>>,
+    /// When set, the next statement a session executes fails with it.
+    pub session_error: Arc<Mutex<Option<DbError>>>,
 }
 
 impl Default for FakeDatabase {
@@ -116,7 +121,9 @@ impl Default for FakeDatabase {
                 flavor: DriverKind::MariaDb,
             },
             result: ResultSet::default(),
-            executed: Mutex::default(),
+            executed: Arc::default(),
+            sessions: Arc::default(),
+            session_error: Arc::default(),
         }
     }
 }
@@ -211,5 +218,60 @@ impl Database for FakeDatabase {
 
     async fn close(&self) -> Result<(), DbError> {
         Ok(())
+    }
+
+    async fn open_session(&self) -> Result<Arc<dyn Session>, DbError> {
+        *self.sessions.lock().unwrap() += 1;
+        Ok(Arc::new(FakeSession {
+            result: self.result.clone(),
+            executed: self.executed.clone(),
+            error: self.session_error.clone(),
+        }))
+    }
+}
+
+/// A session of a [`FakeDatabase`].
+struct FakeSession {
+    result: ResultSet,
+    executed: Arc<Mutex<Vec<String>>>,
+    error: Arc<Mutex<Option<DbError>>>,
+}
+
+impl FakeSession {
+    fn log(&self, sql: &str) -> Result<(), DbError> {
+        if let Some(e) = self.error.lock().unwrap().take() {
+            return Err(e);
+        }
+        self.executed.lock().unwrap().push(sql.into());
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Session for FakeSession {
+    async fn execute(
+        &self,
+        sql: &str,
+        _database: Option<&str>,
+        _max_rows: usize,
+    ) -> Result<Vec<ResultSet>, DbError> {
+        self.log(sql)?;
+        Ok(vec![self.result.clone()])
+    }
+
+    async fn begin(&self) -> Result<(), DbError> {
+        self.log("START TRANSACTION")
+    }
+
+    async fn commit(&self) -> Result<(), DbError> {
+        self.log("COMMIT")
+    }
+
+    async fn rollback(&self) -> Result<(), DbError> {
+        self.log("ROLLBACK")
+    }
+
+    async fn close(&self) -> Result<(), DbError> {
+        self.log("CLOSE")
     }
 }

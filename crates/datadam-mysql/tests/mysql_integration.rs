@@ -444,3 +444,85 @@ async fn errors_say_what_went_wrong() {
 
     conn.close().await.unwrap();
 }
+
+/// A session keeps its transaction between runs: others see the change only
+/// after Commit, and Rollback (or closing the session) throws it away.
+#[tokio::test]
+async fn sessions_keep_a_transaction_between_runs() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    conn.execute(
+        "DROP DATABASE IF EXISTS datadam_tx;
+         CREATE DATABASE datadam_tx;
+         CREATE TABLE datadam_tx.t (id INT PRIMARY KEY) ENGINE=InnoDB;",
+        None,
+        10,
+    )
+    .await
+    .expect("setup");
+    let count = async || match &conn
+        .execute("SELECT COUNT(*) FROM datadam_tx.t", None, 1)
+        .await
+        .unwrap()[0]
+        .rows[0][0]
+    {
+        Cell::Text(n) => n.clone(),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let session = conn.open_session().await.expect("session");
+    session.begin().await.unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1)", Some("datadam_tx"), 10)
+        .await
+        .unwrap();
+    // A second run on the same session is still in the transaction.
+    session
+        .execute("INSERT INTO t VALUES (2)", Some("datadam_tx"), 10)
+        .await
+        .unwrap();
+    assert_eq!(count().await, "0", "not visible before commit");
+    session.commit().await.unwrap();
+    assert_eq!(count().await, "2");
+
+    session.begin().await.unwrap();
+    session
+        .execute("DELETE FROM datadam_tx.t", None, 10)
+        .await
+        .unwrap();
+    session.rollback().await.unwrap();
+    assert_eq!(count().await, "2", "rollback keeps the rows");
+
+    session.begin().await.unwrap();
+    session
+        .execute("DELETE FROM datadam_tx.t", None, 10)
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+    assert_eq!(count().await, "2", "closing rolls back");
+
+    conn.execute("DROP DATABASE datadam_tx", None, 1)
+        .await
+        .unwrap();
+}
+
+/// A session of a read-only connection is read-only too.
+#[tokio::test]
+async fn read_only_sessions_refuse_writes() {
+    let Some(mut cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    cfg.mode = ConnectionMode::ReadOnly;
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let session = conn.open_session().await.expect("session");
+    let err = session
+        .execute("CREATE DATABASE datadam_ro_should_fail", None, 1)
+        .await
+        .err();
+    assert!(err.is_some(), "a read-only session must refuse writes");
+    session.close().await.unwrap();
+}

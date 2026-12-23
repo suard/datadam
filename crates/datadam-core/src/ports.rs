@@ -73,6 +73,32 @@ pub trait Database: Send + Sync {
     ) -> Result<Option<PeekRow>, DbError>;
 
     async fn close(&self) -> Result<(), DbError>;
+
+    /// Opens a [`Session`]: a connection of its own, for a SQL tab.
+    async fn open_session(&self) -> Result<Arc<dyn Session>, DbError>;
+}
+
+/// One connection of its own that stays open between runs, so session
+/// settings and a transaction carry over from one run to the next. The other
+/// [`Database`] calls borrow any connection and keep nothing.
+#[async_trait]
+pub trait Session: Send + Sync {
+    /// Executes one or more (`;`-separated) statements, as
+    /// [`Database::execute`] does.
+    async fn execute(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        max_rows: usize,
+    ) -> Result<Vec<ResultSet>, DbError>;
+
+    /// `START TRANSACTION`.
+    async fn begin(&self) -> Result<(), DbError>;
+    async fn commit(&self) -> Result<(), DbError>;
+    async fn rollback(&self) -> Result<(), DbError>;
+
+    /// Rolls back what is still open and closes the connection.
+    async fn close(&self) -> Result<(), DbError>;
 }
 
 /// Opens a [`Database`] for a saved connection.
