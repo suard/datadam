@@ -86,6 +86,36 @@ pub struct FieldSpec {
     pub binary: bool,
     /// Long text types get a multi-line editor.
     pub long_text: bool,
+    /// What helps typing the value: a checkbox, or a date or time picker.
+    pub input: InputKind,
+}
+
+/// The input a column gets in the row editor, besides typing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputKind {
+    #[default]
+    Text,
+    /// `tinyint(1)`, MySQL's BOOLEAN: a checkbox for 0 and 1.
+    Bool,
+    Date,
+    Time,
+    /// `DATETIME` and `TIMESTAMP`.
+    DateTime,
+}
+
+impl InputKind {
+    fn of(column_type: &str) -> Self {
+        let ty = column_type.trim().to_ascii_lowercase();
+        let base = ty.split(['(', ' ']).next().unwrap_or("");
+        match base {
+            "tinyint" if ty.starts_with("tinyint(1)") => Self::Bool,
+            "bool" | "boolean" => Self::Bool,
+            "date" => Self::Date,
+            "time" => Self::Time,
+            "datetime" | "timestamp" => Self::DateTime,
+            _ => Self::Text,
+        }
+    }
 }
 
 impl FieldSpec {
@@ -110,6 +140,7 @@ impl FieldSpec {
             default: c.default.clone(),
             binary,
             long_text: !binary && (ty.contains("text") || ty == "json"),
+            input: InputKind::of(&c.column_type),
         }
     }
 
@@ -273,6 +304,39 @@ mod tests {
             default: None,
             binary: false,
             long_text: false,
+            input: InputKind::Text,
+        }
+    }
+
+    fn column(column_type: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: "c".into(),
+            column_type: column_type.into(),
+            nullable: true,
+            key: String::new(),
+            default: None,
+            extra: String::new(),
+            comment: String::new(),
+        }
+    }
+
+    #[test]
+    fn column_types_pick_their_input() {
+        for (ty, kind) in [
+            ("tinyint(1)", InputKind::Bool),
+            ("TINYINT(1) UNSIGNED", InputKind::Bool),
+            ("tinyint(4)", InputKind::Text),
+            ("int(1)", InputKind::Text),
+            ("date", InputKind::Date),
+            ("time", InputKind::Time),
+            ("time(3)", InputKind::Time),
+            ("datetime", InputKind::DateTime),
+            ("datetime(6)", InputKind::DateTime),
+            ("timestamp", InputKind::DateTime),
+            ("varchar(20)", InputKind::Text),
+            ("year(4)", InputKind::Text),
+        ] {
+            assert_eq!(FieldSpec::from_column(&column(ty)).input, kind, "{ty}");
         }
     }
 
