@@ -1,0 +1,8 @@
+//! Use cases: what a user can do, as plain functions and small state
+//! machines over domain types. The iced app calls these and only turns the
+//! outcome into UI state; every rule here has its own unit tests.
+
+pub mod fk_cache;
+pub mod passwords;
+pub mod rows;
+pub mod run;

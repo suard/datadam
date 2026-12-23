@@ -99,7 +99,7 @@ On Linux you need the usual runtime libraries for a GUI (X11 or Wayland, plus
 ## Testing
 
 ```bash
-cargo test
+cargo test --workspace
 ```
 
 Integration test against a real server (skipped without `DATADAM_TEST_PORT`):
@@ -107,49 +107,70 @@ Integration test against a real server (skipped without `DATADAM_TEST_PORT`):
 ```bash
 docker run -d --name dd-mariadb -e MARIADB_ROOT_PASSWORD=secret -p 3307:3306 mariadb:11
 docker run -d --name dd-mysql   -e MYSQL_ROOT_PASSWORD=secret   -p 3308:3306 mysql:8.4
-DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test --test mysql_integration
-DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test --test mysql_integration
+DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
+DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
 ```
 
 Round trip through the real OS keychain (writes and removes a temporary entry):
 
 ```bash
-DATADAM_TEST_KEYCHAIN=1 cargo test --test keychain
+DATADAM_TEST_KEYCHAIN=1 cargo test -p datadam-infra --test keychain
 ```
 
 ## Architecture
 
+Ports and adapters (hexagonal), as a Cargo workspace. The core holds the domain
+types, the business rules and the traits (ports) the rules need; everything
+that talks to the outside world is an adapter around it. The reasoning is in
+[docs/architecture/hexagonal-advice.md](docs/architecture/hexagonal-advice.md).
+
 ```
-src/
-├── main.rs              starts the iced application
-├── app.rs               state, Message, update and subscriptions
-├── config.rs            saved connections (JSON)
-├── worker.rs            all DB I/O as async tasks, off the UI thread
-├── sql.rs               tokenizer: highlighting + splitting statements
-├── db/
-│   ├── mod.rs           Connection trait + shared types (ResultSet, TableInfo, …)
-│   └── mysql.rs         MySQL/MariaDB driver (mysql_async)
-└── ui/
-    ├── mod.rs           layout, menu bar, popup menus, modal dialog
-    ├── navigator.rs     tree on the left
-    ├── tabs.rs          SQL editor, data viewer, structure
-    ├── results.rs       result grid (only visible rows are built)
-    ├── highlight.rs     SQL highlighter for iced's text_editor
-    ├── connection_dialog.rs
-    ├── style.rs         shared styles
-    └── widgets.rs       cursor tracking for context menus
+crates/
+├── datadam-core/        no UI, no driver, no I/O
+│   └── src/
+│       ├── domain/      ResultSet, Cell, ConnectionConfig, …; SQL tokenizer
+│       │                (sql), export, foreign key links (fk), MySQL SQL text
+│       │                (dialect)
+│       ├── usecase/     run (mode rules), rows (row edits), fk_cache, passwords
+│       ├── ports.rs     Database, Connector, SecretStore, ConfigStore
+│       ├── error.rs     DbError, SecretError, ConfigError
+│       └── testing.rs   in-memory fakes of the ports (feature test-support)
+├── datadam-mysql/       Database + Connector for MySQL/MariaDB (mysql_async)
+├── datadam-infra/       SecretStore (OS keychain), ConfigStore (JSON file)
+└── datadam/             the iced app
+    └── src/
+        ├── main.rs      picks the adapters and starts the application
+        ├── app/         UI state, Message and App::update, one module per topic
+        │                (grid, query, data, connections, peek, keys, …)
+        ├── worker.rs    runs port calls as async tasks, off the UI thread
+        └── ui/          layout, navigator, tabs, result grid, dialogs, styles
 ```
+
+Dependencies point inward: the adapters and the app know the core; the core
+knows only its own traits. `datadam-core`'s `Cargo.toml` has no iced, driver,
+keychain or file-system crate, so such an import does not compile.
 
 - **UI**: [iced](https://github.com/iced-rs/iced) (Elm architecture). The view is a pure
   function of the `App` state; every interaction becomes a `Message` that `App::update`
-  handles. iced has no menus or context menus, so they are drawn as an overlay
-  (`stack` + `pin`) at the cursor position recorded by `ui::widgets`.
+  handles, calling a use case for any rule. iced has no menus or context menus, so they
+  are drawn as an overlay (`stack` + `pin`) at the cursor position recorded by
+  `ui::widgets`.
 - **Worker**: `Worker::run` turns a `Request` into a future; the app runs it as an iced
   `Task` on the tokio runtime and gets a `Response` back as `Message::Worker`. If a
   connection is not open yet, `App::dispatch` connects first and queues the request.
-- **Drivers**: everything goes through the `db::Connection` trait. Adding a database (PostgreSQL,
-  SQLite, …) means: implement the trait, add a variant to `DriverKind` and wire it up in
-  `db::connect`.
+- **Drivers**: everything goes through the `Database` and `Connector` ports. Adding a
+  database (PostgreSQL, SQLite, …) means: a new adapter crate implementing both, a
+  variant in `DriverKind`, and a connector picked in `main.rs`.
+
+### Rules for contributors
+
+- Core never imports iced, a database driver, the keychain or the file system.
+- A port takes and returns domain types, never driver or UI types.
+- A business rule lives in core and has a unit test there; the UI only calls it.
+- `App::update` is the only place UI state changes; I/O runs as a `Task` through the
+  worker.
+- Adapters do not call each other; `main.rs` wires them.
+- A new dependency in `datadam-core` needs agreement in review.
 
 ## Known limitations / roadmap
 

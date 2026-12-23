@@ -1,0 +1,374 @@
+//! Main application: state, messages and update logic. The view is in [`crate::ui`].
+//!
+//! [`App::update`] is the only place UI state changes. It hands each message
+//! to a method in the module for its topic; the business rules those call
+//! live in `datadam_core::usecase`.
+//!
+//! - `state`, `message`: the types the UI works with
+//! - `shell`: view, subscriptions, toasts, log, menus, clipboard, quitting
+//! - `keys`: panes, arrow keys and shortcuts
+//! - `navigator`: the tree on the left
+//! - `connections`: connecting, passwords, the connection dialog
+//! - `query`: the SQL editor; `data`: the data viewer and row edits;
+//!   `structure`: the Structure tab; `grid`: the result grid
+//! - `peek`: foreign keys and the peek window; `exporting`: the export dialog
+//! - `responses`: worker responses; `actions`: menu and button actions
+//!
+//! The topic modules share the imports below through `use super::*`.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use iced::keyboard::{self, key};
+use iced::widget::operation::{self, AbsoluteOffset, RelativeOffset};
+use iced::widget::pane_grid::{self, Axis, Configuration};
+use iced::widget::{Id, scrollable, text_editor};
+use iced::{Element, Event, Point, Subscription, Task, Theme, event, window};
+
+use crate::ui;
+use crate::ui::anim::Motion;
+use crate::ui::connection_dialog::{
+    ConnectionDialog, DialogAction, DialogMessage, TestState, name_input_id,
+};
+use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
+use crate::ui::fk_peek::{FkPeek, PeekState};
+use crate::ui::results::{result_to_tsv, row_to_tsv};
+use crate::ui::row_editor::{FieldSpec, Mode, RowEditor, RowEditorAction, RowEditorMessage};
+use crate::ui::widgets::Pointer;
+use crate::worker::{Request, Response, TabId, Worker};
+use datadam_core::domain::dialect;
+use datadam_core::domain::export::{self, Block};
+use datadam_core::domain::fk::ColumnLink;
+use datadam_core::domain::sql;
+use datadam_core::domain::{AppConfig, ConnId, ConnectionConfig, ConnectionMode, DriverKind};
+use datadam_core::domain::{
+    Cell, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps, TableStructure,
+};
+use datadam_core::ports::{ConfigStore, Ports};
+use datadam_core::usecase::fk_cache::FkCache;
+use datadam_core::usecase::passwords::{self, KeychainChange};
+use datadam_core::usecase::rows;
+use datadam_core::usecase::run::{RunDecision, decide_run};
+
+mod actions;
+mod connections;
+mod data;
+mod exporting;
+mod grid;
+mod keys;
+mod message;
+mod navigator;
+mod peek;
+mod query;
+mod responses;
+mod shell;
+mod state;
+mod structure;
+
+use grid::{TakeAt, reset_grid_scroll};
+use keys::shortcut;
+use navigator::parent_of;
+
+pub use connections::password_prompt_id;
+pub use grid::{grid_body_id, grid_header_id};
+pub use message::*;
+pub use state::*;
+
+pub const DEFAULT_MAX_ROWS: usize = 500;
+
+pub const DEFAULT_DATA_LIMIT: usize = 200;
+
+const MAX_ROW_LIMIT: usize = 1_000_000;
+
+const MAX_LOG: usize = 500;
+
+const MAX_TOASTS: usize = 5;
+
+/// How long a toast slides out before it is removed.
+pub const TOAST_EXIT_MS: u64 = 250;
+
+pub struct App {
+    worker: Worker,
+    /// Where the saved connections are kept.
+    config_store: Arc<dyn ConfigStore>,
+    /// Worker tasks queued during the current `update`.
+    tasks: Vec<Task<Message>>,
+    pub config: AppConfig,
+    pub conns: HashMap<ConnId, ConnState>,
+    pub tabs: Vec<Tab>,
+    pub active_tab: Option<TabId>,
+    next_tab_id: TabId,
+    pub dialog: Option<ConnectionDialog>,
+    pub row_editor: Option<RowEditor>,
+    pub row_editor_opened: Option<Instant>,
+    pub export_dialog: Option<ExportDialog>,
+    pub fk_peek: Option<FkPeek>,
+    pub peek_opened: Option<Instant>,
+    pub export_opened: Option<Instant>,
+    /// A delete waiting for confirmation: tab, row key, and when it was asked.
+    pub confirm_delete: Option<(TabId, RowKey, Instant)>,
+    /// A delete that is running.
+    pub deleting: bool,
+    /// Asks for a connection's password when the keychain can't provide it.
+    pub password_prompt: Option<PasswordPrompt>,
+    pub confirm_run: Option<PendingRun>,
+    /// Shift/Cmd state, for Shift+click in the result grid.
+    modifiers: keyboard::Modifiers,
+    /// Whether the Dock icon has been set (macOS; done once the app runs).
+    icon_set: bool,
+    pub log: Vec<String>,
+    pub panes: pane_grid::State<MainPane>,
+    pub expanded: HashSet<Node>,
+    pub selected: Option<Node>,
+    pub menu: Option<OpenMenu>,
+    pub theme: ThemeChoice,
+    pub pointer: Pointer,
+    /// The time for animations, and whether they are on.
+    pub motion: Motion,
+    /// Keep drawing frames until this moment (one-shot animations).
+    animate_until: Instant,
+    pub toasts: Vec<Toast>,
+    next_toast_id: u64,
+    /// When each tree node was last opened or closed (arrow rotation).
+    pub toggled: HashMap<Node, Instant>,
+    pub selected_at: Option<Instant>,
+    pub dialog_opened: Option<Instant>,
+    pub copied: Option<(CopyTarget, Instant)>,
+    /// When the newest log line arrived (highlight).
+    pub log_at: Option<Instant>,
+    /// Where the keyboard works; see [`App::active_pane`].
+    pane: ActivePane,
+}
+
+fn parse_limit(text: &str, default: usize) -> usize {
+    text.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
+        .map(|n| n.min(MAX_ROW_LIMIT))
+        .unwrap_or(default)
+}
+
+/// Keeps only the digits, so number fields cannot hold garbage.
+fn digits(text: String) -> String {
+    text.chars().filter(char::is_ascii_digit).take(7).collect()
+}
+
+impl App {
+    pub fn new(ports: Ports) -> Self {
+        let panes = pane_grid::State::with_configuration(Configuration::Split {
+            axis: Axis::Vertical,
+            ratio: 0.22,
+            a: Box::new(Configuration::Pane(MainPane::Navigator)),
+            b: Box::new(Configuration::Split {
+                axis: Axis::Horizontal,
+                ratio: 0.84,
+                a: Box::new(Configuration::Pane(MainPane::Center)),
+                b: Box::new(Configuration::Pane(MainPane::Log)),
+            }),
+        });
+        let mut app = Self {
+            worker: Worker::new(ports.connector, ports.secrets),
+            tasks: Vec::new(),
+            config: ports.config.load(),
+            config_store: ports.config,
+            conns: HashMap::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+            next_tab_id: 1,
+            dialog: None,
+            row_editor: None,
+            row_editor_opened: None,
+            export_dialog: None,
+            fk_peek: None,
+            peek_opened: None,
+            export_opened: None,
+            confirm_delete: None,
+            deleting: false,
+            icon_set: false,
+            password_prompt: None,
+            confirm_run: None,
+            modifiers: keyboard::Modifiers::default(),
+            log: Vec::new(),
+            panes,
+            expanded: HashSet::new(),
+            selected: None,
+            menu: None,
+            theme: ThemeChoice::System,
+            pointer: Pointer::default(),
+            motion: Motion::new(true),
+            animate_until: Instant::now(),
+            toasts: Vec::new(),
+            next_toast_id: 1,
+            toggled: HashMap::new(),
+            selected_at: None,
+            dialog_opened: None,
+            copied: None,
+            log_at: None,
+            pane: ActivePane::Navigator,
+        };
+        if let Some(location) = app.config_store.location() {
+            app.log(format!("Config: {location}"));
+        }
+        app.migrate_passwords();
+        app
+    }
+
+    pub fn title(&self) -> String {
+        "Datadam".into()
+    }
+
+    pub fn theme(&self) -> Option<Theme> {
+        match self.theme {
+            ThemeChoice::System => None,
+            ThemeChoice::Light => Some(Theme::Light),
+            ThemeChoice::Dark => Some(Theme::Dark),
+        }
+    }
+
+    fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn tab(&self, id: TabId) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    fn open_tab(&mut self, conn: ConnId, title: String, kind: TabKind) -> TabId {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            conn,
+            title,
+            kind,
+            opened: self.motion.now,
+            unseen: false,
+        });
+        self.animate(300);
+        self.active_tab = Some(id);
+        id
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        if !self.icon_set {
+            // Done here rather than at startup: macOS would reset an icon set
+            // before the application finished launching.
+            crate::platform::set_app_icon();
+            self.icon_set = true;
+        }
+        self.motion.now = match message {
+            Message::Frame(at) => at,
+            _ => Instant::now(),
+        };
+
+        // Choosing a menu entry closes the menu.
+        if matches!(
+            message,
+            Message::Do(_)
+                | Message::Copy(..)
+                | Message::CopyDdl(_)
+                | Message::CopyResult(_)
+                | Message::OpenExport(_)
+                | Message::CopySelection
+                | Message::PeekCell { .. }
+                | Message::ToggleAnimations
+                | Message::SetTheme(_)
+                | Message::CloseRequested
+        ) {
+            self.menu = None;
+        }
+
+        let task = self.handle(message);
+        // An export dialog whose rows changed (new result, sort, closed tab)
+        // would export the wrong cells: close it.
+        if self.export_dialog.is_some() && self.export_source().is_none() {
+            self.export_dialog = None;
+        }
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
+        let task = match message {
+            Message::Worker(resp) => self.on_response(resp),
+            Message::Frame(_) => self.on_frame(),
+            Message::DismissToast(id) => self.dismiss_toast(id),
+            Message::ToggleAnimations => self.toggle_animations(),
+            Message::CloseRequested => self.quit(),
+            Message::NavKey { key, shift } => self.nav_key(key, shift),
+            Message::PaneClicked(pane) => self.pane_clicked(pane),
+            Message::Escape => self.escape(),
+            Message::CellPress { tab, row, col } => self.cell_press(tab, row, col),
+            Message::CellEnter { tab, row, col } => self.cell_enter(tab, row, col),
+            Message::MouseReleased => self.mouse_released(),
+            Message::RowPress { tab, row } => self.row_press(tab, row),
+            Message::ModifiersChanged(m) => self.set_modifiers(m),
+            Message::SelectAll if self.modal_open() => Task::none(),
+            Message::CopySelection if self.modal_open() => Task::none(),
+            Message::SelectAll => self.select_all(),
+            Message::CopySelection => self.copy_selection(),
+            Message::Do(action) => self.on_action(action),
+            Message::ShowMenu(menu) => self.show_menu(menu),
+            Message::ShowMenuAt(menu, at) => self.show_menu_at(menu, at),
+            Message::CloseMenu => self.close_menu(),
+            Message::SetTheme(theme) => self.set_theme(theme),
+            Message::Copy(text, what) => self.copy(text, &what),
+            Message::CountRows(tab) => self.count_rows(tab),
+            Message::CopyDdl(tab) => self.copy_ddl(tab),
+            Message::CopyResult(tab) => self.copy_result(tab),
+            Message::PeekCell { tab, row, col } => self.peek_cell(tab, row, col),
+            Message::PeekFollow(col) => self.peek_follow(col),
+            Message::PeekBack => self.peek_back(),
+            Message::PeekClose => self.peek_close(),
+            Message::PeekOpenTable => self.peek_open_table(),
+            Message::OpenExport(tab) => self.open_export_dialog(tab),
+            Message::Export(msg) => self.export_message(msg),
+            Message::ExportSaved(result) => self.export_saved(result),
+            Message::PaneResized(e) => self.resize_panes(e),
+            Message::Toggle(node) => self.on_toggle(node),
+            Message::Select(node) => self.on_select(node),
+            Message::Editor(tab, action) => self.editor_action(tab, action),
+            Message::Ddl(tab, action) => self.ddl_action(tab, action),
+            Message::Run { tab, script } => self.run_sql(tab, script),
+            Message::RunActive { script } => match self.active_tab {
+                Some(tab) if !self.modal_open() => self.run_sql(tab, script),
+                _ => Task::none(),
+            },
+            Message::SetDatabase(tab, choice) => self.set_database(tab, choice),
+            Message::MaxRows(tab, v) => self.set_max_rows(tab, v),
+            Message::Filter(tab, v) => self.set_filter(tab, v),
+            Message::OrderBy(tab, v) => self.set_order_by(tab, v),
+            Message::Limit(tab, v) => self.set_limit(tab, v),
+            Message::SelectResult(tab, i) => self.select_result(tab, i),
+            Message::RowEditor(msg) => self.row_editor_message(msg),
+            Message::PromptInput(v) => self.prompt_input(v),
+            Message::PromptSubmit => self.prompt_submit(),
+            Message::PromptCancel => self.prompt_cancel(),
+            Message::ConfirmDelete => self.delete_confirmed(),
+            Message::CancelDelete => self.delete_cancelled(),
+            Message::ConfirmRun => self.run_confirmed(),
+            Message::CancelRun => self.run_cancelled(),
+            Message::SortColumn(tab, column) => self.sort_column(tab, column),
+            Message::StructureView(tab, view) => self.set_structure_view(tab, view),
+            Message::SplitResized(tab, e) => self.resize_split(tab, e),
+            Message::GridHeaderScrolled(tab, x) => self.grid_header_scrolled(tab, x),
+            Message::GridScrolled(tab, viewport) => self.grid_scrolled(tab, viewport),
+            Message::Dialog(msg) => self.dialog_message(msg),
+        };
+
+        let worker = Task::batch(std::mem::take(&mut self.tasks));
+        Task::batch([task, worker])
+    }
+}
+
+/// `s` on one line, cut to about `max` characters.
+pub fn one_line(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    } else {
+        flat
+    }
+}

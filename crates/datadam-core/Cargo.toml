@@ -1,0 +1,20 @@
+[package]
+name = "datadam-core"
+description = "Datadam's domain, use cases and ports: no UI, no driver, no I/O"
+version.workspace = true
+edition.workspace = true
+
+# Keep this list short: core never depends on iced, a database driver, the
+# keychain, the file system or the tokio runtime. A new dependency here
+# needs agreement in review.
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[features]
+# In-memory fakes of the ports, for tests in other crates.
+test-support = []
+
+[dev-dependencies]
+serde_json.workspace = true
