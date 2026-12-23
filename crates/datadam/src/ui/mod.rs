@@ -338,19 +338,20 @@ fn confirm_run<'a>(app: &'a App, run: &'a PendingRun) -> Element<'a, Message> {
             .push(caution_note(note))
             .push(statement_list(&run.unbounded));
     }
-    // On a cautious connection the other writing statements are listed too;
-    // on a normal one `writes` holds only the unbounded ones.
-    if run.writes.len() > run.unbounded.len() || !unbounded {
-        let count = match run.writes.len() {
-            1 => "This statement may change data:".to_string(),
-            n => format!("These {n} statements may change data:"),
-        };
-        content = content
-            .push(caution_note(format!(
-                "You are about to change data on {name}."
-            )))
-            .push(text(count))
-            .push(statement_list(&run.writes));
+    // A cautious connection always names the connection, and lists the
+    // writing statements unless they are all in the list above already. On a
+    // normal connection `writes` holds only the unbounded ones.
+    if app.mode(run.conn) == ConnectionMode::Cautious {
+        content = content.push(caution_note(format!(
+            "You are about to change data on {name}."
+        )));
+        if run.writes.len() > run.unbounded.len() {
+            let count = match run.writes.len() {
+                1 => "This statement may change data:".to_string(),
+                n => format!("These {n} statements may change data:"),
+            };
+            content = content.push(text(count)).push(statement_list(&run.writes));
+        }
     }
     content = content.push(
         row![

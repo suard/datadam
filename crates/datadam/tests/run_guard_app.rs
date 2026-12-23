@@ -112,3 +112,14 @@ fn a_cautious_write_with_where_keeps_the_usual_title() {
     assert!(ui.find("Change data?").is_ok());
     assert!(ui.find("Change every row?").is_err());
 }
+
+/// A cautious connection names the connection even when every write lacks
+/// a WHERE.
+#[test]
+fn a_cautious_dialog_always_names_the_connection() {
+    let (mut app, tab) = sql_tab_with_mode("DELETE FROM t", ConnectionMode::Cautious);
+    let _ = app.update(Message::Run { tab, script: true });
+    let mut ui = simulator(&app);
+    assert!(ui.find("Change every row?").is_ok());
+    assert!(ui.find("⚠ You are about to change data on Shop.").is_ok());
+}
