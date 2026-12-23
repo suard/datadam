@@ -99,6 +99,8 @@ pub enum RowEditorMessage {
     Null(usize, bool),
     /// The checkbox of a boolean field.
     Bool(usize, bool),
+    /// Adding a row: back to the column's default for this field.
+    UseDefault(usize),
     /// Opens the date or time popup of a field.
     OpenPicker(usize),
     Picker(PickerMessage),
@@ -239,9 +241,25 @@ impl RowEditor {
         }
         match f.line.as_deref()? {
             "1" => Some(true),
-            "0" | "" => Some(false),
+            "0" => Some(false),
+            // Adding a row, an empty field means the column's default.
+            "" if self.adding() => Some(spec.default.as_deref() == Some("1")),
+            "" => Some(false),
             _ => None,
         }
+    }
+
+    fn adding(&self) -> bool {
+        matches!(self.mode, Mode::Insert { .. })
+    }
+
+    /// Adding a row: the field holds a value of its own, not the default.
+    pub fn uses_value(&self, i: usize) -> bool {
+        self.adding()
+            && self
+                .fields
+                .get(i)
+                .is_some_and(|f| f.null || !f.text().is_empty())
     }
 
     /// The popup kind for a field that gets one.
@@ -300,6 +318,7 @@ impl RowEditor {
             | RowEditorMessage::Editor(..)
             | RowEditorMessage::Null(..)
             | RowEditorMessage::Bool(..)
+            | RowEditorMessage::UseDefault(..)
                 if self.confirming =>
             {
                 self.confirming = false;
@@ -322,11 +341,16 @@ impl RowEditor {
                     f.null = false;
                 }
             }
+            RowEditorMessage::UseDefault(i) => {
+                if let Some(f) = self.fields.get_mut(i) {
+                    f.line = Some(String::new());
+                    f.null = false;
+                }
+            }
             RowEditorMessage::OpenPicker(i) => {
                 if let Some(kind) = self.picker_kind(i) {
                     let text = self.fields[i].text();
                     self.picker = Some(DatePicker::open(i, kind, &text, now()));
-                    self.picker_opened = Some(Instant::now());
                 }
             }
             RowEditorMessage::Picker(m) => {
@@ -608,6 +632,15 @@ impl RowEditor {
         } else if let Some(on) = self.checkbox(i) {
             // Unset (NULL, or the default when adding) shows as a note.
             let unset = f.null || f.line.as_deref() == Some("");
+            let reset: Element<'_, RowEditorMessage> = if self.uses_value(i) {
+                button(text("Use default").size(style::size::SMALL))
+                    .style(style::flat)
+                    .padding([2, 6])
+                    .on_press(RowEditorMessage::UseDefault(i))
+                    .into()
+            } else {
+                space().width(0).into()
+            };
             row![
                 checkbox(on && !f.null)
                     .on_toggle(move |v| RowEditorMessage::Bool(i, v))
@@ -615,6 +648,7 @@ impl RowEditor {
                 text(if unset { placeholder } else { String::new() })
                     .size(style::size::SMALL)
                     .style(style::weak_text),
+                reset,
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -856,6 +890,30 @@ mod tests {
         assert_eq!(set(&e), [("ok".into(), EditValue::Text("1".into()))]);
         e.update(RowEditorMessage::Bool(1, false));
         assert_eq!(e.edit(), None, "back to 0 = unchanged");
+    }
+
+    #[test]
+    fn adding_a_row_shows_a_booleans_default_and_can_return_to_it() {
+        let mut flag = typed("active", InputKind::Bool);
+        flag.default = Some("1".into());
+        let mut e = RowEditor::new(
+            1,
+            "d".into(),
+            "t".into(),
+            vec![flag],
+            Mode::Insert { from: None },
+        );
+        assert_eq!(e.checkbox(0), Some(true), "unset shows the default");
+        assert!(!e.uses_value(0));
+        e.update(RowEditorMessage::Bool(0, false));
+        let Some(RowEdit::Insert { values, .. }) = e.edit() else {
+            panic!("expected an insert")
+        };
+        assert_eq!(values, [("active".into(), EditValue::Text("0".into()))]);
+        assert!(e.uses_value(0));
+        e.update(RowEditorMessage::UseDefault(0));
+        assert!(!e.uses_value(0));
+        assert_eq!(e.checkbox(0), Some(true));
     }
 
     #[test]

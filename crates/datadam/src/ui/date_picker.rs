@@ -3,11 +3,12 @@
 //! Values use MySQL's text forms: `2026-12-23`, `14:05:00`,
 //! `2026-12-23 14:05:00`, with any fraction of a second kept.
 
-use iced::widget::{button, column, container, row, space, text, text_input};
+use iced::widget::{button, column, container, row, space, text, text_input, tooltip};
 use iced::{Alignment, Element, Fill, Length};
 use jiff::ToSpan;
 use jiff::civil::{Date, DateTime};
 
+use crate::ui::navigator::tip;
 use crate::ui::style;
 
 const DAY_WIDTH: f32 = 36.0;
@@ -128,11 +129,15 @@ impl DatePicker {
     pub fn update(&mut self, message: PickerMessage, now: DateTime) -> Outcome {
         match message {
             PickerMessage::PrevMonth => {
-                self.month = self.month.saturating_sub(1.month()).first_of_month();
+                if self.month > Date::constant(1000, 1, 1) {
+                    self.month = self.month.saturating_sub(1.month()).first_of_month();
+                }
                 Outcome::default()
             }
             PickerMessage::NextMonth => {
-                self.month = self.month.saturating_add(1.month()).first_of_month();
+                if self.month < Date::constant(9999, 12, 1) {
+                    self.month = self.month.saturating_add(1.month()).first_of_month();
+                }
                 Outcome::default()
             }
             PickerMessage::Day(d) => {
@@ -295,9 +300,13 @@ impl DatePicker {
         };
         body = body.push(
             row![
-                button(now)
-                    .style(style::secondary)
-                    .on_press(PickerMessage::Now),
+                tooltip(
+                    button(now)
+                        .style(style::secondary)
+                        .on_press(PickerMessage::Now),
+                    tip("From this computer's clock".to_string()),
+                    tooltip::Position::Top,
+                ),
                 space().width(Fill),
                 button("Done").on_press(PickerMessage::Done),
             ]
@@ -582,6 +591,16 @@ mod tests {
         p.update(PickerMessage::PrevMonth, now());
         p.update(PickerMessage::PrevMonth, now());
         assert_eq!(p.month_label(), "November 2026");
+    }
+
+    #[test]
+    fn months_stay_within_mysqls_years() {
+        let mut p = DatePicker::open(0, Kind::Date, "1000-01-15", now());
+        p.update(PickerMessage::PrevMonth, now());
+        assert_eq!(p.month_label(), "January 1000");
+        let mut p = DatePicker::open(0, Kind::Date, "9999-12-15", now());
+        p.update(PickerMessage::NextMonth, now());
+        assert_eq!(p.month_label(), "December 9999");
     }
 
     #[test]
