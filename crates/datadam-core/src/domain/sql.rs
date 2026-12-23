@@ -393,6 +393,44 @@ pub fn write_statements(sql: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The statements in `sql` that are an `UPDATE` or `DELETE` without a `WHERE`
+/// of their own, so they change or remove every row of their table. A `WHERE`
+/// inside parentheses (a subquery), a string, a quoted identifier or a comment
+/// does not count. `LIMIT` alone does not make a statement bounded.
+pub fn unbounded_writes(sql: &str) -> Vec<&str> {
+    split_statements(sql)
+        .into_iter()
+        .map(|r| &sql[r])
+        .filter(|s| is_unbounded_write(s))
+        .collect()
+}
+
+fn is_unbounded_write(statement: &str) -> bool {
+    // The words outside any parentheses, upper-cased.
+    let mut depth = 0usize;
+    let mut words: Vec<String> = Vec::new();
+    for tok in tokenize(statement) {
+        let text = &statement[tok.range.clone()];
+        match tok.kind {
+            TokenKind::Punct if text == "(" => depth += 1,
+            TokenKind::Punct if text == ")" => depth = depth.saturating_sub(1),
+            TokenKind::Keyword | TokenKind::Word if depth == 0 => {
+                words.push(text.to_ascii_uppercase());
+            }
+            _ => {}
+        }
+    }
+    let kind = match words.first().map(String::as_str) {
+        // After a CTE the statement itself starts with its first verb.
+        Some("WITH") => words
+            .iter()
+            .map(String::as_str)
+            .find(|w| matches!(*w, "SELECT" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE")),
+        first => first,
+    };
+    matches!(kind, Some("UPDATE" | "DELETE")) && !words.iter().any(|w| w == "WHERE")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,5 +541,54 @@ mod tests {
         assert_eq!(t3[0].kind, TokenKind::String);
         assert_eq!(t3[0].range, 0..4);
         assert_eq!(s3, LexState::Normal);
+    }
+
+    #[test]
+    fn unbounded_writes_are_found() {
+        for s in [
+            "UPDATE t SET a = 1",
+            "delete from t",
+            "  /* x */ delete\nFROM t",
+            "DELETE FROM t LIMIT 10",
+            "DELETE FROM t ORDER BY id LIMIT 10",
+            "UPDATE t SET a = (SELECT b FROM u WHERE id = 1)",
+            "UPDATE t SET a = 'where'",
+            "UPDATE t SET a = 1 -- WHERE id = 1",
+            "UPDATE t SET `where` = 1",
+            "DELETE t1 FROM t1 JOIN t2 ON t1.id = t2.id",
+            "WITH x AS (SELECT 1) DELETE FROM t",
+        ] {
+            // The same slice the statement splitter gives (comments around
+            // a statement are not part of it).
+            let expected = write_statements(s);
+            assert_eq!(expected.len(), 1, "{s:?}");
+            assert_eq!(unbounded_writes(s), expected, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn bounded_and_other_statements_are_not() {
+        for s in [
+            "UPDATE t SET a = 1 WHERE id = 1",
+            "DELETE FROM t WHERE id = 1",
+            "UPDATE t1 JOIN t2 ON t1.id = t2.id SET t1.a = 1 WHERE t2.b = 2",
+            "WITH x AS (SELECT 1) DELETE FROM t WHERE id IN (SELECT * FROM x)",
+            "INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 1",
+            "REPLACE INTO t VALUES (1)",
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t",
+            "",
+        ] {
+            assert!(unbounded_writes(s).is_empty(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_unbounded_statements_of_a_script() {
+        let script = "UPDATE t SET a = 1 WHERE id = 1; DELETE FROM u; SELECT 1; UPDATE v SET b = 2";
+        assert_eq!(
+            unbounded_writes(script),
+            vec!["DELETE FROM u", "UPDATE v SET b = 2"]
+        );
     }
 }
