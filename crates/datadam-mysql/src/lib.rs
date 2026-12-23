@@ -547,8 +547,14 @@ impl Database for MySqlConnection {
     }
 
     async fn open_session(&self) -> Result<Arc<dyn Session>, DbError> {
-        let conn = Conn::new(self.opts.clone())
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(self.opts.clone()))
             .await
+            .map_err(|_| {
+                DbError::Unreachable(format!(
+                    "No answer from the server within {} s",
+                    CONNECT_TIMEOUT.as_secs()
+                ))
+            })?
             .map_err(|e| db_error(e.into()))?;
         Ok(Arc::new(MySqlSession {
             conn: tokio::sync::Mutex::new(Some(conn)),
@@ -590,7 +596,10 @@ fn db_error(e: anyhow::Error) -> DbError {
             DbError::AccessDenied(message)
         }
         Some(mysql_async::Error::Server(_)) => DbError::Query(message),
-        Some(mysql_async::Error::Io(_)) => DbError::Unreachable(message),
+        Some(mysql_async::Error::Io(_))
+        | Some(mysql_async::Error::Driver(mysql_async::DriverError::ConnectionClosed)) => {
+            DbError::Unreachable(message)
+        }
         _ => DbError::Other(message),
     }
 }
@@ -759,6 +768,11 @@ async fn run_sql(
         });
         mark = now;
     }
+    // When a statement after the first fails, the driver ends the result
+    // sets quietly and only reports that error with the next command. Send
+    // one that does nothing, so the script fails as it did.
+    drop(result);
+    conn.query_drop("DO 0").await?;
     Ok(sets)
 }
 
@@ -806,6 +820,19 @@ impl Session for MySqlSession {
     async fn rollback(&self) -> Result<(), DbError> {
         self.with_conn(async |c| Ok(c.query_drop("ROLLBACK").await?))
             .await
+    }
+
+    async fn in_transaction(&self) -> Result<bool, DbError> {
+        // The server sends its transaction state with every OK packet; a
+        // statement that does nothing fetches a fresh one.
+        self.with_conn(async |c| {
+            c.query_drop("DO 0").await?;
+            Ok(c.last_ok_packet().is_some_and(|ok| {
+                ok.status_flags()
+                    .contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS)
+            }))
+        })
+        .await
     }
 
     async fn close(&self) -> Result<(), DbError> {

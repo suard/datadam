@@ -526,3 +526,76 @@ async fn read_only_sessions_refuse_writes() {
     assert!(err.is_some(), "a read-only session must refuse writes");
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn sessions_report_the_servers_transaction_state() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    conn.execute(
+        "DROP DATABASE IF EXISTS datadam_txstate;
+         CREATE DATABASE datadam_txstate;
+         CREATE TABLE datadam_txstate.t (id INT PRIMARY KEY) ENGINE=InnoDB;",
+        None,
+        10,
+    )
+    .await
+    .expect("setup");
+    let db = Some("datadam_txstate");
+    let s = conn.open_session().await.expect("session");
+    assert!(!s.in_transaction().await.unwrap(), "fresh session");
+
+    s.begin().await.unwrap();
+    s.execute("INSERT INTO t VALUES (1)", db, 10).await.unwrap();
+    assert!(s.in_transaction().await.unwrap(), "after begin and insert");
+    s.execute("SELECT * FROM t", db, 10).await.unwrap();
+    assert!(s.in_transaction().await.unwrap(), "a read keeps it open");
+
+    // DDL commits before it runs, even when it fails.
+    assert!(s.execute("DROP TABLE missing", db, 10).await.is_err());
+    assert!(!s.in_transaction().await.unwrap(), "failed DDL committed");
+
+    // The user's own BEGIN, then a failing statement: still open.
+    assert!(
+        s.execute(
+            "BEGIN; INSERT INTO t VALUES (2); INSERT INTO nope VALUES (1)",
+            db,
+            10
+        )
+        .await
+        .is_err()
+    );
+    assert!(s.in_transaction().await.unwrap(), "user's BEGIN stays open");
+    s.rollback().await.unwrap();
+    assert!(!s.in_transaction().await.unwrap(), "after rollback");
+
+    // Autocommit off opens one on the next write.
+    s.execute("SET autocommit = 0; INSERT INTO t VALUES (3)", db, 10)
+        .await
+        .unwrap();
+    assert!(s.in_transaction().await.unwrap(), "autocommit off");
+    s.execute("SET autocommit = 1", db, 10).await.unwrap();
+    assert!(!s.in_transaction().await.unwrap(), "autocommit on commits");
+
+    s.close().await.unwrap();
+    conn.execute("DROP DATABASE datadam_txstate", None, 1)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failing_later_statement_fails_the_script() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let result = conn
+        .execute("SELECT 1; SELECT * FROM mysql.nope; SELECT 2", None, 10)
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    // The connection is fine afterwards.
+    assert_eq!(conn.execute("SELECT 3", None, 1).await.unwrap().len(), 1);
+}
