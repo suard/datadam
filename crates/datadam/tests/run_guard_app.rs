@@ -90,3 +90,25 @@ fn a_cautious_connection_asks_once() {
     assert_eq!(pending.writes.len(), 2);
     assert_eq!(pending.unbounded, vec!["DELETE FROM t".to_string()]);
 }
+
+fn simulator(app: &App) -> iced_test::Simulator<'_, Message> {
+    iced_test::Simulator::with_size(datadam::ui::style::settings(), (1280.0, 800.0), app.view())
+}
+
+#[test]
+fn the_dialog_warns_about_every_row() {
+    let (mut app, tab) = sql_tab("DELETE FROM t");
+    let _ = app.update(Message::Run { tab, script: true });
+    let mut ui = simulator(&app);
+    assert!(ui.find("Change every row?").is_ok());
+    assert!(ui.find("DELETE FROM t").is_ok());
+}
+
+#[test]
+fn a_cautious_write_with_where_keeps_the_usual_title() {
+    let (mut app, tab) = sql_tab_with_mode("DELETE FROM t WHERE id = 1", ConnectionMode::Cautious);
+    let _ = app.update(Message::Run { tab, script: true });
+    let mut ui = simulator(&app);
+    assert!(ui.find("Change data?").is_ok());
+    assert!(ui.find("Change every row?").is_err());
+}

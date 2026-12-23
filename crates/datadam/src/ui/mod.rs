@@ -316,41 +316,43 @@ fn caution_note<'a>(message: String) -> Element<'a, Message> {
 /// How many writing statements the run confirmation lists.
 const CONFIRM_RUN_SHOWN: usize = 5;
 
-/// Asks before SQL that changes data runs on a cautious connection.
+/// Asks before SQL runs that changes data on a cautious connection, or that
+/// has an `UPDATE` or `DELETE` without a `WHERE` (on any connection).
 fn confirm_run<'a>(app: &'a App, run: &'a PendingRun) -> Element<'a, Message> {
     let name = app.conn_name(run.conn);
-    let mut statements = column![].spacing(4);
-    for stmt in run.writes.iter().take(CONFIRM_RUN_SHOWN) {
-        statements = statements.push(
-            text(crate::app::one_line(stmt, 90))
-                .font(style::MONO)
-                .size(style::size::SMALL),
-        );
-    }
-    if run.writes.len() > CONFIRM_RUN_SHOWN {
-        statements = statements.push(
-            text(format!(
-                "… and {} more",
-                run.writes.len() - CONFIRM_RUN_SHOWN
-            ))
-            .size(style::size::SMALL)
-            .style(style::weak_text),
-        );
-    }
-    let count = match run.writes.len() {
-        1 => "This statement may change data:".to_string(),
-        n => format!("These {n} statements may change data:"),
+    let unbounded = !run.unbounded.is_empty();
+    let title = if unbounded {
+        "Change every row?"
+    } else {
+        "Change data?"
     };
-    let content = column![
-        text("Change data?")
-            .size(style::size::TITLE)
-            .font(style::BOLD),
-        caution_note(format!("You are about to change data on {name}.")),
-        text(count),
-        container(statements)
-            .padding(8)
-            .width(Fill)
-            .style(style::pane),
+    let mut content = column![text(title).size(style::size::TITLE).font(style::BOLD)].spacing(10);
+    if unbounded {
+        let note = match run.unbounded.len() {
+            1 => "No WHERE: this statement changes or deletes every row in its table.".to_string(),
+            _ => {
+                "No WHERE: these statements change or delete every row in their table.".to_string()
+            }
+        };
+        content = content
+            .push(caution_note(note))
+            .push(statement_list(&run.unbounded));
+    }
+    // On a cautious connection the other writing statements are listed too;
+    // on a normal one `writes` holds only the unbounded ones.
+    if run.writes.len() > run.unbounded.len() || !unbounded {
+        let count = match run.writes.len() {
+            1 => "This statement may change data:".to_string(),
+            n => format!("These {n} statements may change data:"),
+        };
+        content = content
+            .push(caution_note(format!(
+                "You are about to change data on {name}."
+            )))
+            .push(text(count))
+            .push(statement_list(&run.writes));
+    }
+    content = content.push(
         row![
             space().width(Fill),
             button("Run anyway")
@@ -361,12 +363,38 @@ fn confirm_run<'a>(app: &'a App, run: &'a PendingRun) -> Element<'a, Message> {
                 .on_press(Message::CancelRun),
         ]
         .spacing(8),
-    ]
-    .spacing(10);
+    );
     container(content)
         .padding(16)
         .width(560)
         .style(style::popup)
+        .into()
+}
+
+/// SQL statements on one line each, the first `CONFIRM_RUN_SHOWN` of them.
+fn statement_list<'a>(statements: &'a [String]) -> Element<'a, Message> {
+    let mut list = column![].spacing(4);
+    for stmt in statements.iter().take(CONFIRM_RUN_SHOWN) {
+        list = list.push(
+            text(crate::app::one_line(stmt, 90))
+                .font(style::MONO)
+                .size(style::size::SMALL),
+        );
+    }
+    if statements.len() > CONFIRM_RUN_SHOWN {
+        list = list.push(
+            text(format!(
+                "… and {} more",
+                statements.len() - CONFIRM_RUN_SHOWN
+            ))
+            .size(style::size::SMALL)
+            .style(style::weak_text),
+        );
+    }
+    container(list)
+        .padding(8)
+        .width(Fill)
+        .style(style::pane)
         .into()
 }
 
