@@ -54,6 +54,16 @@ impl ConnectionMode {
             ConnectionMode::Cautious => "Cautious",
         }
     }
+
+    /// Writing SQL and row edits are allowed at all.
+    pub fn allows_writes(self) -> bool {
+        self != ConnectionMode::ReadOnly
+    }
+
+    /// Changing data needs the user's confirmation first.
+    pub fn confirms_writes(self) -> bool {
+        self == ConnectionMode::Cautious
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

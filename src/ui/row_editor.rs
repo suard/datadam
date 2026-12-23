@@ -12,62 +12,14 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Length};
 
 use crate::db::mysql::preview_sql;
-use crate::db::{Cell, ColumnInfo, EditValue, RowEdit, RowKey};
+use crate::db::{Cell, EditValue, RowEdit, RowKey};
 use crate::ui::anim::{self, Motion};
 use crate::ui::navigator::tip;
 use crate::ui::style;
+use crate::usecase::rows::{FieldInput, build_edit};
 use crate::worker::TabId;
 
-/// What the dialog does with the row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Edit(RowKey),
-    /// A new row; `from` is the key of the row it copies, if any.
-    Insert {
-        from: Option<RowKey>,
-    },
-}
-
-/// What the dialog knows about a column.
-#[derive(Clone, Debug)]
-pub struct FieldSpec {
-    pub name: String,
-    pub column_type: String,
-    pub nullable: bool,
-    pub is_key: bool,
-    pub auto_increment: bool,
-    pub default: Option<String>,
-    /// BLOB-like columns are shown but never written.
-    pub binary: bool,
-    /// Long text types get a multi-line editor.
-    pub long_text: bool,
-}
-
-impl FieldSpec {
-    pub fn from_column(c: &ColumnInfo) -> Self {
-        let ty = c.column_type.to_ascii_lowercase();
-        let binary = [
-            "blob",
-            "binary",
-            "geometry",
-            "point",
-            "linestring",
-            "polygon",
-        ]
-        .iter()
-        .any(|t| ty.contains(t));
-        Self {
-            name: c.name.clone(),
-            column_type: c.column_type.clone(),
-            nullable: c.nullable,
-            is_key: c.key == "PRI",
-            auto_increment: c.extra.to_ascii_lowercase().contains("auto_increment"),
-            default: c.default.clone(),
-            binary,
-            long_text: !binary && (ty.contains("text") || ty == "json"),
-        }
-    }
-}
+pub use crate::usecase::rows::{FieldSpec, Mode};
 
 struct Field {
     /// Single-line value, or `None` when the multi-line editor holds it.
@@ -99,6 +51,13 @@ impl Field {
         match &self.original {
             None => EditValue::Null,
             Some(s) => EditValue::Text(s.clone()),
+        }
+    }
+
+    fn input(&self) -> FieldInput {
+        FieldInput {
+            value: self.value(),
+            original: self.original_value(),
         }
     }
 }
@@ -201,10 +160,7 @@ impl RowEditor {
 
     /// The key of the row to fetch before the dialog is usable, if any.
     pub fn fetch_key(&self) -> Option<&RowKey> {
-        match &self.mode {
-            Mode::Edit(key) | Mode::Insert { from: Some(key) } => Some(key),
-            Mode::Insert { from: None } => None,
-        }
+        self.mode.fetch_key()
     }
 
     /// Fills the fields with the fetched row.
@@ -228,7 +184,7 @@ impl RowEditor {
                 Cell::Binary { len, .. } => Some(format!("[BLOB {len} bytes]")),
             };
             // A copy gets a fresh auto-increment value and leaves binary data out.
-            if duplicate && (spec.auto_increment || spec.binary) {
+            if duplicate && spec.skipped_in_copy() {
                 continue;
             }
             let value = original.clone().unwrap_or_default();
@@ -259,50 +215,23 @@ impl RowEditor {
     }
 
     fn editable(&self, i: usize) -> bool {
-        !self.specs[i].binary
+        self.specs[i].writable()
     }
 
     /// The edit to save, or `None` when there is nothing to save.
     pub fn edit(&self) -> Option<RowEdit> {
-        let fields = self
+        let fields: Vec<_> = self
             .specs
             .iter()
-            .zip(&self.fields)
-            .enumerate()
-            .filter(|(i, _)| self.editable(*i))
-            .map(|(_, f)| f);
-        match &self.mode {
-            Mode::Edit(key) => {
-                let set: Vec<_> = fields
-                    .filter(|(_, f)| f.value() != f.original_value())
-                    .map(|(s, f)| (s.name.clone(), f.value()))
-                    .collect();
-                (!set.is_empty()).then(|| RowEdit::Update {
-                    database: self.database.clone(),
-                    table: self.table.clone(),
-                    key: key.clone(),
-                    set,
-                })
-            }
-            Mode::Insert { .. } => {
-                // An empty field means "use the column default".
-                let values = fields
-                    .filter(|(_, f)| f.null || !f.text().is_empty())
-                    .map(|(s, f)| (s.name.clone(), f.value()))
-                    .collect();
-                Some(RowEdit::Insert {
-                    database: self.database.clone(),
-                    table: self.table.clone(),
-                    values,
-                })
-            }
-        }
+            .zip(self.fields.iter().map(Field::input))
+            .collect();
+        build_edit(&self.database, &self.table, &self.mode, &fields)
     }
 
     fn changed(&self, i: usize) -> bool {
         let f = &self.fields[i];
         match self.mode {
-            Mode::Edit(_) => self.editable(i) && f.value() != f.original_value(),
+            Mode::Edit(_) => self.editable(i) && f.input().changed(),
             Mode::Insert { .. } => false,
         }
     }

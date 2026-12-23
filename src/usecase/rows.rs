@@ -1,0 +1,334 @@
+//! Editing, adding and deleting single rows of a table.
+
+use crate::domain::{
+    Cell, ColumnInfo, ConnectionMode, EditValue, ResultSet, RowEdit, RowKey, TableStructure,
+};
+
+/// Rows can't be edited on a read-only connection.
+pub fn check_mode(mode: ConnectionMode) -> Result<(), String> {
+    if mode.allows_writes() {
+        Ok(())
+    } else {
+        Err("Read-only: the connection is read only".into())
+    }
+}
+
+/// Indexes (in `rs`) of the table's primary key columns, or why rows of it
+/// can't be edited.
+pub fn key_columns(structure: &TableStructure, rs: &ResultSet) -> Result<Vec<usize>, String> {
+    let Some(primary) = structure.indexes.iter().find(|i| i.name == "PRIMARY") else {
+        return Err("Read-only: this table has no primary key".into());
+    };
+    primary
+        .columns
+        .iter()
+        .map(|name| {
+            let i = rs
+                .columns
+                .iter()
+                .position(|c| &c.name == name)
+                .ok_or_else(|| format!("Read-only: key column `{name}` is not in the result"))?;
+            if rs
+                .rows
+                .iter()
+                .any(|r| matches!(r.get(i), Some(Cell::Binary { .. })))
+            {
+                return Err(format!("Read-only: key column `{name}` is binary"));
+            }
+            Ok(i)
+        })
+        .collect()
+}
+
+/// The primary key of row `row` of `rs`, given the key columns from
+/// [`key_columns`]. `None` when a key value is NULL or binary.
+pub fn row_key(rs: &ResultSet, keys: &[usize], row: usize) -> Option<RowKey> {
+    let cells = rs.rows.get(row)?;
+    keys.iter()
+        .map(|&i| match cells.get(i)? {
+            Cell::Text(v) => Some((rs.columns[i].name.clone(), v.clone())),
+            Cell::Null | Cell::Binary { .. } => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(RowKey)
+}
+
+/// What the row editor does with the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Edit(RowKey),
+    /// A new row; `from` is the key of the row it copies, if any.
+    Insert {
+        from: Option<RowKey>,
+    },
+}
+
+impl Mode {
+    /// The key of the row to fetch before editing, if any.
+    pub fn fetch_key(&self) -> Option<&RowKey> {
+        match self {
+            Mode::Edit(key) | Mode::Insert { from: Some(key) } => Some(key),
+            Mode::Insert { from: None } => None,
+        }
+    }
+}
+
+/// What the row editor knows about a column.
+#[derive(Clone, Debug)]
+pub struct FieldSpec {
+    pub name: String,
+    pub column_type: String,
+    pub nullable: bool,
+    pub is_key: bool,
+    pub auto_increment: bool,
+    pub default: Option<String>,
+    /// BLOB-like columns are shown but never written.
+    pub binary: bool,
+    /// Long text types get a multi-line editor.
+    pub long_text: bool,
+}
+
+impl FieldSpec {
+    pub fn from_column(c: &ColumnInfo) -> Self {
+        let ty = c.column_type.to_ascii_lowercase();
+        let binary = [
+            "blob",
+            "binary",
+            "geometry",
+            "point",
+            "linestring",
+            "polygon",
+        ]
+        .iter()
+        .any(|t| ty.contains(t));
+        Self {
+            name: c.name.clone(),
+            column_type: c.column_type.clone(),
+            nullable: c.nullable,
+            is_key: c.key == "PRI",
+            auto_increment: c.extra.to_ascii_lowercase().contains("auto_increment"),
+            default: c.default.clone(),
+            binary,
+            long_text: !binary && (ty.contains("text") || ty == "json"),
+        }
+    }
+
+    /// Whether the editor may write this column.
+    pub fn writable(&self) -> bool {
+        !self.binary
+    }
+
+    /// A copied row leaves this column empty: it gets a fresh auto-increment
+    /// value, and binary data is never copied.
+    pub fn skipped_in_copy(&self) -> bool {
+        self.auto_increment || self.binary
+    }
+}
+
+/// A field as the user left it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldInput {
+    /// The value now: NULL wins over typed text.
+    pub value: EditValue,
+    /// The loaded value (edit mode); NULL for a new row.
+    pub original: EditValue,
+}
+
+impl FieldInput {
+    pub fn changed(&self) -> bool {
+        self.value != self.original
+    }
+
+    /// An empty, non-NULL field: on insert it means "use the column default".
+    fn is_empty_text(&self) -> bool {
+        matches!(&self.value, EditValue::Text(t) if t.is_empty())
+    }
+}
+
+/// The edit to save, or `None` when there is nothing to save. An update
+/// holds only changed fields; an insert leaves empty fields to the column
+/// default. Binary columns are never written.
+pub fn build_edit(
+    database: &str,
+    table: &str,
+    mode: &Mode,
+    fields: &[(&FieldSpec, FieldInput)],
+) -> Option<RowEdit> {
+    let writable = fields.iter().filter(|(s, _)| s.writable());
+    match mode {
+        Mode::Edit(key) => {
+            let set: Vec<_> = writable
+                .filter(|(_, f)| f.changed())
+                .map(|(s, f)| (s.name.clone(), f.value.clone()))
+                .collect();
+            (!set.is_empty()).then(|| RowEdit::Update {
+                database: database.into(),
+                table: table.into(),
+                key: key.clone(),
+                set,
+            })
+        }
+        Mode::Insert { .. } => Some(RowEdit::Insert {
+            database: database.into(),
+            table: table.into(),
+            values: writable
+                .filter(|(_, f)| !f.is_empty_text())
+                .map(|(s, f)| (s.name.clone(), f.value.clone()))
+                .collect(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{ColumnMeta, IndexInfo};
+
+    fn structure(primary: &[&str]) -> TableStructure {
+        TableStructure {
+            columns: Vec::new(),
+            indexes: vec![IndexInfo {
+                name: "PRIMARY".into(),
+                unique: true,
+                columns: primary.iter().map(|c| c.to_string()).collect(),
+                index_type: "BTREE".into(),
+            }],
+            ddl: String::new(),
+        }
+    }
+
+    fn result(columns: &[&str], rows: Vec<Vec<Cell>>) -> ResultSet {
+        ResultSet {
+            columns: columns
+                .iter()
+                .map(|n| ColumnMeta {
+                    name: n.to_string(),
+                    type_name: "INT".into(),
+                    origin: None,
+                })
+                .collect(),
+            rows,
+            ..ResultSet::default()
+        }
+    }
+
+    fn text(s: &str) -> Cell {
+        Cell::Text(s.into())
+    }
+
+    #[test]
+    fn read_only_connection_edits_no_rows() {
+        assert!(check_mode(ConnectionMode::ReadOnly).is_err());
+        assert!(check_mode(ConnectionMode::Normal).is_ok());
+        assert!(check_mode(ConnectionMode::Cautious).is_ok());
+    }
+
+    #[test]
+    fn key_columns_are_found_in_the_result() {
+        let rs = result(&["name", "id"], vec![vec![text("Ada"), text("7")]]);
+        assert_eq!(key_columns(&structure(&["id"]), &rs), Ok(vec![1]));
+        assert_eq!(
+            row_key(&rs, &[1], 0),
+            Some(RowKey(vec![("id".into(), "7".into())]))
+        );
+    }
+
+    #[test]
+    fn no_primary_key_means_read_only() {
+        let rs = result(&["id"], vec![]);
+        let mut s = structure(&["id"]);
+        s.indexes.clear();
+        assert!(key_columns(&s, &rs).unwrap_err().contains("no primary key"));
+    }
+
+    #[test]
+    fn key_column_must_be_in_the_result_and_not_binary() {
+        let rs = result(&["name"], vec![]);
+        assert!(key_columns(&structure(&["id"]), &rs).is_err());
+        let binary = Cell::Binary {
+            len: 1,
+            preview: "0x00".into(),
+        };
+        let rs = result(&["id"], vec![vec![binary]]);
+        assert!(
+            key_columns(&structure(&["id"]), &rs)
+                .unwrap_err()
+                .contains("binary")
+        );
+    }
+
+    #[test]
+    fn a_null_key_value_has_no_row_key() {
+        let rs = result(&["id"], vec![vec![Cell::Null]]);
+        assert_eq!(row_key(&rs, &[0], 0), None);
+    }
+
+    fn spec(name: &str) -> FieldSpec {
+        FieldSpec {
+            name: name.into(),
+            column_type: "varchar(50)".into(),
+            nullable: true,
+            is_key: false,
+            auto_increment: false,
+            default: None,
+            binary: false,
+            long_text: false,
+        }
+    }
+
+    fn input(value: EditValue, original: EditValue) -> FieldInput {
+        FieldInput { value, original }
+    }
+
+    fn t(s: &str) -> EditValue {
+        EditValue::Text(s.into())
+    }
+
+    #[test]
+    fn update_holds_only_changed_writable_fields() {
+        let (a, b, mut blob) = (spec("a"), spec("b"), spec("c"));
+        blob.binary = true;
+        let key = RowKey(vec![("id".into(), "1".into())]);
+        let fields = [
+            (&a, input(t("x"), t("x"))),
+            (&b, input(t("new"), t("old"))),
+            (&blob, input(t("?"), EditValue::Null)),
+        ];
+        assert_eq!(
+            build_edit("d", "t", &Mode::Edit(key.clone()), &fields),
+            Some(RowEdit::Update {
+                database: "d".into(),
+                table: "t".into(),
+                key,
+                set: vec![("b".into(), t("new"))],
+            })
+        );
+    }
+
+    #[test]
+    fn unchanged_update_is_nothing_to_save() {
+        let a = spec("a");
+        let key = RowKey(vec![("id".into(), "1".into())]);
+        let fields = [(&a, input(EditValue::Null, EditValue::Null))];
+        assert_eq!(build_edit("d", "t", &Mode::Edit(key), &fields), None);
+    }
+
+    #[test]
+    fn insert_leaves_empty_fields_to_the_default() {
+        let (a, b, c) = (spec("a"), spec("b"), spec("c"));
+        let fields = [
+            (&a, input(t(""), EditValue::Null)),
+            (&b, input(EditValue::Null, EditValue::Null)),
+            (&c, input(t("x"), EditValue::Null)),
+        ];
+        let Some(RowEdit::Insert { values, .. }) =
+            build_edit("d", "t", &Mode::Insert { from: None }, &fields)
+        else {
+            panic!("expected an insert")
+        };
+        assert_eq!(
+            values,
+            [("b".into(), EditValue::Null), ("c".into(), t("x"))]
+        );
+    }
+}

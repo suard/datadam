@@ -1,7 +1,7 @@
 //! Foreign key cache and peek window across connection events, driven
 //! through `App::update` with worker responses fed in directly.
 
-use datadam::app::{Action, App, Load, Message};
+use datadam::app::{Action, App, Message};
 use datadam::config::{ConnId, ConnectionConfig, DriverKind};
 use datadam::db::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet, ServerInfo};
 use datadam::ui::fk_peek::PeekState;
@@ -94,7 +94,7 @@ fn refresh_reloads_foreign_keys_of_open_tabs() {
 
     let _ = app.update(Message::Do(Action::RefreshDatabases(id)));
     assert!(
-        matches!(app.conns[&id].fks.get("shop"), Some(Load::Loading)),
+        app.conns[&id].fks.is_loading("shop"),
         "open tab's foreign keys are asked for again"
     );
     shop_fks(&mut app, id);
@@ -125,7 +125,7 @@ fn failed_connect_ends_waiting_foreign_key_loads_and_peeks() {
     )));
 
     assert!(
-        !matches!(app.conns[&id].fks.get("shop"), Some(Load::Loading)),
+        !app.conns[&id].fks.is_loading("shop"),
         "a load that will never be answered is not left loading"
     );
     let peek = app.fk_peek.as_ref().unwrap();

@@ -29,6 +29,21 @@ pub fn key_parts(key: &RowKey) -> (String, Vec<EditValue>) {
     (cond, values)
 }
 
+/// A WHERE condition matching exactly this key, for the data viewer.
+pub fn key_filter(key: &RowKey) -> String {
+    key.0
+        .iter()
+        .map(|(c, v)| {
+            format!(
+                "{} = {}",
+                quote_ident(c),
+                literal(&EditValue::Text(v.clone()))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
 /// The SQL for a row edit, with `?` placeholders, and the values that go
 /// with them in order.
 pub fn edit_sql(edit: &RowEdit) -> (String, Vec<EditValue>) {

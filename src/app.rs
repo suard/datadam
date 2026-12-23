@@ -12,11 +12,11 @@ use iced::{Element, Event, Point, Subscription, Task, Theme, event, window};
 
 use crate::config::{AppConfig, ConnId, ConnectionConfig, ConnectionMode, DriverKind};
 use crate::db::{
-    Cell, ColumnMeta, ForeignKey, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
-    TableStructure,
+    Cell, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps, TableStructure,
 };
+use crate::domain::dialect;
 use crate::export::{self, Block};
-use crate::fk::{ColumnLink, link_columns};
+use crate::fk::ColumnLink;
 use crate::sql;
 use crate::ui;
 use crate::ui::anim::Motion;
@@ -28,6 +28,10 @@ use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::results::{result_to_tsv, row_to_tsv};
 use crate::ui::row_editor::{FieldSpec, Mode, RowEditor, RowEditorAction, RowEditorMessage};
 use crate::ui::widgets::Pointer;
+use crate::usecase::fk_cache::FkCache;
+use crate::usecase::passwords::{self, KeychainChange};
+use crate::usecase::rows;
+use crate::usecase::run::{RunDecision, decide_run};
 use crate::worker::{Request, Response, TabId, Worker};
 
 pub const DEFAULT_MAX_ROWS: usize = 500;
@@ -71,7 +75,7 @@ pub struct ConnState {
     pub databases_loaded: Option<Instant>,
     pub tables_loaded: HashMap<String, Instant>,
     /// Foreign keys per database, loaded when a result needs them.
-    pub fks: HashMap<String, Load<Vec<ForeignKey>>>,
+    pub fks: FkCache,
     /// Requests waiting for the connection to be established.
     pending: Vec<Request>,
 }
@@ -281,34 +285,11 @@ impl DataTab {
             }
             Load::Idle | Load::Loading => return Err("Loading structure…".into()),
         };
-        let Some(primary) = structure.indexes.iter().find(|i| i.name == "PRIMARY") else {
-            return Err("Read-only: this table has no primary key".into());
-        };
         let rs = self
             .query
             .selected_result()
             .ok_or_else(|| "Load the data first".to_string())?;
-        primary
-            .columns
-            .iter()
-            .map(|name| {
-                let i = rs
-                    .columns
-                    .iter()
-                    .position(|c| &c.name == name)
-                    .ok_or_else(|| {
-                        format!("Read-only: key column `{name}` is not in the result")
-                    })?;
-                if rs
-                    .rows
-                    .iter()
-                    .any(|r| matches!(r.get(i), Some(Cell::Binary { .. })))
-                {
-                    return Err(format!("Read-only: key column `{name}` is binary"));
-                }
-                Ok(i)
-            })
-            .collect()
+        rows::key_columns(structure, rs)
     }
 
     pub fn editable(&self) -> bool {
@@ -318,15 +299,7 @@ impl DataTab {
     /// The primary key of a shown row.
     pub fn row_key(&self, row: usize) -> Option<RowKey> {
         let keys = self.key_columns().ok()?;
-        let rs = self.query.selected_result()?;
-        let cells = rs.rows.get(row)?;
-        keys.into_iter()
-            .map(|i| match cells.get(i)? {
-                Cell::Text(v) => Some((rs.columns[i].name.clone(), v.clone())),
-                Cell::Null | Cell::Binary { .. } => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .map(RowKey)
+        rows::row_key(self.query.selected_result()?, &keys, row)
     }
 
     /// The row editor's view of the table's columns.
@@ -820,15 +793,7 @@ impl App {
     /// Plain-text passwords from an older config: use them this session and
     /// move them to the keychain. They leave the config file only once stored.
     fn migrate_passwords(&mut self) {
-        let mut legacy = Vec::new();
-        for cfg in &mut self.config.connections {
-            if let Some(p) = &cfg.legacy_password {
-                cfg.password = p.clone();
-                if cfg.save_password {
-                    legacy.push((cfg.id, p.clone()));
-                }
-            }
-        }
+        let legacy = passwords::take_legacy(&mut self.config.connections);
         if !legacy.is_empty() {
             self.send(Request::MigratePasswords(legacy));
         }
@@ -952,9 +917,7 @@ impl App {
         let TabKind::Data(d) = &t.kind else {
             return Err(String::new());
         };
-        if self.mode(t.conn) == ConnectionMode::ReadOnly {
-            return Err("Read-only: the connection is read only".into());
-        }
+        rows::check_mode(self.mode(t.conn))?;
         d.key_columns().map(|_| ())
     }
 
@@ -1734,7 +1697,7 @@ impl App {
             Message::PeekOpenTable => {
                 if let Some(peek) = self.fk_peek.take() {
                     let e = peek.current();
-                    let filter = key_filter(&e.key);
+                    let filter = dialect::key_filter(&e.key);
                     self.open_data(peek.conn, e.database.clone(), e.table.clone(), Some(filter));
                 }
                 Task::none()
@@ -2190,28 +2153,11 @@ impl App {
                 let id = cfg.id;
                 let name = cfg.display_name();
                 let was_connected = self.conns.get(&id).is_some_and(ConnState::is_connected);
-                // The password in memory: what was typed, else what we had.
                 let session = self.config.get(id).map(|c| c.password.clone());
-                cfg.password = typed.clone().or(session).unwrap_or_default();
-                if cfg.save_password {
-                    let store = match typed {
-                        Some(p) => Some(p),
-                        // Saving was just turned on: store what we know.
-                        None if !was_saving && !cfg.password.is_empty() => {
-                            Some(cfg.password.clone())
-                        }
-                        None => None,
-                    };
-                    // A plain-text copy from an old config only goes once a new
-                    // password is on its way to the keychain; an untouched one
-                    // stays until the migration succeeds.
-                    if let Some(p) = store {
-                        cfg.legacy_password = None;
-                        self.send(Request::SavePassword(id, Some(p)));
-                    }
-                } else {
-                    self.send(Request::SavePassword(id, None));
-                    cfg.legacy_password = None;
+                match passwords::on_dialog_saved(&mut cfg, typed, was_saving, session) {
+                    KeychainChange::Keep => {}
+                    KeychainChange::Store(p) => self.send(Request::SavePassword(id, Some(p))),
+                    KeychainChange::Remove => self.send(Request::SavePassword(id, None)),
                 }
                 self.config.upsert(cfg);
                 self.save_config();
@@ -2242,19 +2188,15 @@ impl App {
         };
         let database = s.database.clone();
         let max_rows = parse_limit(&s.max_rows, DEFAULT_MAX_ROWS);
-        let writes: Vec<String> = sql::write_statements(&sql)
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        match self.mode(conn) {
-            ConnectionMode::ReadOnly if !writes.is_empty() => {
+        match decide_run(self.mode(conn), &sql) {
+            RunDecision::Refuse { statement } => {
                 // Refuse the whole run: nothing is sent to the server.
                 if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) {
                     s.query.start();
                 }
                 let e = format!(
                     "Connection is read only; nothing was run. This statement may change data: {}",
-                    one_line(&writes[0], 120)
+                    one_line(&statement, 120)
                 );
                 self.handle_response(Response::QueryDone {
                     tab,
@@ -2262,7 +2204,7 @@ impl App {
                     result: Err(e),
                 });
             }
-            ConnectionMode::Cautious if !writes.is_empty() => {
+            RunDecision::Confirm { writes } => {
                 self.confirm_run = Some(PendingRun {
                     tab,
                     conn,
@@ -2274,7 +2216,7 @@ impl App {
                 });
                 self.animate(300);
             }
-            _ => self.start_run(tab, conn, database, sql, max_rows),
+            RunDecision::Run => self.start_run(tab, conn, database, sql, max_rows),
         }
         Task::none()
     }
@@ -2311,18 +2253,14 @@ impl App {
     fn handle_response(&mut self, resp: Response) {
         match resp {
             Response::ForeignKeys(conn, database, result) => {
-                let load = match result {
-                    Ok(keys) => Load::Ready(keys),
-                    Err(e) => {
-                        self.log(format!("Loading foreign keys of {database} failed: {e}"));
-                        Load::Failed(e)
-                    }
-                };
+                if let Err(e) = &result {
+                    self.log(format!("Loading foreign keys of {database} failed: {e}"));
+                }
                 self.conns
                     .entry(conn)
                     .or_default()
                     .fks
-                    .insert(database, load);
+                    .loaded(database, result);
             }
             Response::Referenced(id, result) => {
                 if let Some(peek) = &mut self.fk_peek {
@@ -2738,7 +2676,7 @@ impl App {
     fn drop_pending(&mut self, conn: ConnId, reason: &str) {
         let state = self.conns.entry(conn).or_default();
         state.pending.clear();
-        state.fks.retain(|_, load| !matches!(load, Load::Loading));
+        state.fks.forget_loading();
         if let Some(peek) = self.fk_peek.as_mut().filter(|p| p.conn == conn) {
             peek.fail_loading(reason);
         }
@@ -2761,12 +2699,8 @@ impl App {
 
     /// Asks for the foreign keys of databases not known (or asked for) yet.
     fn load_fks(&mut self, conn: ConnId, databases: impl IntoIterator<Item = String>) {
-        for database in databases {
-            let state = self.conns.entry(conn).or_default();
-            if database.is_empty() || state.fks.contains_key(&database) {
-                continue;
-            }
-            state.fks.insert(database.clone(), Load::Loading);
+        let wanted = self.conns.entry(conn).or_default().fks.request(databases);
+        for database in wanted {
             self.dispatch(conn, Request::ForeignKeys { conn, database });
         }
     }
@@ -2795,10 +2729,7 @@ impl App {
         let Some(state) = self.conns.get(&conn) else {
             return vec![None; columns.len()];
         };
-        link_columns(columns, |db| match state.fks.get(db) {
-            Some(Load::Ready(keys)) => Some(keys.as_slice()),
-            _ => None,
-        })
+        state.fks.links(columns)
     }
 
     // -----------------------------------------------------------------------
@@ -2943,9 +2874,7 @@ impl App {
                 );
             }
             Action::ReloadData(tab) => {
-                let read_only = self
-                    .tab(tab)
-                    .is_some_and(|t| self.mode(t.conn) == ConnectionMode::ReadOnly);
+                let mode = self.tab(tab).map(|t| self.mode(t.conn)).unwrap_or_default();
                 let Some(t) = self.tab_mut(tab) else { return };
                 let conn = t.conn;
                 let TabKind::Data(d) = &mut t.kind else {
@@ -2963,7 +2892,7 @@ impl App {
                     filter: d.filter.clone(),
                     order_by: d.order_by.clone(),
                     limit: parse_limit(&d.limit, DEFAULT_DATA_LIMIT),
-                    read_only,
+                    mode,
                 };
                 self.dispatch(conn, req);
             }
@@ -3027,7 +2956,10 @@ impl App {
             return;
         }
         let Some(specs) = d.field_specs() else { return };
-        let cautious = (self.mode(conn) == ConnectionMode::Cautious).then(|| self.conn_name(conn));
+        let cautious = self
+            .mode(conn)
+            .confirms_writes()
+            .then(|| self.conn_name(conn));
         let editor = RowEditor::new(tab, d.database.clone(), d.table.clone(), specs, mode)
             .with_caution(cautious);
         if let Some(key) = editor.fetch_key() {
@@ -3140,22 +3072,6 @@ async fn save_export(
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Some(path))
-}
-
-/// A WHERE condition matching exactly this key, for the data viewer.
-fn key_filter(key: &RowKey) -> String {
-    use crate::db::mysql::{literal, quote_ident};
-    key.0
-        .iter()
-        .map(|(c, v)| {
-            format!(
-                "{} = {}",
-                quote_ident(c),
-                literal(&crate::db::EditValue::Text(v.clone()))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" AND ")
 }
 
 /// Takes element `i` out of a vector of options.

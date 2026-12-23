@@ -7,6 +7,7 @@ pub mod domain;
 pub mod platform;
 pub mod secrets;
 pub mod ui;
+pub mod usecase;
 pub mod worker;
 
 // Kept at their old paths while the rest of the app moves over.

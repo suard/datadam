@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::config::{ConnId, ConnectionConfig};
+use crate::config::{ConnId, ConnectionConfig, ConnectionMode};
 use crate::db::{
     self, Cell, Connection, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo,
     TableProps, TableStructure,
 };
 use crate::secrets;
+use crate::usecase::run::check_table_select;
 
 pub type TabId = u64;
 
@@ -70,8 +71,8 @@ pub enum Request {
         filter: String,
         order_by: String,
         limit: usize,
-        /// Refuse a filter or order that makes the query write.
-        read_only: bool,
+        /// A read-only connection refuses a filter or order that writes.
+        mode: ConnectionMode,
     },
     /// Loads one row, untruncated, for the row editor.
     FetchRow {
@@ -322,12 +323,12 @@ async fn handle(req: Request, conns: ConnMap) -> Response {
             filter,
             order_by,
             limit,
-            read_only,
+            mode,
         } => {
             let (sql, result) = match get(&conns, conn) {
                 Ok(c) => {
                     let sql = c.select_table_sql(&database, &table, &filter, &order_by, limit);
-                    let result = match check_table_select(&sql, read_only) {
+                    let result = match check_table_select(&sql, mode) {
                         Ok(()) => c.execute(&sql, None, limit).await.map_err(err),
                         Err(e) => Err(e),
                     };
@@ -381,19 +382,4 @@ async fn handle(req: Request, conns: ConnMap) -> Response {
             Response::EditDone { tab, edit, result }
         }
     }
-}
-
-/// The data viewer pastes the filter and order into its `SELECT`. Refuse
-/// anything that turns it into more than one statement (`1; DROP TABLE t`)
-/// or, on a read-only connection, into a write (`1 INTO OUTFILE ...`).
-fn check_table_select(sql: &str, read_only: bool) -> Result<(), String> {
-    if crate::sql::split_statements(sql).len() != 1 {
-        return Err(
-            "The filter or order may not contain a ';' that starts another statement".into(),
-        );
-    }
-    if read_only && crate::sql::is_write(sql) {
-        return Err("Connection is read-only: the filter or order would write".into());
-    }
-    Ok(())
 }
