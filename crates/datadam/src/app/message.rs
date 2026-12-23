@@ -140,7 +140,7 @@ pub enum Message {
     Export(ExportMessage),
     /// The export file was written (`None`: the save dialog was cancelled).
     ExportSaved(Result<Option<std::path::PathBuf>, String>),
-    /// Run the SQL in `App::confirm_run` (cautious connection).
+    /// Run the SQL in `App::confirm_run` (after the user confirmed).
     ConfirmRun,
     CancelRun,
 }

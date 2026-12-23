@@ -11,9 +11,14 @@ pub enum RunDecision {
     /// Read-only connection and the SQL writes: nothing is sent. `statement`
     /// is the first statement that may change data.
     Refuse { statement: String },
-    /// Cautious connection and the SQL writes: ask first. `writes` are the
-    /// statements that may change data, for the confirmation.
-    Confirm { writes: Vec<String> },
+    /// Ask first. On a cautious connection `writes` are all statements that
+    /// may change data; on a normal one only the `unbounded` ones. `unbounded`
+    /// are the `UPDATE` and `DELETE` statements without a `WHERE`, which change
+    /// every row of their table (on any connection that allows writes).
+    Confirm {
+        writes: Vec<String>,
+        unbounded: Vec<String>,
+    },
 }
 
 /// Decides whether SQL may run on a connection in `mode`.
@@ -25,11 +30,19 @@ pub fn decide_run(mode: ConnectionMode, script: &str) -> RunDecision {
     if writes.is_empty() {
         return RunDecision::Run;
     }
+    let unbounded: Vec<String> = sql::unbounded_writes(script)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     match mode {
         ConnectionMode::ReadOnly => RunDecision::Refuse {
             statement: writes.into_iter().next().expect("not empty"),
         },
-        ConnectionMode::Cautious => RunDecision::Confirm { writes },
+        ConnectionMode::Cautious => RunDecision::Confirm { writes, unbounded },
+        ConnectionMode::Normal if !unbounded.is_empty() => RunDecision::Confirm {
+            writes: unbounded.clone(),
+            unbounded,
+        },
         ConnectionMode::Normal => RunDecision::Run,
     }
 }
@@ -83,7 +96,54 @@ mod tests {
         assert_eq!(
             decide_run(ConnectionMode::Cautious, WRITE),
             RunDecision::Confirm {
-                writes: vec!["DELETE FROM t WHERE id = 1".into()]
+                writes: vec!["DELETE FROM t WHERE id = 1".into()],
+                unbounded: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn normal_asks_before_a_write_without_where() {
+        assert_eq!(
+            decide_run(
+                ConnectionMode::Normal,
+                "UPDATE t SET a = 1 WHERE id = 1; DELETE FROM t"
+            ),
+            RunDecision::Confirm {
+                writes: vec!["DELETE FROM t".into()],
+                unbounded: vec!["DELETE FROM t".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn normal_runs_writes_with_where() {
+        assert_eq!(decide_run(ConnectionMode::Normal, WRITE), RunDecision::Run);
+    }
+
+    #[test]
+    fn cautious_asks_once_and_names_the_unbounded() {
+        assert_eq!(
+            decide_run(
+                ConnectionMode::Cautious,
+                "UPDATE t SET a = 1 WHERE id = 1; DELETE FROM t"
+            ),
+            RunDecision::Confirm {
+                writes: vec![
+                    "UPDATE t SET a = 1 WHERE id = 1".into(),
+                    "DELETE FROM t".into()
+                ],
+                unbounded: vec!["DELETE FROM t".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn read_only_still_refuses() {
+        assert_eq!(
+            decide_run(ConnectionMode::ReadOnly, "DELETE FROM t"),
+            RunDecision::Refuse {
+                statement: "DELETE FROM t".into()
             }
         );
     }

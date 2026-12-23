@@ -134,7 +134,7 @@ impl App {
                     result: Err(e),
                 });
             }
-            RunDecision::Confirm { writes } => {
+            RunDecision::Confirm { writes, unbounded } => {
                 self.confirm_run = Some(PendingRun {
                     tab,
                     conn,
@@ -142,6 +142,7 @@ impl App {
                     sql,
                     max_rows,
                     writes,
+                    unbounded,
                     asked: self.motion.now,
                 });
                 self.animate(300);

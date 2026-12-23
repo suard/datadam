@@ -450,7 +450,8 @@ pub enum ActivePane {
     Grid,
 }
 
-/// SQL that changes data on a cautious connection, waiting for "Run anyway".
+/// SQL waiting for "Run anyway": it changes data on a cautious connection, or
+/// has an `UPDATE` or `DELETE` without a `WHERE`.
 pub struct PendingRun {
     pub tab: TabId,
     pub conn: ConnId,
@@ -459,6 +460,8 @@ pub struct PendingRun {
     pub max_rows: usize,
     /// The statements that write, for the confirmation.
     pub writes: Vec<String>,
+    /// The `UPDATE` and `DELETE` statements without a `WHERE`.
+    pub unbounded: Vec<String>,
     pub asked: Instant,
 }
 
