@@ -52,15 +52,6 @@ impl App {
         Task::none()
     }
 
-    /// Plain-text passwords from an older config: use them this session and
-    /// move them to the keychain. They leave the config file only once stored.
-    pub(super) fn migrate_passwords(&mut self) {
-        let legacy = passwords::take_legacy(&mut self.config.connections);
-        if !legacy.is_empty() {
-            self.send(Request::MigratePasswords(legacy));
-        }
-    }
-
     pub fn conn_name(&self, id: ConnId) -> String {
         self.config
             .get(id)

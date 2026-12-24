@@ -75,41 +75,6 @@ impl App {
                     );
                 }
             }
-            Response::PasswordsMigrated(results) => {
-                let mut moved = 0;
-                let mut failed = None;
-                for (id, result) in results {
-                    match result {
-                        Ok(()) => {
-                            if let Some(mut cfg) = self.config.get(id).cloned() {
-                                cfg.legacy_password = None;
-                                self.config.upsert(cfg);
-                            }
-                            moved += 1;
-                        }
-                        Err(e) => failed = Some(e),
-                    }
-                }
-                if moved > 0 {
-                    self.save_config();
-                    self.log(format!(
-                        "Moved {moved} password(s) from the config file to the keychain"
-                    ));
-                    self.toast(
-                        ToastKind::Success,
-                        "Passwords moved to the keychain",
-                        format!("{moved} password(s) are no longer stored in plain text"),
-                    );
-                }
-                if let Some(e) = failed {
-                    self.log(format!("Passwords stay in the config file: {e}"));
-                    self.toast(
-                        ToastKind::Error,
-                        "Passwords still in plain text",
-                        format!("{e}. They are moved as soon as a keychain is available."),
-                    );
-                }
-            }
             Response::Connected(id, Err(e)) => {
                 let name = self.conn_name(id);
                 self.log(format!("Connecting to {name} failed: {e}"));

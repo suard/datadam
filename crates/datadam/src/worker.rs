@@ -31,8 +31,6 @@ pub enum Request {
     },
     /// Stores (`Some`) or removes (`None`) a connection's password in the keychain.
     SavePassword(ConnId, Option<String>),
-    /// Moves plain-text passwords from an old config into the keychain.
-    MigratePasswords(Vec<(ConnId, String)>),
     ListDatabases(ConnId),
     ListTables {
         conn: ConnId,
@@ -120,7 +118,6 @@ pub enum Response {
     /// The keychain could not provide the password: the app has to ask for it.
     NeedPassword(ConnId, String),
     PasswordSaved(ConnId, Result<(), String>),
-    PasswordsMigrated(Vec<(ConnId, Result<(), String>)>),
     Disconnected(ConnId),
     TestResult(Result<ServerInfo, String>),
     Databases(ConnId, Result<Vec<String>, String>),
@@ -428,16 +425,6 @@ async fn handle(req: Request, env: Env) -> Response {
             })
             .await;
             Response::PasswordSaved(id, result)
-        }
-        Request::MigratePasswords(passwords) => {
-            let results = blocking(move || {
-                passwords
-                    .into_iter()
-                    .map(|(id, p)| (id, secrets.set(id, &p).map_err(|e| e.to_string())))
-                    .collect()
-            })
-            .await;
-            Response::PasswordsMigrated(results)
         }
         Request::ListDatabases(id) => {
             let result = match get(&conns, id) {

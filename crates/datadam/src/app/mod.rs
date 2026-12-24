@@ -218,7 +218,6 @@ impl App {
         if let Some(location) = app.config_store.location() {
             app.log(format!("Config: {location}"));
         }
-        app.migrate_passwords();
         app
     }
 

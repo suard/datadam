@@ -16,9 +16,8 @@ First version: **MySQL** and **MariaDB**.
 - **Passwords in the system keychain**: macOS Keychain, Windows Credential Manager, or the
   Secret Service on Linux (GNOME Keyring, KWallet, KeePassXC). They are never written to the
   config file. Without a keychain (e.g. over SSH or on a bare window manager) Datadam asks for
-  the password when connecting and keeps it for the session only. Plain-text passwords from
-  older versions are moved to the keychain on startup. Untick "Save password" to be asked
-  every time.
+  the password when connecting and keeps it for the session only. Untick "Save password" to
+  be asked every time.
   They are stored in `~/.config/datadam/connections.json` (Linux; on macOS/Windows the
   default config directory).
 - **Keyboard control** of the connection dialog and popup menus: Tab, Shift+Tab, Up and Down

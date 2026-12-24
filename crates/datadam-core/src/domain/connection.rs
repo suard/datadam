@@ -78,10 +78,6 @@ pub struct ConnectionConfig {
     /// saved passwords are in the OS keychain.
     #[serde(skip)]
     pub password: String,
-    /// A plain-text password from an older config. Kept only until it has been
-    /// moved to the keychain.
-    #[serde(default, rename = "password", skip_serializing_if = "Option::is_none")]
-    pub legacy_password: Option<String>,
     /// Keep the password in the OS keychain; when off, it is asked on connect.
     #[serde(default = "yes")]
     pub save_password: bool,
@@ -111,7 +107,6 @@ impl std::fmt::Debug for ConnectionConfig {
             .field("port", &self.port)
             .field("user", &self.user)
             .field("password", &redacted(!self.password.is_empty()))
-            .field("legacy_password", &redacted(self.legacy_password.is_some()))
             .field("save_password", &self.save_password)
             .field("database", &self.database)
             .field("use_tls", &self.use_tls)
@@ -131,7 +126,6 @@ impl ConnectionConfig {
             port: driver.default_port(),
             user: "root".into(),
             password: String::new(),
-            legacy_password: None,
             save_password: true,
             database: None,
             use_tls: false,
@@ -194,16 +188,14 @@ mod tests {
     }
 
     #[test]
-    fn old_plain_text_password_is_read_as_legacy() {
+    fn old_plain_text_password_is_dropped() {
         let json = r#"{"id":1,"name":"x","driver":"MySql","host":"h","port":3306,
             "user":"u","password":"old-secret"}"#;
         let cfg: ConnectionConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(cfg.legacy_password.as_deref(), Some("old-secret"));
         assert!(cfg.password.is_empty());
         assert!(cfg.save_password);
         assert_eq!(cfg.mode, ConnectionMode::Normal);
-        // Written back as long as it has not been migrated.
-        assert!(serde_json::to_string(&cfg).unwrap().contains("old-secret"));
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("old-secret"));
     }
 
     #[test]
