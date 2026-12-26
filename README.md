@@ -6,13 +6,14 @@
 </h1>
 
 A lightweight database tool in Rust, inspired by DBeaver.
-First version: **MySQL** and **MariaDB**.
+For **MySQL**, **MariaDB** and **PostgreSQL**.
 
 ![Screenshot](docs/screenshot.png)
 
 ## What it can do
 
-- **Manage connections**: create, edit, test and delete them (MySQL/MariaDB, optional TLS).
+- **Manage connections**: create, edit, test and delete them (MySQL, MariaDB or PostgreSQL,
+  optional TLS).
 - **Passwords in the system keychain**: macOS Keychain, Windows Credential Manager, or the
   Secret Service on Linux (GNOME Keyring, KWallet, KeePassXC). They are never written to the
   config file. Without a keychain (e.g. over SSH or on a bare window manager) Datadam asks for
@@ -29,22 +30,27 @@ First version: **MySQL** and **MariaDB**.
   block. In the navigator Up and Down move, Right expands, Left collapses or goes up, and
   Enter opens a table. In the SQL editor Tab indents; Esc leaves the editor.
 - **Connection modes**: *Read only* refuses writing SQL (before anything is sent) and row
-  edits, and runs every session as `SET SESSION TRANSACTION READ ONLY` so the server refuses
-  what slips through. *Cautious* asks for confirmation, naming the connection, before SQL or
-  a row edit changes data. *Normal* does neither. On every connection, an `UPDATE` or
+  edits, and makes every session read-only on the server too (`SET SESSION TRANSACTION READ
+  ONLY`, or `default_transaction_read_only` in PostgreSQL) so it refuses what slips through.
+  *Cautious* asks for confirmation, naming the connection, before SQL or a row edit changes
+  data. *Normal* does neither. On every connection, an `UPDATE` or
   `DELETE` without a `WHERE` asks for confirmation first, because it hits every row of its
   table. This is a guard against mistakes, not a security boundary: for real protection give
   the database user read-only grants.
 - **Database Navigator**: connection → databases → tables/views, loaded lazily when expanded.
+  For PostgreSQL the middle level lists the schemas of the one database you connect to.
   Right-click for context menus, double-click a table to open its data.
-- **SQL editor** with syntax highlighting, a choice of default database and a row limit.
+- **SQL editor** with syntax highlighting, a choice of default database (PostgreSQL: schema) and a
+  row limit.
   - `Ctrl+Enter`: the selection, or else the statement under the cursor (like DBeaver)
   - `Ctrl+Shift+Enter`: the whole script; each statement gets its own result tab
   - **Transactions per tab**: every SQL tab has its own database session. In *Manual commit*
     (the default, toggle in the toolbar) the first run that changes data opens a
     transaction; the toolbar then shows *Uncommitted: N* with Commit and Rollback. Reads
     never open one, and your own `BEGIN` / `COMMIT` work across runs too. DDL such as
-    `ALTER TABLE` commits the open transaction implicitly; the log says so. Closing the
+    `ALTER TABLE` commits the open transaction implicitly in MySQL and MariaDB; the log says
+    so. PostgreSQL can roll DDL back, so there it opens a transaction and waits for Commit
+    like any other change. Closing the
     tab, disconnecting or quitting with an open transaction asks first (and rolls back).
     Row edits in the data viewer are committed right away, outside the tab's transaction.
 - **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`.
@@ -53,16 +59,16 @@ First version: **MySQL** and **MariaDB**.
   the SQL shown before you save. The row is fetched again in full, so long values are never
   written back truncated. Each save is one parameterized statement matched on the primary
   key; tables without a primary key, views and binary columns are read-only.
-  Boolean columns (`tinyint(1)`) get a checkbox; `DATE`, `TIME`, `DATETIME` and `TIMESTAMP`
-  columns get a 📅 button that opens a calendar and time picker. You can always type the
-  value by hand as well.
+  Boolean columns (`tinyint(1)`, or `boolean` in PostgreSQL) get a checkbox; `DATE`, `TIME`,
+  `DATETIME` and `TIMESTAMP` columns get a 📅 button that opens a calendar and time picker,
+  except PostgreSQL types with a time zone. You can always type the value by hand as well.
 - **Sort by clicking a column header**: ascending, descending, then off. In the data viewer
   this sets `ORDER BY` and reloads, so it holds beyond the row limit; in SQL results it sorts
   the fetched rows (numbers by value, `NULL` first).
-- **Structure** per table: columns, indexes, DDL (`SHOW CREATE TABLE`) and **Info**: the
-  estimated row count (with a button to count exactly), data and index size, next auto
-  increment, engine, collation and dates. The data viewer shows the estimate next to the
-  number of loaded rows.
+- **Structure** per table: columns, indexes, DDL (`SHOW CREATE TABLE`; for PostgreSQL
+  rebuilt from the catalog) and **Info**: the estimated row count (with a button to count
+  exactly), data and index size, next auto increment, engine, collation and dates, as far as
+  the server keeps them. The data viewer shows the estimate next to the number of loaded rows.
 - **Result grid** with virtual scrolling, NULL display, BLOB preview and copying
   (cell, row or everything as TSV).
 - **Select cells like a spreadsheet**: click, drag or Shift+click a block; click a row number
@@ -75,9 +81,9 @@ First version: **MySQL** and **MariaDB**.
 - **Follow foreign keys**: values of a foreign key column get a `↗`. Click it (or
   Cmd/Ctrl+click the cell, or use the cell menu) to see the row it refers to in a small
   window; follow keys in that row further, go back with `←`, or open the table filtered
-  on that row. Foreign keys are read per database from `information_schema` the first
+  on that row. Foreign keys are read per database (PostgreSQL: per schema) the first
   time they are needed; Refresh reloads them.
-- The server is recognized on connect (`VERSION()`), so you get a notice
+- A MySQL or MariaDB server is recognized on connect (`VERSION()`), so you get a notice
   when a "MySQL" connection is actually a MariaDB server (or the other way round).
 - Light and dark theme, or follow the system (View menu).
 - **Visible progress everywhere**: connection status dots, spinners and progress lines while
@@ -113,13 +119,28 @@ On Linux you need the usual runtime libraries for a GUI (X11 or Wayland, plus
 cargo test --workspace
 ```
 
-Integration test against a real server (skipped without `DATADAM_TEST_PORT`):
+Integration tests against real servers (skipped without `DATADAM_TEST_PORT` or, for
+PostgreSQL, `DATADAM_TEST_PG_PORT`):
 
 ```bash
 docker run -d --name dd-mariadb -e MARIADB_ROOT_PASSWORD=secret -p 3307:3306 mariadb:11
 docker run -d --name dd-mysql   -e MYSQL_ROOT_PASSWORD=secret   -p 3308:3306 mysql:8.4
 DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
 DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
+
+docker run -d --name dd-postgres -e POSTGRES_PASSWORD=secret -p 127.0.0.1:5433:5432 postgres:17
+DATADAM_TEST_PG_PORT=5433 DATADAM_TEST_PG_PASSWORD=secret cargo test -p datadam-postgres --test postgres_integration
+```
+
+`DATADAM_TEST_PG_HOST`, `_USER` and `_DATABASE` are read too. The TLS test needs a server with a
+self-signed certificate, and `DATADAM_TEST_PG_TLS=1`:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost -keyout server.key -out server.crt
+docker cp server.key dd-postgres:/var/lib/postgresql/data/
+docker cp server.crt dd-postgres:/var/lib/postgresql/data/
+docker exec dd-postgres sh -c 'cd /var/lib/postgresql/data && chown postgres server.* && chmod 600 server.key'
+docker exec dd-postgres psql -U postgres -c 'ALTER SYSTEM SET ssl = on' -c 'SELECT pg_reload_conf()'
 ```
 
 Round trip through the real OS keychain (writes and removes a temporary entry):
@@ -141,13 +162,14 @@ crates/
 ├── datadam-core/        no UI, no driver, no I/O
 │   └── src/
 │       ├── domain/      ResultSet, Cell, ConnectionConfig, …; SQL tokenizer
-│       │                (sql), export, foreign key links (fk), MySQL SQL text
-│       │                (dialect)
+│       │                (sql), export, foreign key links (fk), SQL text per
+│       │                kind of server (dialect)
 │       ├── usecase/     run (mode rules), rows (row edits), fk_cache, passwords
 │       ├── ports.rs     Database, Connector, SecretStore, ConfigStore
 │       ├── error.rs     DbError, SecretError, ConfigError
 │       └── testing.rs   in-memory fakes of the ports (feature test-support)
 ├── datadam-mysql/       Database + Connector for MySQL/MariaDB (mysql_async)
+├── datadam-postgres/    Database + Connector for PostgreSQL (tokio-postgres)
 ├── datadam-infra/       SecretStore (OS keychain), ConfigStore (JSON file)
 └── datadam/             the iced app
     └── src/
@@ -171,8 +193,9 @@ keychain or file-system crate, so such an import does not compile.
   `Task` on the tokio runtime and gets a `Response` back as `Message::Worker`. If a
   connection is not open yet, `App::dispatch` connects first and queues the request.
 - **Drivers**: everything goes through the `Database` and `Connector` ports. Adding a
-  database (PostgreSQL, SQLite, …) means: a new adapter crate implementing both, a
-  variant in `DriverKind`, and a connector picked in `main.rs`.
+  database (SQLite, …) means: a new adapter crate implementing both, a variant in
+  `DriverKind`, its SQL in a `Dialect` (quoting, tokenizer, guards, transactions), and a
+  connector in `DriverConnector`, filled in by `main.rs`.
 
 ### Rules for contributors
 
@@ -184,6 +207,32 @@ keychain or file-system crate, so such an import does not compile.
 - Adapters do not call each other; `main.rs` wires them.
 - A new dependency in `datadam-core` needs agreement in review.
 
+## Known limitations of PostgreSQL
+
+- A connection is to one database; leave it empty for the one named after the user. Add a
+  connection for each other database.
+- With a schema chosen in a SQL tab, only that schema is searched. Tables, and functions of
+  extensions, in `public` then need `public.` in front.
+- Use *Auto commit* for what cannot run in a transaction and Datadam does not recognize:
+  `CREATE SUBSCRIPTION`, `REINDEX` and `CLUSTER` on a partitioned table, and a procedure that
+  commits by itself.
+- In *Manual commit*, `SET LOCAL`, `SET CONSTRAINTS`, `LOCK TABLE`, `DECLARE` and `SAVEPOINT` do
+  not start a transaction by themselves. Type `BEGIN` first.
+- After `SET standard_conforming_strings = off` the checks before a run misread plain strings with
+  a backslash.
+- `COPY` from `STDIN` or to `STDOUT` is refused. There is no support for client certificates, Unix
+  sockets, `LISTEN`/`NOTIFY` or showing the server's notices.
+- `bytea` values are read-only. A value with a NUL character is refused, as PostgreSQL text cannot
+  hold one.
+- The DDL in the Structure tab is rebuilt, and leaves out the owner, grants, triggers, policies,
+  storage options, sequences and the options of a foreign table. For a partition or child table
+  it also leaves out changes to inherited columns.
+- A result shows the base type of a column with a domain type; the Structure tab shows the domain.
+- Text that is not UTF-8 (after `SET client_encoding`) shows as binary, without its real length.
+- **Going back to an older Datadam loses your connections**: a version without PostgreSQL cannot
+  read a `connections.json` that holds a PostgreSQL connection, starts with an empty list, and
+  overwrites the file at the next save. Copy the file first.
+
 ## Known limitations / roadmap
 
 - [ ] Cancelling a running query (`KILL QUERY <id>`).
@@ -193,4 +242,4 @@ keychain or file-system crate, so such an import does not compile.
 - [ ] Autocomplete in the editor (table and column names from the navigator).
 - [ ] Query history, and keeping open tabs between sessions.
 - [ ] More navigator nodes: routines, triggers, events, users.
-- [ ] Extra drivers: PostgreSQL, SQLite.
+- [ ] Extra drivers: SQLite.

@@ -10,6 +10,7 @@ add a crate, a dependency or a new kind of I/O.
 
 - `datadam-core`: domain types, use cases and ports. No UI, no driver, no I/O.
 - `datadam-mysql`: `Database` and `Connector` for MySQL and MariaDB.
+- `datadam-postgres`: `Database` and `Connector` for PostgreSQL.
 - `datadam-infra`: `SecretStore` (OS keychain) and `ConfigStore` (JSON file).
 - `datadam`: the iced app. It owns the UI state and wires the adapters in
   `main.rs`.
@@ -27,7 +28,7 @@ first, and an update to this file.
    The core depends on none of them, and adapters do not depend on each other.
 3. **Ports speak domain types.** A trait in `ports.rs` takes and returns types
    from `datadam_core::domain` and errors from `datadam_core::error`, never a
-   `mysql_async`, `keyring` or iced type.
+   `mysql_async`, `tokio_postgres`, `keyring` or iced type.
 4. **A business rule lives in a use case and has a unit test there.** If the
    answer to "may the user do this?" or "what happens next?" does not depend
    on how it looks on screen, it belongs in `datadam_core::usecase`. The app
@@ -36,9 +37,14 @@ first, and an update to this file.
    in `crates/datadam/src/app/`, one module per topic. I/O never runs in
    `update`: it goes to the worker and comes back as a message.
 6. **Only `main.rs` picks the adapters.** The worker and the app receive them
-   as `Arc<dyn …>` and never name a concrete adapter.
+   as `Arc<dyn …>` and never name a concrete adapter. `DriverConnector` in the
+   app picks one of them by the connection's `DriverKind`, but only `main.rs`
+   fills it.
 7. **Errors are typed at the core boundary.** Adapters may use `anyhow`
    inside but return `DbError`, `SecretError` or `ConfigError` through a port.
+8. **SQL has a dialect.** Every function that writes or reads SQL text takes a
+   `Dialect`, which has no default. A place in the app that uses one has a test
+   with a PostgreSQL connection that fails when the dialect is wrong.
 
 ## Where does my change go?
 
@@ -46,11 +52,12 @@ first, and an update to this file.
 |---|---|
 | add or change a rule (modes, row edits, validation) | `datadam-core/src/usecase/`, with unit tests |
 | add a field or type the whole app shares | `datadam-core/src/domain/` |
-| ask the database something new | a method on `Database` in `ports.rs`, implemented in `datadam-mysql`, faked in `testing.rs` |
+| ask the database something new | a method on `Database` in `ports.rs`, implemented in `datadam-mysql` and `datadam-postgres`, faked in `testing.rs` |
 | talk to a new outside system | a new port in `ports.rs`, an adapter in `datadam-infra` (or a new crate), wired in `main.rs` |
 | change what is on screen | `crates/datadam/src/ui/` |
 | react to a click or key | the topic module in `crates/datadam/src/app/` |
-| add a database driver | a new adapter crate next to `datadam-mysql` |
+| change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect` |
+| add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, and a field in `DriverConnector` |
 
 ## Testing
 
