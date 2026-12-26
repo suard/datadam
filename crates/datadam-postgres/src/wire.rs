@@ -74,8 +74,10 @@ impl PgClient {
         self.client.batch_execute(sql).await.map_err(db_error)
     }
 
-    /// Starts a transaction, on a read-only connection one that stays so:
-    /// the server does not let a running transaction go back to writing.
+    /// Starts a transaction, read-only on a read-only connection. After its
+    /// first query the server lets nothing make it write again. Before that a
+    /// `SET TRANSACTION READ WRITE` would, and it is the guard in core that
+    /// refuses it, as it does every `SET`.
     pub async fn begin(&self) -> Result<(), DbError> {
         self.batch(if self.read_only {
             "START TRANSACTION READ ONLY"
