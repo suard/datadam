@@ -35,7 +35,7 @@ use crate::ui::connection_dialog::{
 use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
 use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::results::{result_to_tsv, row_to_tsv};
-use crate::ui::row_editor::{FieldSpec, Mode, RowEditor, RowEditorAction, RowEditorMessage};
+use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage};
 use crate::ui::widgets::Pointer;
 use crate::worker::{Request, Response, TabId, Worker};
 use datadam_core::domain::export::{self, Block};
@@ -45,7 +45,8 @@ use datadam_core::domain::{
     AppConfig, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind,
 };
 use datadam_core::domain::{
-    Cell, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps, TableStructure,
+    Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
+    TableStructure,
 };
 use datadam_core::ports::{ConfigStore, Ports};
 use datadam_core::usecase::fk_cache::FkCache;

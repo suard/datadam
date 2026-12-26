@@ -207,7 +207,10 @@ fn sql_tab<'a>(
             tooltip::Position::Bottom,
         ),
         rule::vertical(1),
-        text("Database:"),
+        text(match dialect {
+            Dialect::MySql => "Database:",
+            Dialect::Postgres => "Schema:",
+        }),
         pick_list(databases, Some(DbChoice(t.database.clone())), move |c| {
             Message::SetDatabase(id, c)
         })

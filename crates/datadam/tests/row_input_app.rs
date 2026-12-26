@@ -2,21 +2,18 @@
 
 use datadam::app::{App, Message};
 use datadam::ui::date_picker::PickerMessage;
-use datadam::ui::row_editor::{FieldSpec, InputKind, Mode, RowEditor, RowEditorMessage};
-use datadam_core::domain::Dialect;
+use datadam::ui::row_editor::{Mode, RowEditor, RowEditorMessage};
+use datadam_core::domain::{ColumnInfo, Dialect};
 
-fn spec(name: &str, column_type: &str, input: InputKind) -> FieldSpec {
-    FieldSpec {
+fn column(name: &str, column_type: &str) -> ColumnInfo {
+    ColumnInfo {
         name: name.into(),
         column_type: column_type.into(),
         nullable: true,
-        is_key: false,
-        auto_increment: false,
+        key: String::new(),
         default: None,
-        binary: false,
-        long_text: false,
-        input,
-        dialect: Dialect::MySql,
+        extra: String::new(),
+        comment: String::new(),
     }
 }
 
@@ -27,9 +24,10 @@ fn app() -> App {
         1,
         "shop".into(),
         "orders".into(),
-        vec![
-            spec("paid", "tinyint(1)", InputKind::Bool),
-            spec("placed_at", "datetime", InputKind::DateTime),
+        Dialect::MySql,
+        &[
+            column("paid", "tinyint(1)"),
+            column("placed_at", "datetime"),
         ],
         Mode::Insert { from: None },
     ));

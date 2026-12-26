@@ -16,7 +16,7 @@ use crate::ui::date_picker::{self, DatePicker, PickerMessage};
 use crate::ui::navigator::tip;
 use crate::ui::style;
 use crate::worker::TabId;
-use datadam_core::domain::{Cell, Dialect, EditValue, RowEdit, RowKey};
+use datadam_core::domain::{Cell, ColumnInfo, Dialect, EditValue, RowEdit, RowKey};
 use datadam_core::usecase::rows::{FieldInput, build_edit};
 
 pub use datadam_core::usecase::rows::{FieldSpec, InputKind, Mode};
@@ -130,10 +130,29 @@ const FIELD_HEIGHT: f32 = 42.0;
 const EDITOR_FIELD_HEIGHT: f32 = 110.0;
 
 impl RowEditor {
+    /// The dialog for a table with these `columns`, in the connection's
+    /// dialect.
     pub fn new(
         tab: TabId,
         database: String,
         table: String,
+        dialect: Dialect,
+        columns: &[ColumnInfo],
+        mode: Mode,
+    ) -> Self {
+        let specs = columns
+            .iter()
+            .map(|c| FieldSpec::for_column(dialect, c))
+            .collect();
+        Self::with_specs(tab, database, table, dialect, specs, mode)
+    }
+
+    /// Private, as `specs` have to be of the same `dialect`.
+    fn with_specs(
+        tab: TabId,
+        database: String,
+        table: String,
+        dialect: Dialect,
         specs: Vec<FieldSpec>,
         mode: Mode,
     ) -> Self {
@@ -152,7 +171,7 @@ impl RowEditor {
             database,
             table,
             mode,
-            dialect: Dialect::MySql,
+            dialect,
             specs,
             fields,
             status: if loading {
@@ -166,12 +185,6 @@ impl RowEditor {
             picker: None,
             picker_opened: None,
         }
-    }
-
-    /// Shows the SQL preview in the connection's dialect (MySQL's until set).
-    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
-        self.dialect = dialect;
-        self
     }
 
     /// Asks for confirmation before saving, naming the connection.
@@ -240,18 +253,18 @@ impl RowEditor {
         self.specs[i].writable()
     }
 
-    /// The checkbox state of a boolean field showing one: its value is 0, 1
-    /// or empty. Any other value keeps the text field.
+    /// The checkbox state of a boolean field showing one: its value is one of
+    /// the server's two (0 and 1, or false and true) or empty. Any other value keeps the text field.
     pub fn checkbox(&self, i: usize) -> Option<bool> {
         let (spec, f) = (self.specs.get(i)?, self.fields.get(i)?);
         if spec.input != InputKind::Bool || !spec.writable() || f.editor.is_some() {
             return None;
         }
         match f.line.as_deref()? {
-            "1" => Some(true),
-            "0" => Some(false),
+            v if v == spec.bool_text(true) => Some(true),
+            v if v == spec.bool_text(false) => Some(false),
             // Adding a row, an empty field means the column's default.
-            "" if self.adding() => Some(spec.default.as_deref() == Some("1")),
+            "" if self.adding() => Some(spec.default.as_deref() == Some(spec.bool_text(true))),
             "" => Some(false),
             _ => None,
         }
@@ -344,8 +357,8 @@ impl RowEditor {
                 }
             }
             RowEditorMessage::Bool(i, on) => {
-                if let Some(f) = self.fields.get_mut(i) {
-                    f.line = Some(if on { "1" } else { "0" }.into());
+                if let (Some(spec), Some(f)) = (self.specs.get(i), self.fields.get_mut(i)) {
+                    f.line = Some(spec.bool_text(on).into());
                     f.null = false;
                 }
             }
@@ -756,10 +769,11 @@ mod tests {
     }
 
     fn editor(mode: Mode) -> RowEditor {
-        let mut e = RowEditor::new(
+        let mut e = RowEditor::with_specs(
             1,
             "d".into(),
             "t".into(),
+            Dialect::MySql,
             vec![spec("id", false), spec("name", false), spec("email", true)],
             mode,
         );
@@ -865,10 +879,11 @@ mod tests {
 
     /// An edit dialog for `id`, a boolean `ok` and a datetime `at`.
     fn typed_editor(ok: &str, at: Cell) -> RowEditor {
-        let mut e = RowEditor::new(
+        let mut e = RowEditor::with_specs(
             1,
             "d".into(),
             "t".into(),
+            Dialect::MySql,
             vec![
                 spec("id", false),
                 typed("ok", InputKind::Bool),
@@ -905,10 +920,11 @@ mod tests {
     fn adding_a_row_shows_a_booleans_default_and_can_return_to_it() {
         let mut flag = typed("active", InputKind::Bool);
         flag.default = Some("1".into());
-        let mut e = RowEditor::new(
+        let mut e = RowEditor::with_specs(
             1,
             "d".into(),
             "t".into(),
+            Dialect::MySql,
             vec![flag],
             Mode::Insert { from: None },
         );
@@ -923,6 +939,66 @@ mod tests {
         e.update(RowEditorMessage::UseDefault(0));
         assert!(!e.uses_value(0));
         assert_eq!(e.checkbox(0), Some(true));
+    }
+
+    /// A PostgreSQL column called `c`.
+    fn column(column_type: &str, default: Option<&str>) -> ColumnInfo {
+        ColumnInfo {
+            name: "c".into(),
+            column_type: column_type.into(),
+            nullable: true,
+            key: String::new(),
+            default: default.map(str::to_string),
+            extra: String::new(),
+            comment: String::new(),
+        }
+    }
+
+    fn postgres_editor(column: ColumnInfo, mode: Mode) -> RowEditor {
+        RowEditor::new(
+            1,
+            "s".into(),
+            "t".into(),
+            Dialect::Postgres,
+            &[column],
+            mode,
+        )
+    }
+
+    #[test]
+    fn a_postgres_boolean_writes_true_or_false() {
+        let mut e = postgres_editor(column("boolean", None), Mode::Edit(key()));
+        e.loaded(Ok(vec![Cell::Text("false".into())]), Instant::now());
+        assert_eq!(e.checkbox(0), Some(false));
+        e.update(RowEditorMessage::Bool(0, true));
+        assert_eq!(e.checkbox(0), Some(true));
+        assert_eq!(set(&e), [("c".into(), EditValue::Text("true".into()))]);
+        e.update(RowEditorMessage::Bool(0, false));
+        assert_eq!(e.edit(), None, "back to false = unchanged");
+    }
+
+    #[test]
+    fn a_new_postgres_row_shows_a_booleans_default() {
+        for (default, on) in [(Some("true"), true), (Some("false"), false), (None, false)] {
+            let e = postgres_editor(column("boolean", default), Mode::Insert { from: None });
+            assert_eq!(e.checkbox(0), Some(on), "{default:?}");
+        }
+    }
+
+    #[test]
+    fn a_time_zone_survives_editing() {
+        let mut e = postgres_editor(column("timestamp with time zone", None), Mode::Edit(key()));
+        e.loaded(
+            Ok(vec![Cell::Text("2026-12-23 14:05:00+01".into())]),
+            Instant::now(),
+        );
+        e.update(RowEditorMessage::OpenPicker(0));
+        assert!(e.picker().is_none());
+        e.update(RowEditorMessage::Line(0, "2026-12-24 14:05:00+01".into()));
+        assert_eq!(
+            set(&e),
+            [("c".into(), EditValue::Text("2026-12-24 14:05:00+01".into()))]
+        );
     }
 
     #[test]
@@ -991,7 +1067,14 @@ mod tests {
         let specs: Vec<FieldSpec> = (0..40)
             .map(|i| spec(&if i == 0 { "id".into() } else { format!("c{i}") }, true))
             .collect();
-        let mut e = RowEditor::new(1, "d".into(), "t".into(), specs, Mode::Edit(key()));
+        let mut e = RowEditor::with_specs(
+            1,
+            "d".into(),
+            "t".into(),
+            Dialect::MySql,
+            specs,
+            Mode::Edit(key()),
+        );
         e.loaded(
             Ok((0..40).map(|i| Cell::Text(i.to_string())).collect()),
             Instant::now(),
