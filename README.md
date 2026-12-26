@@ -211,6 +211,10 @@ keychain or file-system crate, so such an import does not compile.
 
 - A connection is to one database; leave it empty for the one named after the user. Add a
   connection for each other database.
+- Connect straight to the server where you can. Behind PgBouncer, use session pooling
+  (`pool_mode = session`) with `ignore_startup_parameters = options`. The server's own settings
+  for `datestyle`, `bytea_output` and `standard_conforming_strings` then apply; keep those at
+  their defaults (`ISO`, `hex`, `on`).
 - With a schema chosen in a SQL tab, only that schema is searched. Tables, and functions of
   extensions, in `public` then need `public.` in front.
 - Use *Auto commit* for what cannot run in a transaction and Datadam does not recognize:
