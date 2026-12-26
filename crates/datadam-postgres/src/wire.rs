@@ -235,19 +235,21 @@ async fn connect_now(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
         tokio::spawn(connection);
         client
     };
-    Ok(PgClient {
+    let client = PgClient {
         client,
         status,
         read_only: cfg.mode == ConnectionMode::ReadOnly,
-    })
+    };
+    // The server only shows a setting of our own once it has been set. Not a
+    // startup option: a pooler may ignore those.
+    client.batch(&format!("SET {CHOSEN_SCHEMA} TO ''")).await?;
+    Ok(client)
 }
 
 fn driver_config(cfg: &ConnectionConfig) -> Config {
     // As startup options, so RESET ALL goes back to them.
-    let mut options = format!(
-        "-c datestyle=ISO -c bytea_output=hex -c standard_conforming_strings=on \
-         -c {CHOSEN_SCHEMA}="
-    );
+    let mut options =
+        String::from("-c datestyle=ISO -c bytea_output=hex -c standard_conforming_strings=on");
     if cfg.mode == ConnectionMode::ReadOnly {
         // The server then refuses writes the SQL check might have missed.
         options += " -c default_transaction_read_only=on";
@@ -521,6 +523,16 @@ mod tests {
             assert_eq!(request, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
             assert_eq!(rest, b"", "nothing after the refusal");
         }
+    }
+
+    /// A pooler may ignore the startup options, so what has to be there does
+    /// not come from them.
+    #[test]
+    fn the_chosen_schema_is_no_startup_option() {
+        let cfg = ConnectionConfig::new(datadam_core::domain::DriverKind::Postgres);
+        let config = format!("{:?}", driver_config(&cfg));
+        assert!(config.contains("datestyle"), "{config}");
+        assert!(!config.contains("chosen_schema"), "{config}");
     }
 
     #[test]
