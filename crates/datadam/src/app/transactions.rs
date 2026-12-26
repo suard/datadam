@@ -127,6 +127,9 @@ impl App {
         lost: bool,
         in_transaction: Option<bool>,
     ) {
+        let Some(dialect) = self.tab(tab).map(|t| self.dialect(t.conn)) else {
+            return;
+        };
         let Some(t) = self.tab_mut(tab) else {
             return;
         };
@@ -141,6 +144,7 @@ impl App {
             None
         } else {
             s.tx.after_run(RunOutcome {
+                dialect,
                 began,
                 script: sql,
                 ok,

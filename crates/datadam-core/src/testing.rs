@@ -8,8 +8,8 @@ use async_trait::async_trait;
 
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
-    AppConfig, Cell, ConnId, ConnectionConfig, DriverKind, ForeignKey, PeekRow, ResultSet, RowEdit,
-    RowKey, ServerInfo, TableInfo, TableProps, TableStructure,
+    AppConfig, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, ForeignKey, PeekRow, ResultSet,
+    RowEdit, RowKey, ServerInfo, TableInfo, TableProps, TableStructure,
 };
 use crate::error::{ConfigError, DbError, SecretError};
 use crate::ports::{ConfigStore, Connector, Database, Ports, SecretStore, Session};
@@ -123,10 +123,22 @@ pub struct FakeDatabase {
 
 impl Default for FakeDatabase {
     fn default() -> Self {
+        Self::with_flavor(DriverKind::MariaDb)
+    }
+}
+
+impl FakeDatabase {
+    /// A database of this kind; the default one is MariaDB.
+    pub fn with_flavor(flavor: DriverKind) -> Self {
+        let version = match flavor {
+            DriverKind::MySql => "8.0.36",
+            DriverKind::MariaDb => "11.4.5-MariaDB",
+            DriverKind::Postgres => "17.2",
+        };
         Self {
             info: ServerInfo {
-                version: "11.4.5-MariaDB".into(),
-                flavor: DriverKind::MariaDb,
+                version: version.into(),
+                flavor,
             },
             result: ResultSet::default(),
             executed: Arc::default(),
@@ -237,6 +249,7 @@ impl Database for FakeDatabase {
         }
         *self.sessions.lock().unwrap() += 1;
         Ok(Arc::new(FakeSession {
+            dialect: self.info.flavor.dialect(),
             result: self.result.clone(),
             executed: self.executed.clone(),
             error: self.session_error.clone(),
@@ -248,6 +261,7 @@ impl Database for FakeDatabase {
 
 /// A session of a [`FakeDatabase`].
 struct FakeSession {
+    dialect: Dialect,
     result: ResultSet,
     executed: Arc<Mutex<Vec<String>>>,
     error: Arc<Mutex<Option<DbError>>>,
@@ -278,13 +292,13 @@ impl Session for FakeSession {
         _max_rows: usize,
     ) -> Result<Vec<ResultSet>, DbError> {
         self.log(sql)?;
-        for range in sql::split_statements(sql) {
-            match sql::transaction_effect(&sql[range]) {
+        for range in sql::split_statements(self.dialect, sql) {
+            match sql::transaction_effect(self.dialect, &sql[range]) {
                 TxEffect::Begin => self.set_in_transaction(true),
                 TxEffect::Commit | TxEffect::Rollback | TxEffect::ImplicitCommit => {
                     self.set_in_transaction(false);
                 }
-                TxEffect::None => {}
+                TxEffect::None | TxEffect::Standalone => {}
             }
         }
         Ok(vec![self.result.clone()])

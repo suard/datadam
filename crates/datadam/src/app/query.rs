@@ -4,18 +4,22 @@ use super::*;
 
 /// Decides which SQL to run (like DBeaver):
 /// selection > statement under the cursor > everything (for a script).
-pub(super) fn sql_to_run(editor: &text_editor::Content, script: bool) -> Option<String> {
+pub(super) fn sql_to_run(
+    dialect: Dialect,
+    editor: &text_editor::Content,
+    script: bool,
+) -> Option<String> {
     let text = editor.text();
     let picked = if script {
         text
     } else if let Some(selection) = editor.selection().filter(|s| !s.trim().is_empty()) {
         selection
     } else {
-        let range = sql::statement_at(&text, cursor_offset(editor))?;
+        let range = sql::statement_at(dialect, &text, cursor_offset(editor))?;
         text[range].to_string()
     };
     // Run nothing if there are only comments or whitespace.
-    if sql::split_statements(&picked).is_empty() {
+    if sql::split_statements(dialect, &picked).is_empty() {
         return None;
     }
     Some(picked.trim().to_string())
@@ -103,22 +107,25 @@ impl App {
     }
 
     pub(super) fn run_sql(&mut self, tab: TabId, script: bool) -> Task<Message> {
+        let Some(conn) = self.tab(tab).map(|t| t.conn) else {
+            return Task::none();
+        };
+        let dialect = self.dialect(conn);
         let Some(t) = self.tab_mut(tab) else {
             return Task::none();
         };
-        let conn = t.conn;
         let TabKind::Sql(s) = &mut t.kind else {
             return Task::none();
         };
         if s.query.running {
             return Task::none();
         }
-        let Some(sql) = sql_to_run(&s.editor, script) else {
+        let Some(sql) = sql_to_run(dialect, &s.editor, script) else {
             return Task::none();
         };
         let database = s.database.clone();
         let max_rows = parse_limit(&s.max_rows, DEFAULT_MAX_ROWS);
-        match decide_run(self.mode(conn), &sql) {
+        match decide_run(dialect, self.mode(conn), &sql) {
             RunDecision::Refuse { statement } => {
                 // Refuse the whole run: nothing is sent to the server.
                 if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) {
@@ -162,7 +169,7 @@ impl App {
         sql: String,
         max_rows: usize,
     ) {
-        let mode = self.mode(conn);
+        let (dialect, mode) = (self.dialect(conn), self.mode(conn));
         let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
             return;
         };
@@ -170,7 +177,7 @@ impl App {
             return;
         }
         s.query.start();
-        let begin = s.tx.needs_begin(s.commit_mode, mode, &sql);
+        let begin = s.tx.begins_before(dialect, s.commit_mode, mode, &sql);
         s.began = begin;
         let req = Request::Execute {
             conn,

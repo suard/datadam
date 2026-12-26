@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 
+use super::Dialect;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
     Whitespace,
@@ -150,40 +152,50 @@ fn is_keyword(word: &str) -> bool {
 
 /// Lexer state at a line boundary, for constructs that can span lines.
 /// Used by the editor's line-by-line syntax highlighter.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum LexState {
     #[default]
     Normal,
     /// Inside a `/* ... */` comment.
     BlockComment,
+    /// Inside a comment in a comment, this many deep (2 and up). PostgreSQL
+    /// nests them.
+    NestedComment(u32),
     /// Inside a quoted string or identifier opened with this quote byte.
     Quoted(u8),
+    /// Inside a PostgreSQL `E'...'` string, where a backslash escapes.
+    EscapeQuoted,
+    /// Inside a PostgreSQL `$tag$ ... $tag$` string, with this tag.
+    DollarQuoted(String),
 }
 
-pub fn tokenize(text: &str) -> Vec<Token> {
-    tokenize_with_state(text).0
+pub fn tokenize(dialect: Dialect, text: &str) -> Vec<Token> {
+    tokenize_with_state(dialect, text).0
 }
 
 /// Tokenizes one line of a larger text, given the lexer state at the start of
 /// the line. Returns the tokens (with ranges relative to `line`) and the state
 /// at the end of the line.
-pub fn tokenize_line(line: &str, state: LexState) -> (Vec<Token>, LexState) {
+pub fn tokenize_line(dialect: Dialect, line: &str, state: LexState) -> (Vec<Token>, LexState) {
     // Re-open the unterminated construct with a synthetic prefix, then strip it.
     let prefix = match state {
         LexState::Normal => String::new(),
         LexState::BlockComment => "/*".to_string(),
+        LexState::NestedComment(depth) => "/*".repeat(depth as usize),
         LexState::Quoted(q) => (q as char).to_string(),
+        LexState::EscapeQuoted => "E'".to_string(),
+        LexState::DollarQuoted(tag) => format!("${tag}$"),
     };
     if prefix.is_empty() {
-        return tokenize_with_state(line);
+        return tokenize_with_state(dialect, line);
     }
     let full = format!("{prefix}{line}");
-    let (tokens, end) = tokenize_with_state(&full);
+    let (tokens, end) = tokenize_with_state(dialect, &full);
     let shift = prefix.len();
     let tokens = tokens
         .into_iter()
         .filter_map(|t| {
-            let range = t.range.start.saturating_sub(shift)..t.range.end - shift;
+            let range = t.range.start.saturating_sub(shift)..t.range.end.saturating_sub(shift);
             (!range.is_empty()).then_some(Token {
                 kind: t.kind,
                 range,
@@ -193,7 +205,8 @@ pub fn tokenize_line(line: &str, state: LexState) -> (Vec<Token>, LexState) {
     (tokens, end)
 }
 
-fn tokenize_with_state(text: &str) -> (Vec<Token>, LexState) {
+// PostgreSQL still reads as MySQL here, and so in everything below.
+fn tokenize_with_state(_dialect: Dialect, text: &str) -> (Vec<Token>, LexState) {
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut end_state = LexState::Normal;
@@ -303,10 +316,10 @@ fn tokenize_with_state(text: &str) -> (Vec<Token>, LexState) {
 }
 
 /// Byte ranges of all non-empty statements (without the `;`).
-pub fn split_statements(text: &str) -> Vec<Range<usize>> {
+pub fn split_statements(dialect: Dialect, text: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut current: Option<Range<usize>> = None;
-    for tok in tokenize(text) {
+    for tok in tokenize(dialect, text) {
         match tok.kind {
             TokenKind::Semicolon => {
                 if let Some(r) = current.take() {
@@ -325,8 +338,8 @@ pub fn split_statements(text: &str) -> Vec<Range<usize>> {
 }
 
 /// The statement the cursor (a byte offset) is in or directly after.
-pub fn statement_at(text: &str, cursor: usize) -> Option<Range<usize>> {
-    let stmts = split_statements(text);
+pub fn statement_at(dialect: Dialect, text: &str, cursor: usize) -> Option<Range<usize>> {
+    let stmts = split_statements(dialect, text);
     // Prefer the statement the cursor is in, or just after (before the next one).
     let mut best: Option<Range<usize>> = None;
     for r in stmts {
@@ -355,9 +368,9 @@ const READ_STARTS: &[&str] = &[
 /// `UPDATE` (except `FOR UPDATE`), `DELETE`, `OUTFILE` or `DUMPFILE`, or a
 /// MySQL executable comment (`/*! ... */`). Strings and normal comments are
 /// ignored.
-pub fn is_write(statement: &str) -> bool {
+pub fn is_write(dialect: Dialect, statement: &str) -> bool {
     let mut words: Vec<String> = Vec::new();
-    for tok in tokenize(statement) {
+    for tok in tokenize(dialect, statement) {
         let text = &statement[tok.range.clone()];
         match tok.kind {
             TokenKind::Whitespace | TokenKind::String | TokenKind::QuotedIdent => {}
@@ -385,11 +398,11 @@ pub fn is_write(statement: &str) -> bool {
 }
 
 /// The statements in `sql` that may change something (see `is_write`).
-pub fn write_statements(sql: &str) -> Vec<&str> {
-    split_statements(sql)
+pub fn write_statements(dialect: Dialect, sql: &str) -> Vec<&str> {
+    split_statements(dialect, sql)
         .into_iter()
         .map(|r| &sql[r])
-        .filter(|s| is_write(s))
+        .filter(|s| is_write(dialect, s))
         .collect()
 }
 
@@ -397,16 +410,16 @@ pub fn write_statements(sql: &str) -> Vec<&str> {
 /// of their own, so they change or remove every row of their table. A `WHERE`
 /// inside parentheses (a subquery), a string, a quoted identifier or a comment
 /// does not count. `LIMIT` alone does not make a statement bounded.
-pub fn unbounded_writes(sql: &str) -> Vec<&str> {
-    split_statements(sql)
+pub fn unbounded_writes(dialect: Dialect, sql: &str) -> Vec<&str> {
+    split_statements(dialect, sql)
         .into_iter()
         .map(|r| &sql[r])
-        .filter(|s| is_unbounded_write(s))
+        .filter(|s| is_unbounded_write(dialect, s))
         .collect()
 }
 
-fn is_unbounded_write(statement: &str) -> bool {
-    let words = top_level_words(statement);
+fn is_unbounded_write(dialect: Dialect, statement: &str) -> bool {
+    let words = top_level_words(dialect, statement);
     let kind = match words.first().map(String::as_str) {
         // After a CTE the statement itself starts with its first verb.
         Some("WITH") => words
@@ -420,10 +433,10 @@ fn is_unbounded_write(statement: &str) -> bool {
 
 /// The words of `statement` outside any parentheses, upper-cased. Strings,
 /// quoted identifiers, comments and numbers are left out.
-fn top_level_words(statement: &str) -> Vec<String> {
+fn top_level_words(dialect: Dialect, statement: &str) -> Vec<String> {
     let mut depth = 0usize;
     let mut words = Vec::new();
-    for tok in tokenize(statement) {
+    for tok in tokenize(dialect, statement) {
         let text = &statement[tok.range.clone()];
         match tok.kind {
             TokenKind::Punct if text == "(" => depth += 1,
@@ -440,11 +453,11 @@ fn top_level_words(statement: &str) -> Vec<String> {
 /// Whether a statement changes table data, the kind of change a transaction
 /// can roll back. Narrower than [`is_write`]: `SET`, `KILL`, DDL and the like
 /// are not counted. An executable comment counts, as it may hide anything.
-pub fn changes_data(statement: &str) -> bool {
-    if !is_write(statement) {
+pub fn changes_data(dialect: Dialect, statement: &str) -> bool {
+    if !is_write(dialect, statement) {
         return false;
     }
-    match top_level_words(statement).first() {
+    match top_level_words(dialect, statement).first() {
         None => true,
         Some(w) => {
             matches!(
@@ -458,8 +471,8 @@ pub fn changes_data(statement: &str) -> bool {
 /// Whether a statement sets how transactions work: `SET [SESSION]
 /// TRANSACTION …` or `SET autocommit = …`. Such a statement must run outside
 /// a transaction the app starts on its own.
-pub fn configures_transactions(statement: &str) -> bool {
-    let words = top_level_words(statement);
+pub fn configures_transactions(dialect: Dialect, statement: &str) -> bool {
+    let words = top_level_words(dialect, statement);
     if words.first().map(String::as_str) != Some("SET") {
         return false;
     }
@@ -483,11 +496,14 @@ pub enum TxEffect {
     /// A statement that MySQL and MariaDB commit implicitly, together with
     /// whatever was open: DDL, `GRANT`, `LOCK TABLES` and the like.
     ImplicitCommit,
+    /// A statement that PostgreSQL refuses inside a transaction, such as
+    /// `VACUUM` or `CREATE DATABASE`.
+    Standalone,
 }
 
 /// How `statement` affects a transaction.
-pub fn transaction_effect(statement: &str) -> TxEffect {
-    let words = top_level_words(statement);
+pub fn transaction_effect(dialect: Dialect, statement: &str) -> TxEffect {
+    let words = top_level_words(dialect, statement);
     let word = |i: usize| words.get(i).map(String::as_str);
     match word(0) {
         // `BEGIN NOT ATOMIC` starts a compound statement, not a transaction.
@@ -507,6 +523,43 @@ pub fn transaction_effect(statement: &str) -> TxEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The MySQL tests from before there were dialects call these.
+    fn split_statements(text: &str) -> Vec<Range<usize>> {
+        super::split_statements(Dialect::MySql, text)
+    }
+
+    fn statement_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+        super::statement_at(Dialect::MySql, text, cursor)
+    }
+
+    fn tokenize_line(line: &str, state: LexState) -> (Vec<Token>, LexState) {
+        super::tokenize_line(Dialect::MySql, line, state)
+    }
+
+    fn is_write(sql: &str) -> bool {
+        super::is_write(Dialect::MySql, sql)
+    }
+
+    fn write_statements(sql: &str) -> Vec<&str> {
+        super::write_statements(Dialect::MySql, sql)
+    }
+
+    fn unbounded_writes(sql: &str) -> Vec<&str> {
+        super::unbounded_writes(Dialect::MySql, sql)
+    }
+
+    fn changes_data(sql: &str) -> bool {
+        super::changes_data(Dialect::MySql, sql)
+    }
+
+    fn configures_transactions(sql: &str) -> bool {
+        super::configures_transactions(Dialect::MySql, sql)
+    }
+
+    fn transaction_effect(sql: &str) -> TxEffect {
+        super::transaction_effect(Dialect::MySql, sql)
+    }
 
     #[test]
     fn reads_are_not_writes() {
@@ -742,6 +795,25 @@ mod tests {
             ("SELECT 'COMMIT'", None),
         ] {
             assert_eq!(transaction_effect(sql), effect, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_starting_inside_any_construct_keeps_its_ranges() {
+        for state in [
+            LexState::NestedComment(3),
+            LexState::EscapeQuoted,
+            LexState::DollarQuoted("tag".into()),
+        ] {
+            for line in ["", "a", "é' */ $tag$ x"] {
+                let (tokens, _) = super::tokenize_line(Dialect::Postgres, line, state.clone());
+                for t in tokens {
+                    assert!(
+                        line.get(t.range.clone()).is_some(),
+                        "{state:?} {line:?} {t:?}"
+                    );
+                }
+            }
         }
     }
 }

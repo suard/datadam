@@ -1,7 +1,7 @@
 //! Running SQL under a connection's mode.
 
-use crate::domain::ConnectionMode;
 use crate::domain::sql;
+use crate::domain::{ConnectionMode, Dialect};
 
 /// What to do with SQL the user asked to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,15 +22,15 @@ pub enum RunDecision {
 }
 
 /// Decides whether SQL may run on a connection in `mode`.
-pub fn decide_run(mode: ConnectionMode, script: &str) -> RunDecision {
-    let writes: Vec<String> = sql::write_statements(script)
+pub fn decide_run(dialect: Dialect, mode: ConnectionMode, script: &str) -> RunDecision {
+    let writes: Vec<String> = sql::write_statements(dialect, script)
         .into_iter()
         .map(str::to_string)
         .collect();
     if writes.is_empty() {
         return RunDecision::Run;
     }
-    let unbounded: Vec<String> = sql::unbounded_writes(script)
+    let unbounded: Vec<String> = sql::unbounded_writes(dialect, script)
         .into_iter()
         .map(str::to_string)
         .collect();
@@ -50,13 +50,17 @@ pub fn decide_run(mode: ConnectionMode, script: &str) -> RunDecision {
 /// The data viewer pastes the filter and order into its `SELECT`. Refuse
 /// anything that turns it into more than one statement (`1; DROP TABLE t`)
 /// or, on a read-only connection, into a write (`1 INTO OUTFILE ...`).
-pub fn check_table_select(select: &str, mode: ConnectionMode) -> Result<(), String> {
-    if sql::split_statements(select).len() != 1 {
+pub fn check_table_select(
+    dialect: Dialect,
+    select: &str,
+    mode: ConnectionMode,
+) -> Result<(), String> {
+    if sql::split_statements(dialect, select).len() != 1 {
         return Err(
             "The filter or order may not contain a ';' that starts another statement".into(),
         );
     }
-    if !mode.allows_writes() && sql::is_write(select) {
+    if !mode.allows_writes() && sql::is_write(dialect, select) {
         return Err("Connection is read-only: the filter or order would write".into());
     }
     Ok(())
@@ -65,6 +69,15 @@ pub fn check_table_select(select: &str, mode: ConnectionMode) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The MySQL tests from before there were dialects call these.
+    fn decide_run(mode: ConnectionMode, script: &str) -> RunDecision {
+        super::decide_run(Dialect::MySql, mode, script)
+    }
+
+    fn check_table_select(select: &str, mode: ConnectionMode) -> Result<(), String> {
+        super::check_table_select(Dialect::MySql, select, mode)
+    }
 
     const READ: &str = "SELECT * FROM t";
     const WRITE: &str = "SELECT 1; DELETE FROM t WHERE id = 1";

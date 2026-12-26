@@ -3,8 +3,8 @@
 //! with Commit or Rollback. Reads alone never start one: with InnoDB a
 //! transaction pins a snapshot, so later reads would show stale data.
 
-use crate::domain::ConnectionMode;
 use crate::domain::sql::{self, TxEffect};
+use crate::domain::{ConnectionMode, Dialect};
 
 /// Whether a SQL tab commits every statement or waits for the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,6 +41,8 @@ pub enum TxNotice {
 /// A finished run of a SQL tab.
 #[derive(Clone, Copy, Debug)]
 pub struct RunOutcome<'a> {
+    /// Whose SQL `script` is.
+    pub dialect: Dialect,
     /// The tab asked for `START TRANSACTION` before the script.
     pub began: bool,
     pub script: &'a str,
@@ -57,18 +59,25 @@ impl Transaction {
     /// Only in manual-commit mode, on a connection that allows writes, when
     /// nothing is open yet and the first statement that matters changes data.
     /// A script that starts its own transaction, sets transactions up, or
-    /// begins with DDL (which commits anyway) gets none.
-    pub fn needs_begin(&self, commit: CommitMode, mode: ConnectionMode, script: &str) -> bool {
+    /// begins with DDL that commits anyway or a statement that must run
+    /// outside a transaction gets none.
+    pub fn begins_before(
+        &self,
+        dialect: Dialect,
+        commit: CommitMode,
+        mode: ConnectionMode,
+        script: &str,
+    ) -> bool {
         if commit != CommitMode::Manual || !mode.allows_writes() || self.open {
             return false;
         }
-        for range in sql::split_statements(script) {
+        for range in sql::split_statements(dialect, script) {
             let stmt = &script[range];
-            if sql::configures_transactions(stmt) {
+            if sql::configures_transactions(dialect, stmt) {
                 return false;
             }
-            match sql::transaction_effect(stmt) {
-                TxEffect::None if sql::changes_data(stmt) => return true,
+            match sql::transaction_effect(dialect, stmt) {
+                TxEffect::None if sql::changes_data(dialect, stmt) => return true,
                 TxEffect::None => {}
                 _ => return false,
             }
@@ -83,7 +92,7 @@ impl Transaction {
             self.start();
         }
         let mut notice = if run.ok {
-            self.follow_script(run.script)
+            self.follow_script(run.dialect, run.script)
         } else {
             None
         };
@@ -94,8 +103,8 @@ impl Transaction {
                 // off, or the user's BEGIN before the failing statement.
                 self.open = true;
                 self.statements = if run.ok {
-                    statements(run.script)
-                        .filter(|s| sql::changes_data(s))
+                    statements(run.dialect, run.script)
+                        .filter(|s| sql::changes_data(run.dialect, s))
                         .count()
                 } else {
                     0
@@ -107,7 +116,7 @@ impl Transaction {
                     notice = if run.ok {
                         (was_open || run.began).then_some(TxNotice::Ended)
                     } else {
-                        ended_by_failed_run(run.script, was_open)
+                        ended_by_failed_run(run.dialect, run.script, was_open)
                     };
                 }
                 self.end();
@@ -147,10 +156,10 @@ impl Transaction {
     }
 
     /// Follows a script that ran in full, statement by statement.
-    fn follow_script(&mut self, script: &str) -> Option<TxNotice> {
+    fn follow_script(&mut self, dialect: Dialect, script: &str) -> Option<TxNotice> {
         let mut notice = None;
-        for stmt in statements(script) {
-            match sql::transaction_effect(stmt) {
+        for stmt in statements(dialect, script) {
+            match sql::transaction_effect(dialect, stmt) {
                 TxEffect::Begin => {
                     // Starting a transaction commits the one that is open.
                     if self.open {
@@ -165,8 +174,10 @@ impl Transaction {
                     }
                     self.end();
                 }
+                // Refused inside a transaction, so none was open.
+                TxEffect::Standalone => {}
                 TxEffect::None => {
-                    if self.open && sql::changes_data(stmt) {
+                    if self.open && sql::changes_data(dialect, stmt) {
                         self.statements += 1;
                     }
                 }
@@ -176,8 +187,8 @@ impl Transaction {
     }
 }
 
-fn statements(script: &str) -> impl Iterator<Item = &str> {
-    sql::split_statements(script)
+fn statements(dialect: Dialect, script: &str) -> impl Iterator<Item = &str> {
+    sql::split_statements(dialect, script)
         .into_iter()
         .map(|r| &script[r])
 }
@@ -185,10 +196,10 @@ fn statements(script: &str) -> impl Iterator<Item = &str> {
 /// Why a failed run ended a transaction that was open before it: DDL in the
 /// script commits even when it fails; a COMMIT or ROLLBACK of the user's
 /// needs no word; otherwise the server rolled it back.
-fn ended_by_failed_run(script: &str, was_open: bool) -> Option<TxNotice> {
+fn ended_by_failed_run(dialect: Dialect, script: &str, was_open: bool) -> Option<TxNotice> {
     let mut ended_by_user = false;
-    for stmt in statements(script) {
-        match sql::transaction_effect(stmt) {
+    for stmt in statements(dialect, script) {
+        match sql::transaction_effect(dialect, stmt) {
             TxEffect::ImplicitCommit => return was_open.then(|| implicit(stmt)),
             TxEffect::Commit | TxEffect::Rollback => ended_by_user = true,
             _ => {}
@@ -208,6 +219,13 @@ mod tests {
     use super::*;
     use ConnectionMode::{Cautious, Normal, ReadOnly};
 
+    impl Transaction {
+        // The MySQL tests from before there were dialects call this.
+        fn needs_begin(&self, commit: CommitMode, mode: ConnectionMode, script: &str) -> bool {
+            self.begins_before(Dialect::MySql, commit, mode, script)
+        }
+    }
+
     fn closed() -> Transaction {
         Transaction::default()
     }
@@ -222,6 +240,7 @@ mod tests {
     /// A run whose transaction state the server did not report.
     fn ran(began: bool, script: &str) -> RunOutcome<'_> {
         RunOutcome {
+            dialect: Dialect::MySql,
             began,
             script,
             ok: true,
@@ -231,6 +250,7 @@ mod tests {
 
     fn failed(began: bool, script: &str, in_transaction: Option<bool>) -> RunOutcome<'_> {
         RunOutcome {
+            dialect: Dialect::MySql,
             began,
             script,
             ok: false,
@@ -240,6 +260,7 @@ mod tests {
 
     fn reported(began: bool, script: &str, in_transaction: bool) -> RunOutcome<'_> {
         RunOutcome {
+            dialect: Dialect::MySql,
             began,
             script,
             ok: true,

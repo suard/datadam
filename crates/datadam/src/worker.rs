@@ -563,10 +563,11 @@ async fn handle(req: Request, env: Env) -> Response {
             let (sql, result) = match get(&conns, conn) {
                 Ok(c) => {
                     let sql = c.select_table_sql(&database, &table, &filter, &order_by, limit);
-                    let result = match check_table_select(&sql, mode) {
-                        Ok(()) => c.execute(&sql, None, limit).await.map_err(err),
-                        Err(e) => Err(e),
-                    };
+                    let result =
+                        match check_table_select(c.server_info().flavor.dialect(), &sql, mode) {
+                            Ok(()) => c.execute(&sql, None, limit).await.map_err(err),
+                            Err(e) => Err(e),
+                        };
                     (sql, result)
                 }
                 Err(e) => (String::new(), Err(e)),

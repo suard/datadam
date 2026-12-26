@@ -5,30 +5,34 @@ use std::ops::Range;
 use iced::advanced::text::highlighter::{self, Highlighter};
 use iced::{Color, Font, Theme, color};
 
+use datadam_core::domain::Dialect;
 use datadam_core::domain::sql::{LexState, TokenKind, tokenize_line};
 
 /// Line-by-line highlighter on top of [`datadam_core::domain::sql`]'s tokenizer. It remembers
 /// the lexer state at the start of every line, so block comments and strings
 /// that span lines are colored correctly.
 pub struct SqlHighlighter {
+    dialect: Dialect,
     /// `line_states[i]` is the lexer state at the start of line `i`.
     line_states: Vec<LexState>,
     current_line: usize,
 }
 
 impl Highlighter for SqlHighlighter {
-    type Settings = ();
+    type Settings = Dialect;
     type Highlight = TokenKind;
     type Iterator<'a> = std::vec::IntoIter<(Range<usize>, TokenKind)>;
 
-    fn new(_settings: &Self::Settings) -> Self {
+    fn new(dialect: &Self::Settings) -> Self {
         Self {
+            dialect: *dialect,
             line_states: vec![LexState::Normal],
             current_line: 0,
         }
     }
 
-    fn update(&mut self, _new_settings: &Self::Settings) {
+    fn update(&mut self, dialect: &Self::Settings) {
+        self.dialect = *dialect;
         self.change_line(0);
     }
 
@@ -43,9 +47,9 @@ impl Highlighter for SqlHighlighter {
         let state = self
             .line_states
             .get(self.current_line)
-            .copied()
+            .cloned()
             .unwrap_or_default();
-        let (tokens, end) = tokenize_line(line, state);
+        let (tokens, end) = tokenize_line(self.dialect, line, state);
         self.current_line += 1;
         if self.line_states.len() > self.current_line {
             self.line_states[self.current_line] = end;
@@ -83,4 +87,22 @@ pub fn format(kind: &TokenKind, theme: &Theme) -> highlighter::Format<Font> {
     };
     let font = matches!(kind, TokenKind::Comment).then_some(crate::ui::style::MONO_ITALIC);
     highlighter::Format { color, font }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_dialect_starts_over_at_the_first_line() {
+        let mut h = SqlHighlighter::new(&Dialect::MySql);
+        let _ = h.highlight_line("SELECT /* open");
+        let _ = h.highlight_line("still a comment");
+        assert_eq!(h.current_line(), 2);
+
+        h.update(&Dialect::Postgres);
+        assert_eq!((h.dialect, h.current_line()), (Dialect::Postgres, 0));
+        let first = h.highlight_line("SELECT 1").next();
+        assert_eq!(first, Some((0..6, TokenKind::Keyword)));
+    }
 }

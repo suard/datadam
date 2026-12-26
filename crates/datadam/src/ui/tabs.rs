@@ -20,7 +20,7 @@ use crate::ui::results::result_grid;
 use crate::ui::{format, style};
 use crate::worker::TabId;
 use datadam_core::domain::{ColumnInfo, IndexInfo, TableKind};
-use datadam_core::domain::{ConnectionMode, DriverKind};
+use datadam_core::domain::{ConnId, ConnectionMode, Dialect, DriverKind};
 use datadam_core::usecase::transaction::CommitMode;
 
 pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
@@ -53,9 +53,9 @@ pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
 
 pub fn view<'a>(app: &'a App, tab: &'a Tab, conn: Option<&'a ConnState>) -> Element<'a, Message> {
     match &tab.kind {
-        TabKind::Sql(t) => sql_tab(app, tab.id, t, conn),
+        TabKind::Sql(t) => sql_tab(app, tab.id, app.dialect(tab.conn), t, conn),
         TabKind::Data(t) => data_tab(app, tab.id, t),
-        TabKind::Structure(t) => structure_tab(app, tab.id, t),
+        TabKind::Structure(t) => structure_tab(app, tab.id, tab.conn, t),
     }
 }
 
@@ -169,6 +169,7 @@ fn transaction_controls<'a>(id: TabId, t: &'a SqlTab, motion: Motion) -> Element
 fn sql_tab<'a>(
     app: &'a App,
     id: TabId,
+    dialect: Dialect,
     t: &'a SqlTab,
     conn: Option<&'a ConnState>,
 ) -> Element<'a, Message> {
@@ -254,7 +255,7 @@ fn sql_tab<'a>(
 
     let split = pane_grid(&t.split, move |_pane, kind, _maximized| {
         let body: Element<'a, Message> = match kind {
-            SqlPane::Editor => editor(id, t),
+            SqlPane::Editor => editor(id, dialect, t),
             SqlPane::Results => container(query_results(
                 app,
                 id,
@@ -315,7 +316,7 @@ pub fn editor_id(tab: TabId) -> iced::widget::Id {
     iced::widget::Id::from(format!("sql-editor-{tab}"))
 }
 
-fn editor(id: TabId, t: &SqlTab) -> Element<'_, Message> {
+fn editor(id: TabId, dialect: Dialect, t: &SqlTab) -> Element<'_, Message> {
     text_editor(&t.editor)
         .id(editor_id(id))
         .placeholder("-- Type your SQL here. Ctrl+Enter runs the statement under the cursor.")
@@ -324,7 +325,7 @@ fn editor(id: TabId, t: &SqlTab) -> Element<'_, Message> {
         .font(style::MONO)
         .size(style::size::BODY)
         .height(Fill)
-        .highlight_with::<SqlHighlighter>((), highlight::format)
+        .highlight_with::<SqlHighlighter>(dialect, highlight::format)
         .into()
 }
 
@@ -574,7 +575,12 @@ fn query_results<'a>(
 // Structure
 // ---------------------------------------------------------------------------
 
-fn structure_tab<'a>(app: &'a App, id: TabId, t: &'a StructureTab) -> Element<'a, Message> {
+fn structure_tab<'a>(
+    app: &'a App,
+    id: TabId,
+    conn: ConnId,
+    t: &'a StructureTab,
+) -> Element<'a, Message> {
     let motion = app.motion;
     let s = match &t.structure {
         Load::Idle | Load::Loading => {
@@ -676,7 +682,7 @@ fn structure_tab<'a>(app: &'a App, id: TabId, t: &'a StructureTab) -> Element<'a
                 .font(style::MONO)
                 .size(style::size::BODY)
                 .height(Fill)
-                .highlight_with::<SqlHighlighter>((), highlight::format),
+                .highlight_with::<SqlHighlighter>(app.dialect(conn), highlight::format),
         ]
         .spacing(6)
         .into(),
