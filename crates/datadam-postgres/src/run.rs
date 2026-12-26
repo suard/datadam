@@ -1,0 +1,385 @@
+//! Running the user's SQL, one statement at a time. Preparing a statement
+//! gives its column types and origins (and refuses more than one command);
+//! running it with the simple protocol gives every value as text.
+
+use std::collections::HashMap;
+use std::pin::pin;
+use std::time::Instant;
+
+use datadam_core::domain::sql::{self, TokenKind, TxEffect};
+use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, Dialect, ResultSet};
+use datadam_core::error::DbError;
+use futures_util::StreamExt;
+use tokio_postgres::types::{Kind, Type};
+use tokio_postgres::{Column, SimpleQueryMessage};
+
+use crate::error::db_error;
+use crate::wire::{PgClient, TxStatus};
+
+const SQL: Dialect = Dialect::Postgres;
+const MAX_CELL_CHARS: usize = 10_000;
+
+const COPY_REFUSED: &str = "COPY from STDIN or to STDOUT does not work here; export the result, or COPY to a file on \
+     the server";
+const ROLLED_BACK: &str = "An earlier statement failed, so the transaction was rolled back; \
+                           nothing was committed";
+const FAILED_HINT: &str = "The transaction can only be rolled back now.";
+
+/// How much of a long text a cell keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Text {
+    Whole,
+    Cut,
+}
+
+/// Runs a script. `schema`, if given, is the only one searched. Outside a
+/// transaction every statement commits on its own.
+pub async fn run_sql(
+    client: &PgClient,
+    script: &str,
+    schema: Option<&str>,
+    max_rows: usize,
+) -> Result<Vec<ResultSet>, DbError> {
+    let set_path = schema
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("SET search_path TO {}", SQL.quote_ident(s)));
+    client.status().await?;
+    let mut path_is_set = false;
+    let mut set_in_transaction = false;
+    let mut sets = Vec::new();
+    for range in sql::split_statements(SQL, script) {
+        let statement = &script[range];
+        // A failed transaction refuses it, and only ROLLBACK is of use there.
+        if let Some(set_path) = &set_path
+            && !path_is_set
+            && client.last_status() != TxStatus::Failed
+        {
+            client.batch(set_path).await?;
+            path_is_set = true;
+            set_in_transaction = client.last_status() == TxStatus::Open;
+        }
+        let words = top_level_words(statement);
+        match run_one(client, statement, &words, max_rows).await {
+            Ok(set) => sets.push(set),
+            Err(e) => return Err(with_failed_hint(client, e).await),
+        }
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let undone = match words[..] {
+            // To a savepoint as well.
+            ["ROLLBACK" | "ABORT", ..] => set_in_transaction,
+            ["DISCARD", "ALL"] => true,
+            _ => false,
+        };
+        path_is_set &= !undone;
+    }
+    Ok(sets)
+}
+
+/// `COMMIT`, unless the transaction failed: the server would roll it back
+/// and report success.
+pub async fn commit(client: &PgClient) -> Result<(), DbError> {
+    if client.status().await? == TxStatus::Failed {
+        return Err(roll_back_failed(client).await);
+    }
+    client.batch("COMMIT").await
+}
+
+async fn roll_back_failed(client: &PgClient) -> DbError {
+    match client.batch("ROLLBACK").await {
+        Ok(()) => DbError::Query(ROLLED_BACK.into()),
+        Err(e) => e,
+    }
+}
+
+/// Says what is left to do when a failed statement took its transaction
+/// with it.
+async fn with_failed_hint(client: &PgClient, e: DbError) -> DbError {
+    match e {
+        DbError::Query(m) if client.status().await == Ok(TxStatus::Failed) => {
+            DbError::Query(format!("{m}\n{FAILED_HINT}"))
+        }
+        e => e,
+    }
+}
+
+async fn run_one(
+    client: &PgClient,
+    statement: &str,
+    words: &[String],
+    max_rows: usize,
+) -> Result<ResultSet, DbError> {
+    if copies_with_client(words) {
+        // The driver would wait for data forever and lose the connection.
+        return Err(DbError::Query(COPY_REFUSED.into()));
+    }
+    if client.last_status() == TxStatus::Failed
+        && sql::transaction_effect(SQL, statement) == TxEffect::Commit
+    {
+        return Err(roll_back_failed(client).await);
+    }
+    let start = Instant::now();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    match words[..] {
+        // Inside a transaction the server refuses this one itself.
+        ["DISCARD", "ALL"] if client.last_status() == TxStatus::Idle => {
+            client.reset().await?;
+            client.batch("DISCARD PLANS").await?;
+        }
+        ["DEALLOCATE", "ALL"] | ["DEALLOCATE", "PREPARE", "ALL"]
+            if client.last_status() != TxStatus::Failed =>
+        {
+            client.deallocate().await?;
+        }
+        _ => return run_statement(client, statement, max_rows, Text::Cut).await,
+    }
+    Ok(ResultSet {
+        elapsed: start.elapsed(),
+        ..ResultSet::default()
+    })
+}
+
+/// Runs a single statement as it is.
+pub async fn run_statement(
+    client: &PgClient,
+    statement: &str,
+    max_rows: usize,
+    text: Text,
+) -> Result<ResultSet, DbError> {
+    let start = Instant::now();
+    client.restore_read_only().await?;
+    let prepared = client.driver().prepare(statement).await.map_err(db_error)?;
+    let columns = prepared.columns();
+    // Before the statement runs: when this fails, nothing has happened yet.
+    let origins = origins(client, columns).await?;
+    let shapes: Vec<Shape> = columns.iter().map(|c| Shape::of(c.type_())).collect();
+
+    let mut set = ResultSet {
+        columns: columns
+            .iter()
+            .map(|c| ColumnMeta {
+                name: c.name().into(),
+                type_name: type_name(c.type_()),
+                origin: origin_key(c).and_then(|k| origins.get(&k).cloned()),
+            })
+            .collect(),
+        ..ResultSet::default()
+    };
+    let messages = client.driver().simple_query_raw(statement).await;
+    let mut messages = pin!(messages.map_err(db_error)?);
+    while let Some(message) = messages.next().await {
+        match message.map_err(db_error)? {
+            SimpleQueryMessage::Row(row) if set.rows.len() < max_rows => {
+                let cells = shapes.iter().enumerate().take(row.len());
+                set.rows.push(
+                    cells
+                        .map(|(i, shape)| match row.try_get(i) {
+                            Ok(v) => cell(v, *shape, text),
+                            Err(_) => not_utf8(),
+                        })
+                        .collect(),
+                );
+            }
+            SimpleQueryMessage::Row(_) => set.truncated = true,
+            SimpleQueryMessage::CommandComplete(n) => set.affected_rows = n,
+            _ => {}
+        }
+    }
+    // The server counts the rows of a SELECT too.
+    if set.has_rows() && !sql::is_write(SQL, statement) {
+        set.affected_rows = 0;
+    }
+    set.elapsed = start.elapsed();
+    Ok(set)
+}
+
+fn origin_key(c: &Column) -> Option<(u32, i16)> {
+    Some((c.table_oid()?, c.column_id()?))
+}
+
+/// The table columns that result columns come straight from.
+async fn origins(
+    client: &PgClient,
+    columns: &[Column],
+) -> Result<HashMap<(u32, i16), ColumnOrigin>, DbError> {
+    let mut tables: Vec<String> = columns
+        .iter()
+        .filter_map(origin_key)
+        .map(|(table, _)| table.to_string())
+        .collect();
+    tables.sort();
+    tables.dedup();
+    if tables.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = client
+        .rows(&format!(
+            "SELECT a.attrelid, a.attnum, n.nspname, c.relname, a.attname \
+             FROM pg_catalog.pg_attribute a \
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE a.attrelid IN ({})",
+            tables.join(", ")
+        ))
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let [table_oid, column_id, database, table, column] = row.try_into().ok()?;
+            Some((
+                (table_oid?.parse().ok()?, column_id?.parse().ok()?),
+                ColumnOrigin {
+                    database: database?,
+                    table: table?,
+                    column: column?,
+                },
+            ))
+        })
+        .collect())
+}
+
+/// `int4`, and `int4[]` for what the catalog calls `_int4`.
+fn type_name(ty: &Type) -> String {
+    match ty.kind() {
+        Kind::Array(element) => format!("{}[]", element.name()),
+        _ => ty.name().into(),
+    }
+}
+
+/// How the text of a value becomes a cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Bool,
+    Bytes,
+    Text,
+}
+
+impl Shape {
+    fn of(ty: &Type) -> Self {
+        // A domain's column already comes with its base type.
+        match *ty {
+            Type::BOOL => Self::Bool,
+            Type::BYTEA => Self::Bytes,
+            _ => Self::Text,
+        }
+    }
+}
+
+fn cell(value: Option<&str>, shape: Shape, text: Text) -> Cell {
+    let Some(value) = value else {
+        return Cell::Null;
+    };
+    match (shape, value) {
+        (Shape::Bool, "t") => return Cell::Text("true".into()),
+        (Shape::Bool, "f") => return Cell::Text("false".into()),
+        // The session may have chosen the other form, which stays text.
+        (Shape::Bytes, _) => {
+            if let Some(hex) = value.strip_prefix("\\x") {
+                return binary_cell(hex);
+            }
+        }
+        _ => {}
+    }
+    match value.char_indices().nth(MAX_CELL_CHARS) {
+        Some((end, _)) if text == Text::Cut => Cell::Text(format!("{}…", &value[..end])),
+        _ => Cell::Text(value.into()),
+    }
+}
+
+/// A binary cell in the form the MySQL adapter gives it.
+fn binary_cell(hex: &str) -> Cell {
+    const PREVIEW: usize = 32;
+    let shown: String = hex.chars().take(2 * PREVIEW).collect();
+    let more = if hex.len() > shown.len() { "…" } else { "" };
+    Cell::Binary {
+        len: hex.len() / 2,
+        preview: format!("0x{}{more}", shown.to_ascii_uppercase()),
+    }
+}
+
+/// Text that is not UTF-8, after a `SET client_encoding`. The driver
+/// keeps the bytes to itself, so the length is not known either; the `…`
+/// marks the value as cut off, which keeps it out of an export.
+fn not_utf8() -> Cell {
+    Cell::Binary {
+        len: 0,
+        preview: "not UTF-8…".into(),
+    }
+}
+
+/// The words outside parentheses, upper-cased, without quoted names.
+fn top_level_words(statement: &str) -> Vec<String> {
+    let mut depth = 0usize;
+    let mut words = Vec::new();
+    for token in sql::tokenize(SQL, statement) {
+        let text = &statement[token.range];
+        match token.kind {
+            TokenKind::Punct if text == "(" => depth += 1,
+            TokenKind::Punct if text == ")" => depth = depth.saturating_sub(1),
+            TokenKind::Keyword | TokenKind::Word if depth == 0 => {
+                words.push(text.to_ascii_uppercase());
+            }
+            _ => {}
+        }
+    }
+    words
+}
+
+fn copies_with_client(words: &[String]) -> bool {
+    words.first().is_some_and(|w| w == "COPY")
+        && words.windows(2).any(|w| {
+            matches!(w[0].as_str(), "FROM" | "TO") && matches!(w[1].as_str(), "STDIN" | "STDOUT")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_copies_with_the_client_are_found() {
+        let copies = |s| copies_with_client(&top_level_words(s));
+        for s in [
+            "COPY t FROM STDIN",
+            "copy s.t (a, b) from stdin with (format csv)",
+            "COPY (SELECT * FROM t) TO STDOUT",
+            "COPY t TO /* here */ STDOUT",
+        ] {
+            assert!(copies(s), "{s}");
+        }
+        for s in [
+            "COPY t FROM '/tmp/stdin'",
+            "COPY t TO PROGRAM 'cat > stdout'",
+            "COPY (SELECT a FROM stdin) TO '/tmp/x'",
+            "SELECT a FROM stdin",
+        ] {
+            assert!(!copies(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn long_text_is_cut_only_for_the_grid() {
+        let long = "é".repeat(MAX_CELL_CHARS + 1);
+        let shown = |text| cell(Some(&long), Shape::Text, text).to_clipboard();
+        assert_eq!(shown(Text::Whole), long);
+        assert_eq!(shown(Text::Cut), "é".repeat(MAX_CELL_CHARS) + "…");
+        let fits = "é".repeat(MAX_CELL_CHARS);
+        let same = cell(Some(&fits), Shape::Text, Text::Cut).to_clipboard();
+        assert_eq!(same, fits);
+    }
+
+    #[test]
+    fn binary_values_show_their_first_bytes() {
+        let show = |v: &str| match cell(Some(v), Shape::Bytes, Text::Cut) {
+            Cell::Binary { len, preview } => (len, preview),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(show("\\x"), (0, "0x".into()));
+        assert_eq!(show("\\xdeadbeef"), (4, "0xDEADBEEF".into()));
+        let all = "00".repeat(32);
+        assert_eq!(show(&format!("\\x{all}")), (32, format!("0x{all}")));
+        assert_eq!(show(&format!("\\x{all}ff")), (33, format!("0x{all}…")));
+        // bytea_output = escape
+        let escaped = cell(Some("abc"), Shape::Bytes, Text::Cut);
+        assert!(matches!(escaped, Cell::Text(s) if s == "abc"));
+    }
+}
