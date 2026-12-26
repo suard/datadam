@@ -872,6 +872,52 @@ async fn sessions_report_the_servers_transaction_state() {
     drop_schema(&conn, S).await;
 }
 
+/// The server takes an isolation level only before the first query of a
+/// transaction, so nothing the adapter sends itself may count as one.
+#[tokio::test]
+async fn a_transaction_keeps_the_isolation_level_it_was_given() {
+    const S: &str = "dd_level";
+    const SET: &str = "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE";
+    const LEVEL: &str = "SHOW transaction_isolation";
+    let Some(conn) = schema(S).await else { return };
+    run(&conn, "CREATE TABLE t (id INT PRIMARY KEY)", Some(S)).await;
+    let mut cfg = config().unwrap();
+    cfg.mode = ConnectionMode::ReadOnly;
+    let read_only = connect(&cfg).await;
+    let mut id = 0;
+    for db in [&conn, &read_only] {
+        let s = db.open_session().await.unwrap();
+        let last = async |sql: &str| {
+            let sets = s.execute(sql, Some(S), 10).await;
+            let sets = sets.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            shown(&sets.last().unwrap().rows[0]).remove(0)
+        };
+        // Twice: the second time the schema was chosen before.
+        for _ in 0..2 {
+            s.begin().await.unwrap();
+            s.execute(SET, Some(S), 10).await.unwrap();
+            assert_eq!(last(LEVEL).await, "serializable");
+            // It really holds: what others commit meanwhile stays unseen.
+            let count = "SELECT count(*) FROM t";
+            let before = last(count).await;
+            id += 1;
+            run(&conn, &format!("INSERT INTO t VALUES ({id})"), Some(S)).await;
+            assert_eq!(last(count).await, before);
+            s.commit().await.unwrap();
+            assert_eq!(last(count).await, id.to_string());
+            assert_eq!(last(LEVEL).await, "read committed", "only that one");
+
+            // In one script with what follows.
+            s.begin().await.unwrap();
+            let script = format!("{SET}; SELECT * FROM t; {LEVEL}");
+            assert_eq!(last(&script).await, "serializable");
+            s.rollback().await.unwrap();
+        }
+        s.close().await.unwrap();
+    }
+    drop_schema(&conn, S).await;
+}
+
 #[tokio::test]
 async fn a_failed_transaction_can_only_be_rolled_back() {
     const S: &str = "dd_failed";
