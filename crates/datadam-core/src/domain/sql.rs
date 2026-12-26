@@ -702,9 +702,21 @@ const READ_STARTS: &[&str] = &[
 /// `UPDATE` (except `FOR UPDATE`), `DELETE`, `OUTFILE` or `DUMPFILE`, or a
 /// MySQL executable comment (`/*! ... */`). Strings and normal comments are
 /// ignored.
+///
+/// PostgreSQL has other read statements, writes with `MERGE` and `SELECT …
+/// INTO` too, and has functions that change the session or the server.
+/// A function of the user's own is not seen through; in a read-only session
+/// the server refuses what it does to tables.
 pub fn is_write(dialect: Dialect, statement: &str) -> bool {
+    match dialect {
+        Dialect::MySql => is_write_mysql(statement),
+        Dialect::Postgres => is_write_postgres(statement),
+    }
+}
+
+fn is_write_mysql(statement: &str) -> bool {
     let mut words: Vec<String> = Vec::new();
-    for tok in tokenize(dialect, statement) {
+    for tok in tokenize(Dialect::MySql, statement) {
         let text = &statement[tok.range.clone()];
         match tok.kind {
             TokenKind::Whitespace | TokenKind::String | TokenKind::QuotedIdent => {}
@@ -731,6 +743,151 @@ pub fn is_write(dialect: Dialect, statement: &str) -> bool {
     })
 }
 
+/// As [`READ_STARTS`], for PostgreSQL. A `(` reads as well.
+const POSTGRES_READ_STARTS: &[&str] = &[
+    "SELECT", "WITH", "VALUES", "TABLE", "SHOW", "EXPLAIN", "FETCH",
+];
+
+/// Functions that make a `SELECT` a write: they change settings (and could
+/// switch off read-only), sequences or other sessions.
+const POSTGRES_WRITING_FUNCTIONS: &[&str] = &[
+    "set_config",
+    "nextval",
+    "setval",
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_reload_conf",
+];
+
+fn is_write_postgres(statement: &str) -> bool {
+    let parts = parts(statement);
+    if parts.is_empty() {
+        return false;
+    }
+    let parts = match explained(&parts) {
+        Some(explain) => explain.statement,
+        None => &parts,
+    };
+    let reads = parts
+        .first()
+        .is_some_and(|p| p.is("(") || p.is_any(POSTGRES_READ_STARTS));
+    !reads
+        || (0..parts.len()).any(|i| {
+            let next_is = |word| parts.get(i + 1).is_some_and(|p| p.is(word));
+            let after = |words: &[&str]| {
+                i >= words.len()
+                    && words
+                        .iter()
+                        .zip(&parts[i - words.len()..])
+                        .all(|(word, p)| p.is(word))
+            };
+            let part = &parts[i];
+            part.is_any(&["DELETE", "MERGE", "INTO"])
+                || part.is("INSERT") && !next_is("(")
+                || part.is("UPDATE") && !after(&["FOR"]) && !after(&["FOR", "NO", "KEY"])
+                || next_is("(")
+                    && (POSTGRES_WRITING_FUNCTIONS.iter().any(|f| part.names(f))
+                        // `U&"…"` can spell any name with escapes.
+                        || part.kind == TokenKind::QuotedIdent && after(&["U", "&"]))
+        })
+}
+
+/// A token of a PostgreSQL statement that means something: no whitespace or
+/// comment.
+struct Part<'a> {
+    kind: TokenKind,
+    text: &'a str,
+    /// How many parentheses it is in; a parenthesis itself is not in its own.
+    depth: usize,
+}
+
+impl Part<'_> {
+    /// Whether it is this word (in any case) or punctuation, and not a name in
+    /// quotes or a string.
+    fn is(&self, word: &str) -> bool {
+        !matches!(self.kind, TokenKind::String | TokenKind::QuotedIdent)
+            && self.text.eq_ignore_ascii_case(word)
+    }
+
+    fn is_any(&self, words: &[&str]) -> bool {
+        words.iter().any(|w| self.is(w))
+    }
+
+    /// Whether it names `name` (in lower case), bare or in quotes.
+    fn names(&self, name: &str) -> bool {
+        self.is(name) || self.kind == TokenKind::QuotedIdent && self.text.trim_matches('"') == name
+    }
+
+    fn is_word(&self) -> bool {
+        matches!(self.kind, TokenKind::Keyword | TokenKind::Word)
+    }
+}
+
+fn parts(statement: &str) -> Vec<Part<'_>> {
+    let mut depth = 0usize;
+    tokenize(Dialect::Postgres, statement)
+        .into_iter()
+        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .map(|t| {
+            let mut part = Part {
+                kind: t.kind,
+                text: &statement[t.range],
+                depth,
+            };
+            if part.is("(") {
+                depth += 1;
+            } else if part.is(")") {
+                depth = depth.saturating_sub(1);
+                part.depth = depth;
+            }
+            part
+        })
+        .collect()
+}
+
+/// What is inside the parenthesis that opens at `open`.
+fn group<'p, 'a>(parts: &'p [Part<'a>], open: usize) -> &'p [Part<'a>] {
+    let inside = &parts[open + 1..];
+    let end = inside
+        .iter()
+        .position(|p| p.depth <= parts[open].depth)
+        .unwrap_or(inside.len());
+    &inside[..end]
+}
+
+/// An `EXPLAIN` taken apart.
+struct Explain<'p, 'a> {
+    /// It has `ANALYZE`, so the server runs the statement.
+    analyze: bool,
+    statement: &'p [Part<'a>],
+}
+
+fn explained<'p, 'a>(parts: &'p [Part<'a>]) -> Option<Explain<'p, 'a>> {
+    const ANALYZE: [&str; 2] = ["analyze", "analyse"];
+    if !parts.first()?.is("EXPLAIN") {
+        return None;
+    }
+    // `EXPLAIN (SELECT 1)` has no options but a statement in parentheses.
+    let has_options = parts.get(1).is_some_and(|p| p.is("("))
+        && !parts
+            .get(2)
+            .is_some_and(|p| p.is_any(&["SELECT", "WITH", "VALUES", "TABLE", "("]));
+    let (options, statement) = if has_options {
+        let options = group(parts, 1);
+        (options, parts.get(options.len() + 3..).unwrap_or_default())
+    } else {
+        let end = parts[1..]
+            .iter()
+            .position(|p| !p.is_any(&ANALYZE) && !p.is("VERBOSE"))
+            .map_or(parts.len(), |n| n + 1);
+        (&parts[1..end], &parts[end..])
+    };
+    Some(Explain {
+        analyze: options.iter().any(|p| ANALYZE.iter().any(|a| p.names(a))),
+        statement,
+    })
+}
+
 /// The statements in `sql` that may change something (see `is_write`).
 pub fn write_statements(dialect: Dialect, sql: &str) -> Vec<&str> {
     split_statements(dialect, sql)
@@ -744,16 +901,64 @@ pub fn write_statements(dialect: Dialect, sql: &str) -> Vec<&str> {
 /// of their own, so they change or remove every row of their table. A `WHERE`
 /// inside parentheses (a subquery), a string, a quoted identifier or a comment
 /// does not count. `LIMIT` alone does not make a statement bounded.
+///
+/// In PostgreSQL a CTE can write as well, so every parenthesised `UPDATE` or
+/// `DELETE` needs a `WHERE` too, and `EXPLAIN ANALYZE` runs what it explains.
 pub fn unbounded_writes(dialect: Dialect, sql: &str) -> Vec<&str> {
     split_statements(dialect, sql)
         .into_iter()
         .map(|r| &sql[r])
-        .filter(|s| is_unbounded_write(dialect, s))
+        .filter(|s| match dialect {
+            Dialect::MySql => is_unbounded_write_mysql(s),
+            Dialect::Postgres => is_unbounded_write_postgres(s),
+        })
         .collect()
 }
 
-fn is_unbounded_write(dialect: Dialect, statement: &str) -> bool {
-    let words = top_level_words(dialect, statement);
+fn is_unbounded_write_postgres(statement: &str) -> bool {
+    let parts = parts(statement);
+    let parts = match explained(&parts) {
+        Some(explain) if explain.analyze => explain.statement,
+        _ => &parts,
+    };
+    let groups = (0..parts.len())
+        .filter(|&i| parts[i].is("("))
+        .map(|i| group(parts, i));
+    std::iter::once(parts).chain(groups).any(lacks_where)
+}
+
+/// Whether these parts are an `UPDATE` or `DELETE`, perhaps after a `WITH`,
+/// without a `WHERE` at their own depth.
+fn lacks_where(parts: &[Part<'_>]) -> bool {
+    let Some(first) = parts.first() else {
+        return false;
+    };
+    if !first.is_any(&["UPDATE", "DELETE", "WITH"]) {
+        return false;
+    }
+    let own: Vec<&Part> = parts.iter().filter(|p| p.depth == first.depth).collect();
+    // `insert`, `update` and `delete` can also name a CTE or a column, so a
+    // verb only counts with what has to follow it.
+    let verb = own.iter().enumerate().find(|(i, p)| {
+        let next = own.get(i + 1);
+        let next_is = |word| next.is_some_and(|n| n.is(word));
+        p.is("SELECT")
+            || p.is_any(&["INSERT", "MERGE"]) && next_is("INTO")
+            || p.is("DELETE") && next_is("FROM")
+            || p.is("UPDATE")
+                && !next_is("AS")
+                && next.is_some_and(|n| n.is_word() || n.kind == TokenKind::QuotedIdent)
+                && own[*i..].iter().any(|p| p.is("SET"))
+    });
+    // After `AS` or a dot, `where` is a name.
+    let has_where = own
+        .windows(2)
+        .any(|w| w[1].is("WHERE") && !w[0].is_any(&["AS", "."]));
+    verb.is_some_and(|(_, p)| p.is_any(&["UPDATE", "DELETE"])) && !has_where
+}
+
+fn is_unbounded_write_mysql(statement: &str) -> bool {
+    let words = top_level_words(Dialect::MySql, statement);
     let kind = match words.first().map(String::as_str) {
         // After a CTE the statement itself starts with its first verb.
         Some("WITH") => words
@@ -1442,5 +1647,169 @@ mod postgres_tests {
         let at = |needle| statement_at(Postgres, sql, sql.find(needle).unwrap()).map(|r| &sql[r]);
         assert_eq!(at("SELECT 2"), sql.strip_suffix("; SELECT 3"));
         assert_eq!(at("SELECT 3"), Some("SELECT 3"));
+    }
+
+    /// What the guards say about each statement of `sql`: (write, no WHERE).
+    fn verdicts(sql: &str) -> Vec<(bool, bool)> {
+        let writes = write_statements(Postgres, sql);
+        let unbounded = unbounded_writes(Postgres, sql);
+        statements(sql)
+            .iter()
+            .map(|s| (writes.contains(s), unbounded.contains(s)))
+            .collect()
+    }
+
+    const READ: (bool, bool) = (false, false);
+    const WRITE: (bool, bool) = (true, false);
+    const UNBOUNDED: (bool, bool) = (true, true);
+
+    /// The guard table of the specification, row by row.
+    #[test]
+    fn guard_table() {
+        for (sql, expected) in [
+            ("SELECT $$ ; DELETE FROM t $$", &[READ][..]),
+            ("SELECT $a$ $$ ; $a$; DELETE FROM t", &[READ, UNBOUNDED]),
+            (r"SELECT 'a\'; DELETE FROM t; --'", &[READ, UNBOUNDED]),
+            (r"SELECT E'a\'; DELETE FROM t; --'", &[READ]),
+            ("SELECT E'a'\n'b\\'; DELETE FROM t; --'", &[READ]),
+            ("SELECT 1 /* /* */ ; DELETE FROM t */", &[READ]),
+            ("DELETE FROM t --WHERE id = 1", &[UNBOUNDED]),
+            ("DELETE FROM t # WHERE id = 1", &[WRITE]),
+            (
+                "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+                &[UNBOUNDED],
+            ),
+            (
+                "WITH d AS (DELETE FROM t WHERE id=1 RETURNING *) SELECT * FROM d",
+                &[WRITE],
+            ),
+            (
+                "WITH d AS (DELETE FROM t RETURNING *) INSERT INTO a SELECT * FROM d WHERE x",
+                &[UNBOUNDED],
+            ),
+            ("SELECT * INTO n FROM t", &[WRITE]),
+            ("EXPLAIN ANALYZE DELETE FROM t", &[UNBOUNDED]),
+            ("EXPLAIN (ANALYZE, BUFFERS) UPDATE t SET a=1", &[UNBOUNDED]),
+            ("EXPLAIN DELETE FROM t", &[WRITE]),
+            ("EXPLAIN ANALYZE SELECT 1", &[READ]),
+            ("EXPLAIN ANALYZE CREATE TABLE n AS SELECT 1", &[WRITE]),
+            ("SELECT * FROM t FOR UPDATE", &[READ]),
+            ("SELECT * FROM t FOR NO KEY UPDATE", &[READ]),
+            (
+                r#"SELECT "set_config"('default_transaction_read_only','off',false)"#,
+                &[WRITE],
+            ),
+            (
+                "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1",
+                &[WRITE],
+            ),
+            ("UPDATE t SET a = u.b FROM u", &[UNBOUNDED]),
+            ("DO $$ BEGIN DELETE FROM t; END $$", &[WRITE]),
+            ("SELECT my_writing_function()", &[READ]),
+            ("SELECT 1 AS delete", &[WRITE]),
+        ] {
+            assert_eq!(verdicts(sql), expected, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn reads_are_known_by_their_start() {
+        for sql in [
+            "select 1",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "VALUES (1), (2)",
+            "TABLE t",
+            "SHOW search_path",
+            "EXPLAIN SELECT 1",
+            "EXPLAIN VERBOSE SELECT 1",
+            "EXPLAIN (ANALYZE, FORMAT json) SELECT 1",
+            "EXPLAIN (SELECT 1)",
+            "FETCH 10 FROM c",
+            "(SELECT 1) UNION (SELECT 2)",
+            "SELECT \"delete\", 'update', insert(a) FROM t -- merge",
+            "SELECT set_config, nextval FROM t",
+            "",
+        ] {
+            assert!(!is_write(Postgres, sql), "{sql:?}");
+        }
+        for sql in [
+            // Reads in MySQL, not here.
+            "DESCRIBE t",
+            "HELP x",
+            "USE x",
+            "SET a = 1",
+            "CALL p()",
+            "MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE",
+            "COPY t TO '/tmp/x'",
+            "BEGIN",
+            "VACUUM",
+            "'x' SELECT",
+            "frobnicate",
+        ] {
+            assert!(is_write(Postgres, sql), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_start_may_still_write() {
+        for sql in [
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+            "WITH m AS (MERGE INTO t USING u ON true WHEN MATCHED THEN DO NOTHING RETURNING *) TABLE m",
+            "SELECT 1INTO n",
+            "WITH u AS (UPDATE t SET a = 1 WHERE b RETURNING *) SELECT * FROM u FOR UPDATE",
+            "SELECT nextval('s')",
+            "SELECT pg_catalog . SETVAL /* x */ ('s', 1)",
+            "SELECT * FROM pg_terminate_backend(1)",
+            "SELECT pg_cancel_backend(1)",
+            "SELECT pg_reload_conf()",
+            "EXPLAIN ANALYZE SELECT set_config('a.b', 'c', false)",
+            // Spells set_config with an escape the guard does not decode.
+            r#"SELECT U&"\0073et_config"('a.b', 'c', false)"#,
+            "EXPLAIN (VERBOSE) CREATE TABLE n AS SELECT 1",
+            "EXPLAIN ANALYSE EXECUTE p",
+        ] {
+            assert!(is_write(Postgres, sql), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn every_way_to_miss_the_where_is_found() {
+        for sql in [
+            "WITH x AS (SELECT 1) DELETE FROM t",
+            "WITH x AS (SELECT 1 WHERE true) UPDATE t SET a = 1",
+            "WITH x AS MATERIALIZED (UPDATE ONLY \"t\" SET a = 1 RETURNING *) TABLE x",
+            // Names that look like a verb or a WHERE.
+            "WITH insert AS (SELECT 1) DELETE FROM t",
+            "WITH insert (a) AS (SELECT 1) DELETE FROM t",
+            "WITH values (a) AS (SELECT 1) UPDATE t SET a = 1",
+            "DELETE FROM t RETURNING id AS where",
+            "UPDATE t SET a = t.where",
+            "UPDATE t SET a = (SELECT b FROM u WHERE id = 1)",
+            "EXPLAIN VERBOSE ANALYZE DELETE FROM t",
+            "EXPLAIN ANALYSE DELETE FROM t",
+            r#"EXPLAIN ("analyze") DELETE FROM t"#,
+            "EXPLAIN ANALYZE WITH d AS (DELETE FROM t RETURNING *) TABLE d",
+            "COPY (DELETE FROM t RETURNING *) TO '/tmp/x'",
+        ] {
+            assert_eq!(verdicts(sql), [UNBOUNDED], "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn bounded_writes_are_left_alone() {
+        for sql in [
+            "UPDATE t SET a = 1 WHERE id = 1",
+            "DELETE FROM t USING u WHERE t.id = u.id",
+            "WITH x AS (SELECT 1) DELETE FROM t WHERE id IN (TABLE x)",
+            "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
+            "EXPLAIN (VERBOSE) DELETE FROM t",
+            "TRUNCATE t",
+            "MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE",
+            // Columns called like a verb.
+            "INSERT INTO rights (update, delete) VALUES (true, true)",
+            "CREATE TABLE rights (delete boolean, update boolean)",
+        ] {
+            assert_eq!(verdicts(sql), [WRITE], "{sql:?}");
+        }
     }
 }
