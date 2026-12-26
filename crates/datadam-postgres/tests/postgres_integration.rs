@@ -585,6 +585,18 @@ async fn read_only_survives_a_statement_that_switches_it_off() {
     let script = format!("{now}; {WIPE}");
     session.execute(&script, None, 1).await.unwrap_err();
 
+    // Counting runs a view too, on a connection from the pool.
+    run(
+        &rw,
+        "CREATE VIEW wiping AS SELECT 1 WHERE wipe() IS NOT NULL",
+        Some(S),
+    )
+    .await;
+    for _ in 0..3 {
+        let e = ro.count_rows(S, "wiping").await.unwrap_err();
+        assert!(e.to_string().contains("read-only"), "{e}");
+    }
+
     // An edit after opening the view, over the same pool.
     ro.count_rows(S, "v").await.unwrap();
     ro.fetch_row(S, "v", &key("id", "1")).await.unwrap();

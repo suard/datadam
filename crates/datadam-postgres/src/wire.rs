@@ -93,7 +93,8 @@ impl PgClient {
 
     /// Keeps a read-only connection read-only. Any function can switch the
     /// default for the next transaction off, so this comes before every
-    /// statement that starts one. Like [`Self::last_status`], only right
+    /// statement of the user that starts one, and first on a connection that
+    /// is new or was reset. Like [`Self::last_status`], only right
     /// after a complete answer.
     pub async fn restore_read_only(&self) -> Result<(), DbError> {
         if self.read_only && self.last_status() == TxStatus::Idle {
@@ -171,6 +172,9 @@ impl PgClient {
              SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES",
         )
         .await?;
+        // Behind a pooler that ignored the startup options, RESET ALL goes
+        // back to writing.
+        self.restore_read_only().await?;
         self.deallocate().await
     }
 
@@ -243,6 +247,7 @@ async fn connect_now(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
     // The server only shows a setting of our own once it has been set. Not a
     // startup option: a pooler may ignore those.
     client.batch(&format!("SET {CHOSEN_SCHEMA} TO ''")).await?;
+    client.restore_read_only().await?;
     Ok(client)
 }
 
