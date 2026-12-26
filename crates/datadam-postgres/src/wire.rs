@@ -1,0 +1,454 @@
+//! Connecting, and the server's transaction status. The driver drops the
+//! status the server sends after every answer, so the stream is wrapped in
+//! one that follows the messages and keeps it.
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use datadam_core::domain::{ConnectionConfig, ConnectionMode, Dialect};
+use datadam_core::error::DbError;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_postgres::config::SslMode;
+use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, NoTls, TlsConnect, TlsStream};
+use tokio_postgres::{Client, Config, SimpleQueryMessage};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::error::{connect_error, db_error};
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the server says about the connection's transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxStatus {
+    Idle,
+    Open,
+    /// A statement failed; only a rollback is accepted.
+    Failed,
+}
+
+/// One connection to the server.
+pub struct PgClient {
+    client: Client,
+    status: Arc<AtomicU8>,
+    read_only: bool,
+}
+
+/// One row of a catalog query, as text.
+pub type TextRow = Vec<Option<String>>;
+
+impl PgClient {
+    pub fn driver(&self) -> &Client {
+        &self.client
+    }
+
+    /// The transaction status now. An error reaches the client before the
+    /// status that follows it, so this waits for an answer of its own. That
+    /// is allowed in a failed transaction too, and shows the connection works.
+    pub async fn status(&self) -> Result<TxStatus, DbError> {
+        self.client.check_connection().await.map_err(db_error)?;
+        Ok(self.last_status())
+    }
+
+    /// The transaction status without asking. Only right when the last
+    /// answer was read to its end, so not after an error.
+    pub fn last_status(&self) -> TxStatus {
+        match self.status.load(Ordering::Acquire) {
+            b'T' => TxStatus::Open,
+            b'E' => TxStatus::Failed,
+            _ => TxStatus::Idle,
+        }
+    }
+
+    /// Runs statements of our own without looking at what they return.
+    pub async fn batch(&self, sql: &str) -> Result<(), DbError> {
+        self.client.batch_execute(sql).await.map_err(db_error)
+    }
+
+    /// Starts a transaction, on a read-only connection one that stays so:
+    /// the server does not let a running transaction go back to writing.
+    pub async fn begin(&self) -> Result<(), DbError> {
+        self.batch(if self.read_only {
+            "START TRANSACTION READ ONLY"
+        } else {
+            "START TRANSACTION"
+        })
+        .await
+    }
+
+    /// Keeps a read-only connection read-only. Any function can switch the
+    /// default for the next transaction off, so this comes before every
+    /// statement that starts one. Like [`Self::last_status`], only right
+    /// after a complete answer.
+    pub async fn restore_read_only(&self) -> Result<(), DbError> {
+        if self.read_only && self.last_status() == TxStatus::Idle {
+            self.batch("SET default_transaction_read_only = on").await?;
+        }
+        Ok(())
+    }
+
+    /// The rows of a query of our own.
+    pub async fn rows(&self, sql: &str) -> Result<Vec<TextRow>, DbError> {
+        let messages = self.client.simple_query(sql).await.map_err(db_error)?;
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::Row(row) => Some(row),
+                _ => None,
+            })
+            .map(|row| {
+                (0..row.len())
+                    .map(|i| Ok(row.try_get(i).map_err(db_error)?.map(str::to_string)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Back to the state of a new connection, except that the driver's own
+    /// prepared statements stay: `DISCARD ALL` would drop those too, and
+    /// then types it has not met fail. Only outside a transaction.
+    pub async fn reset(&self) -> Result<(), DbError> {
+        self.batch(
+            "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; \
+             SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES",
+        )
+        .await?;
+        self.deallocate().await
+    }
+
+    /// `DEALLOCATE ALL` for the statements prepared with SQL.
+    pub async fn deallocate(&self) -> Result<(), DbError> {
+        let names = self
+            .rows("SELECT name FROM pg_catalog.pg_prepared_statements WHERE from_sql")
+            .await?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let sql: String = names
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|n| format!("DEALLOCATE {};", Dialect::Postgres.quote_ident(n)))
+            .collect();
+        self.batch(&sql).await
+    }
+}
+
+/// Opens a connection with the settings of `cfg`.
+pub async fn connect(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
+    tokio::time::timeout(CONNECT_TIMEOUT, connect_now(cfg))
+        .await
+        .map_err(|_| {
+            DbError::Unreachable(format!(
+                "No answer from the server within {} s",
+                CONNECT_TIMEOUT.as_secs()
+            ))
+        })?
+}
+
+async fn connect_now(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
+    let unreachable = |e: io::Error| DbError::Unreachable(format!("{}: {e}", cfg.host));
+    let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port))
+        .await
+        .map_err(unreachable)?;
+    tcp.set_nodelay(true).map_err(unreachable)?;
+
+    let status = Arc::new(AtomicU8::new(b'I'));
+    let mut config = driver_config(cfg);
+    let client = if cfg.use_tls {
+        let mut tls = MakeRustlsConnect::new(tls_config(cfg.tls_accept_invalid_certs)?);
+        let Ok(connect) = MakeTlsConnect::<TcpStream>::make_tls_connect(&mut tls, &cfg.host);
+        // Never falls back to plain text.
+        config.ssl_mode(SslMode::Require);
+        let tls = TrackedTls {
+            inner: connect,
+            status: status.clone(),
+        };
+        let (client, connection) = config.connect_raw(tcp, tls).await.map_err(connect_error)?;
+        tokio::spawn(connection);
+        client
+    } else {
+        config.ssl_mode(SslMode::Disable);
+        let stream = Tracked::new(tcp, status.clone());
+        let (client, connection) = config
+            .connect_raw(stream, NoTls)
+            .await
+            .map_err(connect_error)?;
+        tokio::spawn(connection);
+        client
+    };
+    Ok(PgClient {
+        client,
+        status,
+        read_only: cfg.mode == ConnectionMode::ReadOnly,
+    })
+}
+
+fn driver_config(cfg: &ConnectionConfig) -> Config {
+    // As startup options, so RESET ALL goes back to them.
+    let mut options =
+        String::from("-c datestyle=ISO -c bytea_output=hex -c standard_conforming_strings=on");
+    if cfg.mode == ConnectionMode::ReadOnly {
+        // The server then refuses writes the SQL check might have missed.
+        options += " -c default_transaction_read_only=on";
+    }
+    let mut config = Config::new();
+    config
+        .user(&cfg.user)
+        // An empty one too: the server then says it is wrong.
+        .password(&cfg.password)
+        .options(options)
+        .application_name("datadam");
+    // Left out, the server uses the user name.
+    if let Some(database) = cfg.database.as_deref().filter(|d| !d.is_empty()) {
+        config.dbname(database);
+    }
+    config
+}
+
+fn tls_config(accept_invalid_certs: bool) -> Result<ClientConfig, DbError> {
+    #[expect(
+        deprecated,
+        reason = "only lacks post-quantum algorithms; the alternative needs a C toolchain"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| DbError::Other(e.to_string()))?;
+    Ok(if accept_invalid_certs {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+            .with_no_client_auth()
+    } else {
+        let roots = RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        builder.with_root_certificates(roots).with_no_client_auth()
+    })
+}
+
+/// Accepts any certificate, but still checks that the server holds its key.
+#[derive(Debug)]
+struct AcceptAnyCert(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Follows the messages from the server: one byte that says which, four with
+/// the length (these four included), and the body.
+#[derive(Debug, Default)]
+struct Follower {
+    header: [u8; 5],
+    /// Header bytes read so far.
+    filled: usize,
+    /// Body bytes still to come.
+    body: usize,
+}
+
+impl Follower {
+    /// Reads on, and returns the last transaction status seen.
+    fn read(&mut self, mut bytes: &[u8]) -> Option<u8> {
+        const READY_FOR_QUERY: u8 = b'Z';
+        let mut status = None;
+        while !bytes.is_empty() {
+            if self.filled < self.header.len() {
+                let n = bytes.len().min(self.header.len() - self.filled);
+                self.header[self.filled..self.filled + n].copy_from_slice(&bytes[..n]);
+                self.filled += n;
+                bytes = &bytes[n..];
+                if self.filled == self.header.len() {
+                    let [_, len @ ..] = self.header;
+                    self.body = (u32::from_be_bytes(len) as usize).saturating_sub(4);
+                }
+            } else {
+                let n = bytes.len().min(self.body);
+                if self.header[0] == READY_FOR_QUERY && n > 0 {
+                    status = Some(bytes[0]);
+                }
+                self.body -= n;
+                bytes = &bytes[n..];
+            }
+            if self.filled == self.header.len() && self.body == 0 {
+                self.filled = 0;
+            }
+        }
+        status
+    }
+}
+
+/// A stream from the server that keeps the transaction status.
+struct Tracked<S> {
+    inner: S,
+    follower: Follower,
+    status: Arc<AtomicU8>,
+}
+
+impl<S> Tracked<S> {
+    fn new(inner: S, status: Arc<AtomicU8>) -> Self {
+        Self {
+            inner,
+            follower: Follower::default(),
+            status,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Tracked<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
+        if let Some(status) = self.follower.read(&buf.filled()[before..]) {
+            self.status.store(status, Ordering::Release);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Tracked<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: TlsStream + Unpin> TlsStream for Tracked<S> {
+    fn channel_binding(&self) -> ChannelBinding {
+        self.inner.channel_binding()
+    }
+}
+
+/// Makes a TLS stream that is followed after decryption.
+struct TrackedTls<T> {
+    inner: T,
+    status: Arc<AtomicU8>,
+}
+
+impl<S, T> TlsConnect<S> for TrackedTls<T>
+where
+    T: TlsConnect<S>,
+    T::Future: Send + 'static,
+{
+    type Stream = Tracked<T::Stream>;
+    type Error = T::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Stream, Self::Error>> + Send>>;
+
+    fn connect(self, stream: S) -> Self::Future {
+        let connect = self.inner.connect(stream);
+        let status = self.status;
+        Box::pin(async move { Ok(Tracked::new(connect.await?, status)) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend((body.len() as u32 + 4).to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn the_status_is_found_however_the_bytes_are_cut() {
+        let stream = [
+            message(b'1', b""),
+            // A body that looks like a status message.
+            message(b'D', &message(b'Z', b"E")),
+            message(b'Z', b"I"),
+            message(b'C', b"BEGIN\0"),
+            message(b'Z', b"T"),
+        ]
+        .concat();
+        for size in 1..=stream.len() {
+            let mut follower = Follower::default();
+            let seen: Vec<u8> = stream
+                .chunks(size)
+                .filter_map(|c| follower.read(c))
+                .collect();
+            assert_eq!(seen.last(), Some(&b'T'), "chunks of {size}");
+            assert!(!seen.contains(&b'E'), "chunks of {size}");
+        }
+    }
+
+    #[test]
+    fn read_only_is_a_startup_option() {
+        let options = |mode| {
+            let mut cfg = ConnectionConfig::new(datadam_core::domain::DriverKind::Postgres);
+            cfg.mode = mode;
+            driver_config(&cfg).get_options().unwrap().to_string()
+        };
+        let read_only = "default_transaction_read_only=on";
+        assert!(options(ConnectionMode::ReadOnly).contains(read_only));
+        assert!(!options(ConnectionMode::Normal).contains(read_only));
+        assert!(!options(ConnectionMode::Cautious).contains(read_only));
+    }
+}
