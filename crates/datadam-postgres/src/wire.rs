@@ -439,6 +439,39 @@ mod tests {
         }
     }
 
+    /// A server without TLS, or someone in between who says so, gets nothing:
+    /// no user name, no password.
+    #[tokio::test]
+    async fn a_server_that_refuses_tls_is_not_spoken_to_in_plain_text() {
+        use std::io::{Read, Write};
+        for accept_invalid in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let wait = Some(Duration::from_secs(5));
+                stream.set_read_timeout(wait).unwrap();
+                let mut request = [0; 8];
+                stream.read_exact(&mut request).unwrap();
+                stream.write_all(b"N").unwrap();
+                let mut rest = [0; 64];
+                let n = stream.read(&mut rest).unwrap();
+                (request, rest[..n].to_vec())
+            });
+            let mut cfg = ConnectionConfig::new(datadam_core::domain::DriverKind::Postgres);
+            cfg.host = "127.0.0.1".into();
+            cfg.port = port;
+            cfg.use_tls = true;
+            cfg.tls_accept_invalid_certs = accept_invalid;
+            let e = connect(&cfg).await.err().expect("refused");
+            assert!(matches!(e, DbError::Unreachable(_)), "{e:?}");
+            let (request, rest) = server.join().unwrap();
+            // The length and the code of a TLS request.
+            assert_eq!(request, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
+            assert_eq!(rest, b"", "nothing after the refusal");
+        }
+    }
+
     #[test]
     fn read_only_is_a_startup_option() {
         let options = |mode| {
