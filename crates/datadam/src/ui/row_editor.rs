@@ -212,7 +212,12 @@ impl RowEditor {
             }
         };
         let duplicate = matches!(self.mode, Mode::Insert { .. });
-        for ((field, spec), cell) in self.fields.iter_mut().zip(&self.specs).zip(cells) {
+        for ((field, spec), cell) in self.fields.iter_mut().zip(&mut self.specs).zip(cells) {
+            // A PostgreSQL domain over `bytea` has a name of its own, so there
+            // the value decides too. Its label must never be written back.
+            if self.dialect == Dialect::Postgres && matches!(cell, Cell::Binary { .. }) {
+                spec.binary = true;
+            }
             let original = match cell {
                 Cell::Null => None,
                 Cell::Text(s) => Some(s),
@@ -254,7 +259,8 @@ impl RowEditor {
     }
 
     /// The checkbox state of a boolean field showing one: its value is one of
-    /// the server's two (0 and 1, or false and true) or empty. Any other value keeps the text field.
+    /// the server's two (0 and 1, or false and true) or empty. Any other value
+    /// keeps the text field.
     pub fn checkbox(&self, i: usize) -> Option<bool> {
         let (spec, f) = (self.specs.get(i)?, self.fields.get(i)?);
         if spec.input != InputKind::Bool || !spec.writable() || f.editor.is_some() {
@@ -402,8 +408,20 @@ impl RowEditor {
                 }
             }
             RowEditorMessage::Null(i, null) => {
-                if let Some(f) = self.fields.get_mut(i) {
+                let adding = self.adding();
+                if let (Some(spec), Some(f)) = (self.specs.get(i), self.fields.get_mut(i)) {
                     f.null = null;
+                    // PostgreSQL refuses an empty text for a boolean; write
+                    // what the unticked checkbox shows. Adding a row, empty
+                    // means the column's default.
+                    if !null
+                        && !adding
+                        && self.dialect == Dialect::Postgres
+                        && spec.input == InputKind::Bool
+                        && f.line.as_deref() == Some("")
+                    {
+                        f.line = Some(spec.bool_text(false).into());
+                    }
                 }
             }
             RowEditorMessage::Save => {
@@ -983,6 +1001,54 @@ mod tests {
             let e = postgres_editor(column("boolean", default), Mode::Insert { from: None });
             assert_eq!(e.checkbox(0), Some(on), "{default:?}");
         }
+    }
+
+    /// A domain over `bytea` has a type name of its own; only the value
+    /// tells that it is binary.
+    #[test]
+    fn a_binary_value_is_never_written_whatever_its_type() {
+        let blob = || Cell::Binary {
+            len: 3,
+            preview: "0xDEAD01".into(),
+        };
+        for ty in ["blob3", "text"] {
+            let mut e = postgres_editor(column(ty, None), Mode::Edit(key()));
+            e.loaded(Ok(vec![blob()]), Instant::now());
+            e.update(RowEditorMessage::Line(0, "x".into()));
+            assert_eq!(e.edit(), None, "edit {ty}");
+
+            let mut e = postgres_editor(column(ty, None), Mode::Insert { from: Some(key()) });
+            e.loaded(Ok(vec![blob()]), Instant::now());
+            let Some(RowEdit::Insert { values, .. }) = e.edit() else {
+                panic!("expected an insert")
+            };
+            assert_eq!(values, [], "duplicate {ty}");
+        }
+    }
+
+    #[test]
+    fn a_postgres_boolean_that_is_no_longer_null_is_false() {
+        let mut e = postgres_editor(column("boolean", None), Mode::Edit(key()));
+        e.loaded(Ok(vec![Cell::Null]), Instant::now());
+        e.update(RowEditorMessage::Null(0, false));
+        assert_eq!(e.checkbox(0), Some(false));
+        assert_eq!(set(&e), [("c".into(), EditValue::Text("false".into()))]);
+        e.update(RowEditorMessage::Null(0, true));
+        assert_eq!(e.edit(), None, "back to NULL = unchanged");
+
+        // A value it already had comes back.
+        let mut e = postgres_editor(column("boolean", None), Mode::Edit(key()));
+        e.loaded(Ok(vec![Cell::Text("true".into())]), Instant::now());
+        e.update(RowEditorMessage::Null(0, true));
+        e.update(RowEditorMessage::Null(0, false));
+        assert_eq!(e.edit(), None);
+
+        // Adding a row, empty still means the default.
+        let mut e = postgres_editor(column("boolean", Some("true")), Mode::Insert { from: None });
+        e.update(RowEditorMessage::Null(0, true));
+        e.update(RowEditorMessage::Null(0, false));
+        assert!(!e.uses_value(0));
+        assert_eq!(e.checkbox(0), Some(true));
     }
 
     #[test]
