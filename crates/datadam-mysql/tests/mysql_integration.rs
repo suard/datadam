@@ -79,6 +79,9 @@ async fn end_to_end() {
     assert_eq!(s.columns[1].comment, "full name");
     assert!(!s.columns[1].nullable && s.columns[2].nullable);
     assert!(s.indexes.iter().any(|i| i.name == "uq_email" && i.unique));
+    let primary: Vec<_> = s.indexes.iter().filter(|i| i.primary).collect();
+    assert_eq!(primary.len(), 1);
+    assert_eq!(primary[0].name, "PRIMARY");
     assert!(s.ddl.contains("CREATE TABLE"));
     let view = conn
         .table_structure("datadam_test", "customer_names")

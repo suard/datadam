@@ -271,6 +271,7 @@ impl MySqlConnection {
             match indexes.last_mut() {
                 Some(last) if last.name == name => last.columns.push(column),
                 _ => indexes.push(IndexInfo {
+                    primary: name == "PRIMARY",
                     name,
                     unique: non_unique == 0,
                     columns: vec![column],

@@ -3,6 +3,7 @@
 use datadam::app::{App, Message};
 use datadam::ui::date_picker::PickerMessage;
 use datadam::ui::row_editor::{FieldSpec, InputKind, Mode, RowEditor, RowEditorMessage};
+use datadam_core::domain::Dialect;
 
 fn spec(name: &str, column_type: &str, input: InputKind) -> FieldSpec {
     FieldSpec {
@@ -15,6 +16,7 @@ fn spec(name: &str, column_type: &str, input: InputKind) -> FieldSpec {
         binary: false,
         long_text: false,
         input,
+        dialect: Dialect::MySql,
     }
 }
 

@@ -266,9 +266,14 @@ impl DataTab {
     }
 
     /// The row editor's view of the table's columns.
-    pub(super) fn field_specs(&self) -> Option<Vec<FieldSpec>> {
+    pub(super) fn field_specs(&self, dialect: Dialect) -> Option<Vec<FieldSpec>> {
         match &self.structure {
-            Load::Ready(s) => Some(s.columns.iter().map(FieldSpec::from_column).collect()),
+            Load::Ready(s) => Some(
+                s.columns
+                    .iter()
+                    .map(|c| FieldSpec::for_column(dialect, c))
+                    .collect(),
+            ),
             _ => None,
         }
     }

@@ -751,6 +751,7 @@ mod tests {
             binary: false,
             long_text: false,
             input: InputKind::Text,
+            dialect: Dialect::MySql,
         }
     }
 

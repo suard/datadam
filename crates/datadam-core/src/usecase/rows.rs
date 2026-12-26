@@ -1,7 +1,8 @@
 //! Editing, adding and deleting single rows of a table.
 
 use crate::domain::{
-    Cell, ColumnInfo, ConnectionMode, EditValue, ResultSet, RowEdit, RowKey, TableStructure,
+    Cell, ColumnInfo, ConnectionMode, Dialect, EditValue, ResultSet, RowEdit, RowKey,
+    TableStructure,
 };
 
 /// Rows can't be edited on a read-only connection.
@@ -16,7 +17,7 @@ pub fn check_mode(mode: ConnectionMode) -> Result<(), String> {
 /// Indexes (in `rs`) of the table's primary key columns, or why rows of it
 /// can't be edited.
 pub fn key_columns(structure: &TableStructure, rs: &ResultSet) -> Result<Vec<usize>, String> {
-    let Some(primary) = structure.indexes.iter().find(|i| i.name == "PRIMARY") else {
+    let Some(primary) = structure.indexes.iter().find(|i| i.primary) else {
         return Err("Read-only: this table has no primary key".into());
     };
     primary
@@ -88,6 +89,8 @@ pub struct FieldSpec {
     pub long_text: bool,
     /// What helps typing the value: a checkbox, or a date or time picker.
     pub input: InputKind,
+    /// How the server writes values, for [`Self::bool_text`].
+    pub dialect: Dialect,
 }
 
 /// The input a column gets in the row editor, besides typing.
@@ -119,7 +122,9 @@ impl InputKind {
 }
 
 impl FieldSpec {
-    pub fn from_column(c: &ColumnInfo) -> Self {
+    /// PostgreSQL types are still read as MySQL's; the way booleans are
+    /// written is not.
+    pub fn for_column(dialect: Dialect, c: &ColumnInfo) -> Self {
         let ty = c.column_type.to_ascii_lowercase();
         let binary = [
             "blob",
@@ -141,6 +146,17 @@ impl FieldSpec {
             binary,
             long_text: !binary && (ty.contains("text") || ty == "json"),
             input: InputKind::of(&c.column_type),
+            dialect,
+        }
+    }
+
+    /// A boolean as the server writes it, for the checkbox.
+    pub fn bool_text(&self, on: bool) -> &'static str {
+        match (self.dialect, on) {
+            (Dialect::MySql, true) => "1",
+            (Dialect::MySql, false) => "0",
+            (Dialect::Postgres, true) => "true",
+            (Dialect::Postgres, false) => "false",
         }
     }
 
@@ -215,12 +231,20 @@ mod tests {
     use super::*;
     use crate::domain::{ColumnMeta, IndexInfo};
 
+    impl FieldSpec {
+        // The MySQL tests from before there were dialects call this.
+        fn from_column(c: &ColumnInfo) -> Self {
+            Self::for_column(Dialect::MySql, c)
+        }
+    }
+
     fn structure(primary: &[&str]) -> TableStructure {
         TableStructure {
             columns: Vec::new(),
             indexes: vec![IndexInfo {
                 name: "PRIMARY".into(),
                 unique: true,
+                primary: true,
                 columns: primary.iter().map(|c| c.to_string()).collect(),
                 index_type: "BTREE".into(),
             }],
@@ -265,6 +289,17 @@ mod tests {
     }
 
     #[test]
+    fn the_primary_key_is_not_known_by_its_name() {
+        let rs = result(&["id"], vec![]);
+        let mut s = structure(&["id"]);
+        s.indexes[0].name = "users_pkey".into();
+        assert_eq!(key_columns(&s, &rs), Ok(vec![0]));
+        s.indexes[0].name = "PRIMARY".into();
+        s.indexes[0].primary = false;
+        assert!(key_columns(&s, &rs).is_err());
+    }
+
+    #[test]
     fn no_primary_key_means_read_only() {
         let rs = result(&["id"], vec![]);
         let mut s = structure(&["id"]);
@@ -305,6 +340,7 @@ mod tests {
             binary: false,
             long_text: false,
             input: InputKind::Text,
+            dialect: Dialect::MySql,
         }
     }
 
@@ -338,6 +374,17 @@ mod tests {
         ] {
             assert_eq!(FieldSpec::from_column(&column(ty)).input, kind, "{ty}");
         }
+    }
+
+    #[test]
+    fn a_boolean_is_written_the_way_the_server_shows_it() {
+        let mysql = FieldSpec::for_column(Dialect::MySql, &column("tinyint(1)"));
+        assert_eq!((mysql.bool_text(true), mysql.bool_text(false)), ("1", "0"));
+        let postgres = FieldSpec::for_column(Dialect::Postgres, &column("boolean"));
+        assert_eq!(
+            (postgres.bool_text(true), postgres.bool_text(false)),
+            ("true", "false")
+        );
     }
 
     fn input(value: EditValue, original: EditValue) -> FieldInput {

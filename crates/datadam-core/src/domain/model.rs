@@ -145,6 +145,8 @@ pub struct ColumnInfo {
 pub struct IndexInfo {
     pub name: String,
     pub unique: bool,
+    /// The primary key, whatever the index is called.
+    pub primary: bool,
     pub columns: Vec<String>,
     pub index_type: String,
 }

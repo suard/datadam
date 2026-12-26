@@ -165,7 +165,9 @@ impl App {
         if self.rows_editable(tab).is_err() {
             return;
         }
-        let Some(specs) = d.field_specs() else { return };
+        let Some(specs) = d.field_specs(self.dialect(conn)) else {
+            return;
+        };
         let cautious = self
             .mode(conn)
             .confirms_writes()
