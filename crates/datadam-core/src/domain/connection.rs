@@ -13,8 +13,8 @@ pub enum DriverKind {
 }
 
 impl DriverKind {
-    /// The kinds a user can pick. PostgreSQL joins once its adapter is wired in.
-    pub const ALL: [DriverKind; 2] = [DriverKind::MySql, DriverKind::MariaDb];
+    /// The kinds a user can pick.
+    pub const ALL: [DriverKind; 3] = [DriverKind::MySql, DriverKind::MariaDb, DriverKind::Postgres];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -241,8 +241,9 @@ mod tests {
     }
 
     #[test]
-    fn postgres_is_not_offered_yet() {
-        assert!(!DriverKind::ALL.contains(&DriverKind::Postgres));
+    fn every_kind_is_offered() {
+        use DriverKind::{MariaDb, MySql, Postgres};
+        assert_eq!(DriverKind::ALL, [MySql, MariaDb, Postgres]);
     }
 
     #[test]

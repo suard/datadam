@@ -874,6 +874,7 @@ dependencies = [
  "datadam-core",
  "datadam-infra",
  "datadam-mysql",
+ "datadam-postgres",
  "iced",
  "iced_test",
  "jiff",

@@ -26,7 +26,7 @@ use datadam_core::usecase::transaction::CommitMode;
 pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
     let mut content = column![
         text("Datadam").size(style::size::DISPLAY).font(style::BOLD),
-        text("Database tool for MySQL and MariaDB").style(style::weak_text),
+        text("Database tool for MySQL, MariaDB and PostgreSQL").style(style::weak_text),
         space().height(20),
     ]
     .spacing(4)
@@ -39,7 +39,10 @@ pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
                     .on_press(Message::Do(Action::NewConnection(kind)))
                     .into()
             }))
-            .spacing(10),
+            .spacing(10)
+            // In a small window they do not fit next to each other.
+            .wrap()
+            .align_x(Alignment::Center),
         );
     } else {
         content = content.extend([

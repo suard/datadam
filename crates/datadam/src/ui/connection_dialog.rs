@@ -654,6 +654,20 @@ mod tests {
     }
 
     #[test]
+    fn the_dialog_shows_the_database_hint() {
+        let shows = |kind, hint: &str| {
+            let dialog = ConnectionDialog::new(ConnectionConfig::new(kind), true);
+            let view = dialog.view(Motion::new(false));
+            iced_test::Simulator::with_size(style::settings(), SIZE, view)
+                .find(hint)
+                .is_ok()
+        };
+        assert!(shows(DriverKind::Postgres, "(same as user)"));
+        assert!(!shows(DriverKind::Postgres, "(optional)"));
+        assert!(shows(DriverKind::MySql, "(optional)"));
+    }
+
+    #[test]
     fn an_empty_database_is_left_out() {
         let mut d = ConnectionDialog::new(ConnectionConfig::new(DriverKind::Postgres), true);
         d.update(DialogMessage::Database(" ".into()));

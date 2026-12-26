@@ -959,7 +959,7 @@ mod tests {
         assert_eq!(e.checkbox(0), Some(true));
     }
 
-    /// A PostgreSQL column called `c`.
+    /// A column called `c`.
     fn column(column_type: &str, default: Option<&str>) -> ColumnInfo {
         ColumnInfo {
             name: "c".into(),
@@ -1049,6 +1049,21 @@ mod tests {
         e.update(RowEditorMessage::Null(0, false));
         assert!(!e.uses_value(0));
         assert_eq!(e.checkbox(0), Some(true));
+    }
+
+    #[test]
+    fn a_mysql_boolean_that_is_no_longer_null_stays_empty() {
+        let mut e = RowEditor::new(
+            1,
+            "d".into(),
+            "t".into(),
+            Dialect::MySql,
+            &[column("tinyint(1)", None)],
+            Mode::Edit(key()),
+        );
+        e.loaded(Ok(vec![Cell::Null]), Instant::now());
+        e.update(RowEditorMessage::Null(0, false));
+        assert_eq!(set(&e), [("c".into(), EditValue::Text("".into()))]);
     }
 
     #[test]

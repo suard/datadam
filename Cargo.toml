@@ -12,6 +12,7 @@ edition = "2024"
 datadam-core = { path = "crates/datadam-core" }
 datadam-infra = { path = "crates/datadam-infra" }
 datadam-mysql = { path = "crates/datadam-mysql" }
+datadam-postgres = { path = "crates/datadam-postgres" }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 bytes = "1.11"
