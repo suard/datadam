@@ -16,8 +16,7 @@ use crate::ui::date_picker::{self, DatePicker, PickerMessage};
 use crate::ui::navigator::tip;
 use crate::ui::style;
 use crate::worker::TabId;
-use datadam_core::domain::dialect::preview_sql;
-use datadam_core::domain::{Cell, EditValue, RowEdit, RowKey};
+use datadam_core::domain::{Cell, Dialect, EditValue, RowEdit, RowKey};
 use datadam_core::usecase::rows::{FieldInput, build_edit};
 
 pub use datadam_core::usecase::rows::{FieldSpec, InputKind, Mode};
@@ -77,6 +76,8 @@ pub struct RowEditor {
     pub database: String,
     pub table: String,
     pub mode: Mode,
+    /// Whose SQL the preview shows.
+    dialect: Dialect,
     specs: Vec<FieldSpec>,
     fields: Vec<Field>,
     pub status: Status,
@@ -151,6 +152,7 @@ impl RowEditor {
             database,
             table,
             mode,
+            dialect: Dialect::MySql,
             specs,
             fields,
             status: if loading {
@@ -164,6 +166,12 @@ impl RowEditor {
             picker: None,
             picker_opened: None,
         }
+    }
+
+    /// Shows the SQL preview in the connection's dialect (MySQL's until set).
+    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
+        self
     }
 
     /// Asks for confirmation before saving, naming the connection.
@@ -459,7 +467,7 @@ impl RowEditor {
         };
         let preview: Element<'_, RowEditorMessage> = match &edit {
             Some(e) => container(scrollable(
-                text(preview_sql(e))
+                text(self.dialect.preview_sql(e))
                     .font(style::MONO)
                     .size(style::size::SMALL)
                     .style(style::weak_text),

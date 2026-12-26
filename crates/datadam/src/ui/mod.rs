@@ -26,7 +26,6 @@ use crate::app::{
     Action, ActivePane, App, MainPane, Menu, Message, OpenMenu, PendingDiscard, PendingRun,
     TOAST_EXIT_MS, ThemeChoice, Toast,
 };
-use datadam_core::domain::dialect::quote_ident;
 use datadam_core::domain::{ConnectionMode, DriverKind};
 
 const MENU_BAR_HEIGHT: f32 = 32.0;
@@ -707,7 +706,10 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                 Message::Do(Action::OpenSql {
                     conn: *conn,
                     database: Some(db.clone()),
-                    sql: format!("SELECT *\nFROM {}\nLIMIT 100;", quote_ident(table)),
+                    sql: format!(
+                        "SELECT *\nFROM {}\nLIMIT 100;",
+                        app.dialect(*conn).quote_ident(table)
+                    ),
                 }),
             ),
             entry(

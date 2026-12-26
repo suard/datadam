@@ -171,6 +171,7 @@ impl App {
             .confirms_writes()
             .then(|| self.conn_name(conn));
         let editor = RowEditor::new(tab, d.database.clone(), d.table.clone(), specs, mode)
+            .with_dialect(self.dialect(conn))
             .with_caution(cautious);
         if let Some(key) = editor.fetch_key() {
             let req = Request::FetchRow {

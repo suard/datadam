@@ -65,7 +65,7 @@ impl App {
     pub(super) fn peek_open_table(&mut self) -> Task<Message> {
         if let Some(peek) = self.fk_peek.take() {
             let e = peek.current();
-            let filter = dialect::key_filter(&e.key);
+            let filter = self.dialect(peek.conn).key_filter(&e.key);
             self.open_data(peek.conn, e.database.clone(), e.table.clone(), Some(filter));
         }
         Task::none()

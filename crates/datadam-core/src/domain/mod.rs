@@ -10,5 +10,6 @@ pub mod model;
 pub mod sql;
 
 pub use connection::*;
+pub use dialect::Dialect;
 pub use edit::{EditValue, RowEdit, RowKey};
 pub use model::*;

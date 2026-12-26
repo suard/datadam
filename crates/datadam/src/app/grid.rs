@@ -114,9 +114,9 @@ impl App {
         let Some(block) = self.selection_block(tab) else {
             return Task::none();
         };
-        let Some(rs) = self
+        let Some((conn, rs)) = self
             .tab(tab)
-            .and_then(|t| t.kind.query()?.selected_result())
+            .and_then(|t| Some((t.conn, t.kind.query()?.selected_result()?)))
         else {
             return Task::none();
         };
@@ -127,6 +127,7 @@ impl App {
             &export::Options {
                 header: false,
                 table: String::new(),
+                dialect: self.dialect(conn),
             },
         );
         let what = format!("{} as TSV", block.size_label());
@@ -159,6 +160,9 @@ impl App {
     }
 
     pub(super) fn sort_column(&mut self, tab: TabId, column: usize) -> Task<Message> {
+        let Some(dialect) = self.tab(tab).map(|t| self.dialect(t.conn)) else {
+            return Task::none();
+        };
         let Some(t) = self.tab_mut(tab) else {
             return Task::none();
         };
@@ -184,7 +188,7 @@ impl App {
                     Some(s) => {
                         d.order_by = format!(
                             "{} {}",
-                            datadam_core::domain::dialect::quote_ident(&name),
+                            dialect.quote_ident(&name),
                             if s.descending { "DESC" } else { "ASC" }
                         );
                         d.sort = Some((name, s.descending));

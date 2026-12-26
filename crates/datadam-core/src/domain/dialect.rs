@@ -1,157 +1,225 @@
-//! MySQL/MariaDB SQL text: quoting, literals and the statements for row
-//! edits. Plain string work, no driver; the MySQL adapter and the export
-//! both use it.
+//! What differs between SQL dialects in the text Datadam writes: quoting,
+//! literals and the statements for row edits. Plain string work, no driver;
+//! the adapters, the export and the editors all use it.
 
+use super::DriverKind;
 use super::edit::{EditValue, RowEdit, RowKey};
 
-/// Wraps an identifier in backticks (escaping backticks inside it).
-pub fn quote_ident(ident: &str) -> String {
-    format!("`{}`", ident.replace('`', "``"))
+/// The SQL a server speaks. There is deliberately no default: whoever writes
+/// or reads SQL has to know whose it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    /// MySQL and MariaDB.
+    MySql,
+    Postgres,
 }
 
-pub fn table_ref(database: &str, table: &str) -> String {
-    format!("{}.{}", quote_ident(database), quote_ident(table))
-}
-
-/// `` `a` = ? AND `b` = ? `` and the key values that go with it.
-pub fn key_parts(key: &RowKey) -> (String, Vec<EditValue>) {
-    let cond = key
-        .0
-        .iter()
-        .map(|(c, _)| format!("{} = ?", quote_ident(c)))
-        .collect::<Vec<_>>()
-        .join(" AND ");
-    let values = key
-        .0
-        .iter()
-        .map(|(_, v)| EditValue::Text(v.clone()))
-        .collect();
-    (cond, values)
-}
-
-/// A WHERE condition matching exactly this key, for the data viewer.
-pub fn key_filter(key: &RowKey) -> String {
-    key.0
-        .iter()
-        .map(|(c, v)| {
-            format!(
-                "{} = {}",
-                quote_ident(c),
-                literal(&EditValue::Text(v.clone()))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" AND ")
-}
-
-/// The SQL for a row edit, with `?` placeholders, and the values that go
-/// with them in order.
-pub fn edit_sql(edit: &RowEdit) -> (String, Vec<EditValue>) {
-    match edit {
-        RowEdit::Update {
-            database,
-            table,
-            key,
-            set,
-        } => {
-            let assignments = set
-                .iter()
-                .map(|(c, _)| format!("{} = ?", quote_ident(c)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let (cond, key_values) = key_parts(key);
-            let sql = format!(
-                "UPDATE {} SET {assignments} WHERE {cond} LIMIT 1",
-                table_ref(database, table)
-            );
-            let params = set
-                .iter()
-                .map(|(_, v)| v.clone())
-                .chain(key_values)
-                .collect();
-            (sql, params)
-        }
-        RowEdit::Insert {
-            database,
-            table,
-            values,
-        } => {
-            let columns = values
-                .iter()
-                .map(|(c, _)| quote_ident(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let marks = vec!["?"; values.len()].join(", ");
-            let sql = format!(
-                "INSERT INTO {} ({columns}) VALUES ({marks})",
-                table_ref(database, table)
-            );
-            (sql, values.iter().map(|(_, v)| v.clone()).collect())
-        }
-        RowEdit::Delete {
-            database,
-            table,
-            key,
-        } => {
-            let (cond, key_values) = key_parts(key);
-            let sql = format!(
-                "DELETE FROM {} WHERE {cond} LIMIT 1",
-                table_ref(database, table)
-            );
-            (sql, key_values)
+impl DriverKind {
+    pub fn dialect(self) -> Dialect {
+        match self {
+            DriverKind::MySql | DriverKind::MariaDb => Dialect::MySql,
+            DriverKind::Postgres => Dialect::Postgres,
         }
     }
 }
 
-/// A MySQL string literal, for showing SQL to the user (never executed).
-pub fn literal(v: &EditValue) -> String {
-    match v {
-        EditValue::Null => "NULL".into(),
-        EditValue::Text(s) => {
-            let mut out = String::with_capacity(s.len() + 2);
-            out.push('\'');
-            for ch in s.chars() {
-                match ch {
-                    '\\' => out.push_str("\\\\"),
-                    '\'' => out.push_str("\\'"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    '\0' => out.push_str("\\0"),
-                    c => out.push(c),
+impl Dialect {
+    /// Quotes an identifier (escaping quotes inside it).
+    pub fn quote_ident(self, ident: &str) -> String {
+        match self {
+            Dialect::MySql => format!("`{}`", ident.replace('`', "``")),
+            Dialect::Postgres => format!("\"{}\"", ident.replace('"', "\"\"")),
+        }
+    }
+
+    pub fn table_ref(self, database: &str, table: &str) -> String {
+        format!("{}.{}", self.quote_ident(database), self.quote_ident(table))
+    }
+
+    /// A string literal, or `NULL`. For MySQL it only shows SQL to the user;
+    /// the PostgreSQL adapter executes it, as part of [`Self::key_filter`].
+    pub fn literal(self, v: &EditValue) -> String {
+        match (self, v) {
+            (_, EditValue::Null) => "NULL".into(),
+            (Dialect::MySql, EditValue::Text(s)) => mysql_string(s),
+            (Dialect::Postgres, EditValue::Text(s)) => postgres_string(s),
+        }
+    }
+
+    /// A whole binary value from its `0x…` preview.
+    pub fn binary_literal(self, preview: &str) -> String {
+        match self {
+            Dialect::MySql => preview.to_string(),
+            Dialect::Postgres => {
+                let hex = preview.strip_prefix("0x").unwrap_or(preview);
+                format!("'\\x{hex}'::bytea")
+            }
+        }
+    }
+
+    /// `` `a` = ? AND `b` = ? `` (`"a" = $1 AND "b" = $2`) and the key values
+    /// that go with it.
+    pub fn key_parts(self, key: &RowKey) -> (String, Vec<EditValue>) {
+        self.with_params(|value| self.key_condition(key, value))
+    }
+
+    /// A WHERE condition matching exactly this key, values included.
+    pub fn key_filter(self, key: &RowKey) -> String {
+        self.key_condition(key, &mut |v| self.literal(v))
+    }
+
+    /// The SQL for a row edit, with placeholders, and the values that go
+    /// with them in order.
+    pub fn edit_sql(self, edit: &RowEdit) -> (String, Vec<EditValue>) {
+        self.with_params(|value| self.write_edit(edit, value))
+    }
+
+    /// The SQL of a row edit with the values filled in, for display only.
+    pub fn preview_sql(self, edit: &RowEdit) -> String {
+        self.write_edit(edit, &mut |v| self.literal(v))
+    }
+
+    /// Lets `write` build SQL with a placeholder for every value, and
+    /// collects those values in the order they were written.
+    fn with_params(self, write: impl FnOnce(WriteValue<'_>) -> String) -> (String, Vec<EditValue>) {
+        let mut params = Vec::new();
+        let sql = write(&mut |v| {
+            params.push(v.clone());
+            match self {
+                Dialect::MySql => "?".into(),
+                Dialect::Postgres => format!("${}", params.len()),
+            }
+        });
+        (sql, params)
+    }
+
+    fn key_condition(self, key: &RowKey, value: WriteValue<'_>) -> String {
+        key.0
+            .iter()
+            .map(|(c, v)| {
+                let v = value(&EditValue::Text(v.clone()));
+                format!("{} = {v}", self.quote_ident(c))
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    }
+
+    fn write_edit(self, edit: &RowEdit, value: WriteValue<'_>) -> String {
+        // PostgreSQL has no LIMIT here; its adapter checks the row count.
+        let one_row = match self {
+            Dialect::MySql => " LIMIT 1",
+            Dialect::Postgres => "",
+        };
+        match edit {
+            RowEdit::Update {
+                database,
+                table,
+                key,
+                set,
+            } => {
+                // Before the key: placeholders are numbered as they appear.
+                let assignments = set
+                    .iter()
+                    .map(|(c, v)| format!("{} = {}", self.quote_ident(c), value(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let cond = self.key_condition(key, value);
+                format!(
+                    "UPDATE {} SET {assignments} WHERE {cond}{one_row}",
+                    self.table_ref(database, table)
+                )
+            }
+            RowEdit::Insert {
+                database,
+                table,
+                values,
+            } => {
+                let table = self.table_ref(database, table);
+                if values.is_empty() && self == Dialect::Postgres {
+                    return format!("INSERT INTO {table} DEFAULT VALUES");
                 }
+                let columns = values
+                    .iter()
+                    .map(|(c, _)| self.quote_ident(c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let values = values
+                    .iter()
+                    .map(|(_, v)| value(v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("INSERT INTO {table} ({columns}) VALUES ({values})")
             }
-            out.push('\'');
-            out
+            RowEdit::Delete {
+                database,
+                table,
+                key,
+            } => {
+                let cond = self.key_condition(key, value);
+                format!(
+                    "DELETE FROM {} WHERE {cond}{one_row}",
+                    self.table_ref(database, table)
+                )
+            }
         }
     }
 }
 
-/// The SQL of a row edit with the values filled in, for display only.
-pub fn preview_sql(edit: &RowEdit) -> String {
-    let (sql, params) = edit_sql(edit);
-    let mut params = params.iter();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut in_ident = false;
-    for ch in sql.chars() {
+/// How a statement writes a value: as a placeholder or as a literal.
+type WriteValue<'a> = &'a mut dyn FnMut(&EditValue) -> String;
+
+fn mysql_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
         match ch {
-            '`' => {
-                in_ident = !in_ident;
-                out.push(ch);
-            }
-            '?' if !in_ident => match params.next() {
-                Some(v) => out.push_str(&literal(v)),
-                None => out.push('?'),
-            },
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
             c => out.push(c),
         }
     }
+    out.push('\'');
     out
+}
+
+/// A plain string reads backslashes as they are only while the server's
+/// `standard_conforming_strings` is on; an `E` string always escapes them.
+/// So a value with a backslash gets an `E` string, and either is safe with
+/// any setting.
+fn postgres_string(s: &str) -> String {
+    let quoted = s.replace('\'', "''");
+    if quoted.contains('\\') {
+        format!("E'{}'", quoted.replace('\\', "\\\\"))
+    } else {
+        format!("'{quoted}'")
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Dialect::{MySql, Postgres};
     use super::*;
+
+    // The MySQL tests from before there were dialects call these.
+    fn quote_ident(ident: &str) -> String {
+        MySql.quote_ident(ident)
+    }
+
+    fn edit_sql(edit: &RowEdit) -> (String, Vec<EditValue>) {
+        MySql.edit_sql(edit)
+    }
+
+    fn preview_sql(edit: &RowEdit) -> String {
+        MySql.preview_sql(edit)
+    }
+
+    fn text(s: &str) -> EditValue {
+        EditValue::Text(s.into())
+    }
 
     fn key(pairs: &[(&str, &str)]) -> RowKey {
         RowKey(
@@ -226,5 +294,147 @@ mod tests {
     fn quotes_identifiers() {
         assert_eq!(quote_ident("users"), "`users`");
         assert_eq!(quote_ident("we`ird"), "`we``ird`");
+    }
+
+    #[test]
+    fn a_driver_has_its_dialect() {
+        assert_eq!(DriverKind::MySql.dialect(), MySql);
+        assert_eq!(DriverKind::MariaDb.dialect(), MySql);
+        assert_eq!(DriverKind::Postgres.dialect(), Postgres);
+    }
+
+    #[test]
+    fn table_refs_quote_both_names() {
+        assert_eq!(MySql.table_ref("d`b", "t"), "`d``b`.`t`");
+        assert_eq!(Postgres.table_ref("s\"x", "t`y"), "\"s\"\"x\".\"t`y\"");
+    }
+
+    #[test]
+    fn mysql_literals_escape_with_backslashes() {
+        assert_eq!(MySql.literal(&EditValue::Null), "NULL");
+        assert_eq!(
+            MySql.literal(&text("a'b\\c\nd\re\tf\0")),
+            r"'a\'b\\c\nd\re\tf\0'"
+        );
+    }
+
+    /// The PostgreSQL adapter executes these, so they are what keeps a value
+    /// from becoming SQL.
+    #[test]
+    fn postgres_literals_cannot_be_broken_out_of() {
+        for (value, sql) in [
+            ("", "''"),
+            ("plain", "'plain'"),
+            ("O'Brien", "'O''Brien'"),
+            ("' OR 1=1 --", "''' OR 1=1 --'"),
+            // With a backslash the string must read the same whether or not
+            // standard_conforming_strings is on.
+            (r"C:\tmp", r"E'C:\\tmp'"),
+            (r"\", r"E'\\'"),
+            (r"\'", r"E'\\'''"),
+            (r"'\", r"E'''\\'"),
+            (r"\' OR 1=1 --", r"E'\\'' OR 1=1 --'"),
+            (r"\\''", r"E'\\\\'''''"),
+            ("line\n\ttab", "'line\n\ttab'"),
+            ("$$ é 漢", "'$$ é 漢'"),
+        ] {
+            assert_eq!(Postgres.literal(&text(value)), sql, "{value:?}");
+        }
+        assert_eq!(Postgres.literal(&EditValue::Null), "NULL");
+    }
+
+    #[test]
+    fn key_filters_quote_names_and_values() {
+        let k = key(&[("a\"b`c", r"x'\"), ("n", "1")]);
+        assert_eq!(
+            Postgres.key_filter(&k),
+            r#""a""b`c" = E'x''\\' AND "n" = '1'"#
+        );
+        assert_eq!(MySql.key_filter(&k), r#"`a"b``c` = 'x\'\\' AND `n` = '1'"#);
+    }
+
+    #[test]
+    fn key_parts_hold_a_parameter_per_column() {
+        let k = key(&[("a", "1"), ("b", "x")]);
+        let values = vec![text("1"), text("x")];
+        assert_eq!(
+            MySql.key_parts(&k),
+            ("`a` = ? AND `b` = ?".into(), values.clone())
+        );
+        assert_eq!(
+            Postgres.key_parts(&k),
+            (r#""a" = $1 AND "b" = $2"#.into(), values)
+        );
+    }
+
+    #[test]
+    fn binary_literals_come_from_the_preview() {
+        assert_eq!(MySql.binary_literal("0xDEAD"), "0xDEAD");
+        assert_eq!(Postgres.binary_literal("0xDEAD"), r"'\xDEAD'::bytea");
+    }
+
+    #[test]
+    fn postgres_counts_parameters_over_the_whole_update() {
+        let edit = RowEdit::Update {
+            database: "s".into(),
+            table: "t".into(),
+            key: key(&[("k1", "1"), ("k2", "x")]),
+            set: vec![("a".into(), EditValue::Null), ("b".into(), text("y"))],
+        };
+        let (sql, params) = Postgres.edit_sql(&edit);
+        assert_eq!(
+            sql,
+            r#"UPDATE "s"."t" SET "a" = $1, "b" = $2 WHERE "k1" = $3 AND "k2" = $4"#
+        );
+        assert_eq!(params, [EditValue::Null, text("y"), text("1"), text("x")]);
+    }
+
+    #[test]
+    fn postgres_inserts_and_deletes() {
+        let insert = |values| RowEdit::Insert {
+            database: "s".into(),
+            table: "t".into(),
+            values,
+        };
+        let edit = insert(vec![("a".into(), text("1")), ("b".into(), EditValue::Null)]);
+        assert_eq!(
+            Postgres.edit_sql(&edit),
+            (
+                r#"INSERT INTO "s"."t" ("a", "b") VALUES ($1, $2)"#.into(),
+                vec![text("1"), EditValue::Null]
+            )
+        );
+        let empty = (r#"INSERT INTO "s"."t" DEFAULT VALUES"#.to_string(), vec![]);
+        assert_eq!(Postgres.edit_sql(&insert(vec![])), empty);
+        let delete = RowEdit::Delete {
+            database: "s".into(),
+            table: "t".into(),
+            key: key(&[("id", "42")]),
+        };
+        assert_eq!(
+            Postgres.edit_sql(&delete),
+            (
+                r#"DELETE FROM "s"."t" WHERE "id" = $1"#.into(),
+                vec![text("42")]
+            )
+        );
+    }
+
+    #[test]
+    fn a_preview_leaves_parameter_look_alikes_alone() {
+        let edit = RowEdit::Update {
+            database: "s".into(),
+            table: "we$1rd".into(),
+            key: key(&[("id", "$1")]),
+            set: vec![("a?".into(), text(r"$2 ? \'"))],
+        };
+        assert_eq!(
+            Postgres.preview_sql(&edit),
+            r#"UPDATE "s"."we$1rd" SET "a?" = E'$2 ? \\''' WHERE "id" = '$1'"#
+        );
+        assert_eq!(
+            MySql.preview_sql(&edit),
+            r"UPDATE `s`.`we$1rd` SET `a?` = '$2 ? \\\'' WHERE `id` = '$1' LIMIT 1"
+        );
     }
 }

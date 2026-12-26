@@ -8,8 +8,8 @@ use iced::{Alignment, Element, Fill, Length};
 
 use crate::ui::style;
 use crate::worker::TabId;
-use datadam_core::domain::ResultSet;
 use datadam_core::domain::export::{Block, Format, Options, export};
+use datadam_core::domain::{Dialect, ResultSet};
 
 /// Lines of the preview.
 const PREVIEW_ROWS: usize = 10;
@@ -22,6 +22,8 @@ pub enum Scope {
 
 pub struct ExportDialog {
     pub tab: TabId,
+    /// The SQL of the connection the result came from.
+    dialect: Dialect,
     pub scope: Scope,
     pub format: Format,
     pub header: bool,
@@ -67,6 +69,7 @@ pub enum ExportAction {
 impl ExportDialog {
     pub fn new(
         tab: TabId,
+        dialect: Dialect,
         rs: &ResultSet,
         selection: Option<Block>,
         table: String,
@@ -74,6 +77,7 @@ impl ExportDialog {
     ) -> Self {
         let mut dialog = Self {
             tab,
+            dialect,
             scope: if selection.is_some() {
                 Scope::Selection
             } else {
@@ -117,6 +121,7 @@ impl ExportDialog {
         Options {
             header: self.header || !self.format.header_optional(),
             table: self.table.clone(),
+            dialect: self.dialect,
         }
     }
 
@@ -196,7 +201,7 @@ impl ExportDialog {
             options = options.push(
                 row![
                     text("Table"),
-                    text_input("`table`", &self.table)
+                    text_input(&self.dialect.quote_ident("table"), &self.table)
                         .font(style::MONO)
                         .on_input(ExportMessage::Table),
                 ]
@@ -287,7 +292,14 @@ mod tests {
     }
 
     fn dialog(selection: Option<Block>) -> ExportDialog {
-        ExportDialog::new(1, &rs(), selection, "`d`.`t`".into(), "t".into())
+        ExportDialog::new(
+            1,
+            Dialect::MySql,
+            &rs(),
+            selection,
+            "`d`.`t`".into(),
+            "t".into(),
+        )
     }
 
     fn copied(d: &mut ExportDialog) -> String {
@@ -335,6 +347,7 @@ mod tests {
             &Options {
                 header: true,
                 table: "`d`.`t`".into(),
+                dialect: Dialect::MySql,
             },
         );
         assert_eq!(copied(&mut d), expected);

@@ -14,11 +14,10 @@ use mysql_async::{
     Column, Conn, Opts, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value,
 };
 
-use datadam_core::domain::dialect::{edit_sql, key_parts, quote_ident, table_ref};
 use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnectionConfig, ConnectionMode, DriverKind,
-    EditValue, ForeignKey, IndexInfo, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo,
-    TableKind, TableProps, TableStructure,
+    Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect,
+    DriverKind, EditValue, ForeignKey, IndexInfo, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo,
+    TableInfo, TableKind, TableProps, TableStructure,
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::{Connector, Database, Session};
@@ -26,6 +25,8 @@ use datadam_core::ports::{Connector, Database, Session};
 /// A row of `information_schema.TABLES`: name, type, engine, rows, comment.
 type TableRow = (String, String, Option<String>, Option<u64>, Option<String>);
 
+/// Both servers share one dialect.
+const SQL: Dialect = Dialect::MySql;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BINARY_CHARSET: u16 = 63;
 const MAX_CELL_CHARS: usize = 10_000;
@@ -212,7 +213,7 @@ impl MySqlConnection {
         let count: Option<u64> = conn
             .query_first(format!(
                 "SELECT COUNT(*) FROM {}",
-                table_ref(database, table)
+                SQL.table_ref(database, table)
             ))
             .await?;
         Ok(count.unwrap_or(0))
@@ -282,8 +283,8 @@ impl MySqlConnection {
         let ddl_row: Option<Row> = conn
             .query_first(format!(
                 "SHOW CREATE TABLE {}.{}",
-                quote_ident(database),
-                quote_ident(table)
+                SQL.quote_ident(database),
+                SQL.quote_ident(table)
             ))
             .await?;
         let ddl = ddl_row
@@ -317,8 +318,8 @@ impl MySqlConnection {
     ) -> String {
         let mut sql = format!(
             "SELECT * FROM {}.{}",
-            quote_ident(database),
-            quote_ident(table)
+            SQL.quote_ident(database),
+            SQL.quote_ident(table)
         );
         if !filter.trim().is_empty() {
             sql.push_str(&format!(" WHERE {}", filter.trim()));
@@ -334,7 +335,7 @@ impl MySqlConnection {
         let (cond, params) = key_condition(key);
         let sql = format!(
             "SELECT * FROM {} WHERE {cond} LIMIT 2",
-            table_ref(database, table)
+            SQL.table_ref(database, table)
         );
         let mut conn = self.pool.get_conn().await?;
         let rows: Vec<Row> = conn.exec(sql, params).await?;
@@ -394,7 +395,7 @@ impl MySqlConnection {
         let (cond, params) = key_condition(key);
         let sql = format!(
             "SELECT * FROM {} WHERE {cond} LIMIT 1",
-            table_ref(database, table)
+            SQL.table_ref(database, table)
         );
         let mut conn = self.pool.get_conn().await?;
         let row: Option<Row> = conn.exec_first(sql, params).await?;
@@ -411,7 +412,7 @@ impl MySqlConnection {
         {
             bail!("Nothing to update");
         }
-        let (sql, params) = edit_sql(edit);
+        let (sql, params) = SQL.edit_sql(edit);
         let mut conn = self.pool.get_conn().await?;
         conn.exec_drop(
             sql,
@@ -434,7 +435,7 @@ impl MySqlConnection {
                 let (cond, params) = key_condition(key);
                 let sql = format!(
                     "SELECT 1 FROM {} WHERE {cond} LIMIT 1",
-                    table_ref(database, table)
+                    SQL.table_ref(database, table)
                 );
                 let found: Option<u8> = conn.exec_first(sql, params).await?;
                 if found.is_none() {
@@ -609,7 +610,7 @@ fn db_error(e: anyhow::Error) -> DbError {
 
 /// The key condition with its values as driver parameters.
 fn key_condition(key: &RowKey) -> (String, Params) {
-    let (cond, values) = key_parts(key);
+    let (cond, values) = SQL.key_parts(key);
     (
         cond,
         Params::Positional(values.iter().map(to_value).collect()),
@@ -738,7 +739,8 @@ async fn run_sql(
     max_rows: usize,
 ) -> Result<Vec<ResultSet>> {
     if let Some(db) = database.filter(|d| !d.is_empty()) {
-        conn.query_drop(format!("USE {}", quote_ident(db))).await?;
+        conn.query_drop(format!("USE {}", SQL.quote_ident(db)))
+            .await?;
     }
 
     let mut mark = Instant::now();

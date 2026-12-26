@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::domain::{Cell, ResultSet};
+use crate::domain::{Cell, Dialect, EditValue, ResultSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -114,6 +114,8 @@ pub struct Options {
     pub header: bool,
     /// Table for SQL INSERT, used as given (already quoted).
     pub table: String,
+    /// Whose SQL to write for SQL INSERT.
+    pub dialect: Dialect,
 }
 
 /// The cells of `block` (clamped to `rs`) as text in `format`.
@@ -145,7 +147,7 @@ pub fn export(rs: &ResultSet, block: &Block, format: Format, opts: &Options) -> 
                 .iter()
                 .map(|row| &row[block.cols.start.min(row.len())..block.cols.end.min(row.len())])
                 .collect();
-            sql_insert(&names, &cells, &opts.table)
+            sql_insert(&names, &cells, opts)
         }
         Format::Html => html(&names, &rows, opts.header),
     }
@@ -260,12 +262,11 @@ fn json(names: &[&str], rows: &[Vec<Option<&str>>]) -> String {
     }
 }
 
-fn sql_insert(names: &[&str], rows: &[&[Cell]], table: &str) -> String {
-    use super::dialect::{literal, quote_ident};
-    use crate::domain::EditValue;
+fn sql_insert(names: &[&str], rows: &[&[Cell]], opts: &Options) -> String {
+    let Options { table, dialect, .. } = opts;
     let columns = names
         .iter()
-        .map(|n| quote_ident(n))
+        .map(|n| dialect.quote_ident(n))
         .collect::<Vec<_>>()
         .join(", ");
     rows.iter()
@@ -278,16 +279,16 @@ fn sql_insert(names: &[&str], rows: &[&[Cell]], table: &str) -> String {
                 .zip(names)
                 .map(|(cell, name)| match cell {
                     Cell::Null => "NULL".to_string(),
-                    Cell::Text(s) => literal(&EditValue::Text(s.clone())),
+                    Cell::Text(s) => dialect.literal(&EditValue::Text(s.clone())),
                     Cell::Binary { len, preview } if preview.ends_with('…') => {
                         skipped.push(format!(
                             "{}: BLOB of {len} bytes not exported",
-                            quote_ident(name)
+                            dialect.quote_ident(name)
                         ));
                         "NULL".to_string()
                     }
                     Cell::Binary { len: 0, .. } => "''".to_string(),
-                    Cell::Binary { preview, .. } => preview.clone(),
+                    Cell::Binary { preview, .. } => dialect.binary_literal(preview),
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -357,6 +358,7 @@ mod tests {
         Options {
             header,
             table: "`d`.`t`".into(),
+            dialect: Dialect::MySql,
         }
     }
 
@@ -446,6 +448,36 @@ mod tests {
             lines[1].ends_with("; -- `name`: BLOB of 100 bytes not exported"),
             "{}",
             lines[1]
+        );
+    }
+
+    #[test]
+    fn sql_insert_follows_the_dialect() {
+        let mut rs = rs();
+        rs.rows[0][1] = Cell::Binary {
+            len: 2,
+            preview: "0xDEAD".into(),
+        };
+        rs.rows[0][2] = Cell::Text("it's\nC:\\".into());
+        rs.rows[1][1] = Cell::Binary {
+            len: 0,
+            preview: "0x".into(),
+        };
+        let opts = Options {
+            header: true,
+            table: "\"s\".\"t\"".into(),
+            dialect: Dialect::Postgres,
+        };
+        assert_eq!(
+            export(&rs, &Block::all(&rs), Format::SqlInsert, &opts),
+            concat!(
+                r#"INSERT INTO "s"."t" ("id", "name", "note") VALUES ('1', '\xDEAD'::bytea, E'it''s"#,
+                "\n",
+                r"C:\\');",
+                "\n",
+                r#"INSERT INTO "s"."t" ("id", "name", "note") VALUES ('2', '', '<x> & y');"#,
+                "\n",
+            )
         );
     }
 

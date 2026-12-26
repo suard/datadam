@@ -94,19 +94,14 @@ impl App {
         if !rs.has_rows() {
             return;
         }
+        let dialect = self.dialect(t.conn);
         let (table, stem) = match &t.kind {
-            TabKind::Data(d) => (
-                format!(
-                    "{}.{}",
-                    datadam_core::domain::dialect::quote_ident(&d.database),
-                    datadam_core::domain::dialect::quote_ident(&d.table)
-                ),
-                d.table.clone(),
-            ),
-            _ => ("`result`".to_string(), "result".to_string()),
+            TabKind::Data(d) => (dialect.table_ref(&d.database, &d.table), d.table.clone()),
+            _ => (dialect.quote_ident("result"), "result".to_string()),
         };
         let generation = t.kind.query().map_or(0, |q| q.generation);
-        let mut dialog = ExportDialog::new(tab, rs, self.selection_block(tab), table, stem);
+        let mut dialog =
+            ExportDialog::new(tab, dialect, rs, self.selection_block(tab), table, stem);
         dialog.generation = generation;
         self.export_dialog = Some(dialog);
         self.export_opened = Some(self.motion.now);

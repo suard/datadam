@@ -38,11 +38,12 @@ use crate::ui::results::{result_to_tsv, row_to_tsv};
 use crate::ui::row_editor::{FieldSpec, Mode, RowEditor, RowEditorAction, RowEditorMessage};
 use crate::ui::widgets::Pointer;
 use crate::worker::{Request, Response, TabId, Worker};
-use datadam_core::domain::dialect;
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::sql;
-use datadam_core::domain::{AppConfig, ConnId, ConnectionConfig, ConnectionMode, DriverKind};
+use datadam_core::domain::{
+    AppConfig, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind,
+};
 use datadam_core::domain::{
     Cell, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps, TableStructure,
 };

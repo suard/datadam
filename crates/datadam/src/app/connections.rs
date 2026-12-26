@@ -63,6 +63,14 @@ impl App {
         self.config.get(id).map(|c| c.mode).unwrap_or_default()
     }
 
+    /// The SQL a connection speaks, from its saved config. When that is gone
+    /// nothing can run on it, so the answer no longer matters.
+    pub fn dialect(&self, id: ConnId) -> Dialect {
+        self.config
+            .get(id)
+            .map_or(Dialect::MySql, |c| c.driver.dialect())
+    }
+
     pub(super) fn save_config(&mut self) {
         if let Err(e) = self.config_store.save(&self.config) {
             self.log(format!("Saving failed: {e:#}"));
