@@ -9,6 +9,7 @@
 //! - `keys`: panes, arrow keys and shortcuts
 //! - `navigator`: the tree on the left
 //! - `connections`: connecting, passwords, the connection dialog
+//! - `connector`: the adapter that fits a connection's type
 //! - `query`: the SQL editor; `data`: the data viewer and row edits;
 //!   `structure`: the Structure tab; `grid`: the result grid
 //! - `peek`: foreign keys and the peek window; `exporting`: the export dialog
@@ -57,6 +58,7 @@ use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, Tx
 
 mod actions;
 mod connections;
+pub mod connector;
 mod data;
 mod exporting;
 mod grid;

@@ -699,6 +699,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_table_filter_is_read_in_the_servers_dialect() {
+        let db = Arc::new(FakeDatabase::with_flavor(DriverKind::Postgres));
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::Postgres);
+        connect(&worker, &cfg).await;
+        let select = |filter: &str| Request::SelectTable {
+            conn: cfg.id,
+            tab: 1,
+            database: "shop".into(),
+            table: "orders".into(),
+            filter: filter.into(),
+            order_by: String::new(),
+            limit: 10,
+            mode: ConnectionMode::ReadOnly,
+        };
+        // MySQL reads one long string here, PostgreSQL a DROP TABLE.
+        let resp = worker.run(select(r"a = 'x\'; DROP TABLE t; --'")).await;
+        assert!(matches!(resp, Response::QueryDone { result: Err(_), .. }));
+        // MySQL sees no write in this one.
+        let resp = worker.run(select("nextval('s') > 0")).await;
+        assert!(matches!(resp, Response::QueryDone { result: Err(_), .. }));
+        assert!(executed(&db).is_empty());
+
+        let resp = worker.run(select("a = $$;$$")).await;
+        assert!(matches!(resp, Response::QueryDone { result: Ok(_), .. }));
+    }
+
+    #[tokio::test]
     async fn saving_an_empty_password_removes_it() {
         let db = Arc::new(FakeDatabase::default());
         let (worker, _, secrets) = worker(&db);

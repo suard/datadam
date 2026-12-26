@@ -7,6 +7,7 @@ edition.workspace = true
 datadam-core.workspace = true
 datadam-infra.workspace = true
 datadam-mysql.workspace = true
+async-trait.workspace = true
 iced.workspace = true
 jiff.workspace = true
 rfd.workspace = true
