@@ -4,8 +4,9 @@
 use datadam_core::domain::{Dialect, EditValue};
 
 const SQL: Dialect = Dialect::Postgres;
-const HEADER: &str = "-- Rebuilt from the catalog. Owner, grants, triggers, policies and storage \
-                      options are not included.";
+const HEADER: &str = "-- Rebuilt from the catalog. Not included: owner, grants, triggers, policies, \
+                      storage options, sequences and their options, options of foreign tables, and \
+                      changes a child table or partition makes to inherited columns.";
 
 /// What the catalog says about a table or view. Names in the SQL fragments
 /// (types, expressions, definitions) are already quoted and qualified.
@@ -201,8 +202,9 @@ mod tests {
         let (header, body) = ddl.split_once('\n').unwrap();
         assert_eq!(
             header,
-            "-- Rebuilt from the catalog. Owner, grants, triggers, policies and storage \
-             options are not included."
+            "-- Rebuilt from the catalog. Not included: owner, grants, triggers, policies, \
+             storage options, sequences and their options, options of foreign tables, and \
+             changes a child table or partition makes to inherited columns."
         );
         body.into()
     }
