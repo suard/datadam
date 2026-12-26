@@ -2,10 +2,13 @@
 //! connection. Each script here means something else in MySQL, so a call site
 //! that forgets the dialect makes its test fail.
 
-use datadam::app::{Action, App, Menu, Message, OpenMenu, SqlTab, TabKind};
+use datadam::app::{
+    Action, App, MainPane, Menu, Message, OpenMenu, SqlTab, StructureView, TabKind,
+};
 use datadam::worker::Response;
 use datadam_core::domain::{
     Cell, ColumnMeta, ConnId, ConnectionConfig, ConnectionMode, DriverKind, ResultSet,
+    TableStructure,
 };
 use datadam_core::ports::Database;
 use datadam_core::testing::FakeDatabase;
@@ -163,4 +166,77 @@ fn an_export_of_a_query_quotes_its_made_up_table() {
     let _ = app.update(Message::OpenExport(tab));
     let dialog = app.export_dialog.as_ref().expect("export dialog");
     assert_eq!(dialog.table, r#""result""#);
+}
+
+/// The DDL view of the Structure tab. Only the colours tell the dialects apart
+/// there, so this compares pictures: the same DDL on either type of connection.
+#[test]
+fn the_ddl_view_colours_what_postgres_reads() {
+    let same_picture = |ddl: &str| {
+        let hash = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ddl-view");
+        for file in std::fs::read_dir(env!("CARGO_TARGET_TMPDIR")).unwrap() {
+            let path = file.unwrap().path();
+            if path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("ddl-view")
+            {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        // The first picture is saved, the second compared with it.
+        let same = [DriverKind::MySql, DriverKind::Postgres].map(|kind| {
+            let app = ddl_view(kind, ddl);
+            let mut ui = iced_test::Simulator::with_size(
+                datadam::ui::style::settings(),
+                (800.0, 500.0),
+                app.view(),
+            );
+            ui.find("Copy DDL").expect("the DDL view");
+            let picture = ui.snapshot(&iced::Theme::Dark).unwrap();
+            picture.matches_hash(&hash).unwrap()
+        });
+        same[0] && same[1]
+    };
+    assert!(
+        same_picture("CREATE TABLE t (id int)"),
+        "nothing else differs"
+    );
+    // A name to PostgreSQL, a string to MySQL.
+    assert!(!same_picture(r#"CREATE TABLE "t" (id int)"#));
+}
+
+/// The Structure tab on its DDL, filling the window: the navigator names the
+/// type of the connection.
+fn ddl_view(kind: DriverKind, ddl: &str) -> App {
+    let mut app = App::new(datadam_core::testing::ports());
+    app.motion.enabled = false;
+    let mut c = ConnectionConfig::new(kind);
+    c.name = "Shop".into();
+    c.password = "secret".into();
+    let id = c.id;
+    app.config.upsert(c);
+    let _ = app.update(Message::Do(Action::OpenStructure {
+        conn: id,
+        database: "shop".into(),
+        table: "t".into(),
+    }));
+    let tab = app.active_tab.unwrap();
+    let structure = TableStructure {
+        columns: Vec::new(),
+        indexes: Vec::new(),
+        ddl: ddl.into(),
+    };
+    let _ = app.update(Message::Worker(Response::Structure(tab, Ok(structure))));
+    let _ = app.update(Message::StructureView(tab, StructureView::Ddl));
+    let (pane, _) = app
+        .panes
+        .iter()
+        .find(|(_, p)| matches!(p, MainPane::Center))
+        .expect("the tabs");
+    let pane = *pane;
+    app.panes.maximize(pane);
+    app
 }
