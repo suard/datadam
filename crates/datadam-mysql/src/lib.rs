@@ -45,6 +45,9 @@ impl Connector for MySqlConnector {
                     e => e,
                 }),
             },
+            DriverKind::Postgres => Err(DbError::Other(
+                "The MySQL adapter cannot open a PostgreSQL connection".into(),
+            )),
         }
     }
 }
@@ -856,6 +859,13 @@ impl Session for MySqlSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refuses_a_postgres_connection() {
+        let cfg = ConnectionConfig::new(DriverKind::Postgres);
+        let refused = MySqlConnector.connect(&cfg).await.err();
+        assert!(matches!(refused, Some(DbError::Other(_))), "{refused:?}");
+    }
 
     #[test]
     fn formats_values() {

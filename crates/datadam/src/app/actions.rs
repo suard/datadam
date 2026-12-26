@@ -69,7 +69,7 @@ impl App {
                 sql,
             } => {
                 let database =
-                    database.or_else(|| self.config.get(conn).and_then(|c| c.database.clone()));
+                    database.or_else(|| self.config.get(conn).and_then(|c| c.default_schema()));
                 let title = format!(
                     "SQL: {}{}",
                     self.conn_name(conn),

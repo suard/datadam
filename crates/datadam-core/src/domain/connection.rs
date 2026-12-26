@@ -9,20 +9,33 @@ pub type ConnId = u64;
 pub enum DriverKind {
     MySql,
     MariaDb,
+    Postgres,
 }
 
 impl DriverKind {
+    /// The kinds a user can pick. PostgreSQL joins once its adapter is wired in.
     pub const ALL: [DriverKind; 2] = [DriverKind::MySql, DriverKind::MariaDb];
 
     pub fn label(self) -> &'static str {
         match self {
             DriverKind::MySql => "MySQL",
             DriverKind::MariaDb => "MariaDB",
+            DriverKind::Postgres => "PostgreSQL",
         }
     }
 
     pub fn default_port(self) -> u16 {
-        3306
+        match self {
+            DriverKind::MySql | DriverKind::MariaDb => 3306,
+            DriverKind::Postgres => 5432,
+        }
+    }
+
+    pub fn default_user(self) -> &'static str {
+        match self {
+            DriverKind::MySql | DriverKind::MariaDb => "root",
+            DriverKind::Postgres => "postgres",
+        }
     }
 }
 
@@ -124,7 +137,7 @@ impl ConnectionConfig {
             driver,
             host: "localhost".into(),
             port: driver.default_port(),
-            user: "root".into(),
+            user: driver.default_user().into(),
             password: String::new(),
             save_password: true,
             database: None,
@@ -139,6 +152,16 @@ impl ConnectionConfig {
             format!("{}@{}:{}", self.user, self.host, self.port)
         } else {
             self.name.clone()
+        }
+    }
+
+    /// The schema a new SQL tab starts in. A PostgreSQL connection names a
+    /// database, which holds schemas and is not one: the server's own search
+    /// path applies.
+    pub fn default_schema(&self) -> Option<String> {
+        match self.driver {
+            DriverKind::MySql | DriverKind::MariaDb => self.database.clone(),
+            DriverKind::Postgres => None,
         }
     }
 }
@@ -206,5 +229,31 @@ mod tests {
         assert!(json.contains(r#""mode":"read_only""#), "{json}");
         let back: ConnectionConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.mode, ConnectionMode::ReadOnly);
+    }
+
+    #[test]
+    fn a_postgres_connection_starts_with_its_own_defaults() {
+        let cfg = ConnectionConfig::new(DriverKind::Postgres);
+        assert_eq!((cfg.port, cfg.user.as_str()), (5432, "postgres"));
+        assert_eq!(cfg.driver.label(), "PostgreSQL");
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        assert_eq!((cfg.port, cfg.user.as_str()), (3306, "root"));
+    }
+
+    #[test]
+    fn postgres_is_not_offered_yet() {
+        assert!(!DriverKind::ALL.contains(&DriverKind::Postgres));
+    }
+
+    #[test]
+    fn only_a_mysql_database_is_a_schema() {
+        let schema = |driver| {
+            let mut cfg = ConnectionConfig::new(driver);
+            cfg.database = Some("shop".into());
+            cfg.default_schema()
+        };
+        assert_eq!(schema(DriverKind::MySql).as_deref(), Some("shop"));
+        assert_eq!(schema(DriverKind::MariaDb).as_deref(), Some("shop"));
+        assert_eq!(schema(DriverKind::Postgres), None);
     }
 }
