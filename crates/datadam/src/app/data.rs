@@ -165,16 +165,22 @@ impl App {
         if self.rows_editable(tab).is_err() {
             return;
         }
-        let Some(specs) = d.field_specs(self.dialect(conn)) else {
+        let Some(columns) = d.columns() else {
             return;
         };
         let cautious = self
             .mode(conn)
             .confirms_writes()
             .then(|| self.conn_name(conn));
-        let editor = RowEditor::new(tab, d.database.clone(), d.table.clone(), specs, mode)
-            .with_dialect(self.dialect(conn))
-            .with_caution(cautious);
+        let editor = RowEditor::new(
+            tab,
+            d.database.clone(),
+            d.table.clone(),
+            self.dialect(conn),
+            columns,
+            mode,
+        )
+        .with_caution(cautious);
         if let Some(key) = editor.fetch_key() {
             let req = Request::FetchRow {
                 conn,

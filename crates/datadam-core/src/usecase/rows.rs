@@ -83,7 +83,7 @@ pub struct FieldSpec {
     pub is_key: bool,
     pub auto_increment: bool,
     pub default: Option<String>,
-    /// BLOB-like columns are shown but never written.
+    /// BLOB-like columns (`bytea` in PostgreSQL) are shown but never written.
     pub binary: bool,
     /// Long text types get a multi-line editor.
     pub long_text: bool,
@@ -98,16 +98,44 @@ pub struct FieldSpec {
 pub enum InputKind {
     #[default]
     Text,
-    /// `tinyint(1)`, MySQL's BOOLEAN: a checkbox for 0 and 1.
+    /// A checkbox: `tinyint(1)`, MySQL's BOOLEAN, or PostgreSQL's `boolean`.
     Bool,
     Date,
     Time,
-    /// `DATETIME` and `TIMESTAMP`.
+    /// `DATETIME` and `TIMESTAMP`, but not PostgreSQL's with a time zone.
     DateTime,
 }
 
 impl InputKind {
-    fn of(column_type: &str) -> Self {
+    fn of(dialect: Dialect, column_type: &str) -> Self {
+        match dialect {
+            Dialect::MySql => Self::of_mysql(column_type),
+            Dialect::Postgres => Self::of_postgres(column_type),
+        }
+    }
+
+    /// Reads a type as `format_type` writes it, by its whole name: the user's
+    /// own types may be called anything. The picker cannot read an offset and
+    /// would drop it, so a type with a time zone stays text.
+    fn of_postgres(column_type: &str) -> Self {
+        // `time(3) without time zone`: the precision sits in the middle.
+        let name = match column_type.split_once('(') {
+            Some((start, rest)) => match rest.split_once(')') {
+                Some((_, end)) => format!("{start}{end}"),
+                None => column_type.to_string(),
+            },
+            None => column_type.to_string(),
+        };
+        match name.as_str() {
+            "boolean" => Self::Bool,
+            "date" => Self::Date,
+            "time without time zone" => Self::Time,
+            "timestamp without time zone" => Self::DateTime,
+            _ => Self::Text,
+        }
+    }
+
+    fn of_mysql(column_type: &str) -> Self {
         let ty = column_type.trim().to_ascii_lowercase();
         let base = ty.split(['(', ' ']).next().unwrap_or("");
         match base {
@@ -122,20 +150,28 @@ impl InputKind {
 }
 
 impl FieldSpec {
-    /// PostgreSQL types are still read as MySQL's; the way booleans are
-    /// written is not.
     pub fn for_column(dialect: Dialect, c: &ColumnInfo) -> Self {
-        let ty = c.column_type.to_ascii_lowercase();
-        let binary = [
-            "blob",
-            "binary",
-            "geometry",
-            "point",
-            "linestring",
-            "polygon",
-        ]
-        .iter()
-        .any(|t| ty.contains(t));
+        let (binary, long_text) = match dialect {
+            Dialect::MySql => {
+                let ty = c.column_type.to_ascii_lowercase();
+                let binary = [
+                    "blob",
+                    "binary",
+                    "geometry",
+                    "point",
+                    "linestring",
+                    "polygon",
+                ]
+                .iter()
+                .any(|t| ty.contains(t));
+                (binary, !binary && (ty.contains("text") || ty == "json"))
+            }
+            // Whole names: an enum may be called `checkpoint`.
+            Dialect::Postgres => (
+                c.column_type == "bytea",
+                matches!(c.column_type.as_str(), "text" | "json" | "jsonb" | "xml"),
+            ),
+        };
         Self {
             name: c.name.clone(),
             column_type: c.column_type.clone(),
@@ -144,8 +180,8 @@ impl FieldSpec {
             auto_increment: c.extra.to_ascii_lowercase().contains("auto_increment"),
             default: c.default.clone(),
             binary,
-            long_text: !binary && (ty.contains("text") || ty == "json"),
-            input: InputKind::of(&c.column_type),
+            long_text,
+            input: InputKind::of(dialect, &c.column_type),
             dialect,
         }
     }
@@ -385,6 +421,59 @@ mod tests {
             (postgres.bool_text(true), postgres.bool_text(false)),
             ("true", "false")
         );
+    }
+
+    #[test]
+    fn postgres_types_pick_their_input() {
+        use InputKind::*;
+        for (ty, kind) in [
+            ("boolean", Bool),
+            ("date", Date),
+            ("time without time zone", Time),
+            ("time(3) without time zone", Time),
+            ("timestamp without time zone", DateTime),
+            ("timestamp(6) without time zone", DateTime),
+            // The picker cannot read an offset and would drop it.
+            ("time with time zone", Text),
+            ("time(3) with time zone", Text),
+            ("timestamp with time zone", Text),
+            ("timestamp(6) with time zone", Text),
+            ("boolean[]", Text),
+            ("date[]", Text),
+            ("timestamp without time zone[]", Text),
+            // MySQL's name for a boolean, and types that only look like one.
+            ("tinyint(1)", Text),
+            ("date_range", Text),
+            ("shop.date", Text),
+            ("\"boolean\"", Text),
+            ("interval", Text),
+            ("integer", Text),
+        ] {
+            let spec = FieldSpec::for_column(Dialect::Postgres, &column(ty));
+            assert_eq!(spec.input, kind, "{ty}");
+            assert!(spec.writable() && !spec.long_text, "{ty}");
+        }
+    }
+
+    #[test]
+    fn only_bytea_is_binary_in_postgres() {
+        let spec = |ty| FieldSpec::for_column(Dialect::Postgres, &column(ty));
+        assert!(!spec("bytea").writable());
+        assert!(spec("bytea").skipped_in_copy());
+        for ty in ["checkpoint", "point", "polygon", "blob_kind", "bytea[]"] {
+            assert!(spec(ty).writable(), "{ty}");
+        }
+    }
+
+    #[test]
+    fn long_postgres_types_get_several_lines() {
+        let spec = |ty| FieldSpec::for_column(Dialect::Postgres, &column(ty));
+        for ty in ["text", "json", "jsonb", "xml"] {
+            assert!(spec(ty).long_text, "{ty}");
+        }
+        for ty in ["text[]", "character varying(50)", "context", "bytea"] {
+            assert!(!spec(ty).long_text, "{ty}");
+        }
     }
 
     fn input(value: EditValue, original: EditValue) -> FieldInput {

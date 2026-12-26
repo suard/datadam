@@ -2,6 +2,7 @@
 //! `App::update` for a PostgreSQL connection.
 
 use datadam::app::{Action, App, Message, TabKind};
+use datadam::ui::row_editor::RowEditorMessage;
 use datadam::worker::Response;
 use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet};
 use datadam_core::domain::{ColumnInfo, IndexInfo, TableStructure};
@@ -11,15 +12,17 @@ use datadam_core::testing::FakeDatabase;
 
 /// An app connected to a PostgreSQL server, database `shop_db`.
 fn app() -> (App, ConnId) {
+    app_on(DriverKind::Postgres)
+}
+
+fn app_on(kind: DriverKind) -> (App, ConnId) {
     let mut app = App::new(datadam_core::testing::ports());
-    let mut c = ConnectionConfig::new(DriverKind::Postgres);
+    let mut c = ConnectionConfig::new(kind);
     c.password = "secret".into();
     c.database = Some("shop_db".into());
     let id = c.id;
     app.config.upsert(c);
-    let info = FakeDatabase::with_flavor(DriverKind::Postgres)
-        .server_info()
-        .clone();
+    let info = FakeDatabase::with_flavor(kind).server_info().clone();
     let _ = app.update(Message::Worker(Response::Connected(id, Ok(info))));
     (app, id)
 }
@@ -123,43 +126,84 @@ fn an_export_names_the_table() {
     assert_eq!(dialog.table, r#""shop"."orders""#);
 }
 
-#[test]
-fn the_row_editor_previews_the_statement() {
-    let (mut app, id) = app();
-    let tab = orders_tab(&mut app, id);
-    let column = |name: &str, key: &str| ColumnInfo {
+fn column(name: &str, column_type: &str, key: &str) -> ColumnInfo {
+    ColumnInfo {
         name: name.into(),
-        column_type: "text".into(),
+        column_type: column_type.into(),
         nullable: false,
         key: key.into(),
         default: None,
         extra: String::new(),
         comment: String::new(),
-    };
+    }
+}
+
+/// Opens `shop.orders` with these columns, the first its key, and adds a row.
+fn add_order(app: &mut App, id: ConnId, columns: Vec<ColumnInfo>) {
+    let tab = orders_tab(app, id);
     let _ = app.update(Message::Worker(Response::Structure(
         tab,
         Ok(TableStructure {
-            columns: vec![column("id", "PRI"), column("customer", "")],
             indexes: vec![IndexInfo {
                 name: "orders_pkey".into(),
                 unique: true,
                 primary: true,
-                columns: vec!["id".into()],
+                columns: vec![columns[0].name.clone()],
                 index_type: "btree".into(),
             }],
+            columns,
             ddl: String::new(),
         }),
     )));
     let _ = app.update(Message::Do(Action::AddRow(tab)));
+}
+
+fn shows(app: &App, label: &str) -> bool {
+    iced_test::Simulator::with_size(datadam::ui::style::settings(), (1280.0, 800.0), app.view())
+        .find(label)
+        .is_ok()
+}
+
+#[test]
+fn the_row_editor_previews_the_statement() {
+    let (mut app, id) = app();
+    let columns = vec![column("id", "text", "PRI"), column("customer", "text", "")];
+    add_order(&mut app, id, columns);
     assert!(app.row_editor.is_some(), "the primary key is recognised");
     // Nothing filled in: every column gets its default.
-    let mut ui = iced_test::Simulator::with_size(
-        datadam::ui::style::settings(),
-        (1280.0, 800.0),
-        app.view(),
-    );
-    assert!(
-        ui.find(r#"INSERT INTO "shop"."orders" DEFAULT VALUES"#)
-            .is_ok()
-    );
+    assert!(shows(&app, r#"INSERT INTO "shop"."orders" DEFAULT VALUES"#));
+}
+
+#[test]
+fn the_row_editor_writes_a_boolean_as_postgres_does() {
+    let (mut app, id) = app();
+    let columns = vec![
+        column("id", "integer", "PRI"),
+        column("paid", "boolean", ""),
+    ];
+    add_order(&mut app, id, columns);
+    assert_eq!(app.row_editor.as_ref().unwrap().checkbox(1), Some(false));
+    let _ = app.update(Message::RowEditor(RowEditorMessage::Bool(1, true)));
+    assert!(shows(
+        &app,
+        r#"INSERT INTO "shop"."orders" ("paid") VALUES ('true')"#
+    ));
+}
+
+#[test]
+fn a_sql_tab_names_what_it_picks() {
+    for (kind, shown, hidden) in [
+        (DriverKind::Postgres, "Schema:", "Database:"),
+        (DriverKind::MySql, "Database:", "Schema:"),
+        (DriverKind::MariaDb, "Database:", "Schema:"),
+    ] {
+        let (mut app, id) = app_on(kind);
+        let _ = app.update(Message::Do(Action::OpenSql {
+            conn: id,
+            database: None,
+            sql: String::new(),
+        }));
+        assert!(shows(&app, shown), "{kind:?}");
+        assert!(!shows(&app, hidden), "{kind:?}");
+    }
 }

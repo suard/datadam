@@ -89,6 +89,26 @@ impl ConnectionDialog {
         }
     }
 
+    /// What leaving the database empty means.
+    fn database_hint(&self) -> &'static str {
+        match self.cfg.driver {
+            DriverKind::MySql | DriverKind::MariaDb => "(optional)",
+            DriverKind::Postgres => "(same as user)",
+        }
+    }
+
+    /// Switches the type. The port and user follow, unless they are no longer
+    /// the old type's default.
+    fn set_driver(&mut self, kind: DriverKind) {
+        let old = std::mem::replace(&mut self.cfg.driver, kind);
+        if self.port_text.trim() == old.default_port().to_string() {
+            self.port_text = kind.default_port().to_string();
+        }
+        if self.cfg.user == old.default_user() {
+            self.cfg.user = kind.default_user().into();
+        }
+    }
+
     fn build(&self) -> Result<ConnectionConfig, String> {
         let mut cfg = self.cfg.clone();
         cfg.port = self
@@ -106,7 +126,7 @@ impl ConnectionDialog {
 
     pub fn update(&mut self, message: DialogMessage) -> DialogAction {
         match message {
-            DialogMessage::Driver(kind) => self.cfg.driver = kind,
+            DialogMessage::Driver(kind) => self.set_driver(kind),
             DialogMessage::Name(v) => self.cfg.name = v,
             DialogMessage::Host(v) => self.cfg.host = v,
             DialogMessage::Port(v) => self.port_text = v,
@@ -332,7 +352,8 @@ impl ConnectionDialog {
             field("Password", password).align_y(Alignment::Start),
             field(
                 "Database",
-                text_input("(optional)", &self.database_text).on_input(DialogMessage::Database)
+                text_input(self.database_hint(), &self.database_text)
+                    .on_input(DialogMessage::Database)
             ),
             field("TLS", tls).align_y(Alignment::Start),
             field("Mode", mode).align_y(Alignment::Start),
@@ -569,6 +590,74 @@ mod tests {
         assert_eq!(h.dialog.cfg.driver, DriverKind::MariaDb);
         h.press(Named::ArrowLeft);
         assert_eq!(h.dialog.cfg.driver, DriverKind::MySql);
+    }
+
+    fn switched(
+        from: DriverKind,
+        to: DriverKind,
+        edit: fn(&mut ConnectionDialog),
+    ) -> (String, String) {
+        let mut d = ConnectionDialog::new(ConnectionConfig::new(from), true);
+        edit(&mut d);
+        d.update(DialogMessage::Driver(to));
+        (d.port_text.clone(), d.cfg.user.clone())
+    }
+
+    fn defaults(port: &str, user: &str) -> (String, String) {
+        (port.into(), user.into())
+    }
+
+    #[test]
+    fn another_type_brings_its_own_port_and_user() {
+        use DriverKind::{MariaDb, MySql, Postgres};
+        assert_eq!(
+            switched(MySql, Postgres, |_| {}),
+            defaults("5432", "postgres")
+        );
+        assert_eq!(
+            switched(Postgres, MariaDb, |_| {}),
+            defaults("3306", "root")
+        );
+        assert_eq!(switched(MySql, MariaDb, |_| {}), defaults("3306", "root"));
+    }
+
+    #[test]
+    fn another_type_keeps_a_port_or_user_of_your_own() {
+        use DriverKind::{MySql, Postgres};
+        let own_port = |d: &mut ConnectionDialog| {
+            d.update(DialogMessage::Port("3307".into()));
+        };
+        assert_eq!(
+            switched(MySql, Postgres, own_port),
+            defaults("3307", "postgres")
+        );
+        let own_user = |d: &mut ConnectionDialog| {
+            d.update(DialogMessage::User("app".into()));
+        };
+        assert_eq!(switched(MySql, Postgres, own_user), defaults("5432", "app"));
+        // Choosing the same type again is no switch.
+        let other_default = |d: &mut ConnectionDialog| {
+            d.update(DialogMessage::Port("3306".into()));
+        };
+        assert_eq!(
+            switched(Postgres, Postgres, other_default),
+            defaults("3306", "postgres")
+        );
+    }
+
+    #[test]
+    fn the_database_field_says_what_leaving_it_empty_means() {
+        let hint = |kind| ConnectionDialog::new(ConnectionConfig::new(kind), true).database_hint();
+        assert_eq!(hint(DriverKind::MySql), "(optional)");
+        assert_eq!(hint(DriverKind::MariaDb), "(optional)");
+        assert_eq!(hint(DriverKind::Postgres), "(same as user)");
+    }
+
+    #[test]
+    fn an_empty_database_is_left_out() {
+        let mut d = ConnectionDialog::new(ConnectionConfig::new(DriverKind::Postgres), true);
+        d.update(DialogMessage::Database(" ".into()));
+        assert_eq!(d.build().unwrap().database, None);
     }
 
     #[test]
