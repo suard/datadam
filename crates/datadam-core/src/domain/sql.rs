@@ -903,7 +903,8 @@ pub fn write_statements(dialect: Dialect, sql: &str) -> Vec<&str> {
 /// does not count. `LIMIT` alone does not make a statement bounded.
 ///
 /// In PostgreSQL a CTE can write as well, so every parenthesised `UPDATE` or
-/// `DELETE` needs a `WHERE` too, and `EXPLAIN ANALYZE` runs what it explains.
+/// `DELETE` needs a `WHERE` too. `EXPLAIN ANALYZE` runs what it explains; a
+/// plain `EXPLAIN` runs nothing and is never listed.
 pub fn unbounded_writes(dialect: Dialect, sql: &str) -> Vec<&str> {
     split_statements(dialect, sql)
         .into_iter()
@@ -919,7 +920,9 @@ fn is_unbounded_write_postgres(statement: &str) -> bool {
     let parts = parts(statement);
     let parts = match explained(&parts) {
         Some(explain) if explain.analyze => explain.statement,
-        _ => &parts,
+        // Nothing runs.
+        Some(_) => return false,
+        None => &parts,
     };
     let groups = (0..parts.len())
         .filter(|&i| parts[i].is("("))
@@ -1093,11 +1096,27 @@ fn transaction_effect_postgres(statement: &str) -> TxEffect {
         ["REINDEX", ..] if parts(statement).iter().any(|p| p.is("CONCURRENTLY")) => {
             TxEffect::Standalone
         }
+        ["CLUSTER", ..] if clusters_everything(statement) => TxEffect::Standalone,
+        ["ALTER", "DATABASE", ..] if words.windows(2).any(|w| w == ["SET", "TABLESPACE"]) => {
+            TxEffect::Standalone
+        }
+        ["ALTER", "TABLE", .., "CONCURRENTLY"]
+            if words.windows(2).any(|w| w == ["DETACH", "PARTITION"]) =>
+        {
+            TxEffect::Standalone
+        }
         ["COMMIT" | "END", ..] | ["PREPARE", "TRANSACTION", ..] => TxEffect::Commit,
         ["ROLLBACK" | "ABORT", "TO", ..] | ["ROLLBACK" | "ABORT", _, "TO", ..] => TxEffect::None,
         ["ROLLBACK" | "ABORT", ..] => TxEffect::Rollback,
         _ => TxEffect::None,
     }
+}
+
+/// Whether a `CLUSTER` names no table, and so does every table in turn.
+fn clusters_everything(statement: &str) -> bool {
+    parts(statement)[1..]
+        .iter()
+        .all(|p| p.depth > 0 || p.is_any(&["VERBOSE", "(", ")"]))
 }
 
 fn transaction_effect_mysql(statement: &str) -> TxEffect {
@@ -1862,6 +1881,8 @@ mod postgres_tests {
             "WITH x AS (SELECT 1) DELETE FROM t WHERE id IN (TABLE x)",
             "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
             "EXPLAIN (VERBOSE) DELETE FROM t",
+            // Without ANALYZE nothing runs, in a CTE neither.
+            "EXPLAIN WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
             "TRUNCATE t",
             "MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE",
             // Columns called like a verb.
@@ -1907,6 +1928,19 @@ mod postgres_tests {
             ("REINDEX (VERBOSE) SYSTEM d", Standalone),
             ("REINDEX SCHEMA s", Standalone),
             ("DISCARD ALL", Standalone),
+            ("CLUSTER", Standalone),
+            ("CLUSTER VERBOSE", Standalone),
+            ("CLUSTER (VERBOSE)", Standalone),
+            ("ALTER DATABASE \"d\" SET TABLESPACE s", Standalone),
+            (
+                "ALTER TABLE ONLY t DETACH PARTITION \"p\" CONCURRENTLY",
+                Standalone,
+            ),
+            ("CLUSTER t USING i", None),
+            ("CLUSTER (VERBOSE) \"t\"", None),
+            ("ALTER DATABASE d SET work_mem = 100", None),
+            ("ALTER TABLE t DETACH PARTITION p", None),
+            ("ALTER TABLE t DETACH PARTITION p FINALIZE", None),
             ("DISCARD PLANS", None),
             ("REINDEX TABLE t", None),
             ("CREATE INDEX i ON t (a)", None),

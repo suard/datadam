@@ -543,6 +543,9 @@ mod postgres_tests {
     fn a_standalone_statement_first_begins_none() {
         for script in [
             "VACUUM t",
+            "CLUSTER; DELETE FROM t",
+            "ALTER DATABASE d SET TABLESPACE s",
+            "ALTER TABLE t DETACH PARTITION p CONCURRENTLY",
             "CREATE DATABASE d; CREATE TABLE t (id int)",
             "SELECT 1; CREATE INDEX CONCURRENTLY i ON t (a); DELETE FROM t",
             "SET default_transaction_isolation = 'serializable'; DELETE FROM t",
