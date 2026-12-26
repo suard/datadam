@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(
             export(&rs, &Block::all(&rs), Format::SqlInsert, &opts),
             concat!(
-                r#"INSERT INTO "s"."t" ("id", "name", "note") VALUES ('1', '\xDEAD'::bytea, E'it''s"#,
+                r#"INSERT INTO "s"."t" ("id", "name", "note") VALUES ('1', E'\\xDEAD'::bytea, E'it''s"#,
                 "\n",
                 r"C:\\');",
                 "\n",

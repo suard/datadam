@@ -46,13 +46,14 @@ impl Dialect {
         }
     }
 
-    /// A whole binary value from its `0x…` preview.
+    /// A whole binary value from its `0x…` preview. For PostgreSQL an escape
+    /// string, which means the same whatever `standard_conforming_strings` is.
     pub fn binary_literal(self, preview: &str) -> String {
         match self {
             Dialect::MySql => preview.to_string(),
             Dialect::Postgres => {
                 let hex = preview.strip_prefix("0x").unwrap_or(preview);
-                format!("'\\x{hex}'::bytea")
+                format!("E'\\\\x{hex}'::bytea")
             }
         }
     }
@@ -370,7 +371,7 @@ mod tests {
     #[test]
     fn binary_literals_come_from_the_preview() {
         assert_eq!(MySql.binary_literal("0xDEAD"), "0xDEAD");
-        assert_eq!(Postgres.binary_literal("0xDEAD"), r"'\xDEAD'::bytea");
+        assert_eq!(Postgres.binary_literal("0xDEAD"), r"E'\\xDEAD'::bytea");
     }
 
     #[test]
