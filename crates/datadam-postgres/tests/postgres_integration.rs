@@ -1191,6 +1191,15 @@ async fn the_chosen_schema_is_the_only_one_searched() {
         .await
         .unwrap();
     s.rollback().await.unwrap();
+    // Resetting every setting takes the path along, also halfway.
+    for script in [
+        "RESET ALL; SELECT * FROM t",
+        "BEGIN; RESET ALL; SELECT * FROM t; COMMIT; SELECT * FROM t",
+        "BEGIN; RESET ALL; ROLLBACK; SELECT * FROM t",
+    ] {
+        let result = s.execute(script, Some(S), 1).await;
+        assert!(result.is_ok(), "{script}: {:?}", result.err());
+    }
     // A path the script sets itself outside a transaction stays.
     s.execute(
         "SET search_path TO public; BEGIN; SELECT 1; ROLLBACK; DISCARD PLANS; \

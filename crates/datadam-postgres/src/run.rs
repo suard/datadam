@@ -62,7 +62,7 @@ pub async fn run_sql(
         let undone = match words[..] {
             // To a savepoint as well.
             ["ROLLBACK" | "ABORT", ..] => set_in_transaction,
-            ["DISCARD", "ALL"] => true,
+            ["DISCARD" | "RESET", "ALL"] => true,
             _ => false,
         };
         path_is_set &= !undone;
