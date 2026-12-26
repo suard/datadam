@@ -32,7 +32,8 @@ pub enum Text {
     Cut,
 }
 
-/// Runs a script. `schema`, if given, is the only one searched. Outside a
+/// Runs a script. `schema`, if given, is the only one searched; without one
+/// the server's own path applies, or what the user made of it. Outside a
 /// transaction every statement commits on its own.
 pub async fn run_sql(
     client: &PgClient,
@@ -40,9 +41,7 @@ pub async fn run_sql(
     schema: Option<&str>,
     max_rows: usize,
 ) -> Result<Vec<ResultSet>, DbError> {
-    let set_path = schema
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("SET search_path TO {}", SQL.quote_ident(s)));
+    let schema = schema.filter(|s| !s.is_empty());
     client.status().await?;
     let mut path_is_set = false;
     let mut set_in_transaction = false;
@@ -50,12 +49,8 @@ pub async fn run_sql(
     for range in sql::split_statements(SQL, script) {
         let statement = &script[range];
         // A failed transaction refuses it, and only ROLLBACK is of use there.
-        if let Some(set_path) = &set_path
-            && !path_is_set
-            && client.last_status() != TxStatus::Failed
-        {
-            client.batch(set_path).await?;
-            path_is_set = true;
+        if !path_is_set && client.last_status() != TxStatus::Failed {
+            path_is_set = client.choose_schema(schema).await?;
             set_in_transaction = client.last_status() == TxStatus::Open;
         }
         let words = top_level_words(statement);
@@ -129,6 +124,11 @@ async fn run_one(
             if client.last_status() != TxStatus::Failed =>
         {
             client.deallocate().await?;
+        }
+        ["RESET", "ALL"] => {
+            let set = run_statement(client, statement, max_rows, Text::Cut).await?;
+            client.apply_settings().await?;
+            return Ok(set);
         }
         _ => return run_statement(client, statement, max_rows, Text::Cut).await,
     }

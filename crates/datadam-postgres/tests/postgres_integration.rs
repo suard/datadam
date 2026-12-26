@@ -20,7 +20,7 @@ use datadam_core::domain::{
     ResultSet, RowEdit, RowKey, TableKind,
 };
 use datadam_core::error::DbError;
-use datadam_core::ports::{Connector, Database};
+use datadam_core::ports::{Connector, Database, Session};
 use datadam_postgres::PgConnector;
 
 fn config() -> Option<ConnectionConfig> {
@@ -585,6 +585,18 @@ async fn read_only_survives_a_statement_that_switches_it_off() {
     let script = format!("{now}; {WIPE}");
     session.execute(&script, None, 1).await.unwrap_err();
 
+    // Counting runs a view too, on a connection from the pool.
+    run(
+        &rw,
+        "CREATE VIEW wiping AS SELECT 1 WHERE wipe() IS NOT NULL",
+        Some(S),
+    )
+    .await;
+    for _ in 0..3 {
+        let e = ro.count_rows(S, "wiping").await.unwrap_err();
+        assert!(e.to_string().contains("read-only"), "{e}");
+    }
+
     // An edit after opening the view, over the same pool.
     ro.count_rows(S, "v").await.unwrap();
     ro.fetch_row(S, "v", &key("id", "1")).await.unwrap();
@@ -907,6 +919,12 @@ async fn a_transaction_keeps_the_isolation_level_it_was_given() {
             assert_eq!(last(count).await, id.to_string());
             assert_eq!(last(LEVEL).await, "read committed", "only that one");
 
+            // Going back to no schema is no query either.
+            s.begin().await.unwrap();
+            s.execute(SET, None, 10).await.unwrap();
+            assert_eq!(last(LEVEL).await, "serializable");
+            s.commit().await.unwrap();
+
             // In one script with what follows.
             s.begin().await.unwrap();
             let script = format!("{SET}; SELECT * FROM t; {LEVEL}");
@@ -1185,6 +1203,121 @@ async fn the_chosen_schema_is_the_only_one_searched() {
     s.close().await.unwrap();
     run(&conn, "DROP TABLE public.dd_only_public", None).await;
     drop_schema(&conn, S).await;
+}
+
+/// A SQL tab keeps its session, so choosing no schema after one must bring
+/// the server's own path back: else a write hits the wrong table.
+#[tokio::test]
+async fn without_a_chosen_schema_the_servers_own_path_applies() {
+    // Needs quotes, which the server shows in the path.
+    const S: &str = "dd Own";
+    const Q: &str = "\"dd Own\"";
+    const WHERE: &str = "SELECT place FROM dd_place";
+    let Some(conn) = schema("dd_own_other").await else {
+        return;
+    };
+    run(
+        &conn,
+        &format!(
+            "DROP SCHEMA IF EXISTS {Q} CASCADE; CREATE SCHEMA {Q};
+             DROP TABLE IF EXISTS public.dd_place;
+             CREATE TABLE public.dd_place AS SELECT 'public' AS place;
+             CREATE TABLE {Q}.dd_place AS SELECT 'chosen' AS place;
+             CREATE TABLE dd_own_other.dd_place AS SELECT 'other' AS place"
+        ),
+        None,
+    )
+    .await;
+    let new = async || conn.open_session().await.unwrap();
+    let last = async |s: &Arc<dyn Session>, sql: &str, schema: Option<&str>| {
+        let sets = s.execute(sql, schema, 10).await;
+        let sets = sets.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        shown(&sets.last().unwrap().rows[0]).remove(0)
+    };
+
+    let s = new().await;
+    for none in [None, Some("")] {
+        assert_eq!(last(&s, WHERE, Some(S)).await, "chosen");
+        assert_eq!(last(&s, WHERE, none).await, "public");
+    }
+
+    // A rollback brings back the path from before the transaction.
+    last(&s, WHERE, Some(S)).await;
+    s.begin().await.unwrap();
+    assert_eq!(last(&s, WHERE, None).await, "public");
+    s.rollback().await.unwrap();
+    assert_eq!(last(&s, WHERE, None).await, "public", "after a rollback");
+    last(&s, WHERE, Some(S)).await;
+    s.begin().await.unwrap();
+    let script = format!("{WHERE}; ROLLBACK; {WHERE}");
+    assert_eq!(last(&s, &script, None).await, "public", "in the script");
+    last(&s, WHERE, Some(S)).await;
+    s.begin().await.unwrap();
+    let script = format!("SAVEPOINT a; {WHERE}; ROLLBACK TO a; {WHERE}");
+    assert_eq!(last(&s, &script, None).await, "public");
+    assert_eq!(last(&s, WHERE, Some(S)).await, "chosen");
+    assert_eq!(last(&s, "ROLLBACK TO a; SELECT 1", None).await, "1");
+    assert_eq!(last(&s, WHERE, None).await, "public", "after a savepoint");
+    s.rollback().await.unwrap();
+
+    // A failed transaction takes no RESET, but what follows it does.
+    last(&s, WHERE, Some(S)).await;
+    s.begin().await.unwrap();
+    s.execute("SELECT nope", Some(S), 1).await.unwrap_err();
+    let e = s.execute(WHERE, None, 1).await.unwrap_err();
+    assert!(
+        e.to_string().contains("current transaction is aborted"),
+        "{e}"
+    );
+    let script = format!("ROLLBACK; {WHERE}");
+    assert_eq!(last(&s, &script, None).await, "public");
+
+    // Only the transaction's own path covers the chosen one for a while.
+    last(&s, WHERE, Some(S)).await;
+    s.begin().await.unwrap();
+    last(
+        &s,
+        "SET LOCAL search_path TO dd_own_other; SELECT 1",
+        Some(S),
+    )
+    .await;
+    assert_eq!(last(&s, WHERE, None).await, "other");
+    let script = format!("SELECT 1; COMMIT; {WHERE}");
+    assert_eq!(last(&s, &script, None).await, "public", "after SET LOCAL");
+    s.close().await.unwrap();
+
+    // The user's own path stays, whatever happens around it.
+    let s = new().await;
+    let set = "SET search_path TO dd_own_other";
+    s.execute(set, None, 1).await.unwrap();
+    assert_eq!(last(&s, WHERE, None).await, "other");
+    s.begin().await.unwrap();
+    assert_eq!(last(&s, WHERE, None).await, "other");
+    assert_eq!(last(&s, WHERE, Some(S)).await, "chosen");
+    s.rollback().await.unwrap();
+    assert_eq!(last(&s, WHERE, None).await, "other", "ours was undone");
+    // Also set while a schema was chosen, and then to that same schema.
+    s.execute(set, Some(S), 1).await.unwrap();
+    assert_eq!(last(&s, WHERE, None).await, "other");
+    let same = format!("SET search_path TO {Q}");
+    s.execute(&same, None, 1).await.unwrap();
+    assert_eq!(last(&s, WHERE, None).await, "chosen");
+    // Chosen after it, a schema replaces it; none is then the server's path.
+    assert_eq!(last(&s, WHERE, Some(S)).await, "chosen");
+    assert_eq!(last(&s, WHERE, None).await, "public");
+    s.close().await.unwrap();
+
+    // The pool.
+    for _ in 0..10 {
+        assert_eq!(value(&conn, WHERE, Some(S)).await, "chosen");
+        assert_eq!(value(&conn, WHERE, None).await, "public");
+        run(&conn, set, None).await;
+        assert_eq!(value(&conn, WHERE, None).await, "public");
+    }
+
+    run(&conn, "DROP TABLE public.dd_place", None).await;
+    run(&conn, &format!("DROP SCHEMA {Q} CASCADE"), None).await;
+    drop_schema(&conn, "dd_own_other").await;
 }
 
 #[tokio::test]

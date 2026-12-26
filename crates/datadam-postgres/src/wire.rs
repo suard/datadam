@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use datadam_core::domain::{ConnectionConfig, ConnectionMode, Dialect};
+use datadam_core::domain::{ConnectionConfig, ConnectionMode, Dialect, EditValue};
 use datadam_core::error::DbError;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -26,6 +26,10 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use crate::error::{connect_error, db_error};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A setting of our own on the server: the schema the adapter put in the
+/// search path, or nothing.
+const CHOSEN_SCHEMA: &str = "datadam.chosen_schema";
 
 /// What the server says about the connection's transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,8 +78,10 @@ impl PgClient {
         self.client.batch_execute(sql).await.map_err(db_error)
     }
 
-    /// Starts a transaction, on a read-only connection one that stays so:
-    /// the server does not let a running transaction go back to writing.
+    /// Starts a transaction, read-only on a read-only connection. After its
+    /// first query the server lets nothing make it write again. Before that a
+    /// `SET TRANSACTION READ WRITE` would, and it is the guard in core that
+    /// refuses it, as it does every `SET`.
     pub async fn begin(&self) -> Result<(), DbError> {
         self.batch(if self.read_only {
             "START TRANSACTION READ ONLY"
@@ -85,15 +91,70 @@ impl PgClient {
         .await
     }
 
+    /// Sets what the app relies on: how values look as text, that a backslash
+    /// in a plain string is just that (the guards in core read it so), and
+    /// read-only. The startup options say the same, but a pooler may ignore
+    /// those, so this follows on connecting and on every `RESET ALL`.
+    pub async fn apply_settings(&self) -> Result<(), DbError> {
+        self.batch(
+            "SET datestyle TO ISO; SET bytea_output TO hex; SET standard_conforming_strings TO on",
+        )
+        .await?;
+        self.restore_read_only().await
+    }
+
     /// Keeps a read-only connection read-only. Any function can switch the
     /// default for the next transaction off, so this comes before every
-    /// statement that starts one. Like [`Self::last_status`], only right
-    /// after a complete answer.
+    /// statement of the user that starts one. Like [`Self::last_status`],
+    /// only right after a complete answer.
     pub async fn restore_read_only(&self) -> Result<(), DbError> {
         if self.read_only && self.last_status() == TxStatus::Idle {
             self.batch("SET default_transaction_read_only = on").await?;
         }
         Ok(())
+    }
+
+    /// Has the names in the next statements looked up in `schema`, or without
+    /// one in the server's own path. Returns whether that holds from here on;
+    /// if not, it is to be asked again before the next statement.
+    ///
+    /// The server remembers which schema was chosen, next to the path. A
+    /// rollback then brings back both or neither, and a path the user set is
+    /// told apart from ours. Only `SET`, `RESET` and `SHOW` here: anything
+    /// that counts as a query is too early for a `SET TRANSACTION`.
+    pub async fn choose_schema(&self, schema: Option<&str>) -> Result<bool, DbError> {
+        const SQL: Dialect = Dialect::Postgres;
+        if let Some(schema) = schema {
+            let name = SQL.quote_ident(schema);
+            let mark = SQL.literal(&EditValue::Text(schema.into()));
+            self.batch(&format!(
+                "SET search_path TO {name}; SET {CHOSEN_SCHEMA} TO {mark}"
+            ))
+            .await?;
+            return Ok(true);
+        }
+        let shown = self
+            .rows(&format!("SHOW {CHOSEN_SCHEMA}; SHOW search_path"))
+            .await?;
+        let mut shown = shown.into_iter().flatten().map(Option::unwrap_or_default);
+        let chosen = shown.next().unwrap_or_default();
+        let path = shown.next().unwrap_or_default();
+        if chosen.is_empty() {
+            return Ok(true);
+        }
+        // The server shows quotes only where a name needs them.
+        if path == chosen || path == SQL.quote_ident(&chosen) {
+            self.batch(&format!("RESET search_path; RESET {CHOSEN_SCHEMA}"))
+                .await?;
+            return Ok(true);
+        }
+        // The user's own path. In a transaction it may be a SET LOCAL, after
+        // which the chosen one comes back.
+        if self.last_status() != TxStatus::Idle {
+            return Ok(false);
+        }
+        self.batch(&format!("RESET {CHOSEN_SCHEMA}")).await?;
+        Ok(true)
     }
 
     /// The rows of a query of our own.
@@ -122,6 +183,7 @@ impl PgClient {
              SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES",
         )
         .await?;
+        self.apply_settings().await?;
         self.deallocate().await
     }
 
@@ -145,7 +207,7 @@ impl PgClient {
 
 /// Opens a connection with the settings of `cfg`.
 pub async fn connect(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
-    tokio::time::timeout(CONNECT_TIMEOUT, connect_now(cfg))
+    tokio::time::timeout(CONNECT_TIMEOUT, connect_with(cfg, driver_config(cfg)))
         .await
         .map_err(|_| {
             DbError::Unreachable(format!(
@@ -155,7 +217,7 @@ pub async fn connect(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
         })?
 }
 
-async fn connect_now(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
+async fn connect_with(cfg: &ConnectionConfig, mut config: Config) -> Result<PgClient, DbError> {
     let unreachable = |e: io::Error| DbError::Unreachable(format!("{}: {e}", cfg.host));
     let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port))
         .await
@@ -163,7 +225,6 @@ async fn connect_now(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
     tcp.set_nodelay(true).map_err(unreachable)?;
 
     let status = Arc::new(AtomicU8::new(b'I'));
-    let mut config = driver_config(cfg);
     let client = if cfg.use_tls {
         let mut tls = MakeRustlsConnect::new(tls_config(cfg.tls_accept_invalid_certs)?);
         let Ok(connect) = MakeTlsConnect::<TcpStream>::make_tls_connect(&mut tls, &cfg.host);
@@ -186,11 +247,16 @@ async fn connect_now(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
         tokio::spawn(connection);
         client
     };
-    Ok(PgClient {
+    let client = PgClient {
         client,
         status,
         read_only: cfg.mode == ConnectionMode::ReadOnly,
-    })
+    };
+    // The server only shows a setting of our own once it has been set. Not a
+    // startup option: a pooler may ignore those.
+    client.batch(&format!("SET {CHOSEN_SCHEMA} TO ''")).await?;
+    client.apply_settings().await?;
+    Ok(client)
 }
 
 fn driver_config(cfg: &ConnectionConfig) -> Config {
@@ -437,6 +503,117 @@ mod tests {
             assert_eq!(seen.last(), Some(&b'T'), "chunks of {size}");
             assert!(!seen.contains(&b'E'), "chunks of {size}");
         }
+    }
+
+    /// A server without TLS, or someone in between who says so, gets nothing:
+    /// no user name, no password.
+    #[tokio::test]
+    async fn a_server_that_refuses_tls_is_not_spoken_to_in_plain_text() {
+        use std::io::{Read, Write};
+        for accept_invalid in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let wait = Some(Duration::from_secs(5));
+                stream.set_read_timeout(wait).unwrap();
+                let mut request = [0; 8];
+                stream.read_exact(&mut request).unwrap();
+                stream.write_all(b"N").unwrap();
+                let mut rest = [0; 64];
+                let n = stream.read(&mut rest).unwrap();
+                (request, rest[..n].to_vec())
+            });
+            let mut cfg = ConnectionConfig::new(datadam_core::domain::DriverKind::Postgres);
+            cfg.host = "127.0.0.1".into();
+            cfg.port = port;
+            cfg.use_tls = true;
+            cfg.tls_accept_invalid_certs = accept_invalid;
+            let e = connect(&cfg).await.err().expect("refused");
+            assert!(matches!(e, DbError::Unreachable(_)), "{e:?}");
+            let (request, rest) = server.join().unwrap();
+            // The length and the code of a TLS request.
+            assert_eq!(request, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
+            assert_eq!(rest, b"", "nothing after the refusal");
+        }
+    }
+
+    /// A pooler may ignore the startup options, so what has to be there does
+    /// not come from them.
+    #[test]
+    fn the_chosen_schema_is_no_startup_option() {
+        let cfg = ConnectionConfig::new(datadam_core::domain::DriverKind::Postgres);
+        let config = format!("{:?}", driver_config(&cfg));
+        assert!(config.contains("datestyle"), "{config}");
+        assert!(!config.contains("chosen_schema"), "{config}");
+    }
+
+    /// Without startup options, as behind a pooler, and with a role that has
+    /// other defaults. The guards in core read strings the standard way.
+    #[tokio::test]
+    async fn what_the_app_relies_on_holds_without_startup_options() {
+        let var = |name: &str| std::env::var(format!("DATADAM_TEST_PG_{name}")).ok();
+        let Some(port) = var("PORT").and_then(|p| p.parse().ok()) else {
+            eprintln!("DATADAM_TEST_PG_PORT not set — test skipped");
+            return;
+        };
+        let mut cfg = ConnectionConfig::new(datadam_core::domain::DriverKind::Postgres);
+        cfg.host = var("HOST").unwrap_or_else(|| "127.0.0.1".into());
+        cfg.port = port;
+        cfg.user = var("USER").unwrap_or_else(|| "postgres".into());
+        cfg.password = var("PASSWORD").unwrap_or_default();
+        cfg.database = Some(var("DATABASE").unwrap_or_else(|| "postgres".into()));
+        let admin = connect(&cfg).await.unwrap();
+        let password = Dialect::Postgres.literal(&EditValue::Text(cfg.password.clone()));
+        admin
+            .batch(&format!(
+                "DROP ROLE IF EXISTS dd_odd; CREATE ROLE dd_odd LOGIN PASSWORD {password};
+                 ALTER ROLE dd_odd SET standard_conforming_strings TO off;
+                 ALTER ROLE dd_odd SET bytea_output TO escape;
+                 ALTER ROLE dd_odd SET datestyle TO 'German, DMY'"
+            ))
+            .await
+            .unwrap();
+        cfg.user = "dd_odd".into();
+
+        let shown = async |client: &PgClient| {
+            let sql = "SHOW standard_conforming_strings; SHOW bytea_output; SHOW datestyle; \
+                       SHOW default_transaction_read_only";
+            let rows = client.rows(sql).await.unwrap().into_iter();
+            rows.flatten().flatten().collect::<Vec<_>>().join(" ")
+        };
+        for mode in [ConnectionMode::Normal, ConnectionMode::ReadOnly] {
+            cfg.mode = mode;
+            let mut config = driver_config(&cfg);
+            config.options("");
+            let client = connect_with(&cfg, config).await.unwrap();
+            let read_only = match mode {
+                ConnectionMode::ReadOnly => "on",
+                _ => "off",
+            };
+            // The day before the month is the role's own choice for input.
+            let right = format!("on hex ISO, DMY {read_only}");
+            assert_eq!(shown(&client).await, right, "after connecting");
+
+            client.batch("RESET ALL").await.unwrap();
+            let odd = "off escape German, DMY off";
+            assert_eq!(shown(&client).await, odd, "the role's own defaults");
+            client.reset().await.unwrap();
+            assert_eq!(shown(&client).await, right, "after a reset");
+
+            // Typed in a tab, with a string that reads otherwise when off.
+            for reset in ["DISCARD ALL", "RESET ALL", "BEGIN; RESET ALL; COMMIT"] {
+                let script = format!("{reset}; SELECT 'a\\', '\\xff'::bytea");
+                let sets = crate::run::run_sql(&client, &script, None, 1).await;
+                let row = &sets.unwrap_or_else(|e| panic!("{reset}: {e}"));
+                let row = &row.last().unwrap().rows[0];
+                assert_eq!(row[0].to_clipboard(), "a\\", "{reset}");
+                assert_eq!(row[1].to_clipboard(), "0xFF", "{reset}");
+                client.restore_read_only().await.unwrap();
+                assert_eq!(shown(&client).await, right, "{reset}");
+            }
+        }
+        admin.batch("DROP ROLE dd_odd").await.unwrap();
     }
 
     #[test]
