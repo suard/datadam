@@ -1,0 +1,17 @@
+[package]
+name = "datadam-postgres"
+description = "Datadam's PostgreSQL adapter: the Database and Connector ports"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+datadam-core.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+deadpool.workspace = true
+futures-util.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+webpki-roots.workspace = true
