@@ -749,7 +749,7 @@ const POSTGRES_READ_STARTS: &[&str] = &[
 ];
 
 /// Functions that make a `SELECT` a write: they change settings (and could
-/// switch off read-only), sequences or other sessions.
+/// switch off read-only), sequences, other sessions or the server.
 const POSTGRES_WRITING_FUNCTIONS: &[&str] = &[
     "set_config",
     "nextval",
@@ -757,6 +757,13 @@ const POSTGRES_WRITING_FUNCTIONS: &[&str] = &[
     "pg_terminate_backend",
     "pg_cancel_backend",
     "pg_reload_conf",
+    "pg_create_physical_replication_slot",
+    "pg_create_logical_replication_slot",
+    "pg_drop_replication_slot",
+    "pg_switch_wal",
+    "pg_create_restore_point",
+    "pg_logical_emit_message",
+    "pg_stat_reset",
 ];
 
 fn is_write_postgres(statement: &str) -> bool {
@@ -785,10 +792,12 @@ fn is_write_postgres(statement: &str) -> bool {
             part.is_any(&["DELETE", "MERGE", "INTO"])
                 || part.is("INSERT") && !next_is("(")
                 || part.is("UPDATE") && !after(&["FOR"]) && !after(&["FOR", "NO", "KEY"])
-                || next_is("(")
-                    && (POSTGRES_WRITING_FUNCTIONS.iter().any(|f| part.names(f))
-                        // `U&"…"` can spell any name with escapes.
-                        || part.kind == TokenKind::QuotedIdent && after(&["U", "&"]))
+                || next_is("(") && POSTGRES_WRITING_FUNCTIONS.iter().any(|f| part.names(f))
+                // `U&"…"` can spell any name with escapes, and `UESCAPE` may
+                // stand between it and the `(`.
+                || part.kind == TokenKind::QuotedIdent
+                    && after(&["U", "&"])
+                    && (next_is("(") || next_is("UESCAPE"))
         })
 }
 
@@ -883,7 +892,11 @@ fn explained<'p, 'a>(parts: &'p [Part<'a>]) -> Option<Explain<'p, 'a>> {
         (&parts[1..end], &parts[end..])
     };
     Some(Explain {
-        analyze: options.iter().any(|p| ANALYZE.iter().any(|a| p.names(a))),
+        // `U&"…"` can spell any option with escapes.
+        analyze: options.iter().any(|p| ANALYZE.iter().any(|a| p.names(a)))
+            || options
+                .windows(2)
+                .any(|w| w[0].is("&") && w[1].kind == TokenKind::QuotedIdent),
         statement,
     })
 }
@@ -1033,6 +1046,9 @@ const POSTGRES_CHANGES: &[&str] = &[
 /// transaction the app starts on its own.
 pub fn configures_transactions(dialect: Dialect, statement: &str) -> bool {
     if dialect == Dialect::Postgres {
+        if needs_transaction(dialect, statement) {
+            return false;
+        }
         let parts = parts(statement);
         return parts.first().is_some_and(|p| p.is("SET"))
             && parts.iter().any(|p| {
@@ -1048,6 +1064,19 @@ pub fn configures_transactions(dialect: Dialect, statement: &str) -> bool {
         let name = w.trim_start_matches('@');
         name == "TRANSACTION" || name.rsplit('.').next() == Some("AUTOCOMMIT")
     })
+}
+
+/// Whether a statement only does something inside a transaction: PostgreSQL's
+/// `SET TRANSACTION …`, which sets up the one that is open and is ignored with
+/// a warning when there is none. In MySQL it is about the next transaction.
+pub fn needs_transaction(dialect: Dialect, statement: &str) -> bool {
+    let words = top_level_words(dialect, statement);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    dialect == Dialect::Postgres
+        && matches!(
+            words[..],
+            ["SET", "TRANSACTION", ..] | ["SET", "LOCAL" | "SESSION", "TRANSACTION", ..]
+        )
 }
 
 /// What a statement does to an open transaction.
@@ -1092,10 +1121,9 @@ fn transaction_effect_postgres(statement: &str) -> TxEffect {
         | ["CREATE", "UNIQUE", "INDEX", "CONCURRENTLY", ..]
         | ["REINDEX", "DATABASE" | "SYSTEM" | "SCHEMA", ..]
         | ["DISCARD", "ALL", ..] => TxEffect::Standalone,
-        // The word can also be among the options in parentheses.
-        ["REINDEX", ..] if parts(statement).iter().any(|p| p.is("CONCURRENTLY")) => {
-            TxEffect::Standalone
-        }
+        ["REINDEX", ..] if reindexes_concurrently(statement) => TxEffect::Standalone,
+        // A prepared statement that is called `transaction`.
+        ["PREPARE", "TRANSACTION", "AS", ..] => TxEffect::None,
         ["CLUSTER", ..] if clusters_everything(statement) => TxEffect::Standalone,
         ["ALTER", "DATABASE", ..] if words.windows(2).any(|w| w == ["SET", "TABLESPACE"]) => {
             TxEffect::Standalone
@@ -1110,6 +1138,24 @@ fn transaction_effect_postgres(statement: &str) -> TxEffect {
         ["ROLLBACK" | "ABORT", ..] => TxEffect::Rollback,
         _ => TxEffect::None,
     }
+}
+
+/// Whether a `REINDEX` says `CONCURRENTLY`, as a word or as an option in
+/// parentheses. An option can also be switched off, and the last one counts.
+fn reindexes_concurrently(statement: &str) -> bool {
+    let parts = parts(statement);
+    if parts.iter().any(|p| p.depth == 0 && p.is("CONCURRENTLY")) {
+        return true;
+    }
+    let is_option = |p: &Part| p.depth > 0 && p.names("concurrently");
+    parts.iter().rposition(is_option).is_some_and(|i| {
+        !parts.get(i + 1).is_some_and(|value| {
+            let value = value.text.trim_matches(['\'', '"']);
+            ["false", "off", "0"]
+                .iter()
+                .any(|off| value.eq_ignore_ascii_case(off))
+        })
+    })
 }
 
 /// Whether a `CLUSTER` names no table, and so does every table in turn.
@@ -1527,12 +1573,14 @@ mod postgres_tests {
         );
         // Not without a newline, past a block comment, or past another token.
         for sql in [
-            "E'a' 'b\\'",
-            "E'a' /*\n*/\n'b\\'",
-            "E'a'\n,'b\\'",
-            "'a'\n'b\\'",
+            "E'a' 'b\\' c",
+            "E'a' /*\n*/\n'b\\' c",
+            "E'a'\n,'b\\' c",
+            "'a'\n'b\\' c",
         ] {
-            assert_eq!(tokens(sql).last(), Some(&(Str, "'b\\'")), "{sql:?}");
+            let tokens = tokens(sql);
+            let end = &tokens[tokens.len() - 2..];
+            assert_eq!(end, [(Str, "'b\\'"), (Word, "c")], "{sql:?}");
         }
     }
 
@@ -1843,6 +1891,17 @@ mod postgres_tests {
             "EXPLAIN ANALYZE SELECT set_config('a.b', 'c', false)",
             // Spells set_config with an escape the guard does not decode.
             r#"SELECT U&"\0073et_config"('a.b', 'c', false)"#,
+            r#"SELECT U&"!0073et_config" UESCAPE '!' ('a.b', 'c', false)"#,
+            r#"SELECT U&"set!005fconfig" uescape '!' ('a.b', 'c', false)"#,
+            r#"SELECT U&"set_config" UESCAPE '!' ('a.b', 'c', false)"#,
+            r#"SELECT pg_catalog.U&"!0073et_config" /**/ UESCAPE '!' ('a.b', 'c', false)"#,
+            "SELECT pg_create_physical_replication_slot('s')",
+            "SELECT pg_create_logical_replication_slot('s', 'pgoutput')",
+            "SELECT pg_drop_replication_slot('s')",
+            "SELECT pg_switch_wal()",
+            "SELECT pg_create_restore_point('p')",
+            "SELECT pg_logical_emit_message(false, 'a', 'b')",
+            "SELECT \"pg_stat_reset\"()",
             "EXPLAIN (VERBOSE) CREATE TABLE n AS SELECT 1",
             "EXPLAIN ANALYSE EXECUTE p",
         ] {
@@ -1866,6 +1925,8 @@ mod postgres_tests {
             "EXPLAIN VERBOSE ANALYZE DELETE FROM t",
             "EXPLAIN ANALYSE DELETE FROM t",
             r#"EXPLAIN ("analyze") DELETE FROM t"#,
+            r#"EXPLAIN (U&"\0061nalyze") DELETE FROM t"#,
+            r#"EXPLAIN (VERBOSE, U&"!0061nalyze" UESCAPE '!') DELETE FROM t"#,
             "EXPLAIN ANALYZE WITH d AS (DELETE FROM t RETURNING *) TABLE d",
             "COPY (DELETE FROM t RETURNING *) TO '/tmp/x'",
         ] {
@@ -1904,7 +1965,10 @@ mod postgres_tests {
             ("commit and chain", Commit),
             ("END", Commit),
             ("PREPARE TRANSACTION 'x'", Commit),
+            ("PREPARE TRANSACTION $$x$$", Commit),
             ("PREPARE p AS SELECT 1", None),
+            ("PREPARE transaction AS SELECT 1", None),
+            ("PREPARE transaction (int) AS SELECT $1", None),
             ("ROLLBACK", Rollback),
             ("ABORT", Rollback),
             ("ROLLBACK TO a", None),
@@ -1924,6 +1988,18 @@ mod postgres_tests {
             ("DROP INDEX CONCURRENTLY i", Standalone),
             ("REINDEX TABLE CONCURRENTLY t", Standalone),
             ("REINDEX (CONCURRENTLY) TABLE t", Standalone),
+            ("REINDEX (VERBOSE, CONCURRENTLY on) TABLE t", Standalone),
+            ("REINDEX (CONCURRENTLY false) TABLE t", None),
+            ("REINDEX (CONCURRENTLY 'OFF', VERBOSE) TABLE t", None),
+            ("REINDEX (CONCURRENTLY \"off\") TABLE t", None),
+            ("REINDEX (CONCURRENTLY 0) TABLE t", None),
+            // The last one counts.
+            ("REINDEX (CONCURRENTLY, CONCURRENTLY false) TABLE t", None),
+            (
+                "REINDEX (CONCURRENTLY false, CONCURRENTLY) TABLE t",
+                Standalone,
+            ),
+            ("REINDEX (CONCURRENTLY false) SCHEMA s", Standalone),
             ("REINDEX DATABASE d", Standalone),
             ("REINDEX (VERBOSE) SYSTEM d", Standalone),
             ("REINDEX SCHEMA s", Standalone),
@@ -1943,6 +2019,7 @@ mod postgres_tests {
             ("ALTER TABLE t DETACH PARTITION p FINALIZE", None),
             ("DISCARD PLANS", None),
             ("REINDEX TABLE t", None),
+            ("REINDEX TABLE \"concurrently\"", None),
             ("CREATE INDEX i ON t (a)", None),
             ("CREATE INDEX \"concurrently\" ON t (a)", None),
             ("DROP INDEX i", None),
@@ -2008,7 +2085,6 @@ mod postgres_tests {
     #[test]
     fn transaction_settings_are_recognised() {
         for sql in [
-            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
             "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
             "set default_transaction_isolation = 'serializable'",
             "SET SESSION default_transaction_read_only TO off",
@@ -2018,6 +2094,9 @@ mod postgres_tests {
         }
         for sql in [
             "SET autocommit = 0",
+            // These only work inside a transaction.
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET LOCAL TRANSACTION READ ONLY",
             "SET search_path = 'transaction'",
             "SELECT 1 AS transaction",
         ] {

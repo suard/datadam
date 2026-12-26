@@ -61,7 +61,7 @@ impl Transaction {
     /// A script that starts its own transaction, sets transactions up, or
     /// begins with DDL that commits anyway or a statement that must run
     /// outside a transaction gets none. PostgreSQL's DDL commits nothing and
-    /// does get one.
+    /// does get one, and so does its `SET TRANSACTION`, which needs one.
     pub fn begins_before(
         &self,
         dialect: Dialect,
@@ -74,6 +74,9 @@ impl Transaction {
         }
         for range in sql::split_statements(dialect, script) {
             let stmt = &script[range];
+            if sql::needs_transaction(dialect, stmt) {
+                return true;
+            }
             if sql::configures_transactions(dialect, stmt) {
                 return false;
             }
@@ -537,6 +540,44 @@ mod postgres_tests {
         ] {
             assert!(begins(script), "{script:?}");
         }
+    }
+
+    /// Outside a transaction PostgreSQL ignores it with a warning, and what
+    /// follows would commit at once.
+    #[test]
+    fn set_transaction_begins_one() {
+        for script in [
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "set local transaction read only; SELECT 1",
+            "SET SESSION TRANSACTION READ WRITE",
+            "SELECT 1; SET TRANSACTION READ WRITE; DELETE FROM t",
+        ] {
+            assert!(begins(script), "{script:?}");
+        }
+        for script in [
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE; DELETE FROM t",
+            "SET SESSION default_transaction_read_only = off; DELETE FROM t",
+            "VACUUM; SET TRANSACTION READ WRITE",
+            "SET search_path = transaction",
+        ] {
+            assert!(!begins(script), "{script:?}");
+        }
+        let auto = Transaction::default().begins_before(
+            Dialect::Postgres,
+            CommitMode::Auto,
+            ConnectionMode::Normal,
+            "SET TRANSACTION READ WRITE",
+        );
+        assert!(!auto);
+    }
+
+    #[test]
+    fn set_transaction_is_no_change_to_count() {
+        let mut tx = Transaction::default();
+        let mut run = ran("SET TRANSACTION READ WRITE", true, true);
+        run.began = true;
+        assert_eq!(tx.after_run(run), None);
+        assert_eq!(tx, open(0));
     }
 
     #[test]
