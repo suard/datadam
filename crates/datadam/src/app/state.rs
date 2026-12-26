@@ -265,15 +265,10 @@ impl DataTab {
         rows::row_key(self.query.selected_result()?, &keys, row)
     }
 
-    /// The row editor's view of the table's columns.
-    pub(super) fn field_specs(&self, dialect: Dialect) -> Option<Vec<FieldSpec>> {
+    /// The table's columns, once its structure is loaded.
+    pub(super) fn columns(&self) -> Option<&[ColumnInfo]> {
         match &self.structure {
-            Load::Ready(s) => Some(
-                s.columns
-                    .iter()
-                    .map(|c| FieldSpec::for_column(dialect, c))
-                    .collect(),
-            ),
+            Load::Ready(s) => Some(&s.columns),
             _ => None,
         }
     }
