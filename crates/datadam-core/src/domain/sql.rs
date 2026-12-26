@@ -145,9 +145,80 @@ const KEYWORDS: &[&str] = &[
     "WITH",
 ];
 
-fn is_keyword(word: &str) -> bool {
+/// What PostgreSQL has on top of [`KEYWORDS`].
+const POSTGRES_KEYWORDS: &[&str] = &[
+    "ABORT",
+    "ANALYZE",
+    "ARRAY",
+    "BIGSERIAL",
+    "BOOL",
+    "BYTEA",
+    "CALL",
+    "CLUSTER",
+    "COMMENT",
+    "CONCURRENTLY",
+    "CONFLICT",
+    "COPY",
+    "CURRENT_DATE",
+    "CURRENT_TIMESTAMP",
+    "DO",
+    "DOMAIN",
+    "EXCEPT",
+    "EXCLUDE",
+    "EXTENSION",
+    "FETCH",
+    "FILTER",
+    "FOR",
+    "GENERATED",
+    "GRANT",
+    "IDENTITY",
+    "ILIKE",
+    "INHERITS",
+    "INTERSECT",
+    "JSONB",
+    "LANGUAGE",
+    "LATERAL",
+    "MATERIALIZED",
+    "MERGE",
+    "NOTHING",
+    "NULLS",
+    "NUMERIC",
+    "ONLY",
+    "OWNER",
+    "POLICY",
+    "REAL",
+    "RECURSIVE",
+    "REFRESH",
+    "REINDEX",
+    "RETURNING",
+    "RETURNS",
+    "REVOKE",
+    "ROW",
+    "ROWS",
+    "SAVEPOINT",
+    "SEQUENCE",
+    "SERIAL",
+    "SIMILAR",
+    "SMALLSERIAL",
+    "TABLESAMPLE",
+    "TEMP",
+    "TEMPORARY",
+    "TIME",
+    "TIMESTAMPTZ",
+    "TIMETZ",
+    "TYPE",
+    "UNLOGGED",
+    "UUID",
+    "VACUUM",
+    "VARYING",
+    "XML",
+    "ZONE",
+];
+
+fn is_keyword(dialect: Dialect, word: &str) -> bool {
     let upper = word.to_ascii_uppercase();
-    KEYWORDS.binary_search(&upper.as_str()).is_ok()
+    let is_in = |list: &[&str]| list.binary_search(&upper.as_str()).is_ok();
+    is_in(KEYWORDS) || dialect == Dialect::Postgres && is_in(POSTGRES_KEYWORDS)
 }
 
 /// Lexer state at a line boundary, for constructs that can span lines.
@@ -205,8 +276,14 @@ pub fn tokenize_line(dialect: Dialect, line: &str, state: LexState) -> (Vec<Toke
     (tokens, end)
 }
 
-// PostgreSQL still reads as MySQL here, and so in everything below.
-fn tokenize_with_state(_dialect: Dialect, text: &str) -> (Vec<Token>, LexState) {
+fn tokenize_with_state(dialect: Dialect, text: &str) -> (Vec<Token>, LexState) {
+    match dialect {
+        Dialect::MySql => tokenize_mysql(text),
+        Dialect::Postgres => tokenize_postgres(text),
+    }
+}
+
+fn tokenize_mysql(text: &str) -> (Vec<Token>, LexState) {
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut end_state = LexState::Normal;
@@ -295,7 +372,7 @@ fn tokenize_with_state(_dialect: Dialect, text: &str) -> (Vec<Token>, LexState) 
                 {
                     i += 1;
                 }
-                if is_keyword(&text[start..i]) {
+                if is_keyword(Dialect::MySql, &text[start..i]) {
                     TokenKind::Keyword
                 } else {
                     TokenKind::Word
@@ -313,6 +390,207 @@ fn tokenize_with_state(_dialect: Dialect, text: &str) -> (Vec<Token>, LexState) 
         });
     }
     (tokens, end_state)
+}
+
+fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut end_state = LexState::Normal;
+    // An `E'...'` string goes on in a next `'...'` when only whitespace with
+    // a newline and `--` comments are in between.
+    let mut after_escape_string = false;
+    let mut newline_since = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let start = i;
+        let c = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let kind = match c {
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => {
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t'..=b'\r') {
+                    newline_since |= matches!(bytes[i], b'\r' | b'\n');
+                    i += 1;
+                }
+                TokenKind::Whitespace
+            }
+            b'-' if next == Some(b'-') => {
+                i = text[i..].find(['\r', '\n']).map_or(text.len(), |p| i + p);
+                TokenKind::Comment
+            }
+            b'/' if next == Some(b'*') => {
+                let (end, depth) = nested_comment_end(bytes, i);
+                i = end;
+                match depth {
+                    0 => {}
+                    1 => end_state = LexState::BlockComment,
+                    _ => end_state = LexState::NestedComment(depth),
+                }
+                after_escape_string = false;
+                TokenKind::Comment
+            }
+            b'\'' | b'"' | b'e' | b'E' if c == b'\'' || c == b'"' || next == Some(b'\'') => {
+                let escapes = match c {
+                    b'"' => false,
+                    b'\'' => after_escape_string && newline_since,
+                    _ => true,
+                };
+                let quote = if c == b'"' { b'"' } else { b'\'' };
+                let open = if c == quote { i + 1 } else { i + 2 };
+                let (end, closed) = quoted_end(bytes, open, quote, escapes);
+                i = end;
+                if !closed {
+                    end_state = if escapes {
+                        LexState::EscapeQuoted
+                    } else {
+                        LexState::Quoted(quote)
+                    };
+                }
+                after_escape_string = escapes;
+                newline_since = false;
+                if quote == b'"' {
+                    TokenKind::QuotedIdent
+                } else {
+                    TokenKind::String
+                }
+            }
+            b'$' if dollar_tag(&text[i..]).is_some() => {
+                let tag = dollar_tag(&text[i..]).unwrap_or_default();
+                let delimiter = &text[i..i + tag.len() + 2];
+                let body = i + delimiter.len();
+                match text[body..].find(delimiter) {
+                    Some(p) => i = body + p + delimiter.len(),
+                    None => {
+                        i = text.len();
+                        end_state = LexState::DollarQuoted(tag.to_string());
+                    }
+                }
+                TokenKind::String
+            }
+            b'0'..=b'9' => {
+                i = number_end(bytes, i);
+                TokenKind::Number
+            }
+            b';' => {
+                i += 1;
+                TokenKind::Semicolon
+            }
+            c if is_word_start(c) => {
+                while i < bytes.len()
+                    && (is_word_start(bytes[i]) || bytes[i].is_ascii_digit() || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+                if is_keyword(Dialect::Postgres, &text[start..i]) {
+                    TokenKind::Keyword
+                } else {
+                    TokenKind::Word
+                }
+            }
+            _ => {
+                // Always one byte: anything above ASCII is part of a word.
+                i += 1;
+                TokenKind::Punct
+            }
+        };
+        if !matches!(
+            kind,
+            TokenKind::Whitespace | TokenKind::Comment | TokenKind::String
+        ) {
+            after_escape_string = false;
+        }
+        tokens.push(Token {
+            kind,
+            range: start..i,
+        });
+    }
+    (tokens, end_state)
+}
+
+/// Whether PostgreSQL lets a word start with this byte.
+fn is_word_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
+/// Where the comment that opens at `i` ends, and how many levels are still
+/// open there (0 unless the text ends first).
+fn nested_comment_end(bytes: &[u8], mut i: usize) -> (usize, u32) {
+    let mut depth = 0;
+    while i < bytes.len() {
+        match bytes[i..] {
+            [b'/', b'*', ..] => {
+                depth += 1;
+                i += 2;
+            }
+            [b'*', b'/', ..] => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (i, depth)
+}
+
+/// Where the string or name whose text starts at `i` ends (past its closing
+/// `quote`), and whether it is closed at all.
+fn quoted_end(bytes: &[u8], mut i: usize, quote: u8, escapes: bool) -> (usize, bool) {
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && escapes {
+            i += 2;
+        } else if bytes[i] != quote {
+            i += 1;
+        } else if bytes.get(i + 1) == Some(&quote) {
+            i += 2;
+        } else {
+            return (i + 1, true);
+        }
+    }
+    (bytes.len(), false)
+}
+
+/// The tag of the `$tag$` that `text` starts with, if it does.
+fn dollar_tag(text: &str) -> Option<&str> {
+    let (tag, _) = text.strip_prefix('$')?.split_once('$')?;
+    let is_tag = tag.bytes().all(|b| is_word_start(b) || b.is_ascii_digit())
+        && !tag.starts_with(|c: char| c.is_ascii_digit());
+    is_tag.then_some(tag)
+}
+
+/// Where the number that starts at `i` ends. Letters that are not part of it
+/// are left alone: servers up to version 14 read `1INTO` as two tokens.
+fn number_end(bytes: &[u8], mut i: usize) -> usize {
+    let digit_at =
+        |i: usize, radix: u32| bytes.get(i).is_some_and(|b| (*b as char).is_digit(radix));
+    let radix = match bytes.get(i + 1) {
+        Some(b'x' | b'X') => 16,
+        Some(b'o' | b'O') => 8,
+        Some(b'b' | b'B') => 2,
+        _ => 10,
+    };
+    if radix != 10 && bytes[i] == b'0' && digit_at(i + 2, radix) {
+        i += 2;
+        while digit_at(i, radix) || bytes.get(i) == Some(&b'_') && digit_at(i + 1, radix) {
+            i += 1;
+        }
+        return i;
+    }
+    loop {
+        i += match bytes.get(i) {
+            Some(b'0'..=b'9' | b'.') => 1,
+            Some(b'_') if digit_at(i + 1, 10) => 1,
+            Some(b'e' | b'E') if digit_at(i + 1, 10) => 1,
+            Some(b'e' | b'E')
+                if matches!(bytes.get(i + 1), Some(b'+' | b'-')) && digit_at(i + 2, 10) =>
+            {
+                2
+            }
+            _ => return i,
+        };
+    }
 }
 
 /// Byte ranges of all non-empty statements (without the `;`).
@@ -814,6 +1092,213 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+    use Dialect::Postgres;
+    use TokenKind::{Comment, Keyword, Number, Punct, QuotedIdent, String as Str, Word};
+
+    /// The tokens of `sql` without whitespace.
+    fn tokens(sql: &str) -> Vec<(TokenKind, &str)> {
+        tokenize(Postgres, sql)
+            .into_iter()
+            .filter(|t| t.kind != TokenKind::Whitespace)
+            .map(|t| (t.kind, &sql[t.range]))
+            .collect()
+    }
+
+    #[test]
+    fn dashes_start_a_comment_without_a_space() {
+        assert_eq!(
+            tokens("a --b\nc"),
+            [(Word, "a"), (Comment, "--b"), (Word, "c")]
+        );
+        assert_eq!(tokens("1--2"), [(Number, "1"), (Comment, "--2")]);
+        // PostgreSQL ends the comment at a carriage return as well.
+        assert_eq!(tokens("--a\rb"), [(Comment, "--a"), (Word, "b")]);
+    }
+
+    #[test]
+    fn hash_backtick_and_at_are_punctuation() {
+        assert_eq!(
+            tokens("a # `b` @c"),
+            [
+                (Word, "a"),
+                (Punct, "#"),
+                (Punct, "`"),
+                (Word, "b"),
+                (Punct, "`"),
+                (Punct, "@"),
+                (Word, "c"),
+            ]
+        );
+    }
+
+    #[test]
+    fn block_comments_nest() {
+        assert_eq!(
+            tokens("/* a /* b */ c */ d"),
+            [(Comment, "/* a /* b */ c */"), (Word, "d")]
+        );
+        assert_eq!(tokens("/*! a */ b"), [(Comment, "/*! a */"), (Word, "b")]);
+    }
+
+    #[test]
+    fn only_a_doubled_quote_escapes_in_a_plain_string() {
+        assert_eq!(tokens(r"'a\' b"), [(Str, r"'a\'"), (Word, "b")]);
+        assert_eq!(tokens("'a''b' c"), [(Str, "'a''b'"), (Word, "c")]);
+    }
+
+    #[test]
+    fn a_backslash_escapes_in_an_e_string() {
+        assert_eq!(tokens(r"E'a\'b' c"), [(Str, r"E'a\'b'"), (Word, "c")]);
+        assert_eq!(tokens(r"e'a''b\\' c"), [(Str, r"e'a''b\\'"), (Word, "c")]);
+        // The word before the quote is not exactly E, or not directly before it.
+        assert_eq!(
+            tokens(r"te'a\' c"),
+            [(Word, "te"), (Str, r"'a\'"), (Word, "c")]
+        );
+        assert_eq!(
+            tokens(r"E 'a\' c"),
+            [(Word, "E"), (Str, r"'a\'"), (Word, "c")]
+        );
+        // Older servers read a number and then an E string here.
+        assert_eq!(tokens(r"1E'a\'b'"), [(Number, "1"), (Str, r"E'a\'b'")]);
+    }
+
+    #[test]
+    fn an_e_string_goes_on_after_a_newline() {
+        assert_eq!(
+            tokens("E'a'\n  'b\\'c' d"),
+            [(Str, "E'a'"), (Str, "'b\\'c'"), (Word, "d")]
+        );
+        assert_eq!(
+            tokens("E'a' --x\n --y\n 'b\\'c'\n'd\\'e'"),
+            [
+                (Str, "E'a'"),
+                (Comment, "--x"),
+                (Comment, "--y"),
+                (Str, "'b\\'c'"),
+                (Str, "'d\\'e'"),
+            ]
+        );
+        // Not without a newline, past a block comment, or past another token.
+        for sql in [
+            "E'a' 'b\\'",
+            "E'a' /*\n*/\n'b\\'",
+            "E'a'\n,'b\\'",
+            "'a'\n'b\\'",
+        ] {
+            assert_eq!(tokens(sql).last(), Some(&(Str, "'b\\'")), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn double_quotes_name_things() {
+        assert_eq!(
+            tokens(r#""a""b\" c"#),
+            [(QuotedIdent, r#""a""b\""#), (Word, "c")]
+        );
+        assert_eq!(
+            tokens(r#"U&"a\" U&'b\'"#),
+            [
+                (Word, "U"),
+                (Punct, "&"),
+                (QuotedIdent, r#""a\""#),
+                (Word, "U"),
+                (Punct, "&"),
+                (Str, r"'b\'"),
+            ]
+        );
+    }
+
+    #[test]
+    fn dollar_quotes_hold_one_string() {
+        assert_eq!(tokens("$$ ; ' $$ a"), [(Str, "$$ ; ' $$"), (Word, "a")]);
+        assert_eq!(
+            tokens("$a$ $$ ; $b$ $a$ b"),
+            [(Str, "$a$ $$ ; $b$ $a$"), (Word, "b")]
+        );
+        assert_eq!(tokens("$é_1$ x $é_1$"), [(Str, "$é_1$ x $é_1$")]);
+    }
+
+    #[test]
+    fn a_dollar_in_a_word_or_parameter_opens_nothing() {
+        assert_eq!(tokens("a$b$c d"), [(Word, "a$b$c"), (Word, "d")]);
+        assert_eq!(
+            tokens("$1 $2"),
+            [(Punct, "$"), (Number, "1"), (Punct, "$"), (Number, "2")]
+        );
+        assert_eq!(
+            tokens("$1$x"),
+            [(Punct, "$"), (Number, "1"), (Punct, "$"), (Word, "x")]
+        );
+    }
+
+    #[test]
+    fn a_number_ends_where_its_digits_do() {
+        for n in ["1", "1.5", "1e10", "1.5E-3", "0xFF", "0b101", "1_000"] {
+            assert_eq!(tokens(n), [(Number, n)]);
+        }
+        // Servers up to 14 accept a word directly after it.
+        assert_eq!(tokens("1INTO"), [(Number, "1"), (Keyword, "INTO")]);
+    }
+
+    #[test]
+    fn every_whitespace_character_separates() {
+        assert_eq!(tokens("a\u{b}\u{c}b"), [(Word, "a"), (Word, "b")]);
+    }
+
+    #[test]
+    fn has_keywords_of_its_own() {
+        assert!(POSTGRES_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+        for word in ["returning", "ILIKE", "serial", "select"] {
+            assert_eq!(tokens(word), [(Keyword, word)]);
+        }
+        let mysql = tokenize(Dialect::MySql, "ILIKE");
+        assert_eq!(mysql[0].kind, Word);
+    }
+
+    #[test]
+    fn line_by_line_reads_like_the_whole_text() {
+        let text = "a /* b /* c\n d */ e\n f */ g\n'x\\'\n h $t$ i\n $$ j\n $t$ E'k\\\n\\' l' m \"n\no\" p";
+        let mut state = LexState::Normal;
+        let mut by_line = Vec::new();
+        for line in text.split('\n') {
+            let (tokens, end) = tokenize_line(Postgres, line, state);
+            by_line.extend(
+                tokens
+                    .into_iter()
+                    .filter(|t| matches!(t.kind, Word | Keyword))
+                    .map(|t| line[t.range].to_string()),
+            );
+            state = end;
+        }
+        assert_eq!(state, LexState::Normal);
+        assert_eq!(by_line, ["a", "g", "h", "m", "p"]);
+    }
+
+    #[test]
+    fn a_line_reports_what_it_leaves_open() {
+        for (line, open) in [
+            ("/* a", LexState::BlockComment),
+            ("/* /* /* a */", LexState::NestedComment(2)),
+            ("'a", LexState::Quoted(b'\'')),
+            ("\"a", LexState::Quoted(b'"')),
+            ("E'a", LexState::EscapeQuoted),
+            ("$tag$ a", LexState::DollarQuoted("tag".into())),
+            ("$$ a", LexState::DollarQuoted(String::new())),
+            ("'a' $1 b$c$", LexState::Normal),
+        ] {
+            assert_eq!(
+                tokenize_line(Postgres, line, LexState::Normal).1,
+                open,
+                "{line:?}"
+            );
         }
     }
 }
