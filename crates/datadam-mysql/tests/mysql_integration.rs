@@ -166,7 +166,7 @@ async fn end_to_end() {
     .await
     .unwrap_err(); // email is VARCHAR(200): the server rejects it in strict mode
     conn.execute(
-        "ALTER TABLE customer MODIFY email TEXT NULL",
+        "ALTER TABLE customer DROP INDEX uq_email, MODIFY email TEXT NULL",
         Some("datadam_test"),
         1,
     )
