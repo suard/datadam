@@ -38,11 +38,10 @@ impl App {
 
     pub(super) fn prompt_cancel(&mut self) -> Task<Message> {
         if let Some(p) = self.password_prompt.take() {
-            self.drop_pending(p.conn, "No password given");
             let state = self.conns.entry(p.conn).or_default();
             let now = self.motion.now;
             state.set_status(ConnStatus::Disconnected, now);
-            self.fail_running_tabs(p.conn, "No password given");
+            self.fail_waiting(p.conn, "No password given");
         }
         Task::none()
     }
@@ -130,8 +129,42 @@ impl App {
         self.animate(300);
     }
 
-    pub(super) fn fail_running_tabs(&mut self, conn: ConnId, err: &str) {
+    /// No connection came: nothing that waits for it will be answered. Forgets
+    /// the queued requests and tells what was waiting for them why.
+    pub(super) fn fail_waiting(&mut self, conn: ConnId, reason: &str) {
+        let state = self.conns.entry(conn).or_default();
+        state.pending.clear();
+        state.fks.forget_loading();
+        if let Some(peek) = self.fk_peek.as_mut().filter(|p| p.conn == conn) {
+            peek.fail_loading(reason);
+        }
+        self.fail_row_edits(conn, reason);
+        self.fail_running_tabs(conn, reason);
+    }
+
+    fn fail_row_edits(&mut self, conn: ConnId, err: &str) {
+        let now = self.motion.now;
+        let on_conn = |tab: TabId| self.tabs.iter().any(|t| t.id == tab && t.conn == conn);
+        if self.deleting && self.confirm_delete.as_ref().is_some_and(|d| on_conn(d.0)) {
+            self.confirm_delete = None;
+            self.deleting = false;
+        }
+        if let Some(editor) = self.row_editor.as_mut().filter(|e| on_conn(e.tab)) {
+            match editor.status {
+                Status::Loading => editor.loaded(Err(err.to_string()), now),
+                Status::Saving => editor.save_failed(err.to_string(), now),
+                Status::LoadFailed(_) | Status::Ready | Status::Failed(_) => {}
+            }
+        }
+    }
+
+    fn fail_running_tabs(&mut self, conn: ConnId, err: &str) {
         for tab in self.tabs.iter_mut().filter(|t| t.conn == conn) {
+            if let TabKind::Data(d) = &mut tab.kind
+                && matches!(d.structure, Load::Loading)
+            {
+                d.structure = Load::Failed(err.to_string());
+            }
             match &mut tab.kind {
                 TabKind::Sql(SqlTab { query, .. }) | TabKind::Data(DataTab { query, .. })
                     if query.running =>
@@ -168,17 +201,6 @@ impl App {
                     .find(|id| self.conns.get(id).is_some_and(ConnState::is_connected))
             })
             .or_else(|| self.config.connections.first().map(|c| c.id))
-    }
-
-    /// Requests queued for a connection that failed will never be answered:
-    /// forget them, and what was waiting for them.
-    pub(super) fn drop_pending(&mut self, conn: ConnId, reason: &str) {
-        let state = self.conns.entry(conn).or_default();
-        state.pending.clear();
-        state.fks.forget_loading();
-        if let Some(peek) = self.fk_peek.as_mut().filter(|p| p.conn == conn) {
-            peek.fail_loading(reason);
-        }
     }
 
     pub(super) fn open_dialog(&mut self, cfg: ConnectionConfig, is_new: bool) {

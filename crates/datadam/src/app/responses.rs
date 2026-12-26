@@ -3,6 +3,31 @@
 use super::*;
 
 impl App {
+    /// Whether the app would read SQL in another dialect than the server that
+    /// answered: its type was changed while it was connecting.
+    fn speaks_another_dialect(&self, id: ConnId, info: &ServerInfo) -> bool {
+        self.config
+            .get(id)
+            .is_some_and(|cfg| cfg.driver.dialect() != info.flavor.dialect())
+    }
+
+    /// Drops a connection the app cannot guard. It stays "connecting" until it
+    /// is closed, so nothing is sent to it and no new connection crosses the
+    /// closing of this one.
+    fn refuse_connection(&mut self, id: ConnId, info: &ServerInfo) {
+        let name = self.conn_name(id);
+        let set_to = self.config.get(id).map_or("", |c| c.driver.label());
+        let reason = format!(
+            "{name} is set to {set_to}, but a {} server answered. Nothing was run; connect again.",
+            info.flavor.label()
+        );
+        self.log(reason.clone());
+        self.toast(ToastKind::Error, "Not connected", reason.clone());
+        self.animate(900);
+        self.fail_waiting(id, &reason);
+        self.send(Request::Disconnect(id));
+    }
+
     pub(super) fn on_response(&mut self, resp: Response) -> Task<Message> {
         self.handle_response(resp);
         Task::none()
@@ -25,6 +50,9 @@ impl App {
                     peek.loaded(id, result);
                     self.animate(300);
                 }
+            }
+            Response::Connected(id, Ok(info)) if self.speaks_another_dialect(id, &info) => {
+                self.refuse_connection(id, &info);
             }
             Response::Connected(id, Ok(info)) => {
                 let name = self.conn_name(id);
@@ -87,8 +115,7 @@ impl App {
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.set_status(ConnStatus::Failed(e.clone()), now);
-                self.drop_pending(id, &e);
-                self.fail_running_tabs(id, &e);
+                self.fail_waiting(id, &e);
             }
             Response::TransactionEnded {
                 tab,
@@ -100,6 +127,14 @@ impl App {
             }
             Response::SessionClosed(_) => {}
             Response::Disconnected(id) => {
+                // A refused connection: what was asked of it while it closed
+                // is still queued.
+                if matches!(
+                    self.conns.get(&id).map(|c| &c.status),
+                    Some(ConnStatus::Connecting)
+                ) {
+                    self.fail_waiting(id, "The connection was closed; connect again");
+                }
                 self.end_transactions_of(id);
                 let name = self.conn_name(id);
                 self.log(format!("Disconnected from {name}"));
