@@ -212,9 +212,9 @@ keychain or file-system crate, so such an import does not compile.
 - A connection is to one database; leave it empty for the one named after the user. Add a
   connection for each other database.
 - Connect straight to the server where you can. Behind PgBouncer, use session pooling
-  (`pool_mode = session`) with `ignore_startup_parameters = options`. The server's own settings
-  for `datestyle`, `bytea_output` and `standard_conforming_strings` then apply; keep those at
-  their defaults (`ISO`, `hex`, `on`).
+  (`pool_mode = session`) with `ignore_startup_parameters = options`: without that PgBouncer
+  refuses the connection, and transaction pooling does not work. Datadam sets what it needs
+  again after connecting, so *Read only* is enforced by the server there too.
 - With a schema chosen in a SQL tab, only that schema is searched. Tables, and functions of
   extensions, in `public` then need `public.` in front.
 - Use *Auto commit* for what cannot run in a transaction and Datadam does not recognize:
@@ -222,6 +222,10 @@ keychain or file-system crate, so such an import does not compile.
   commits by itself.
 - In *Manual commit*, `SET LOCAL`, `SET CONSTRAINTS`, `LOCK TABLE`, `DECLARE` and `SAVEPOINT` do
   not start a transaction by themselves. Type `BEGIN` first.
+- Reading a table waits as long as a tab holds an uncommitted lock on it, for example after an
+  `ALTER TABLE` in *Manual commit*. There is no time limit; Commit or Rollback in that tab ends the
+  wait. When many reads wait, the navigator waits too.
+- A row whose key is of a composite type or `regclass` cannot be opened or edited.
 - After `SET standard_conforming_strings = off` the checks before a run misread plain strings with
   a backslash.
 - `COPY` from `STDIN` or to `STDOUT` is refused. There is no support for client certificates, Unix
