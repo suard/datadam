@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use datadam_core::domain::{ConnectionConfig, ConnectionMode, Dialect};
+use datadam_core::domain::{ConnectionConfig, ConnectionMode, Dialect, EditValue};
 use datadam_core::error::DbError;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -26,6 +26,10 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use crate::error::{connect_error, db_error};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A setting of our own on the server: the schema the adapter put in the
+/// search path, or nothing.
+const CHOSEN_SCHEMA: &str = "datadam.chosen_schema";
 
 /// What the server says about the connection's transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +100,49 @@ impl PgClient {
             self.batch("SET default_transaction_read_only = on").await?;
         }
         Ok(())
+    }
+
+    /// Has the names in the next statements looked up in `schema`, or without
+    /// one in the server's own path. Returns whether that holds from here on;
+    /// if not, it is to be asked again before the next statement.
+    ///
+    /// The server remembers which schema was chosen, next to the path. A
+    /// rollback then brings back both or neither, and a path the user set is
+    /// told apart from ours. Only `SET`, `RESET` and `SHOW` here: anything
+    /// that counts as a query is too early for a `SET TRANSACTION`.
+    pub async fn choose_schema(&self, schema: Option<&str>) -> Result<bool, DbError> {
+        const SQL: Dialect = Dialect::Postgres;
+        if let Some(schema) = schema {
+            let name = SQL.quote_ident(schema);
+            let mark = SQL.literal(&EditValue::Text(schema.into()));
+            self.batch(&format!(
+                "SET search_path TO {name}; SET {CHOSEN_SCHEMA} TO {mark}"
+            ))
+            .await?;
+            return Ok(true);
+        }
+        let shown = self
+            .rows(&format!("SHOW {CHOSEN_SCHEMA}; SHOW search_path"))
+            .await?;
+        let mut shown = shown.into_iter().flatten().map(Option::unwrap_or_default);
+        let chosen = shown.next().unwrap_or_default();
+        let path = shown.next().unwrap_or_default();
+        if chosen.is_empty() {
+            return Ok(true);
+        }
+        // The server shows quotes only where a name needs them.
+        if path == chosen || path == SQL.quote_ident(&chosen) {
+            self.batch(&format!("RESET search_path; RESET {CHOSEN_SCHEMA}"))
+                .await?;
+            return Ok(true);
+        }
+        // The user's own path. In a transaction it may be a SET LOCAL, after
+        // which the chosen one comes back.
+        if self.last_status() != TxStatus::Idle {
+            return Ok(false);
+        }
+        self.batch(&format!("RESET {CHOSEN_SCHEMA}")).await?;
+        Ok(true)
     }
 
     /// The rows of a query of our own.
@@ -197,8 +244,10 @@ async fn connect_now(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
 
 fn driver_config(cfg: &ConnectionConfig) -> Config {
     // As startup options, so RESET ALL goes back to them.
-    let mut options =
-        String::from("-c datestyle=ISO -c bytea_output=hex -c standard_conforming_strings=on");
+    let mut options = format!(
+        "-c datestyle=ISO -c bytea_output=hex -c standard_conforming_strings=on \
+         -c {CHOSEN_SCHEMA}="
+    );
     if cfg.mode == ConnectionMode::ReadOnly {
         // The server then refuses writes the SQL check might have missed.
         options += " -c default_transaction_read_only=on";
