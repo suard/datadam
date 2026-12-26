@@ -91,11 +91,22 @@ impl PgClient {
         .await
     }
 
+    /// Sets what the app relies on: how values look as text, that a backslash
+    /// in a plain string is just that (the guards in core read it so), and
+    /// read-only. The startup options say the same, but a pooler may ignore
+    /// those, so this follows on connecting and on every `RESET ALL`.
+    pub async fn apply_settings(&self) -> Result<(), DbError> {
+        self.batch(
+            "SET datestyle TO ISO; SET bytea_output TO hex; SET standard_conforming_strings TO on",
+        )
+        .await?;
+        self.restore_read_only().await
+    }
+
     /// Keeps a read-only connection read-only. Any function can switch the
     /// default for the next transaction off, so this comes before every
-    /// statement of the user that starts one, and first on a connection that
-    /// is new or was reset. Like [`Self::last_status`], only right
-    /// after a complete answer.
+    /// statement of the user that starts one. Like [`Self::last_status`],
+    /// only right after a complete answer.
     pub async fn restore_read_only(&self) -> Result<(), DbError> {
         if self.read_only && self.last_status() == TxStatus::Idle {
             self.batch("SET default_transaction_read_only = on").await?;
@@ -172,9 +183,7 @@ impl PgClient {
              SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES",
         )
         .await?;
-        // Behind a pooler that ignored the startup options, RESET ALL goes
-        // back to writing.
-        self.restore_read_only().await?;
+        self.apply_settings().await?;
         self.deallocate().await
     }
 
@@ -198,7 +207,7 @@ impl PgClient {
 
 /// Opens a connection with the settings of `cfg`.
 pub async fn connect(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
-    tokio::time::timeout(CONNECT_TIMEOUT, connect_now(cfg))
+    tokio::time::timeout(CONNECT_TIMEOUT, connect_with(cfg, driver_config(cfg)))
         .await
         .map_err(|_| {
             DbError::Unreachable(format!(
@@ -208,7 +217,7 @@ pub async fn connect(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
         })?
 }
 
-async fn connect_now(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
+async fn connect_with(cfg: &ConnectionConfig, mut config: Config) -> Result<PgClient, DbError> {
     let unreachable = |e: io::Error| DbError::Unreachable(format!("{}: {e}", cfg.host));
     let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port))
         .await
@@ -216,7 +225,6 @@ async fn connect_now(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
     tcp.set_nodelay(true).map_err(unreachable)?;
 
     let status = Arc::new(AtomicU8::new(b'I'));
-    let mut config = driver_config(cfg);
     let client = if cfg.use_tls {
         let mut tls = MakeRustlsConnect::new(tls_config(cfg.tls_accept_invalid_certs)?);
         let Ok(connect) = MakeTlsConnect::<TcpStream>::make_tls_connect(&mut tls, &cfg.host);
@@ -247,7 +255,7 @@ async fn connect_now(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
     // The server only shows a setting of our own once it has been set. Not a
     // startup option: a pooler may ignore those.
     client.batch(&format!("SET {CHOSEN_SCHEMA} TO ''")).await?;
-    client.restore_read_only().await?;
+    client.apply_settings().await?;
     Ok(client)
 }
 
@@ -538,6 +546,74 @@ mod tests {
         let config = format!("{:?}", driver_config(&cfg));
         assert!(config.contains("datestyle"), "{config}");
         assert!(!config.contains("chosen_schema"), "{config}");
+    }
+
+    /// Without startup options, as behind a pooler, and with a role that has
+    /// other defaults. The guards in core read strings the standard way.
+    #[tokio::test]
+    async fn what_the_app_relies_on_holds_without_startup_options() {
+        let var = |name: &str| std::env::var(format!("DATADAM_TEST_PG_{name}")).ok();
+        let Some(port) = var("PORT").and_then(|p| p.parse().ok()) else {
+            eprintln!("DATADAM_TEST_PG_PORT not set — test skipped");
+            return;
+        };
+        let mut cfg = ConnectionConfig::new(datadam_core::domain::DriverKind::Postgres);
+        cfg.host = var("HOST").unwrap_or_else(|| "127.0.0.1".into());
+        cfg.port = port;
+        cfg.user = var("USER").unwrap_or_else(|| "postgres".into());
+        cfg.password = var("PASSWORD").unwrap_or_default();
+        cfg.database = Some(var("DATABASE").unwrap_or_else(|| "postgres".into()));
+        let admin = connect(&cfg).await.unwrap();
+        let password = Dialect::Postgres.literal(&EditValue::Text(cfg.password.clone()));
+        admin
+            .batch(&format!(
+                "DROP ROLE IF EXISTS dd_odd; CREATE ROLE dd_odd LOGIN PASSWORD {password};
+                 ALTER ROLE dd_odd SET standard_conforming_strings TO off;
+                 ALTER ROLE dd_odd SET bytea_output TO escape;
+                 ALTER ROLE dd_odd SET datestyle TO 'German, DMY'"
+            ))
+            .await
+            .unwrap();
+        cfg.user = "dd_odd".into();
+
+        let shown = async |client: &PgClient| {
+            let sql = "SHOW standard_conforming_strings; SHOW bytea_output; SHOW datestyle; \
+                       SHOW default_transaction_read_only";
+            let rows = client.rows(sql).await.unwrap().into_iter();
+            rows.flatten().flatten().collect::<Vec<_>>().join(" ")
+        };
+        for mode in [ConnectionMode::Normal, ConnectionMode::ReadOnly] {
+            cfg.mode = mode;
+            let mut config = driver_config(&cfg);
+            config.options("");
+            let client = connect_with(&cfg, config).await.unwrap();
+            let read_only = match mode {
+                ConnectionMode::ReadOnly => "on",
+                _ => "off",
+            };
+            // The day before the month is the role's own choice for input.
+            let right = format!("on hex ISO, DMY {read_only}");
+            assert_eq!(shown(&client).await, right, "after connecting");
+
+            client.batch("RESET ALL").await.unwrap();
+            let odd = "off escape German, DMY off";
+            assert_eq!(shown(&client).await, odd, "the role's own defaults");
+            client.reset().await.unwrap();
+            assert_eq!(shown(&client).await, right, "after a reset");
+
+            // Typed in a tab, with a string that reads otherwise when off.
+            for reset in ["DISCARD ALL", "RESET ALL", "BEGIN; RESET ALL; COMMIT"] {
+                let script = format!("{reset}; SELECT 'a\\', '\\xff'::bytea");
+                let sets = crate::run::run_sql(&client, &script, None, 1).await;
+                let row = &sets.unwrap_or_else(|e| panic!("{reset}: {e}"));
+                let row = &row.last().unwrap().rows[0];
+                assert_eq!(row[0].to_clipboard(), "a\\", "{reset}");
+                assert_eq!(row[1].to_clipboard(), "0xFF", "{reset}");
+                client.restore_read_only().await.unwrap();
+                assert_eq!(shown(&client).await, right, "{reset}");
+            }
+        }
+        admin.batch("DROP ROLE dd_odd").await.unwrap();
     }
 
     #[test]

@@ -125,6 +125,11 @@ async fn run_one(
         {
             client.deallocate().await?;
         }
+        ["RESET", "ALL"] => {
+            let set = run_statement(client, statement, max_rows, Text::Cut).await?;
+            client.apply_settings().await?;
+            return Ok(set);
+        }
         _ => return run_statement(client, statement, max_rows, Text::Cut).await,
     }
     Ok(ResultSet {
