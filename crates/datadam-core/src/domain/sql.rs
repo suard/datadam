@@ -992,25 +992,51 @@ fn top_level_words(dialect: Dialect, statement: &str) -> Vec<String> {
 /// Whether a statement changes table data, the kind of change a transaction
 /// can roll back. Narrower than [`is_write`]: `SET`, `KILL`, DDL and the like
 /// are not counted. An executable comment counts, as it may hide anything.
+///
+/// PostgreSQL can roll back DDL too, so there it counts, except for what
+/// cannot run in a transaction at all.
 pub fn changes_data(dialect: Dialect, statement: &str) -> bool {
     if !is_write(dialect, statement) {
         return false;
     }
+    if dialect == Dialect::Postgres {
+        return transaction_effect(dialect, statement) != TxEffect::Standalone
+            && parts(statement).first().is_some_and(|p| {
+                p.is("(")
+                    || p.is_any(POSTGRES_READ_STARTS)
+                    || p.is_any(DATA_CHANGES)
+                    || p.is_any(POSTGRES_CHANGES)
+            });
+    }
     match top_level_words(dialect, statement).first() {
         None => true,
-        Some(w) => {
-            matches!(
-                w.as_str(),
-                "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "LOAD" | "CALL" | "EXECUTE"
-            ) || READ_STARTS.contains(&w.as_str())
-        }
+        Some(w) => DATA_CHANGES.contains(&w.as_str()) || READ_STARTS.contains(&w.as_str()),
     }
 }
 
+const DATA_CHANGES: &[&str] = &[
+    "INSERT", "UPDATE", "DELETE", "REPLACE", "LOAD", "CALL", "EXECUTE",
+];
+
+/// What a PostgreSQL transaction can roll back on top of [`DATA_CHANGES`].
+const POSTGRES_CHANGES: &[&str] = &[
+    "MERGE", "TRUNCATE", "COPY", "DO", "CREATE", "ALTER", "DROP", "GRANT", "REVOKE", "COMMENT",
+    "REFRESH", "REINDEX", "IMPORT", "REASSIGN", "SECURITY",
+];
+
 /// Whether a statement sets how transactions work: `SET [SESSION]
-/// TRANSACTION …` or `SET autocommit = …`. Such a statement must run outside
-/// a transaction the app starts on its own.
+/// TRANSACTION …`, and `SET autocommit = …` or, for PostgreSQL, `SET
+/// default_transaction_… = …`. Such a statement must run outside a
+/// transaction the app starts on its own.
 pub fn configures_transactions(dialect: Dialect, statement: &str) -> bool {
+    if dialect == Dialect::Postgres {
+        let parts = parts(statement);
+        return parts.first().is_some_and(|p| p.is("SET"))
+            && parts.iter().any(|p| {
+                let name = p.text.trim_matches('"').to_ascii_uppercase();
+                p.is("TRANSACTION") || name.starts_with("DEFAULT_TRANSACTION_")
+            });
+    }
     let words = top_level_words(dialect, statement);
     if words.first().map(String::as_str) != Some("SET") {
         return false;
@@ -1028,7 +1054,8 @@ pub enum TxEffect {
     None,
     /// `BEGIN` or `START TRANSACTION`.
     Begin,
-    /// `COMMIT`.
+    /// `COMMIT`, and in PostgreSQL `PREPARE TRANSACTION`, which also ends the
+    /// session's transaction.
     Commit,
     /// `ROLLBACK` (not to a savepoint).
     Rollback,
@@ -1042,7 +1069,39 @@ pub enum TxEffect {
 
 /// How `statement` affects a transaction.
 pub fn transaction_effect(dialect: Dialect, statement: &str) -> TxEffect {
-    let words = top_level_words(dialect, statement);
+    match dialect {
+        Dialect::MySql => transaction_effect_mysql(statement),
+        Dialect::Postgres => transaction_effect_postgres(statement),
+    }
+}
+
+/// Never [`TxEffect::ImplicitCommit`]: PostgreSQL has DDL in transactions.
+fn transaction_effect_postgres(statement: &str) -> TxEffect {
+    let words = top_level_words(Dialect::Postgres, statement);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    match words[..] {
+        ["BEGIN", ..] | ["START", "TRANSACTION", ..] => TxEffect::Begin,
+        ["COMMIT" | "ROLLBACK", "PREPARED", ..]
+        | ["VACUUM", ..]
+        | ["ALTER", "SYSTEM", ..]
+        | ["CREATE" | "DROP", "DATABASE" | "TABLESPACE", ..]
+        | ["CREATE" | "DROP", "INDEX", "CONCURRENTLY", ..]
+        | ["CREATE", "UNIQUE", "INDEX", "CONCURRENTLY", ..]
+        | ["REINDEX", "DATABASE" | "SYSTEM" | "SCHEMA", ..]
+        | ["DISCARD", "ALL", ..] => TxEffect::Standalone,
+        // The word can also be among the options in parentheses.
+        ["REINDEX", ..] if parts(statement).iter().any(|p| p.is("CONCURRENTLY")) => {
+            TxEffect::Standalone
+        }
+        ["COMMIT" | "END", ..] | ["PREPARE", "TRANSACTION", ..] => TxEffect::Commit,
+        ["ROLLBACK" | "ABORT", "TO", ..] | ["ROLLBACK" | "ABORT", _, "TO", ..] => TxEffect::None,
+        ["ROLLBACK" | "ABORT", ..] => TxEffect::Rollback,
+        _ => TxEffect::None,
+    }
+}
+
+fn transaction_effect_mysql(statement: &str) -> TxEffect {
+    let words = top_level_words(Dialect::MySql, statement);
     let word = |i: usize| words.get(i).map(String::as_str);
     match word(0) {
         // `BEGIN NOT ATOMIC` starts a compound statement, not a transaction.
@@ -1810,6 +1869,125 @@ mod postgres_tests {
             "CREATE TABLE rights (delete boolean, update boolean)",
         ] {
             assert_eq!(verdicts(sql), [WRITE], "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn transaction_table() {
+        use TxEffect::*;
+        for (sql, effect) in [
+            ("BEGIN", Begin),
+            ("begin isolation level serializable", Begin),
+            ("START TRANSACTION", Begin),
+            ("COMMIT", Commit),
+            ("commit and chain", Commit),
+            ("END", Commit),
+            ("PREPARE TRANSACTION 'x'", Commit),
+            ("PREPARE p AS SELECT 1", None),
+            ("ROLLBACK", Rollback),
+            ("ABORT", Rollback),
+            ("ROLLBACK TO a", None),
+            ("ROLLBACK WORK TO SAVEPOINT a", None),
+            ("SAVEPOINT a", None),
+            ("COMMIT PREPARED 'x'", Standalone),
+            ("ROLLBACK PREPARED 'x'", Standalone),
+            ("VACUUM", Standalone),
+            ("VACUUM (FULL) t", Standalone),
+            ("ALTER SYSTEM SET work_mem = '1MB'", Standalone),
+            ("CREATE DATABASE d", Standalone),
+            ("DROP DATABASE d", Standalone),
+            ("CREATE TABLESPACE s LOCATION '/x'", Standalone),
+            ("DROP TABLESPACE s", Standalone),
+            ("CREATE INDEX CONCURRENTLY i ON t (a)", Standalone),
+            ("CREATE UNIQUE INDEX CONCURRENTLY i ON t (a)", Standalone),
+            ("DROP INDEX CONCURRENTLY i", Standalone),
+            ("REINDEX TABLE CONCURRENTLY t", Standalone),
+            ("REINDEX (CONCURRENTLY) TABLE t", Standalone),
+            ("REINDEX DATABASE d", Standalone),
+            ("REINDEX (VERBOSE) SYSTEM d", Standalone),
+            ("REINDEX SCHEMA s", Standalone),
+            ("DISCARD ALL", Standalone),
+            ("DISCARD PLANS", None),
+            ("REINDEX TABLE t", None),
+            ("CREATE INDEX i ON t (a)", None),
+            ("CREATE INDEX \"concurrently\" ON t (a)", None),
+            ("DROP INDEX i", None),
+            ("CREATE TABLE t (id int)", None),
+            ("ALTER TABLE t ADD c int", None),
+            ("DROP TABLE t", None),
+            ("TRUNCATE t", None),
+            ("GRANT SELECT ON t TO u", None),
+            ("LOCK TABLE t", None),
+            ("ANALYZE t", None),
+            ("UPDATE t SET a = 1", None),
+            ("SELECT 'COMMIT'", None),
+        ] {
+            assert_eq!(transaction_effect(Postgres, sql), effect, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn ddl_changes_what_a_transaction_can_roll_back() {
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
+            "CALL p()",
+            "EXECUTE p",
+            "MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE",
+            "TRUNCATE t",
+            "COPY t FROM '/tmp/x'",
+            "DO $$ BEGIN END $$",
+            "CREATE TABLE t (id int)",
+            "ALTER TABLE t ADD c int",
+            "drop table t",
+            "GRANT SELECT ON t TO u",
+            "REVOKE SELECT ON t FROM u",
+            "COMMENT ON TABLE t IS 'x'",
+            "REFRESH MATERIALIZED VIEW v",
+            "REINDEX TABLE t",
+            "IMPORT FOREIGN SCHEMA s FROM SERVER x INTO y",
+            "REASSIGN OWNED BY a TO b",
+            "SECURITY LABEL ON TABLE t IS 'x'",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "SELECT * INTO n FROM t",
+            "(SELECT nextval('s')) UNION SELECT 1",
+        ] {
+            assert!(changes_data(Postgres, sql), "{sql:?}");
+        }
+        for sql in [
+            "SELECT 1",
+            "SET a = 1",
+            "BEGIN",
+            "LISTEN x",
+            "VACUUM t",
+            "CREATE DATABASE d",
+            "DROP INDEX CONCURRENTLY i",
+            "REINDEX SCHEMA s",
+            "ALTER SYSTEM RESET ALL",
+            "",
+        ] {
+            assert!(!changes_data(Postgres, sql), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn transaction_settings_are_recognised() {
+        for sql in [
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            "set default_transaction_isolation = 'serializable'",
+            "SET SESSION default_transaction_read_only TO off",
+            "SET \"default_transaction_read_only\" = off",
+        ] {
+            assert!(configures_transactions(Postgres, sql), "{sql:?}");
+        }
+        for sql in [
+            "SET autocommit = 0",
+            "SET search_path = 'transaction'",
+            "SELECT 1 AS transaction",
+        ] {
+            assert!(!configures_transactions(Postgres, sql), "{sql:?}");
         }
     }
 }

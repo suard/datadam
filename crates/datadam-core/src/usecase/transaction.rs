@@ -60,7 +60,8 @@ impl Transaction {
     /// nothing is open yet and the first statement that matters changes data.
     /// A script that starts its own transaction, sets transactions up, or
     /// begins with DDL that commits anyway or a statement that must run
-    /// outside a transaction gets none.
+    /// outside a transaction gets none. PostgreSQL's DDL commits nothing and
+    /// does get one.
     pub fn begins_before(
         &self,
         dialect: Dialect,
@@ -160,6 +161,8 @@ impl Transaction {
         let mut notice = None;
         for stmt in statements(dialect, script) {
             match sql::transaction_effect(dialect, stmt) {
+                // PostgreSQL only warns about a second BEGIN.
+                TxEffect::Begin if self.open && dialect == Dialect::Postgres => {}
                 TxEffect::Begin => {
                     // Starting a transaction commits the one that is open.
                     if self.open {
@@ -491,5 +494,111 @@ mod tests {
         assert_eq!(tx, open(2));
         assert!(!tx.after_end(false, None));
         assert_eq!(tx, open(2));
+    }
+}
+
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+
+    fn begins(script: &str) -> bool {
+        Transaction::default().begins_before(
+            Dialect::Postgres,
+            CommitMode::Manual,
+            ConnectionMode::Normal,
+            script,
+        )
+    }
+
+    fn open(statements: usize) -> Transaction {
+        Transaction {
+            open: true,
+            statements,
+        }
+    }
+
+    fn ran(script: &str, ok: bool, in_transaction: bool) -> RunOutcome<'_> {
+        RunOutcome {
+            dialect: Dialect::Postgres,
+            began: false,
+            script,
+            ok,
+            in_transaction: Some(in_transaction),
+        }
+    }
+
+    #[test]
+    fn ddl_begins_a_transaction() {
+        for script in [
+            "CREATE TABLE t (id int)",
+            "SELECT 1; DROP TABLE t",
+            "TRUNCATE t",
+            "SET search_path = x; UPDATE t SET a = 1 WHERE id = 1",
+        ] {
+            assert!(begins(script), "{script:?}");
+        }
+    }
+
+    #[test]
+    fn a_standalone_statement_first_begins_none() {
+        for script in [
+            "VACUUM t",
+            "CREATE DATABASE d; CREATE TABLE t (id int)",
+            "SELECT 1; CREATE INDEX CONCURRENTLY i ON t (a); DELETE FROM t",
+            "SET default_transaction_isolation = 'serializable'; DELETE FROM t",
+            "BEGIN; DELETE FROM t",
+            "SELECT 1",
+        ] {
+            assert!(!begins(script), "{script:?}");
+        }
+    }
+
+    #[test]
+    fn ddl_in_a_transaction_counts_and_commits_nothing() {
+        let mut tx = Transaction::default();
+        let mut run = ran(
+            "CREATE TABLE t (id int); INSERT INTO t VALUES (1)",
+            true,
+            true,
+        );
+        run.began = true;
+        assert_eq!(tx.after_run(run), None);
+        assert_eq!(tx, open(2));
+        assert_eq!(tx.after_run(ran("DROP TABLE t", true, true)), None);
+        assert_eq!(tx, open(3));
+    }
+
+    #[test]
+    fn begin_in_an_open_transaction_changes_nothing() {
+        let mut tx = open(2);
+        assert_eq!(tx.after_run(ran("BEGIN", true, true)), None);
+        assert_eq!(tx, open(2));
+    }
+
+    #[test]
+    fn begin_opens_and_end_or_abort_closes() {
+        for end in ["END", "ABORT", "PREPARE TRANSACTION 'x'"] {
+            let mut tx = Transaction::default();
+            tx.after_run(ran("BEGIN; UPDATE t SET a = 1", true, true));
+            assert_eq!(tx, open(1));
+            assert_eq!(tx.after_run(ran(end, true, false)), None, "{end}");
+            assert_eq!(tx, Transaction::default(), "{end}");
+        }
+    }
+
+    #[test]
+    fn a_failed_statement_leaves_the_transaction_open() {
+        for script in ["UPDATE bogus SET a = 1", "DROP TABLE bogus", "VACUUM"] {
+            let mut tx = open(2);
+            assert_eq!(tx.after_run(ran(script, false, true)), None);
+            assert_eq!(tx, open(2));
+        }
+    }
+
+    #[test]
+    fn a_standalone_statement_opens_nothing() {
+        let mut tx = Transaction::default();
+        assert_eq!(tx.after_run(ran("VACUUM", true, false)), None);
+        assert_eq!(tx, Transaction::default());
     }
 }

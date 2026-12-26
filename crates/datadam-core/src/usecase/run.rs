@@ -175,3 +175,43 @@ mod tests {
         assert!(check_table_select(select, ConnectionMode::ReadOnly).is_err());
     }
 }
+
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+
+    const CTE: &str = "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d";
+
+    #[test]
+    fn a_cte_that_deletes_every_row_is_guarded_in_every_mode() {
+        let decide = |mode| decide_run(Dialect::Postgres, mode, CTE);
+        let confirm = RunDecision::Confirm {
+            writes: vec![CTE.into()],
+            unbounded: vec![CTE.into()],
+        };
+        assert_eq!(decide(ConnectionMode::Normal), confirm);
+        assert_eq!(decide(ConnectionMode::Cautious), confirm);
+        assert_eq!(
+            decide(ConnectionMode::ReadOnly),
+            RunDecision::Refuse {
+                statement: CTE.into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_table_filter_cannot_start_another_statement() {
+        let check = |filter: &str, mode| {
+            let select = format!("SELECT * FROM t WHERE {filter} LIMIT 10");
+            check_table_select(Dialect::Postgres, &select, mode)
+        };
+        let normal = ConnectionMode::Normal;
+        assert!(check("true; DROP TABLE t", normal).is_err());
+        assert!(check("true); DROP TABLE t; (", normal).is_err());
+        assert!(check(r"a = 'x\'; DROP TABLE t; --'", normal).is_err());
+        assert!(check("a = $$;$$", normal).is_ok());
+        let read_only = ConnectionMode::ReadOnly;
+        assert!(check("a = $$;$$", read_only).is_ok());
+        assert!(check("nextval('s') > 0", read_only).is_err());
+    }
+}
