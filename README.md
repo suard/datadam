@@ -227,7 +227,8 @@ DATADAM_TEST_KEYCHAIN=1 cargo test -p datadam-infra --test keychain
 ```
 
 A whole update, from 0.1.0 to 0.2.0, on a Mac with Apple Silicon. It builds Datadam twice, which
-takes a minute or more, and opens windows by itself. It uses a temporary home folder, app folder
+takes a minute or more. Datadam opens windows and comes to the front by itself, so do not type
+meanwhile: it would end up in Datadam. The test uses a temporary home folder, app folder
 and signing key, and a server on this Mac. It leaves its build of about 1.1 GB in
 `target/tmp/update-end-to-end`, which makes the next run faster; you can delete that folder:
 
