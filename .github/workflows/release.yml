@@ -73,11 +73,13 @@ jobs:
         env:
           DATADAM_UPDATE_KEY: ${{ secrets.DATADAM_UPDATE_KEY }}
         run: ./target/debug/datadam-release sign --dist dist
-      # A draft: a person checks it and publishes it.
+      # A draft: a person checks it and publishes it. The files are named one by
+      # one, so that nothing else from the build job can get in.
       - name: Make the draft
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: >-
           gh release create "$TAG" --draft --verify-tag --title "Datadam ${TAG#v}"
-          --notes-file dist/notes.md dist/*.zip dist/*.update
+          --notes-file dist/notes.md
+          "dist/Datadam-${TAG#v}-macos-arm64.zip" dist/datadam-macos-arm64.update
