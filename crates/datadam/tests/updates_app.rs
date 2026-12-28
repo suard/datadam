@@ -935,6 +935,19 @@ fn a_new_transaction_in_a_tab_that_was_agreed_to_is_asked_about() {
     assert!(!s.app.updates.relaunching);
 }
 
+/// Pressing Commit takes back that the transaction may be lost.
+#[tokio::test]
+async fn a_commit_that_still_runs_holds_back_the_restart() {
+    let mut s = installed();
+    let tab = open_transaction(&mut s.app);
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    let _ = s.app.update(Message::ConfirmDiscard);
+    let _ = s.app.update(Message::EndTransaction { tab, commit: true });
+    let task = answer(&mut s.app, Response::UpdateRelaunched(Ok(())));
+    assert!(!settle(&mut s.app, task).await);
+    assert_eq!(s.app.confirm_discard, Some(PendingDiscard::Quit));
+}
+
 /// The new version runs already, so all that is left is to quit this one.
 #[tokio::test]
 async fn a_transaction_opened_while_the_new_version_starts_is_asked_about() {

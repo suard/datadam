@@ -70,6 +70,8 @@ impl App {
             return Task::none();
         }
         s.ending = Some(commit);
+        // Whoever commits no longer agrees to lose it in a restart.
+        self.updates.agreed.retain(|agreed| *agreed != tab);
         self.send(Request::EndTransaction { tab, commit });
         Task::none()
     }
