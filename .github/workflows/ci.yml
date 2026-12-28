@@ -1,0 +1,39 @@
+# Tests every push on Linux. The tests that need macOS run at each release, in
+# release.yml, except the two that need DATADAM_TEST_UPDATE: no workflow sets it.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push cancels the run of the one before it. On main each run has a
+  # group of its own, so that every commit there is tested to the end.
+  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # A pull request from this repo was already tested as a push.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    # The cheapest runner that is fast enough: Arm costs less than x64.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      # Both only help someone who builds again or debugs, and take much disk.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
