@@ -176,7 +176,32 @@ mod bundle {
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
         let message = failure(bundle(&script, &out).output().unwrap());
         assert!(message.contains("Apple Silicon"), "{message}");
+
+        // A library for Apple Silicon: only the file type differs.
+        let library = dir.path().join("library");
+        let mut bytes = std::fs::read(TOOL).unwrap();
+        bytes[12] = 6;
+        std::fs::write(&library, bytes).unwrap();
+        let message = failure(bundle(&library, &out).output().unwrap());
+        assert!(message.contains("not a program"), "{message}");
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn a_failure_leaves_nothing_in_the_way_of_the_next_try() {
+        let dir = TempDir::new();
+        let out = dir.path().join("dist");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("kept"), "x").unwrap();
+        let half = dir.path().join("half");
+        let bytes = std::fs::read(TOOL).unwrap();
+        std::fs::write(&half, &bytes[..bytes.len() / 2]).unwrap();
+        let message = failure(bundle(&half, &out).output().unwrap());
+        assert!(message.contains("codesign"), "{message}");
+        let left: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "only what was there: {left:?}");
+        let again = bundle(Path::new(TOOL), &out).output().unwrap();
+        assert!(again.status.success(), "{again:?}");
     }
 
     #[test]
