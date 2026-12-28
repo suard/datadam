@@ -435,48 +435,72 @@ fn later_hides_the_strip_and_a_check_brings_it_back() {
     assert!(shows(&s.app, "Restart now"));
 }
 
-/// Widget state goes by position, so a strip that comes must not move what
-/// is around it.
-#[test]
-fn an_open_dialog_keeps_its_focus_when_the_strip_comes() {
+/// Clicks at `at`, types a letter, lets the strip come, and types another.
+/// Returns whether each letter sent a message that `counts`. Widget state goes
+/// by position, so a strip that comes must not move what is around it.
+fn types_before_and_after_the_strip(
+    app: &mut App,
+    at: Point,
+    counts: fn(&Message) -> bool,
+) -> [bool; 2] {
     use iced_test::core::renderer::Headless;
-    use iced_test::core::widget::operation::focusable;
     use iced_test::core::{Size, clipboard, mouse};
     use iced_test::runtime::{UserInterface, user_interface::Cache};
 
-    let mut s = setup();
-    let _ = s
-        .app
-        .update(Message::Do(Action::NewConnection(DriverKind::MySql)));
-    let size = Size::new(1280.0, 800.0);
     let mut renderer = iced_test::futures::futures::executor::block_on(
         <iced::Renderer as Headless>::new(iced::Font::DEFAULT, 14.0.into(), None),
     )
     .unwrap();
+    let mut cache = Cache::default();
+    // Sends the events to the view as it is now, and keeps the widget state.
+    let mut send = |app: &App, events: Vec<iced::Event>| {
+        let size = Size::new(1280.0, 800.0);
+        let state = std::mem::take(&mut cache);
+        let mut ui = UserInterface::build(app.view(), size, state, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &events,
+            mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        cache = ui.into_cache();
+        messages.iter().any(counts)
+    };
+    let letter = || iced_test::simulator::typewrite("a").collect();
 
-    let mut ui = UserInterface::build(s.app.view(), size, Cache::default(), &mut renderer);
+    // iced's pane grid only keeps widget state from its second frame on, and
+    // the SQL editor is in a grid within a grid.
+    send(app, Vec::new());
+    send(app, Vec::new());
+    send(app, iced_test::simulator::click().collect());
+    let before = send(app, letter());
+    let _ = update(app, UpdateMessage::CheckNow);
+    let _ = answer(app, Response::UpdateChecked(Ok(release())));
+    assert!(app.updates.updater.notice());
+    [before, send(app, letter())]
+}
+
+#[test]
+fn an_open_dialog_keeps_its_focus_when_the_strip_comes() {
+    let mut app = setup().app;
+    let _ = app.update(Message::Do(Action::NewConnection(DriverKind::MySql)));
     let name = datadam::ui::connection_dialog::name_input_id();
-    ui.operate(&renderer, &mut focusable::focus::<()>(name));
-    let cache = ui.into_cache();
+    let at = simulator(&app).find(name).unwrap().bounds().center();
+    let typed = types_before_and_after_the_strip(&mut app, at, |m| matches!(m, Message::Dialog(_)));
+    assert_eq!(typed, [true, true]);
+}
 
-    let _ = update(&mut s.app, UpdateMessage::CheckNow);
-    let _ = answer(&mut s.app, Response::UpdateChecked(Ok(release())));
-    assert!(s.app.updates.updater.notice());
-
-    let mut ui = UserInterface::build(s.app.view(), size, cache, &mut renderer);
-    let mut messages = Vec::new();
-    let events: Vec<_> = iced_test::simulator::typewrite("a").collect();
-    let _ = ui.update(
-        &events,
-        mouse::Cursor::Unavailable,
-        &mut renderer,
-        &mut clipboard::Null,
-        &mut messages,
-    );
-    assert!(
-        messages.iter().any(|m| matches!(m, Message::Dialog(_))),
-        "{messages:?}"
-    );
+#[test]
+fn the_sql_editor_keeps_its_focus_when_the_strip_comes() {
+    let mut app = setup().app;
+    open_transaction(&mut app);
+    // In the editor, which fills the upper right of the window.
+    let at = Point::new(800.0, 200.0);
+    let typed =
+        types_before_and_after_the_strip(&mut app, at, |m| matches!(m, Message::Editor(..)));
+    assert_eq!(typed, [true, true]);
 }
 
 // The Help menu

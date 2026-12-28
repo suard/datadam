@@ -21,7 +21,8 @@ pub fn strip(app: &App) -> Element<'_, Message> {
     let updater = &updates.updater;
     let content = if updater.notice() { notice(app) } else { None };
     let Some((line, notes)) = content else {
-        return container(space()).height(0).into();
+        // Empty, not `height(0)`: a column leaves out what has a fixed size of 0.
+        return container(space()).into();
     };
     let mut body = column![line].spacing(6);
     if let State::Preparing {
