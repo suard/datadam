@@ -1,7 +1,7 @@
 //! Every way to make a new connection offers every type of server.
 
 use datadam::app::{App, Menu, Message};
-use datadam_core::domain::{ConnectionConfig, DriverKind};
+use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use iced::advanced::renderer::Headless;
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, Size, mouse};
@@ -320,6 +320,41 @@ fn the_navigator_shows_the_type_as_an_icon() {
         app.config.upsert(connection);
         let window = Window::new(app, WINDOW);
         assert!(window.shows(letters) && !window.shows(kind.label()));
+    }
+}
+
+#[test]
+fn a_long_name_stays_on_its_row_and_keeps_the_mark_visible() {
+    let names = [
+        "orders@db-eu.example.org",
+        "Shop production EU west 1",
+        "Shop production EU west 1, the replica for the monthly reports",
+    ];
+    for size in [WINDOW, SMALLEST] {
+        for name in names {
+            for (mode, mark) in [
+                (ConnectionMode::Normal, None),
+                (ConnectionMode::Cautious, Some("⚠")),
+                (ConnectionMode::ReadOnly, Some("🔒")),
+            ] {
+                let mut app = app();
+                let mut connection = ConnectionConfig::new(DriverKind::Postgres);
+                connection.name = name.into();
+                connection.mode = mode;
+                app.config.upsert(connection);
+                let settings = datadam::ui::style::settings();
+                let mut ui = iced_test::Simulator::with_size(settings, size, app.view());
+                let shown = ui.find(name).expect("the name").bounds();
+                // A row is 24 high; two lines do not fit.
+                assert!(shown.height < 24.0, "{name} at {size:?}: {shown:?}");
+                let Some(mark) = mark else { continue };
+                let mark = ui.find(mark).expect("the mark");
+                let (all, seen) = (mark.bounds(), mark.visible_bounds());
+                let seen = seen.expect("the mark is on screen");
+                assert!(all.width > 8.0 && (all.width - seen.width).abs() < 0.1);
+                assert!(all.x + all.width <= shown.x, "{name} at {size:?}");
+            }
+        }
     }
 }
 

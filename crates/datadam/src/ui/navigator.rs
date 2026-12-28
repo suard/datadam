@@ -104,7 +104,6 @@ fn connection_rows<'a>(
             tip(driver.label()),
             tooltip::Position::Bottom,
         ),
-        text(name).font(style::BOLD),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -130,6 +129,10 @@ fn connection_rows<'a>(
             tooltip::Position::Bottom,
         ));
     }
+    // Last, and cut off when it is too long: a second line would run into the
+    // next row, and the mark has to stay visible.
+    let name = text(name).font(style::BOLD).wrapping(text::Wrapping::None);
+    label = label.push(container(name).clip(true));
 
     let mut rows = vec![tree_row(
         app,
