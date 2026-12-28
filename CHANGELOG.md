@@ -11,3 +11,4 @@ The first version you can download, for Macs with Apple Silicon.
 - Browse databases, tables and their structure, and follow foreign keys.
 - Run SQL with a transaction per tab, and edit rows in a form.
 - Export results as CSV, TSV, Markdown, JSON, SQL or HTML.
+- Update Datadam from the Help menu, or let it update by itself.
