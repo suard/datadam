@@ -65,6 +65,7 @@ first, and an update to this file.
 | change what is on screen | `crates/datadam/src/ui/` |
 | react to a click or key | the topic module in `crates/datadam/src/app/` |
 | change when Datadam checks, downloads, installs or restarts for an update | `usecase/update.rs` in `datadam-core` |
+| change the strip, the Help menu or the restart | `ui/updates.rs` and `app/updates.rs` in `crates/datadam/src/` |
 | add a setting | a field with a default on `Settings` in `domain/update.rs`; an older `settings.json` lacks it |
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect` |
 | add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, and a field in `DriverConnector` |

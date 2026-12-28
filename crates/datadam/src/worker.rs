@@ -3,7 +3,7 @@
 //! a [`Response`] back as a message.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use datadam_core::domain::{
@@ -120,8 +120,11 @@ pub enum Request {
     InstallUpdate,
     /// Starts the version that is now on disk.
     RelaunchUpdate,
-    /// Removes what earlier updates left behind, unless a version still waits.
-    CleanUpUpdate,
+    /// Removes what updating left behind. A version that waits stays, unless
+    /// `staged_too`.
+    CleanUpUpdate {
+        staged_too: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +208,8 @@ pub struct Worker {
     secrets: Arc<dyn SecretStore>,
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
+    /// Held by the job that uses the update folder: one at a time.
+    installing: Arc<Mutex<()>>,
 }
 
 /// What a request runs with.
@@ -216,6 +221,8 @@ struct Env {
     secrets: Arc<dyn SecretStore>,
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
+    /// Held by the job that uses the update folder: one at a time.
+    installing: Arc<Mutex<()>>,
 }
 
 impl Worker {
@@ -232,6 +239,7 @@ impl Worker {
             secrets,
             releases,
             installer,
+            installing: Arc::default(),
         }
     }
 
@@ -245,16 +253,35 @@ impl Worker {
                 secrets: self.secrets.clone(),
                 releases: self.releases.clone(),
                 installer: self.installer.clone(),
+                installing: self.installing.clone(),
             },
         )
     }
 }
 
-/// Runs a blocking call (keychain, updating) off the async runtime's threads.
+/// Runs a blocking keychain call off the async runtime's threads.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f)
         .await
-        .expect("blocking task panicked")
+        .expect("keychain task panicked")
+}
+
+/// Runs a blocking update call. It always gives an answer, also when the call
+/// panics: the app waits for one.
+async fn updating<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, UpdateError> + Send + 'static,
+) -> Result<T, UpdateError> {
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| {
+        Err(UpdateError::Install(
+            "Something went wrong in Datadam".into(),
+        ))
+    })
+}
+
+/// Waits until no other job uses the update folder. A job that panicked is
+/// done too.
+fn turn(installing: &Mutex<()>) -> MutexGuard<'_, ()> {
+    installing.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Fills in the password from the keychain; no saved password means none.
@@ -406,29 +433,38 @@ async fn handle(req: Request, env: Env) -> Response {
         secrets,
         releases,
         installer,
+        installing,
     } = env;
     match req {
-        Request::CheckUpdate => Response::UpdateChecked(blocking(move || releases.latest()).await),
-        Request::PrepareUpdate(release, progress) => Response::UpdatePrepared(
-            blocking(move || {
+        Request::CheckUpdate => Response::UpdateChecked(updating(move || releases.latest()).await),
+        Request::PrepareUpdate(release, progress) => {
+            let prepare = move || {
+                let _turn = turn(&installing);
                 let current = updates::version();
                 update::prepare(&*releases, &*installer, current, &release, &progress)
-            })
-            .await,
-        ),
+            };
+            Response::UpdatePrepared(updating(prepare).await)
+        }
         Request::InstallUpdate => {
-            Response::UpdateInstalled(blocking(move || installer.install()).await)
+            let install = move || {
+                let _turn = turn(&installing);
+                installer.install()
+            };
+            Response::UpdateInstalled(updating(install).await)
         }
         Request::RelaunchUpdate => {
-            Response::UpdateRelaunched(blocking(move || installer.relaunch()).await)
+            Response::UpdateRelaunched(updating(move || installer.relaunch()).await)
         }
-        Request::CleanUpUpdate => {
-            blocking(move || {
-                if installer.staged().is_none() {
+        Request::CleanUpUpdate { staged_too } => {
+            let clean_up = move || {
+                let _turn = turn(&installing);
+                if staged_too || installer.staged().is_none() {
                     installer.clean_up();
                 }
-            })
-            .await;
+                Ok(())
+            };
+            // Nothing depends on it: what is left goes the next time.
+            let _ = updating(clean_up).await;
             Response::UpdateCleanedUp
         }
         Request::Connect { cfg, from_keychain } => {

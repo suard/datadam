@@ -22,7 +22,7 @@ pub enum UpdateMessage {
     StartFailed(UpdateError),
     /// The new version was installed at the start but did not open, so this
     /// one goes on.
-    NotRelaunched(UpdateError),
+    NotRelaunched(Version, UpdateError),
     CheckNow,
     SetCheck(bool),
     SetAuto(bool),
@@ -42,6 +42,8 @@ pub struct Updates {
     pub notes: bool,
     /// The new version is being started; this one quits when that worked.
     pub relaunching: bool,
+    /// The check at the start follows once the clean-up is done.
+    starting: bool,
     /// The tabs whose open transaction the user agreed to lose in a restart.
     agreed: Vec<TabId>,
     store: Arc<dyn SettingsStore>,
@@ -54,9 +56,9 @@ pub fn before_start(ports: &Ports) -> Option<UpdateMessage> {
     match at_start(&*ports.installer, &ports.settings.load(), version()) {
         StartStep::Continue => Some(UpdateMessage::Started),
         StartStep::Failed(e) => Some(UpdateMessage::StartFailed(e)),
-        StartStep::Relaunch => match ports.installer.relaunch() {
+        StartStep::Relaunch(installed) => match ports.installer.relaunch() {
             Ok(()) => None,
-            Err(e) => Some(UpdateMessage::NotRelaunched(e)),
+            Err(e) => Some(UpdateMessage::NotRelaunched(installed, e)),
         },
     }
 }
@@ -77,6 +79,7 @@ impl Updates {
             updater: Updater::new(version(), blocked.err(), ports.settings.load()),
             notes: false,
             relaunching: false,
+            starting: false,
             agreed: Vec::new(),
             store: ports.settings.clone(),
         }
@@ -107,16 +110,16 @@ impl App {
             }
             // No clean-up and no check: the old version is only kept until
             // the new one has shown that it starts.
-            UpdateMessage::NotRelaunched(e) => {
-                self.log(format!(
-                    "The new version is installed, but did not open: {}",
-                    e.details()
-                ));
-                self.toast(
-                    ToastKind::Error,
-                    "The new version did not open",
-                    e.to_string(),
+            UpdateMessage::NotRelaunched(installed, e) => {
+                let updater = &self.updates.updater;
+                self.updates.updater = Updater::not_relaunched(
+                    updater.current(),
+                    updater.blocked().cloned(),
+                    updater.settings().clone(),
+                    installed,
+                    e,
                 );
+                self.log_failed_update();
             }
             UpdateMessage::CheckNow => {
                 let next = self.updates.updater.check_now();
@@ -154,13 +157,20 @@ impl App {
     /// behind can go. The check waits for that: both use the same folder.
     fn updates_started(&mut self) {
         if self.updates.updater.blocked().is_none() {
-            self.send(Request::CleanUpUpdate);
+            self.updates.starting = true;
+            self.send(Request::CleanUpUpdate { staged_too: false });
         } else {
             self.check_at_start();
         }
     }
 
-    pub(super) fn check_at_start(&mut self) {
+    pub(super) fn update_cleaned_up(&mut self) {
+        if std::mem::take(&mut self.updates.starting) {
+            self.check_at_start();
+        }
+    }
+
+    fn check_at_start(&mut self) {
         let next = self.updates.updater.started(unix_now());
         self.follow_update(next);
     }
@@ -266,6 +276,7 @@ impl App {
                 self.updates.relaunching = true;
                 self.send(Request::RelaunchUpdate);
             }
+            Some(Job::CleanUp) => self.send(Request::CleanUpUpdate { staged_too: true }),
             Some(Job::Relaunch) | None => {}
         }
     }

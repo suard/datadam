@@ -41,7 +41,7 @@ impl App {
             Response::UpdateChecked(result) => self.update_checked(result),
             Response::UpdatePrepared(result) => self.update_prepared(result),
             Response::UpdateInstalled(result) => self.update_installed(result),
-            Response::UpdateCleanedUp => self.check_at_start(),
+            Response::UpdateCleanedUp => self.update_cleaned_up(),
             // Can quit the app: see `on_response`.
             Response::UpdateRelaunched(_) => {}
             Response::ForeignKeys(conn, database, result) => {

@@ -121,16 +121,19 @@ fn notice(app: &App) -> Option<(Element<'_, Message>, Option<&Release>)> {
             vec![restart(), later()],
             None,
         ),
-        State::Failed { release, error } => {
+        State::Failed {
+            installed, error, ..
+        } => {
             let reason = error.to_string();
             let line = format!(
                 "Updating failed: {}. You can keep using this version.",
                 reason.trim_end_matches('.')
             );
-            let again = release
-                .is_some()
-                .then(|| primary("Try again", Some(UpdateMessage::Update)));
-            (line, again.into_iter().chain([later()]).collect(), None)
+            let again = match installed {
+                Some(_) => restart(),
+                None => primary("Try again", Some(UpdateMessage::Update)),
+            };
+            (line, vec![again, later()], None)
         }
     };
     let line = row![text(line).width(Fill)]

@@ -2,16 +2,17 @@
 //! menu bar, installing on quit and restarting. The rules themselves are
 //! tested in `datadam_core::usecase::update`.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use datadam::app::updates::{UpdateMessage, before_start, version};
 use datadam::app::{Action, App, Menu, Message, OpenMenu, PendingDiscard, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{
-    Blocked, ConnectionConfig, DriverKind, Release, ServerInfo, Settings, Version,
+    Blocked, ConnectionConfig, DriverKind, Progress, Release, ServerInfo, Settings, Version,
 };
 use datadam_core::error::UpdateError;
-use datadam_core::ports::Ports;
+use datadam_core::ports::{Installer, Ports, ReleaseSource};
 use datadam_core::testing::{FakeInstaller, FakeReleases, InstallerCall, MemorySettings};
 use datadam_core::usecase::update::State;
 use iced::{Point, Task};
@@ -671,6 +672,94 @@ async fn quitting_stops_a_download() {
     assert!(calls(&s).is_empty(), "nothing to install");
 }
 
+#[tokio::test]
+async fn a_cancel_just_after_staging_removes_what_is_staged() {
+    let mut s = preparing();
+    *s.installer.staged.lock().unwrap() = Some(new_version());
+    let _ = update(&mut s.app, UpdateMessage::Cancel);
+    let task = answer(&mut s.app, Response::UpdatePrepared(Ok(())));
+    settle(&mut s.app, task).await;
+    assert_eq!(calls(&s), [InstallerCall::CleanUp]);
+    assert_strip(
+        &s.app,
+        "Datadam 99.0.0 is available",
+        &["What's new", "Update", "Later"],
+    );
+}
+
+/// Adapters with a bug: every call that does something panics.
+struct Broken;
+
+impl ReleaseSource for Broken {
+    fn ready(&self) -> Result<(), Blocked> {
+        Ok(())
+    }
+    fn latest(&self) -> Result<Release, UpdateError> {
+        panic!("latest")
+    }
+    fn fetch(&self, _: &Release, _: &Path, _: &Progress) -> Result<(), UpdateError> {
+        panic!("fetch")
+    }
+}
+
+impl Installer for Broken {
+    fn ready(&self) -> Result<(), Blocked> {
+        Ok(())
+    }
+    fn begin(&self, _: &Release) -> Result<PathBuf, UpdateError> {
+        panic!("begin")
+    }
+    fn stage(&self, _: &Release) -> Result<(), UpdateError> {
+        panic!("stage")
+    }
+    fn staged(&self) -> Option<Version> {
+        None
+    }
+    fn install(&self) -> Result<Version, UpdateError> {
+        panic!("install")
+    }
+    fn relaunch(&self) -> Result<(), UpdateError> {
+        panic!("relaunch")
+    }
+    fn clean_up(&self) {
+        panic!("clean_up")
+    }
+}
+
+/// Without an answer the strip and the menu would wait forever.
+#[tokio::test]
+async fn every_job_is_answered_even_when_it_panics() {
+    let mut app = App::new(Ports {
+        releases: Arc::new(Broken),
+        installer: Arc::new(Broken),
+        ..datadam_core::testing::ports()
+    });
+    app.motion.enabled = false;
+    // Cleaning up, then the check.
+    let task = update(&mut app, UpdateMessage::Started);
+    settle(&mut app, task).await;
+    assert!(matches!(app.updates.updater.state(), State::Idle));
+    assert!(app.log.last().unwrap().contains("Could not check"));
+
+    let _ = update(&mut app, UpdateMessage::CheckNow);
+    let _ = answer(&mut app, Response::UpdateChecked(Ok(release())));
+    let failed =
+        "Updating failed: Something went wrong in Datadam. You can keep using this version.";
+    assert!(!press(&mut app, "Update").await);
+    assert_strip(&app, failed, &["Try again", "Later"]);
+
+    let _ = update(&mut app, UpdateMessage::Update);
+    let task = answer(&mut app, Response::UpdatePrepared(Ok(())));
+    assert!(!settle(&mut app, task).await);
+    assert_strip(&app, failed, &["Try again", "Later"]);
+
+    let _ = update(&mut app, UpdateMessage::Update);
+    let _ = answer(&mut app, Response::UpdatePrepared(Ok(())));
+    let _ = answer(&mut app, Response::UpdateInstalled(Ok(new_version())));
+    assert!(!press(&mut app, "Restart now").await);
+    assert_strip(&app, failed, &["Restart now", "Later"]);
+}
+
 // Restarting
 
 #[tokio::test]
@@ -700,10 +789,10 @@ async fn a_restart_with_an_open_transaction_asks_first() {
 
 #[tokio::test]
 async fn a_failed_install_or_relaunch_keeps_connections_and_transactions() {
-    for (call, again) in [
-        (InstallerCall::Install, true),
-        // The new version is on disk: there is nothing to try again.
-        (InstallerCall::Relaunch, false),
+    for (call, button) in [
+        (InstallerCall::Install, "Try again"),
+        // The new version is on disk: only opening it is left.
+        (InstallerCall::Relaunch, "Restart now"),
     ] {
         let mut s = staged();
         let tab = open_transaction(&mut s.app);
@@ -717,11 +806,11 @@ async fn a_failed_install_or_relaunch_keeps_connections_and_transactions() {
         );
         assert!(has_open_transaction(&s.app, tab));
         assert!(s.app.conns[&conn].is_connected());
-        assert!(shows(
+        assert_strip(
             &s.app,
-            "Updating failed: No permission. You can keep using this version."
-        ));
-        assert_eq!(shows(&s.app, "Try again"), again);
+            "Updating failed: No permission. You can keep using this version.",
+            &[button, "Later"],
+        );
         assert!(s.app.log.last().unwrap().contains("No permission"));
     }
 }
@@ -796,10 +885,22 @@ async fn a_staged_version_that_does_not_install_is_reported() {
 async fn a_new_version_that_does_not_start_keeps_the_old_one_on_disk() {
     let (first, mut s) = started_with_staged(Some(InstallerCall::Relaunch));
     let first = first.expect("this version goes on");
-    assert!(matches!(first, UpdateMessage::NotRelaunched(_)));
+    assert!(matches!(&first, UpdateMessage::NotRelaunched(v, _) if *v == new_version()));
     let task = update(&mut s.app, first);
     settle(&mut s.app, task).await;
-    assert_eq!(s.app.toasts.last().unwrap().body, "No permission");
+    assert_strip(
+        &s.app,
+        "Updating failed: No permission. You can keep using this version.",
+        &["Restart now", "Later"],
+    );
+    assert!(s.app.log.last().unwrap().contains("No permission"));
+    // Not by a check either: it could bring an older version.
+    let task = update(&mut s.app, UpdateMessage::CheckNow);
+    settle(&mut s.app, task).await;
     assert!(!calls(&s).contains(&InstallerCall::CleanUp));
     assert!(s.releases.fetched.lock().unwrap().is_empty());
+
+    *s.installer.failing.lock().unwrap() = None;
+    assert!(press(&mut s.app, "Restart now").await);
+    assert_eq!(calls(&s).last(), Some(&InstallerCall::Relaunch));
 }
