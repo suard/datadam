@@ -80,6 +80,11 @@ fn parse_keys(text: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Lowercase hex, as a release describes its hash.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The name of this system in a release, or `None` when there are no releases
 /// for it.
 pub fn platform() -> Option<&'static str> {

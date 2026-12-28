@@ -33,7 +33,7 @@ pub fn sign(
         platform: PLATFORM.into(),
         file,
         size: zip.len() as u64,
-        sha256: hex(digest(&SHA256, &zip).as_ref()),
+        sha256: envelope::hex(digest(&SHA256, &zip).as_ref()),
         notes: notes.into(),
     };
     release.check().map_err(detail)?;
@@ -58,10 +58,6 @@ pub fn sign(
 /// `UpdateError` hides the details, which are for the log; here they matter.
 fn detail(error: datadam_core::error::UpdateError) -> anyhow::Error {
     anyhow::anyhow!("{error:?}")
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
