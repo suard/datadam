@@ -206,6 +206,14 @@ Round trip through the real OS keychain (writes and removes a temporary entry):
 DATADAM_TEST_KEYCHAIN=1 cargo test -p datadam-infra --test keychain
 ```
 
+A whole update, from 0.1.0 to 0.2.0, on a Mac with Apple Silicon. It builds Datadam twice, which
+takes a minute or more, and opens windows by itself. It uses a temporary home folder, app folder
+and signing key, and a server on this Mac:
+
+```bash
+DATADAM_TEST_UPDATE=1 cargo test -p datadam-release --test update_end_to_end
+```
+
 ## Releasing
 
 A release is for macOS on Apple Silicon. The app is built for macOS 13 and later, but only
@@ -276,13 +284,16 @@ crates/
 │       ├── domain/      ResultSet, Cell, ConnectionConfig, …; SQL tokenizer
 │       │                (sql), export, foreign key links (fk), SQL text per
 │       │                kind of server (dialect)
-│       ├── usecase/     run (mode rules), rows (row edits), fk_cache, passwords
-│       ├── ports.rs     Database, Connector, SecretStore, ConfigStore
-│       ├── error.rs     DbError, SecretError, ConfigError
+│       ├── usecase/     run (mode rules), rows (row edits), fk_cache, passwords,
+│       │                update
+│       ├── ports.rs     Database, Connector, SecretStore, ConfigStore, SettingsStore,
+│       │                ReleaseSource, Installer
+│       ├── error.rs     DbError, SecretError, ConfigError, UpdateError
 │       └── testing.rs   in-memory fakes of the ports (feature test-support)
 ├── datadam-mysql/       Database + Connector for MySQL/MariaDB (mysql_async)
 ├── datadam-postgres/    Database + Connector for PostgreSQL (tokio-postgres)
-├── datadam-infra/       SecretStore (OS keychain), ConfigStore and SettingsStore (JSON files)
+├── datadam-infra/       SecretStore (OS keychain), ConfigStore and SettingsStore (JSON files),
+│                        ReleaseSource and Installer (updating)
 ├── datadam-release/     makes the files of a release; never shipped
 └── datadam/             the iced app
     └── src/
