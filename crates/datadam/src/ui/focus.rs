@@ -1,6 +1,6 @@
 //! Keyboard control for dialogs and menus. In iced only text fields can have
 //! the focus; [`button`], [`toggle`] and [`choice`] give it to other widgets,
-//! and a [`scope`] moves it with Tab and the arrow keys.
+//! and a [`scope`] or [`menu`] moves it with Tab and the arrow keys.
 
 use iced::advanced::widget::operation::{Focusable, TextInput};
 use iced::advanced::widget::{Id, Operation, Tree, tree};
@@ -26,6 +26,9 @@ enum Role<'a, Message> {
     },
     /// Moves the focus between the stops and text fields inside it.
     Scope { on_enter: Option<Message> },
+    /// Moves the focus up and down between the entries inside it. Left sends
+    /// `back`, which only a submenu has.
+    Menu { back: Option<Message> },
     /// Keeps key presses from what is below it.
     Trap,
 }
@@ -33,6 +36,10 @@ enum Role<'a, Message> {
 struct Keys<'a, Message> {
     content: Element<'a, Message>,
     role: Role<'a, Message>,
+    /// Has the focus as soon as it is there.
+    starts_focused: bool,
+    /// The focus went on somewhere else and comes back here: no ring now.
+    ring_hidden: bool,
 }
 
 /// A button: Space or Enter sends `message`. With `None` it keeps the focus
@@ -47,6 +54,39 @@ pub fn button<'a, Message: Clone + 'a>(
             None => Reaction::Nothing,
         },
         _ => Reaction::Pass,
+    })
+}
+
+/// A menu entry: a [`button`] that can have the focus from the start.
+pub fn entry<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    message: Message,
+    starts_focused: bool,
+) -> Element<'a, Message> {
+    let on_key = move |key| match key {
+        Named::Space | Named::Enter => Reaction::Send(message.clone()),
+        _ => Reaction::Pass,
+    };
+    Element::new(Keys {
+        starts_focused,
+        ..keys(content, stop_role(true, on_key))
+    })
+}
+
+/// A menu entry that opens a submenu: Right, Space or Enter sends `message`.
+/// While `is_open` the submenu shows where the focus is.
+pub fn submenu_entry<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    message: Message,
+    is_open: bool,
+) -> Element<'a, Message> {
+    let on_key = move |key| match key {
+        Named::ArrowRight | Named::Space | Named::Enter => Reaction::Send(message.clone()),
+        _ => Reaction::Pass,
+    };
+    Element::new(Keys {
+        ring_hidden: is_open,
+        ..keys(content, stop_role(true, on_key))
     })
 }
 
@@ -89,13 +129,29 @@ fn stop<'a, Message: Clone + 'a>(
     enabled: bool,
     on_key: impl Fn(Named) -> Reaction<Message> + 'a,
 ) -> Element<'a, Message> {
-    Element::new(Keys {
+    Element::new(keys(content, stop_role(enabled, on_key)))
+}
+
+fn stop_role<'a, Message>(
+    enabled: bool,
+    on_key: impl Fn(Named) -> Reaction<Message> + 'a,
+) -> Role<'a, Message> {
+    Role::Stop {
+        enabled,
+        on_key: Box::new(on_key),
+    }
+}
+
+fn keys<'a, Message>(
+    content: impl Into<Element<'a, Message>>,
+    role: Role<'a, Message>,
+) -> Keys<'a, Message> {
+    Keys {
         content: content.into(),
-        role: Role::Stop {
-            enabled,
-            on_key: Box::new(on_key),
-        },
-    })
+        role,
+        starts_focused: false,
+        ring_hidden: false,
+    }
 }
 
 /// Tab, Shift+Tab and the arrow keys move the focus within `content`, never
@@ -104,10 +160,17 @@ pub fn scope<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
     on_enter: Option<Message>,
 ) -> Element<'a, Message> {
-    Element::new(Keys {
-        content: content.into(),
-        role: Role::Scope { on_enter },
-    })
+    Element::new(keys(content, Role::Scope { on_enter }))
+}
+
+/// The entries of a popup menu: Tab, Shift+Tab, Up and Down move the focus.
+/// With `back` it is a submenu, which Left closes. One that the mouse opened
+/// has no focus yet: Right, Space or Enter gives it to the first entry.
+pub fn menu<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    back: Option<Message>,
+) -> Element<'a, Message> {
+    Element::new(keys(content, Role::Menu { back }))
 }
 
 /// Captures the key presses `content` does not use, so they never reach the
@@ -116,10 +179,7 @@ pub fn scope<'a, Message: Clone + 'a>(
 pub fn trap<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    Element::new(Keys {
-        content: content.into(),
-        role: Role::Trap,
-    })
+    Element::new(keys(content, Role::Trap))
 }
 
 #[derive(Default)]
@@ -233,7 +293,10 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        tree::State::new(State {
+            focused: self.starts_focused,
+            ring: self.starts_focused,
+        })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -377,6 +440,30 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
                 },
                 _ => return,
             },
+            Role::Menu { back: close } => {
+                let mut operate = |operation: &mut dyn Operation| {
+                    self.content.as_widget_mut().operate(
+                        &mut tree.children[0],
+                        layout,
+                        renderer,
+                        operation,
+                    );
+                };
+                match (key, close) {
+                    (Named::Tab | Named::ArrowDown | Named::ArrowUp, _) => {
+                        move_focus(back || *key == Named::ArrowUp, operate);
+                    }
+                    (Named::ArrowLeft, Some(close)) => shell.publish(close.clone()),
+                    (Named::ArrowRight | Named::Space | Named::Enter, Some(_)) => {
+                        let mut find = Find::default();
+                        operate(&mut find);
+                        if find.focused.is_none() {
+                            move_focus(false, operate);
+                        }
+                    }
+                    _ => return,
+                }
+            }
         }
         shell.capture_event();
         shell.request_redraw();
@@ -419,7 +506,7 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
             viewport,
         );
         let state = tree.state.downcast_ref::<State>();
-        if state.focused && state.ring {
+        if state.focused && state.ring && !self.ring_hidden {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: layout.bounds().expand(3),

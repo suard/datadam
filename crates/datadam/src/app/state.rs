@@ -370,7 +370,7 @@ pub enum Node {
 }
 
 /// A popup menu: from the menu bar, or a context menu (right-click).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Menu {
     File,
     Sql,
@@ -395,6 +395,15 @@ pub struct PasswordPrompt {
 pub struct OpenMenu {
     pub menu: Menu,
     pub at: Point,
+    pub opened: Instant,
+    pub submenu: Option<OpenSubmenu>,
+}
+
+/// The menu next to the entry of [`OpenMenu`] that leads to it.
+pub struct OpenSubmenu {
+    pub menu: Menu,
+    /// Opened with the keyboard, which then goes on in it.
+    pub focus: bool,
     pub opened: Instant,
 }
 

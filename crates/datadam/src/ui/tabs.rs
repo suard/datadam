@@ -13,6 +13,7 @@ use crate::app::{
     Load, Message, QueryState, Sort, SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind,
 };
 use crate::ui::anim::{self, Motion};
+use crate::ui::driver_icon::driver_icon;
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
 use crate::ui::pane_click::pane_click;
@@ -35,7 +36,9 @@ pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
     if no_connections {
         content = content.push(
             row(DriverKind::ALL.into_iter().map(|kind| {
-                button(text(format!("+ New {} connection", kind.label())))
+                let label = text(format!("New {} connection", kind.label()));
+                let label = row![driver_icon(kind), label].spacing(8);
+                button(label.align_y(Alignment::Center))
                     .on_press(Message::Do(Action::NewConnection(kind)))
                     .into()
             }))

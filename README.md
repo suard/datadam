@@ -82,7 +82,8 @@ page, put it in Applications, and do step 3 as well.
   Windows in the default config directory.
 - **Keyboard control** of the connection dialog and popup menus: Tab, Shift+Tab, Up and Down
   move between fields, Left and Right choose the type and mode, Space ticks a checkbox, Enter
-  saves (or presses the focused button) and Esc closes.
+  saves (or presses the focused button) and Esc closes. In a menu Right or Enter opens a
+  submenu, such as File > New connection, and Left closes it.
 - **Keyboard control of the main window**: Tab and Shift+Tab move between the navigator, the
   SQL editor and the result grid; the active pane has a coloured border (a click makes a pane
   active too). In the grid the arrow keys move the selected cell and Shift+arrow grows the
@@ -97,6 +98,8 @@ page, put it in Applications, and do step 3 as well.
   table. This is a guard against mistakes, not a security boundary: for real protection give
   the database user read-only grants.
 - **Database Navigator**: connection → databases → tables/views, loaded lazily when expanded.
+  An icon shows the type of each connection: My (MySQL), Ma (MariaDB) or Pg (PostgreSQL).
+  The + makes a new connection, as File > New connection does.
   For PostgreSQL the middle level lists the schemas of the one database you connect to.
   Right-click for context menus, double-click a table to open its data.
 - **SQL editor** with syntax highlighting, a choice of default database (PostgreSQL: schema) and a

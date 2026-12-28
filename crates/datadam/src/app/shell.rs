@@ -25,10 +25,10 @@ impl App {
     }
 
     pub(super) fn escape(&mut self) -> Task<Message> {
-        if self.menu.is_some() {
-            self.menu = None;
-        } else if self.confirm_discard.is_some() {
+        if self.confirm_discard.is_some() {
             self.confirm_discard = None;
+        } else if self.menu.is_some() {
+            self.menu = None;
         } else if self.fk_peek.is_some() {
             self.fk_peek = None;
         } else if self.dialog.is_some() {
@@ -87,6 +87,27 @@ impl App {
 
     pub(super) fn close_menu(&mut self) -> Task<Message> {
         self.menu = None;
+        Task::none()
+    }
+
+    pub(super) fn open_submenu(&mut self, menu: Menu, focus: bool) -> Task<Message> {
+        if let Some(open) = &mut self.menu
+            && open.submenu.as_ref().is_none_or(|sub| sub.menu != menu)
+        {
+            open.submenu = Some(OpenSubmenu {
+                menu,
+                focus,
+                opened: self.motion.now,
+            });
+            self.animate(200);
+        }
+        Task::none()
+    }
+
+    pub(super) fn close_submenu(&mut self) -> Task<Message> {
+        if let Some(open) = &mut self.menu {
+            open.submenu = None;
+        }
         Task::none()
     }
 
@@ -202,6 +223,7 @@ impl App {
             menu,
             at,
             opened: self.motion.now,
+            submenu: None,
         });
         self.animate(200);
     }

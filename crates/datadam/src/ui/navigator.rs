@@ -12,8 +12,9 @@ use iced::{Alignment, Element, Fill};
 
 use crate::app::{Action, App, ConnState, ConnStatus, Load, Menu, Message, Node};
 use crate::ui::anim::{self, Dot};
+use crate::ui::driver_icon::driver_icon;
 use crate::ui::style;
-use datadam_core::domain::{ConnId, ConnectionMode};
+use datadam_core::domain::{ConnId, ConnectionMode, DriverKind};
 use datadam_core::domain::{TableInfo, TableKind};
 
 const INDENT: f32 = 16.0;
@@ -64,7 +65,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             app,
             cfg.id,
             cfg.display_name(),
-            cfg.driver.label(),
+            cfg.driver,
             state,
         ));
     }
@@ -85,7 +86,7 @@ fn connection_rows<'a>(
     app: &'a App,
     id: ConnId,
     name: String,
-    driver: &'static str,
+    driver: DriverKind,
     state: &'a ConnState,
 ) -> Vec<Element<'a, Message>> {
     let node = Node::Conn(id);
@@ -98,10 +99,12 @@ fn connection_rows<'a>(
     };
     let mut label = row![
         anim::status_dot(dot, state.since, app.motion),
+        tooltip(
+            driver_icon(driver),
+            tip(driver.label()),
+            tooltip::Position::Bottom,
+        ),
         text(name).font(style::BOLD),
-        text(driver)
-            .size(style::size::SMALL)
-            .style(style::weak_text),
     ]
     .spacing(6)
     .align_y(Alignment::Center);

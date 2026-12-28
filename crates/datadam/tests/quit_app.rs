@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use datadam::app::{Action, App, Message, PendingDiscard, TabKind};
+use datadam::app::{Action, App, Menu, Message, PendingDiscard, TabKind};
 use datadam::platform::Logout;
 use datadam::worker::Response;
 use datadam_core::domain::{ConnectionConfig, DriverKind, ServerInfo};
@@ -13,6 +13,9 @@ use datadam_core::testing::{FakeInstaller, FakeReleases, InstallerCall, MemorySe
 use iced::Task;
 use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::{Action as RuntimeAction, task};
+
+/// Of a window of 1280 by 800: where the question is.
+const MIDDLE: iced::Point = iced::Point::new(640.0, 400.0);
 
 /// An app, with what macOS was told about logging out.
 struct Setup {
@@ -267,6 +270,35 @@ async fn the_question_to_quit_is_above_everything_else() {
     assert_eq!(s.app.confirm_discard, None);
     assert!(s.app.dialog.is_some());
     assert_eq!(s.answers(), [false]);
+}
+
+#[tokio::test]
+async fn the_question_to_quit_is_above_an_open_submenu() {
+    let new_connection = Message::OpenSubmenu {
+        menu: Menu::NewConnection,
+        focus: false,
+    };
+    let mut s = setup_with_transaction();
+    let _ = s.send(Message::ShowMenuAt(Menu::File, MIDDLE)).await;
+    let _ = s.send(new_connection.clone()).await;
+    assert!(s.app.menu.as_ref().is_some_and(|m| m.submenu.is_some()));
+    let _ = s.send(Message::QuitRequested(None)).await;
+    assert!(s.asks());
+    assert!(s.app.menu.is_none());
+    // The mouse was just on its way to the submenu.
+    let _ = s.send(new_connection.clone()).await;
+    assert!(s.app.menu.is_none());
+
+    // Even a menu that is open somehow does not cover the question.
+    let _ = s.send(Message::ShowMenuAt(Menu::File, MIDDLE)).await;
+    let _ = s.send(new_connection).await;
+    let settings = datadam::ui::style::settings();
+    let mut ui = iced_test::Simulator::with_size(settings, (1280.0, 800.0), s.app.view());
+    ui.click("Cancel").unwrap();
+    let sent: Vec<Message> = ui.into_messages().collect();
+    assert!(matches!(sent[..], [Message::CancelDiscard]), "{sent:?}");
+    let _ = s.send(Message::Escape).await;
+    assert!(!s.asks());
 }
 
 /// Tests do not run on the main thread, so here macOS cannot be watched.

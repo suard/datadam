@@ -357,6 +357,8 @@ impl App {
             Message::ShowMenu(menu) => self.show_menu(menu),
             Message::ShowMenuAt(menu, at) => self.show_menu_at(menu, at),
             Message::CloseMenu => self.close_menu(),
+            Message::OpenSubmenu { menu, focus } => self.open_submenu(menu, focus),
+            Message::CloseSubmenu => self.close_submenu(),
             Message::SetTheme(theme) => self.set_theme(theme),
             Message::Copy(text, what) => self.copy(text, &what),
             Message::CountRows(tab) => self.count_rows(tab),

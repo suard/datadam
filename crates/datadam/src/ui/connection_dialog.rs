@@ -6,6 +6,7 @@ use std::time::Instant;
 use iced::{Alignment, Element, Fill, Length};
 
 use crate::ui::anim::{self, Motion};
+use crate::ui::driver_icon::driver_icon;
 use crate::ui::{focus, style};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 
@@ -177,7 +178,9 @@ impl ConnectionDialog {
         };
 
         let drivers = row(DriverKind::ALL.into_iter().map(|kind| {
-            button(text(kind.label()))
+            let label = row![driver_icon(kind), text(kind.label())];
+            button(label.spacing(6).align_y(Alignment::Center))
+                .padding([5, 7])
                 .style(style::toggle(self.cfg.driver == kind))
                 .on_press(DialogMessage::Driver(kind))
                 .into()

@@ -3,6 +3,7 @@
 pub mod anim;
 pub mod connection_dialog;
 pub mod date_picker;
+pub mod driver_icon;
 pub mod export_dialog;
 pub mod fk_peek;
 pub mod focus;
@@ -17,6 +18,8 @@ pub mod tabs;
 pub mod updates;
 pub mod widgets;
 
+use std::time::Instant;
+
 use iced::widget::{
     button, center, column, container, float, mouse_area, opaque, pane_grid, pin, row, rule,
     scrollable, space, stack, text,
@@ -24,9 +27,10 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Point, Vector};
 
 use crate::app::{
-    Action, ActivePane, App, MainPane, Menu, Message, OpenMenu, PendingDiscard, PendingRun,
-    TOAST_EXIT_MS, ThemeChoice, Toast,
+    Action, ActivePane, App, MainPane, Menu, Message, OpenMenu, OpenSubmenu, PendingDiscard,
+    PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
 };
+use crate::ui::driver_icon::driver_icon;
 use datadam_core::domain::{ConnectionMode, DriverKind};
 
 const MENU_BAR_HEIGHT: f32 = 32.0;
@@ -97,12 +101,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if let Some(peek) = &app.fk_peek {
         layers = layers.push(fk_peek::view(app, peek));
     }
+    if let Some(open) = &app.menu {
+        layers = layers.push(popup_menu(app, open));
+    }
     // Quitting can be asked at any moment, so its question is on top.
     if let Some(what) = app.confirm_discard {
         layers = layers.push(modal(confirm_discard(app, what), 1.0));
-    }
-    if let Some(open) = &app.menu {
-        layers = layers.push(popup_menu(app, open));
     }
     widgets::track_pointer(&app.pointer, layers)
 }
@@ -589,7 +593,20 @@ enum Item {
     Entry(String, Option<Message>),
     /// An entry that is on or off.
     Check(String, bool, Option<Message>),
+    /// A new connection of this type.
+    Connection(DriverKind),
+    /// Opens another menu next to this one.
+    Submenu(String, Menu),
     Separator,
+}
+
+impl Item {
+    fn height(&self) -> f32 {
+        match self {
+            Item::Separator => 9.0,
+            _ => MENU_ITEM_HEIGHT,
+        }
+    }
 }
 
 fn entry(label: impl Into<String>, message: Message) -> Item {
@@ -598,20 +615,11 @@ fn entry(label: impl Into<String>, message: Message) -> Item {
 
 fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
     match menu {
-        Menu::File => {
-            let mut items: Vec<Item> = DriverKind::ALL
-                .into_iter()
-                .map(|kind| {
-                    entry(
-                        format!("New {} connection…", kind.label()),
-                        Message::Do(Action::NewConnection(kind)),
-                    )
-                })
-                .collect();
-            items.push(Item::Separator);
-            items.push(entry("Quit", Message::CloseRequested));
-            items
-        }
+        Menu::File => vec![
+            Item::Submenu("New connection".into(), Menu::NewConnection),
+            Item::Separator,
+            entry("Quit", Message::CloseRequested),
+        ],
         Menu::Sql => vec![Item::Entry(
             "New SQL editor".into(),
             app.default_conn().map(|conn| {
@@ -643,10 +651,7 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
             items
         }
         Menu::Help => updates::help_menu(app),
-        Menu::NewConnection => DriverKind::ALL
-            .into_iter()
-            .map(|kind| entry(kind.label(), Message::Do(Action::NewConnection(kind))))
-            .collect(),
+        Menu::NewConnection => DriverKind::ALL.into_iter().map(Item::Connection).collect(),
         Menu::Conn(id) => {
             let id = *id;
             let connected = app.conns.get(&id).is_some_and(|s| s.is_connected());
@@ -776,74 +781,165 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
     if items.is_empty() {
         return space().into();
     }
-    let height: f32 = items
-        .iter()
-        .map(|i| match i {
-            Item::Entry(..) | Item::Check(..) => MENU_ITEM_HEIGHT,
-            Item::Separator => 9.0,
-        })
-        .sum::<f32>()
-        + 10.0;
-
-    let menu = container(menu_list(items))
-        .padding(4)
-        .width(MENU_WIDTH)
-        .style(style::popup);
-
     // Keep the menu inside the window.
     let bounds = app.pointer.bounds();
     let x = open.at.x.min(bounds.width - MENU_WIDTH - 4.0).max(0.0);
-    let y = open.at.y.min(bounds.height - height - 4.0).max(0.0);
+    let y = menu_top(open.at.y, &items, bounds.height);
 
-    // The menu pops open: it grows from 96% and drops a few pixels.
-    let shown = app.motion.progress(Some(open.opened), 160);
+    // Every submenu has a layer, open or not, so that none gets the focus of
+    // another: widget state goes by position.
+    let mut submenus = Vec::new();
+    let mut top = y;
+    for item in &items {
+        if let Item::Submenu(_, menu) = item {
+            submenus.push(match open.submenu.as_ref().filter(|s| s.menu == *menu) {
+                Some(sub) => {
+                    let items = menu_items(app, menu);
+                    // On the right, or on the left when only that has room.
+                    let left = x - MENU_WIDTH;
+                    let right = x + MENU_WIDTH;
+                    let x = if right + MENU_WIDTH > bounds.width && left >= 0.0 {
+                        left
+                    } else {
+                        right.min(bounds.width - MENU_WIDTH).max(0.0)
+                    };
+                    let y = menu_top(top, &items, bounds.height);
+                    let list = menu_list(items, None, Some(sub));
+                    menu_box(app, list, Point::new(x, y), sub.opened)
+                }
+                None => space().into(),
+            });
+        }
+        top += item.height();
+    }
+    let list = menu_list(items, open.submenu.as_ref().map(|s| &s.menu), None);
+    let menu = menu_box(app, list, Point::new(x, y), open.opened);
+    menu_layer(std::iter::once(menu).chain(submenus))
+}
+
+/// Where the top of a menu goes, so that it stays inside the window.
+fn menu_top(wanted: f32, items: &[Item], window: f32) -> f32 {
+    let height: f32 = items.iter().map(Item::height).sum::<f32>() + 10.0;
+    wanted.min(window - height - 4.0).max(0.0)
+}
+
+/// The panel of a menu, which pops open: it grows from 96% and drops a few
+/// pixels.
+fn menu_box<'a>(
+    app: &App,
+    list: Element<'a, Message>,
+    at: Point,
+    opened: Instant,
+) -> Element<'a, Message> {
+    let menu = container(list)
+        .padding(4)
+        .width(MENU_WIDTH)
+        .style(style::popup);
+    let shown = app.motion.progress(Some(opened), 160);
     let menu = float(menu)
         .scale(anim::lerp(0.96, 1.0, shown))
         .translate(move |_, _| Vector::new(0.0, anim::lerp(-8.0, 0.0, shown)));
-
-    menu_layer(pin(menu).x(x).y(y))
+    pin(menu).x(at.x).y(at.y).into()
 }
 
-/// Puts a popup menu over the rest of the UI; a click next to it closes it.
-fn menu_layer<'a>(menu: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    focus::trap(stack![
-        mouse_area(space().width(Fill).height(Fill))
-            .on_press(Message::CloseMenu)
-            .on_right_press(Message::CloseMenu),
-        menu.into(),
-    ])
+/// Puts a popup menu and its submenus over the rest of the UI; a click next
+/// to them closes them.
+fn menu_layer<'a>(menus: impl IntoIterator<Item = Element<'a, Message>>) -> Element<'a, Message> {
+    let below = mouse_area(space().width(Fill).height(Fill))
+        .on_press(Message::CloseMenu)
+        .on_right_press(Message::CloseMenu);
+    focus::trap(stack(std::iter::once(below.into()).chain(menus)))
 }
 
-/// The entries of a popup menu; the arrow keys and Enter work too.
-fn menu_list<'a>(items: Vec<Item>) -> Element<'a, Message> {
+/// The entries of a popup menu; the arrow keys and Enter work too. `opened`
+/// is the submenu that is open next to it, and `this` is set for a submenu.
+fn menu_list<'a>(
+    items: Vec<Item>,
+    opened: Option<&Menu>,
+    this: Option<&OpenSubmenu>,
+) -> Element<'a, Message> {
     // With a check mark somewhere, every entry leaves room for one, so that
     // the labels line up.
     let marks = items.iter().any(|i| matches!(i, Item::Check(..)));
+    // Only the first entry that can be chosen starts with the focus.
+    let mut focus = this.is_some_and(|sub| sub.focus);
     let list = column(items.into_iter().map(|item| match item {
-        Item::Entry(label, message) => menu_entry(marks.then_some(false), label, message),
-        Item::Check(label, on, message) => menu_entry(Some(on), label, message),
+        Item::Entry(label, message) => {
+            let first = message.is_some() && std::mem::take(&mut focus);
+            menu_entry(mark(marks.then_some(false), label), message, first)
+        }
+        Item::Check(label, on, message) => {
+            let first = message.is_some() && std::mem::take(&mut focus);
+            menu_entry(mark(Some(on), label), message, first)
+        }
+        Item::Connection(kind) => {
+            let label = row![driver_icon(kind), text(kind.label())]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            let message = Message::Do(Action::NewConnection(kind));
+            menu_entry(label.into(), Some(message), std::mem::take(&mut focus))
+        }
+        Item::Submenu(label, menu) => {
+            let is_open = opened == Some(&menu);
+            submenu_entry(mark(marks.then_some(false), label), menu, is_open)
+        }
         Item::Separator => container(rule::horizontal(1)).padding([4, 4]).into(),
     }));
-    focus::scope(list, None)
+    focus::menu(list, this.map(|_| Message::CloseSubmenu))
 }
 
-/// `mark`: whether there is a check mark, or `None` for no room for one.
-fn menu_entry<'a>(
-    mark: Option<bool>,
-    label: String,
-    message: Option<Message>,
-) -> Element<'a, Message> {
-    let mark = mark.map(|on| text(if on { "✔" } else { "" }).width(18));
-    let entry = button(row![mark, text(label)])
+/// The label of a menu entry. `on`: whether there is a check mark, or `None`
+/// for no room for one.
+fn mark<'a>(on: Option<bool>, label: String) -> Element<'a, Message> {
+    let mark = on.map(|on| text(if on { "✔" } else { "" }).width(18));
+    row![mark, text(label)].into()
+}
+
+fn menu_button<'a>(label: Element<'a, Message>) -> button::Button<'a, Message> {
+    button(container(label).center_y(Fill))
         .width(Fill)
         .height(MENU_ITEM_HEIGHT)
-        .padding([5, 10])
+        .padding([0, 10])
         .style(style::flat)
-        .on_press_maybe(message.clone());
+}
+
+fn menu_entry<'a>(
+    label: Element<'a, Message>,
+    message: Option<Message>,
+    starts_focused: bool,
+) -> Element<'a, Message> {
+    let entry = menu_button(label).on_press_maybe(message.clone());
     match message {
-        Some(m) => focus::button(entry, Some(m)),
+        Some(m) => focus::entry(entry, m, starts_focused),
         None => entry.into(),
     }
+}
+
+/// An entry that opens `menu`, also when the mouse comes over it. It stays
+/// lit while that menu is open.
+fn submenu_entry<'a>(
+    label: Element<'a, Message>,
+    menu: Menu,
+    is_open: bool,
+) -> Element<'a, Message> {
+    let open = |focus| Message::OpenSubmenu {
+        menu: menu.clone(),
+        focus,
+    };
+    let arrow = anim::arrow(false, None, anim::Motion::new(false));
+    let label = row![label, space().width(Fill), arrow].align_y(Alignment::Center);
+    let entry = menu_button(label.into())
+        .style(move |theme, status| {
+            let lit = if is_open {
+                button::Status::Hovered
+            } else {
+                status
+            };
+            style::flat(theme, lit)
+        })
+        .on_press(open(false));
+    let entry = mouse_area(entry).on_enter(open(false));
+    focus::submenu_entry(entry, open(true), is_open)
 }
 
 #[cfg(test)]
@@ -855,7 +951,7 @@ mod tests {
 
     /// The messages a menu with a disabled first entry sends for these keys.
     fn menu_keys(keys: &[Named]) -> Vec<Message> {
-        let mut ui = simulator(menu_list(vec![
+        let items = vec![
             Item::Entry("Disabled".into(), None),
             entry(
                 "MySQL",
@@ -866,7 +962,8 @@ mod tests {
                 "MariaDB",
                 Message::Do(Action::NewConnection(DriverKind::MariaDb)),
             ),
-        ]));
+        ];
+        let mut ui = simulator(menu_list(items, None, None));
         for key in keys {
             ui.tap_key(*key);
         }
@@ -916,8 +1013,8 @@ mod tests {
 
     #[test]
     fn keys_do_not_reach_what_is_below_a_menu() {
-        let menu = menu_list(vec![entry("Quit", Message::CloseRequested)]);
-        let sent = keys_over_a_dialog(menu_layer(menu));
+        let menu = menu_list(vec![entry("Quit", Message::CloseRequested)], None, None);
+        let sent = keys_over_a_dialog(menu_layer([menu]));
         assert!(sent.is_empty(), "{sent:?}");
     }
 

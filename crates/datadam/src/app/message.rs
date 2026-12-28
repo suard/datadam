@@ -63,6 +63,12 @@ pub enum Message {
     /// Opens a menu at a fixed position (menu bar).
     ShowMenuAt(Menu, Point),
     CloseMenu,
+    /// Opens this submenu of the open menu; `focus` when a key did it.
+    OpenSubmenu {
+        menu: Menu,
+        focus: bool,
+    },
+    CloseSubmenu,
     SetTheme(ThemeChoice),
     /// Copies text; the second field says what, for the notification.
     Copy(String, String),
