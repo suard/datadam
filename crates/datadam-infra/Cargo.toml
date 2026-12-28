@@ -1,6 +1,6 @@
 [package]
 name = "datadam-infra"
-description = "Datadam's OS adapters: the keychain (SecretStore) and the config file (ConfigStore)"
+description = "Datadam's OS adapters: the keychain (SecretStore) and the config files (ConfigStore, SettingsStore)"
 version.workspace = true
 edition.workspace = true
 
@@ -12,6 +12,7 @@ directories.workspace = true
 keyring.workspace = true
 ring.workspace = true
 rustls.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 

@@ -434,6 +434,7 @@ mod tests {
 
     use datadam_core::domain::update::Progress;
     use datadam_core::ports::ReleaseSource as _;
+    use datadam_core::usecase::update::prepare;
 
     use super::*;
     use crate::releases::GitHubReleases;
@@ -565,15 +566,11 @@ mod tests {
         std::fs::read_to_string(bundle.join("Contents/Resources/note")).unwrap()
     }
 
-    /// The whole path of the core's `prepare`, and then installing.
+    /// The whole path, with the steps in the order of the core.
     fn update(source: &GitHubReleases, installer: &MacInstaller) -> Result<Version, UpdateError> {
-        let steps = || {
-            let release = source.latest()?;
-            let to = installer.begin(&release)?;
-            source.fetch(&release, &to, &Progress::default())?;
-            installer.stage(&release)
-        };
-        steps().inspect_err(|_| installer.clean_up())?;
+        let current = "0.1.0".parse().unwrap();
+        let release = source.latest()?;
+        prepare(source, installer, current, &release, &Progress::default())?;
         installer.install()
     }
 

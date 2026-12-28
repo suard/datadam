@@ -907,6 +907,7 @@ dependencies = [
  "libc",
  "ring",
  "rustls",
+ "serde",
  "serde_json",
  "ureq",
 ]

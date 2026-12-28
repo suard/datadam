@@ -11,7 +11,11 @@ add a crate, a dependency or a new kind of I/O.
 - `datadam-core`: domain types, use cases and ports. No UI, no driver, no I/O.
 - `datadam-mysql`: `Database` and `Connector` for MySQL and MariaDB.
 - `datadam-postgres`: `Database` and `Connector` for PostgreSQL.
-- `datadam-infra`: `SecretStore` (OS keychain) and `ConfigStore` (JSON file).
+- `datadam-infra`: `SecretStore` (OS keychain), `ConfigStore` and
+  `SettingsStore` (JSON files), and `ReleaseSource` and `Installer` (updating
+  Datadam itself).
+- `datadam-release`: the tool that builds and signs a release, for CI and
+  developers. Never part of what users get.
 - `datadam`: the iced app. It owns the UI state and wires the adapters in
   `main.rs`.
 
@@ -26,6 +30,9 @@ first, and an update to this file.
    such an import does not compile.
 2. **Dependencies point inward.** The adapters and the app depend on the core.
    The core depends on none of them, and adapters do not depend on each other.
+   The release tool may use `datadam-infra`, so that it writes the signed
+   release file with the code that reads it. Nothing depends on the release
+   tool.
 3. **Ports speak domain types.** A trait in `ports.rs` takes and returns types
    from `datadam_core::domain` and errors from `datadam_core::error`, never a
    `mysql_async`, `tokio_postgres`, `keyring` or iced type.
@@ -41,7 +48,8 @@ first, and an update to this file.
    app picks one of them by the connection's `DriverKind`, but only `main.rs`
    fills it.
 7. **Errors are typed at the core boundary.** Adapters may use `anyhow`
-   inside but return `DbError`, `SecretError` or `ConfigError` through a port.
+   inside but return `DbError`, `SecretError`, `ConfigError` or `UpdateError`
+   through a port.
 8. **SQL has a dialect.** Every function that writes or reads SQL text takes a
    `Dialect`, which has no default. A place in the app that uses one has a test
    with a PostgreSQL connection that fails when the dialect is wrong.
@@ -56,6 +64,8 @@ first, and an update to this file.
 | talk to a new outside system | a new port in `ports.rs`, an adapter in `datadam-infra` (or a new crate), wired in `main.rs` |
 | change what is on screen | `crates/datadam/src/ui/` |
 | react to a click or key | the topic module in `crates/datadam/src/app/` |
+| change when Datadam checks, downloads, installs or restarts for an update | `usecase/update.rs` in `datadam-core` |
+| add a setting | a field with a default on `Settings` in `domain/update.rs`; an older `settings.json` lacks it |
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect` |
 | add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, and a field in `DriverConnector` |
 

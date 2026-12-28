@@ -1,5 +1,5 @@
-//! Shared by the tests of the update adapters: a folder that goes away, a
-//! signing key that exists only during the test, and a web server on this
+//! Helpers for the tests in this crate: a folder that goes away, a signing
+//! key that exists only during the test, and a web server on this
 //! machine.
 
 use std::collections::HashMap;
