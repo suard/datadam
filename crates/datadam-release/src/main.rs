@@ -23,7 +23,7 @@ Usage: datadam-release <command>
   bundle --binary <path> --out <dir> [--test] make Datadam.app and its zip
   sign --dist <dir>                           sign the zip in <dir> with $DATADAM_UPDATE_KEY
 
---test allows a binary that looks for updates at a test address.";
+--test allows a binary that uses a test address or a test key for updates.";
 
 /// The only system there are releases for.
 const PLATFORM: &str = "macos-arm64";

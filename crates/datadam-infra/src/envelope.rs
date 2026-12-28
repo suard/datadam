@@ -62,11 +62,12 @@ fn signed_bytes(payload: &str) -> Vec<u8> {
 }
 
 /// The keys this build accepts releases from; none means it cannot update.
-/// `DATADAM_UPDATE_PUBLIC_KEY`, set while compiling, replaces them in tests.
+/// `DATADAM_UPDATE_PUBLIC_KEY`, set while compiling, replaces them in tests; the
+/// program then holds [`TEST_BUILD_MARK`].
 pub fn public_keys() -> Vec<Vec<u8>> {
-    parse_keys(
-        option_env!("DATADAM_UPDATE_PUBLIC_KEY").unwrap_or(include_str!("../update-key.pub")),
-    )
+    // Unused otherwise, so the compiler would leave it out.
+    std::hint::black_box(TEST_BUILD);
+    parse_keys(KEY_OVERRIDE.unwrap_or(include_str!("../update-key.pub")))
 }
 
 /// One base64 key per line; `#` starts a comment line. A line that is not a
@@ -89,28 +90,26 @@ pub fn platform() -> Option<&'static str> {
 /// Where releases are published.
 const RELEASES_URL: &str = "https://github.com/suard/nos-data-dam/releases";
 
+const KEY_OVERRIDE: Option<&str> = option_env!("DATADAM_UPDATE_PUBLIC_KEY");
+
 const URL_OVERRIDE: Option<&str> = option_env!("DATADAM_UPDATE_URL");
 
-/// Is in every program that looks for releases at another address, so that the
-/// release tool can refuse it.
-pub const TEST_BUILD_MARK: &str = "datadam test build: update address replaced";
+/// Is in every program that looks for releases at another address or accepts
+/// another key, so that the release tool can refuse it.
+pub const TEST_BUILD_MARK: &str = "datadam test build: update address or key replaced";
 
-const TEST_BUILD: &str = if URL_OVERRIDE.is_some() {
-    TEST_BUILD_MARK
-} else {
-    ""
-};
+const TEST_BUILD: &str = if is_test_tool() { TEST_BUILD_MARK } else { "" };
 
-/// Whether this program itself was compiled with `DATADAM_UPDATE_URL`.
-pub fn base_url_replaced() -> bool {
-    URL_OVERRIDE.is_some()
+/// Whether this program itself was compiled with another address or key.
+pub const fn is_test_tool() -> bool {
+    URL_OVERRIDE.is_some() || KEY_OVERRIDE.is_some()
 }
 
 /// Whether the bytes of a program hold [`TEST_BUILD_MARK`].
 pub fn is_test_build(program: &[u8]) -> bool {
     // Written backwards, so that a program that calls this does not hold the
     // mark itself. Two halves are not enough: they can end up side by side.
-    let mut mark = *b"decalper sserdda etadpu :dliub tset madatad";
+    let mut mark = *b"decalper yek ro sserdda etadpu :dliub tset madatad";
     mark.reverse();
     let first = mark[0];
     program
@@ -247,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn a_program_with_another_address_is_recognized() {
+    fn a_program_with_another_address_or_key_is_recognized() {
         let program = |text: &str| [b"\xcf\xfa ", text.as_bytes(), b"\0"].concat();
         assert!(is_test_build(&program(TEST_BUILD_MARK)));
         assert!(!is_test_build(&program(&TEST_BUILD_MARK[1..])));

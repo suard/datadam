@@ -39,7 +39,8 @@ pub fn sign(
     release.check().map_err(detail)?;
 
     let text = envelope::seal(&serde_json::to_string(&release)?, key);
-    // Read back as Datadam will, so a release that it refuses never leaves here.
+    // Read back as Datadam will when it checks for updates. The zip itself is
+    // not looked into: `bundle` verified it.
     let payload = envelope::open(&text, trusted).map_err(detail)?;
     let read: Release = serde_json::from_str(payload)?;
     ensure!(

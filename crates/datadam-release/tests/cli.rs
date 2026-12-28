@@ -1,43 +1,22 @@
 //! Runs the release tool as CI does. No test here uses a real key.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU32, Ordering};
+
+#[path = "../src/testing.rs"]
+mod testing;
+
+use testing::TempDir;
 
 const TOOL: &str = env!("CARGO_BIN_EXE_datadam-release");
-
-/// A folder that is removed after the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        // A clock is not enough: tests that run at the same time can read the
-        // same time.
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("datadam-release-cli-{}-{count}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn tool(args: &[&str]) -> Command {
     let mut command = Command::new(TOOL);
     command
         .args(args)
         .env_remove("DATADAM_UPDATE_KEY")
-        .env_remove("DATADAM_UPDATE_URL");
+        .env_remove("DATADAM_UPDATE_URL")
+        .env_remove("DATADAM_UPDATE_PUBLIC_KEY");
     command
 }
 
@@ -72,14 +51,16 @@ fn wrong_input_fails_with_a_message() {
 #[test]
 fn a_private_key_is_never_printed() {
     let dir = TempDir::new();
-    let made = tool(&["keygen", "--out", text(&dir.0)]).output().unwrap();
+    let made = tool(&["keygen", "--out", text(dir.path())])
+        .output()
+        .unwrap();
     assert!(made.status.success());
-    let key = std::fs::read_to_string(dir.join("datadam-update.key")).unwrap();
+    let key = std::fs::read_to_string(dir.path().join("datadam-update.key")).unwrap();
     let key = key.trim();
     assert!(!String::from_utf8(made.stdout).unwrap().contains(key));
 
     // A throwaway key is not in the committed file, so signing refuses it.
-    let signed = tool(&["sign", "--dist", text(&dir.0)])
+    let signed = tool(&["sign", "--dist", text(dir.path())])
         .env("DATADAM_UPDATE_KEY", key)
         .output()
         .unwrap();
@@ -113,14 +94,14 @@ mod bundle {
     #[test]
     fn the_app_is_signed_before_and_after_the_zip() {
         let dir = TempDir::new();
-        let binary = dir.join("built");
+        let binary = dir.path().join("built");
         std::fs::copy(TOOL, &binary).unwrap();
         // What a browser adds, and what would end up in `._` files.
         system(
             "/usr/bin/xattr",
             &["-w", "com.apple.quarantine", "0081;0;x;", text(&binary)],
         );
-        let out = dir.join("dist");
+        let out = dir.path().join("dist");
         let made = bundle(&binary, &out).output().unwrap();
         assert!(made.status.success(), "{made:?}");
 
@@ -164,7 +145,7 @@ mod bundle {
                 "Datadam.app/Contents/_CodeSignature/CodeResources",
             ]
         );
-        let unpacked = dir.join("unpacked");
+        let unpacked = dir.path().join("unpacked");
         system("/usr/bin/ditto", &["-x", "-k", text(&zip), text(&unpacked)]);
         verify(&unpacked.join("Datadam.app"));
         let program = unpacked.join("Datadam.app/Contents/MacOS/datadam");
@@ -177,10 +158,10 @@ mod bundle {
     #[test]
     fn what_is_already_there_is_never_replaced() {
         let dir = TempDir::new();
-        let kept = dir.join("Datadam.app/kept");
-        std::fs::create_dir(dir.join("Datadam.app")).unwrap();
+        let kept = dir.path().join("Datadam.app/kept");
+        std::fs::create_dir(dir.path().join("Datadam.app")).unwrap();
         std::fs::write(&kept, "x").unwrap();
-        let message = failure(bundle(Path::new(TOOL), &dir.0).output().unwrap());
+        let message = failure(bundle(Path::new(TOOL), dir.path()).output().unwrap());
         assert!(message.contains("already exists"), "{message}");
         assert!(kept.exists());
     }
@@ -188,10 +169,10 @@ mod bundle {
     #[test]
     fn only_a_program_for_apple_silicon_is_accepted() {
         let dir = TempDir::new();
-        let out = dir.join("dist");
-        let missing = failure(bundle(&dir.join("none"), &out).output().unwrap());
+        let out = dir.path().join("dist");
+        let missing = failure(bundle(&dir.path().join("none"), &out).output().unwrap());
         assert!(missing.contains("none"), "{missing}");
-        let script = dir.join("script");
+        let script = dir.path().join("script");
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
         let message = failure(bundle(&script, &out).output().unwrap());
         assert!(message.contains("Apple Silicon"), "{message}");
@@ -199,29 +180,28 @@ mod bundle {
     }
 
     #[test]
-    fn a_build_with_another_update_address_needs_test() {
+    fn a_build_with_another_address_or_key_needs_test() {
         let dir = TempDir::new();
-        let binary = dir.join("built");
+        let binary = dir.path().join("built");
         let mut bytes = std::fs::read(TOOL).unwrap();
         bytes.extend(datadam_infra::envelope::TEST_BUILD_MARK.as_bytes());
         std::fs::write(&binary, bytes).unwrap();
-        let refused = failure(bundle(&binary, &dir.join("a")).output().unwrap());
+        let refused = failure(bundle(&binary, &dir.path().join("a")).output().unwrap());
         assert!(refused.contains("--test"), "{refused}");
-        assert!(!dir.join("a").exists());
+        assert!(!dir.path().join("a").exists());
 
-        // The variable is refused too: the binary was likely built with it.
-        let refused = failure(
-            bundle(Path::new(TOOL), &dir.join("b"))
-                .env("DATADAM_UPDATE_URL", "http://127.0.0.1:1")
-                .output()
-                .unwrap(),
-        );
-        assert!(refused.contains("--test"), "{refused}");
-        let allowed = bundle(Path::new(TOOL), &dir.join("b"))
-            .arg("--test")
-            .env("DATADAM_UPDATE_URL", "http://127.0.0.1:1")
-            .output()
-            .unwrap();
-        assert!(allowed.status.success(), "{allowed:?}");
+        // The variables are refused too: the binary was likely built with them.
+        for (name, value) in [
+            ("DATADAM_UPDATE_URL", "http://127.0.0.1:1"),
+            ("DATADAM_UPDATE_PUBLIC_KEY", "AAAA"),
+        ] {
+            let out = dir.path().join(name);
+            let mut command = bundle(Path::new(TOOL), &out);
+            let refused = failure(command.env(name, value).output().unwrap());
+            assert!(refused.contains("--test"), "{refused}");
+            assert!(!out.exists());
+            let allowed = command.arg("--test").output().unwrap();
+            assert!(allowed.status.success(), "{allowed:?}");
+        }
     }
 }

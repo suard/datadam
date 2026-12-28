@@ -16,7 +16,7 @@ const APP: &str = "Datadam.app";
 const ARM64_PROGRAM: [u8; 8] = [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
 
 /// Puts `binary` in a signed `Datadam.app` in `out`, zips it, and gives the
-/// path of the zip. `test` allows a build with another update address.
+/// path of the zip. `test` allows a build with another update address or key.
 pub fn bundle(
     binary: &Path,
     icon: &Path,
@@ -31,12 +31,14 @@ pub fn bundle(
         binary.display()
     );
     let test_build = envelope::is_test_build(&program)
-        || envelope::base_url_replaced()
-        || std::env::var_os("DATADAM_UPDATE_URL").is_some();
+        || envelope::is_test_tool()
+        || ["DATADAM_UPDATE_URL", "DATADAM_UPDATE_PUBLIC_KEY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some());
     ensure!(
         test || !test_build,
-        "This is a build with DATADAM_UPDATE_URL set, which does not look for updates at the \
-         real address. Build again without it, or give --test"
+        "This is a build with DATADAM_UPDATE_URL or DATADAM_UPDATE_PUBLIC_KEY set, which could \
+         never install a real update. Build again without them, or give --test"
     );
 
     let app = out.join(APP);
