@@ -905,6 +905,7 @@ dependencies = [
  "directories",
  "keyring",
  "ring",
+ "serde",
  "serde_json",
 ]
 

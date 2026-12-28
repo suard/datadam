@@ -7,3 +7,4 @@ pub mod passwords;
 pub mod rows;
 pub mod run;
 pub mod transaction;
+pub mod update;
