@@ -1,7 +1,8 @@
 # Changelog
 
-One `## <version>` section per release. The release tool puts that section, at most 8,000
-characters, in the signed update file and in the draft on GitHub. Datadam shows it as plain text.
+One `## <version>` section per release. The release tool puts that section in the signed update file and
+in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
+shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
 ## 0.1.0
 

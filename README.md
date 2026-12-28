@@ -12,14 +12,16 @@ For **MySQL**, **MariaDB** and **PostgreSQL**.
 
 ## Installing on macOS
 
-For Macs with Apple Silicon. Datadam asks for macOS 13 or newer; only macOS 26 is tested.
+For Macs with Apple Silicon. Datadam needs macOS 13 or newer; only macOS 26 is tested.
 
 1. Download `Datadam-<version>-macos-arm64.zip` from the
    [releases page](https://github.com/suard/nos-data-dam/releases) and open it.
 2. Move `Datadam.app` to your **Applications** folder with Finder. From another place, such as
    Downloads, macOS may run a read-only copy that cannot update itself.
-3. Open Datadam. It is not signed with an Apple Developer ID, so macOS blocks it the first time.
-   Go to System Settings > Privacy & Security, scroll down, and choose **Open Anyway**.
+3. Open Datadam. It is not signed with an Apple Developer ID, so macOS blocks it the first time. Choose
+   **Done**, not *Move to Trash*. Then go to System Settings > Privacy & Security, scroll down, choose
+   **Open Anyway** and confirm with your password. That button is there for about an hour after you
+   tried to open Datadam.
 
 On other systems, or for an Intel Mac, [build it yourself](#building-and-running).
 
@@ -28,19 +30,30 @@ On other systems, or for an Intel Mac, [build it yourself](#building-and-running
 Datadam looks for a new version when it starts, at most once a day, or when you choose
 Help > Check for updates…. A strip under the menu bar then offers it. **Update** downloads,
 checks and installs it; the new version runs after a restart, and Restart now asks first when a
-transaction is still open. Nothing about you or your databases is sent.
+transaction is still open. Datadam gets updates from GitHub, which sees your IP address and your
+version of Datadam, and nothing about your databases.
 
-- Help > Update automatically (off by default) downloads new versions by itself and installs them
-  when you quit, or at the next start. It never closes Datadam while you work.
-- Help > Check automatically turns the check at the start off.
+- Help > Check automatically (on by default) is the check at the start. With it off, Datadam only looks
+  when you choose Check for updates….
+- Help > Update automatically (off by default) downloads a new version as soon as a check finds one, and
+  installs it when you quit, or at the next start. It needs Check automatically to work by itself. It
+  never closes Datadam while you work.
 - **After an update macOS may ask for your keychain password again**, once for each saved
   password: Datadam has no Apple Developer ID, so macOS sees every version as another program.
   Choose *Always Allow*; that lasts until the next update. macOS may also ask again whether
   Datadam may use the local network.
 - If macOS stops the update, allow Datadam under System Settings > Privacy & Security >
   App Management.
+- If Datadam says that you may not change the folder it is in, you cannot update it there. Ask an
+  administrator to install the new version, or move Datadam to a folder of your own, such as
+  `Applications` in your home folder.
 - Updating works only in `Datadam.app`, not in a program you built with `cargo`.
-- Settings are in `settings.json`, beside `connections.json`. An update keeps both files.
+- Settings are in `settings.json`, beside `connections.json` in
+  `~/Library/Application Support/dev.datadam.datadam/`. An update keeps both files.
+- **An older Datadam that you built yourself can lose your connections.** Builds of the source
+  from before 28 December 2026 that cannot read `connections.json` start with an empty list and
+  overwrite the file at the next save. Copy the file first. Every released version keeps a file it
+  cannot read, as `connections-unreadable-<time>.json` in the same folder.
 
 ### Going back to the previous version
 
@@ -49,9 +62,11 @@ start, put the old one back. For a Datadam in Applications:
 
 1. In Finder, choose Go > Go to Folder… and enter `/Applications/.datadam-update/previous`.
 2. Move the `Datadam.app` in that folder to Applications, and choose *Replace*.
+3. Open it, and turn Help > Update automatically off. Otherwise it installs the same new version again.
+   Turn it on again when there is a newer one.
 
-Once the new version has started, that copy is gone: download an older version from the releases
-page. Turn *Update automatically* off first, or it updates again.
+Once the new version has started, that copy is gone. Then download an older version from the releases
+page, put it in Applications, and do step 3 as well.
 
 ## What it can do
 
@@ -62,8 +77,9 @@ page. Turn *Update automatically* off first, or it updates again.
   config file. Without a keychain (e.g. over SSH or on a bare window manager) Datadam asks for
   the password when connecting and keeps it for the session only. Untick "Save password" to
   be asked every time.
-  They are stored in `~/.config/datadam/connections.json` (Linux; on macOS/Windows the
-  default config directory).
+  The connections themselves are in `connections.json`: in
+  `~/Library/Application Support/dev.datadam.datadam/` on macOS and `~/.config/datadam/` on Linux; on
+  Windows in the default config directory.
 - **Keyboard control** of the connection dialog and popup menus: Tab, Shift+Tab, Up and Down
   move between fields, Left and Right choose the type and mode, Space ticks a checkbox, Enter
   saves (or presses the focused button) and Esc closes.
@@ -163,6 +179,10 @@ rm -r datadam.iconset
 
 ## Building and running
 
+You need a current stable [Rust](https://rustup.rs) (on a Mac also Apple's command line tools:
+`xcode-select --install`) and a copy of this repo. Datadam does not update a program you built this way:
+get the new source and build again.
+
 ```bash
 cargo run --release
 ```
@@ -208,7 +228,8 @@ DATADAM_TEST_KEYCHAIN=1 cargo test -p datadam-infra --test keychain
 
 A whole update, from 0.1.0 to 0.2.0, on a Mac with Apple Silicon. It builds Datadam twice, which
 takes a minute or more, and opens windows by itself. It uses a temporary home folder, app folder
-and signing key, and a server on this Mac:
+and signing key, and a server on this Mac. It leaves its build of about 1.1 GB in
+`target/tmp/update-end-to-end`, which makes the next run faster; you can delete that folder:
 
 ```bash
 DATADAM_TEST_UPDATE=1 cargo test -p datadam-release --test update_end_to_end
@@ -216,19 +237,21 @@ DATADAM_TEST_UPDATE=1 cargo test -p datadam-release --test update_end_to_end
 
 ## Releasing
 
-A release is for macOS on Apple Silicon. The app is built for macOS 13 and later, but only
-tested on macOS 26. It is not signed with an Apple Developer ID.
+A release is for macOS on Apple Silicon only.
 
 Once, before the first release:
 
-1. Check that `RELEASES_URL` in `crates/datadam-core/src/domain/update.rs` is the address of this
-   repo. Installed apps keep looking there.
+1. Make sure this repo has its final name and is public. Datadam downloads updates without logging in,
+   and on most GitHub plans step 4 needs a public repo. Then check the address in `RELEASES_URL` in
+   `crates/datadam-core/src/domain/update.rs`, and in [Installing on macOS](#installing-on-macos).
+   Installed apps keep looking at that address.
 2. Make the key that signs updates, in a folder outside the repo:
    `cargo run -p datadam-release -- keygen --out <dir>`. Add the public key it prints to
    `crates/datadam-infra/update-key.pub` and commit that.
 3. Store the file `datadam-update.key` in a password manager.
 4. On GitHub, make an environment `release` that only tags `v*` can use, **with yourself as
-   required reviewer**, and give it the key:
+   required reviewer** (leave "Prevent self-review" off, or you cannot approve your own release), and
+   give it the key:
    `gh secret set DATADAM_UPDATE_KEY --env release < <dir>/datadam-update.key`. GitHub runs the
    workflow as it is in the tagged commit, so without your approval anyone who can push a tag could
    read the key. For the same reason, add a tag ruleset for `v*` that lets only you create, change
@@ -248,19 +271,37 @@ it knows only the current key file.
 
 For each release:
 
-1. Set `version` in `Cargo.toml`, and add a section `## <version>` to `CHANGELOG.md`. Then run
+1. Set `version` in `Cargo.toml` (three numbers, such as `0.2.0`), and add a section `## <version>` to
+   `CHANGELOG.md`. For the first release, 0.1.0, both are there already. Then run
    `cargo run -p datadam-release -- check --tag v<version>`: it says what is missing, and updates
    `Cargo.lock`. Commit that file too, or the release build stops.
-2. Merge to `main`, and push a tag `v<version>` on that commit.
+2. Merge to `main`, with the public key in it, and put the tag on that commit:
+
+   ```bash
+   git switch main && git pull
+   git tag v<version> && git push origin v<version>
+   ```
 3. `.github/workflows/release.yml` tests and builds, waits for your approval, signs, and makes a draft
-   release. Check the draft and publish it as the latest release: from then on Datadam finds it.
+   release. Check that the draft has two files, `Datadam-<version>-macos-arm64.zip` and
+   `datadam-macos-arm64.update`, and that the app in the zip opens. Then publish it as the latest release,
+   not as a pre-release: from then on Datadam finds it.
+
+**When the workflow fails**, nothing is published. If it was a passing problem, run the failed jobs again.
+Otherwise fix it on `main`, delete the draft if there is one, remove the tag with
+`git tag -d v<version> && git push origin --delete v<version>`, and do step 2 again. Never reuse the tag
+of a release that was published.
+
+**When a published release is bad**, publish a fixed one with a higher version. Datadam never offers an
+older version, so deleting the release only stops others from getting it.
 
 The app shows the notes from `CHANGELOG.md`, because those are signed. Editing the text of the draft
 changes only the page on GitHub.
 
-To make the files by hand, start without a `dist` folder: `bundle` never replaces an app or zip that is
-already there. (Build the tool before you give it the key: `cargo run` would show the key
-to every program that takes part in compiling.)
+To make the files by hand, for when the workflow cannot run, you need a Mac with Apple Silicon and the key
+file from your password manager. Do steps 1 and 2 first. Start without a `dist` folder: `bundle` never
+replaces an app or zip that is already there. (Build the tool before you give it the key: `cargo run`
+would show the key to every program that takes part in compiling.) Publish the zip and the `.update`
+file from `dist`, with `notes.md` as the text, and delete the key file again.
 
 ```bash
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release -p datadam
@@ -285,7 +326,7 @@ crates/
 │       │                (sql), export, foreign key links (fk), SQL text per
 │       │                kind of server (dialect)
 │       ├── usecase/     run (mode rules), rows (row edits), fk_cache, passwords,
-│       │                update
+│       │                transaction, update
 │       ├── ports.rs     Database, Connector, SecretStore, ConfigStore, SettingsStore,
 │       │                ReleaseSource, Installer
 │       ├── error.rs     DbError, SecretError, ConfigError, UpdateError
@@ -323,13 +364,8 @@ keychain or file-system crate, so such an import does not compile.
 
 ### Rules for contributors
 
-- Core never imports iced, a database driver, the keychain or the file system.
-- A port takes and returns domain types, never driver or UI types.
-- A business rule lives in core and has a unit test there; the UI only calls it.
-- `App::update` is the only place UI state changes; I/O runs as a `Task` through the
-  worker.
-- Adapters do not call each other; `main.rs` wires them.
-- A new dependency in `datadam-core` needs agreement in review.
+The rules, and where a change goes, are in [ARCHITECTURE.md](ARCHITECTURE.md). Read it before you add a
+crate, a dependency or a new kind of I/O.
 
 ## Known limitations of PostgreSQL
 
@@ -361,10 +397,6 @@ keychain or file-system crate, so such an import does not compile.
   it also leaves out changes to inherited columns.
 - A result shows the base type of a column with a domain type; the Structure tab shows the domain.
 - Text that is not UTF-8 (after `SET client_encoding`) shows as binary, without its real length.
-- **Going back to Datadam 0.1.0 or older can lose your connections**: a version that cannot read
-  `connections.json` (one without PostgreSQL, when the file holds a PostgreSQL connection) starts
-  with an empty list and overwrites the file at the next save. Copy the file first. Newer versions
-  keep a file they cannot read beside the new one, as `connections-unreadable-<time>.json`.
 
 ## Known limitations / roadmap
 

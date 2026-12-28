@@ -45,6 +45,8 @@ first, and an update to this file.
    `update`: it goes to the worker and comes back as a message. The exception
    is saving the two small local files: `save_config` writes
    `connections.json` and `follow_update` writes `settings.json` directly.
+   Before the window opens there is no worker yet: `before_start` installs a
+   version that waits.
 6. **Only `main.rs` picks the adapters.** The worker and the app receive them
    as `Arc<dyn …>` and never name a concrete adapter. `DriverConnector` in the
    app picks one of them by the connection's `DriverKind`, but only `main.rs`
@@ -68,6 +70,9 @@ first, and an update to this file.
 | react to a click or key | the topic module in `crates/datadam/src/app/` |
 | change when Datadam checks, downloads, installs or restarts for an update | `usecase/update.rs` in `datadam-core` |
 | change the strip, the Help menu or the restart | `ui/updates.rs` and `app/updates.rs` in `crates/datadam/src/` |
+| change how a release is found, downloaded or verified | `releases.rs` and `envelope.rs` in `datadam-infra` |
+| change how the app on disk is replaced | `mac_app.rs` in `datadam-infra` |
+| change what is in a release | `datadam-release`, and `.github/workflows/release.yml` |
 | add a setting | a field with a default on `Settings` in `domain/update.rs`; an older `settings.json` lacks it |
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect` |
 | add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, and a field in `DriverConnector` |
@@ -76,8 +81,12 @@ first, and an update to this file.
 
 - Use cases and domain: unit tests in `datadam-core`, using the in-memory fakes
   in `testing.rs` (`test-support` feature for other crates).
-- Adapters: integration tests in their own crate, skipped unless their
-  environment variables are set (see the README).
+- Adapters: tests in their own crate. Those that need a database server or the real keychain are skipped
+  unless their environment variables are set (see the README). Those for updating always run, with a
+  local server and temporary folders, and never use the internet. Only the one that starts an app needs
+  `DATADAM_TEST_UPDATE`.
+- A whole update with the real app: `update_end_to_end` in `datadam-release`, skipped unless
+  `DATADAM_TEST_UPDATE` is set.
 - UI: `iced_test` simulator tests in `crates/datadam/tests/`.
 
 `cargo test --workspace` and `cargo clippy --workspace --all-targets` are
