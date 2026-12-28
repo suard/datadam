@@ -4,6 +4,16 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.2.0
+
+New connections have their own menu, and icons show the type of database.
+
+- File > New connection is now a submenu, with an icon for each type of database.
+- The same icons are in the navigator, on the welcome screen and in the connection form.
+- A long connection name in the navigator stays on one line.
+- The mark for read only or cautious is now before the name, so it stays visible.
+- In a menu, Right opens a submenu and Left closes it.
+
 ## 0.1.0
 
 The first version you can download, for Macs with Apple Silicon.
