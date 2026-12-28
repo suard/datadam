@@ -17,6 +17,8 @@ use datadam_core::ports::{Connector, Database, Installer, ReleaseSource, SecretS
 use datadam_core::usecase::run::check_table_select;
 use datadam_core::usecase::update;
 
+use iced::futures::future::join_all;
+
 use crate::version;
 
 pub type TabId = u64;
@@ -419,7 +421,8 @@ async fn transaction_state(sessions: &SessionMap, tab: TabId) -> Option<bool> {
     Some(open)
 }
 
-/// Closes and forgets the sessions `which` picks.
+/// Closes and forgets the sessions `which` picks, all at the same time: a
+/// server that does not answer costs one time limit, not one for each.
 async fn close_sessions(sessions: &SessionMap, which: impl Fn(TabId, ConnId) -> bool) {
     let closing: Vec<Arc<dyn Session>> = {
         let mut map = sessions.lock().unwrap();
@@ -434,9 +437,10 @@ async fn close_sessions(sessions: &SessionMap, which: impl Fn(TabId, ConnId) -> 
             .map(|t| t.session)
             .collect()
     };
-    for s in closing {
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, s.close()).await;
-    }
+    let closing = closing
+        .iter()
+        .map(|s| tokio::time::timeout(CLOSE_TIMEOUT, s.close()));
+    join_all(closing).await;
 }
 
 async fn handle(req: Request, env: Env) -> Response {
@@ -507,10 +511,12 @@ async fn handle(req: Request, env: Env) -> Response {
         Request::Disconnect(id) => {
             // Forget the connection first, so no session opens on it anymore.
             let conn = conns.lock().unwrap().remove(&id);
-            close_sessions(&sessions, |_, c| c == id).await;
-            if let Some(conn) = conn {
-                let _ = tokio::time::timeout(CLOSE_TIMEOUT, conn.close()).await;
-            }
+            let close = async {
+                if let Some(conn) = conn {
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, conn.close()).await;
+                }
+            };
+            tokio::join!(close_sessions(&sessions, |_, c| c == id), close);
             Response::Disconnected(id)
         }
         Request::TestConnection { cfg, from_keychain } => {
@@ -964,6 +970,31 @@ mod tests {
             connector.connects.lock().unwrap()[0].password,
             "from keychain"
         );
+    }
+
+    #[tokio::test]
+    async fn disconnecting_from_a_dead_server_takes_one_time_limit() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        for tab in 1..=3 {
+            let run = Request::Execute {
+                conn: cfg.id,
+                tab,
+                database: None,
+                sql: "SELECT 1".into(),
+                max_rows: 10,
+                begin: false,
+            };
+            worker.run(run).await;
+        }
+        assert_eq!(*db.sessions.lock().unwrap(), 3);
+        db.close_hangs.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        worker.run(Request::Disconnect(cfg.id)).await;
+        let took = start.elapsed();
+        assert!(took < CLOSE_TIMEOUT * 3 / 2, "{took:?}");
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -127,6 +128,8 @@ pub struct FakeDatabase {
     /// What sessions report as the server's transaction state. They follow
     /// begin, commit, rollback and the statements they run; a test may set it.
     pub in_transaction: Arc<Mutex<bool>>,
+    /// When set, closing never ends, as with a server that stopped answering.
+    pub close_hangs: Arc<AtomicBool>,
 }
 
 impl Default for FakeDatabase {
@@ -155,6 +158,7 @@ impl FakeDatabase {
             open_error: Arc::default(),
             probe_error: Arc::default(),
             in_transaction: Arc::default(),
+            close_hangs: Arc::default(),
         }
     }
 }
@@ -248,6 +252,7 @@ impl Database for FakeDatabase {
     }
 
     async fn close(&self) -> Result<(), DbError> {
+        hang_if(&self.close_hangs).await;
         Ok(())
     }
 
@@ -263,6 +268,7 @@ impl Database for FakeDatabase {
             error: self.session_error.clone(),
             probe_error: self.probe_error.clone(),
             in_transaction: self.in_transaction.clone(),
+            close_hangs: self.close_hangs.clone(),
         }))
     }
 }
@@ -275,6 +281,13 @@ struct FakeSession {
     error: Arc<Mutex<Option<DbError>>>,
     probe_error: Arc<Mutex<Option<DbError>>>,
     in_transaction: Arc<Mutex<bool>>,
+    close_hangs: Arc<AtomicBool>,
+}
+
+async fn hang_if(hangs: &AtomicBool) {
+    if hangs.load(Ordering::SeqCst) {
+        std::future::pending::<()>().await;
+    }
 }
 
 impl FakeSession {
@@ -338,6 +351,7 @@ impl Session for FakeSession {
     }
 
     async fn close(&self) -> Result<(), DbError> {
+        hang_if(&self.close_hangs).await;
         self.log("CLOSE")?;
         self.set_in_transaction(false);
         Ok(())
