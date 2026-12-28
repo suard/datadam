@@ -268,10 +268,14 @@ impl Updater {
         let (release, asked) = (release.clone(), *asked);
         let cancelled = progress.is_cancelled();
         match r {
-            // Cancel came just after the last step was done.
-            Ok(()) if cancelled => {
+            // Whatever the answer is, a cancel is not a failure.
+            r if cancelled => {
                 self.go(State::Available(release));
-                Next::job(Job::CleanUp)
+                match r {
+                    // It came just after the last step was done.
+                    Ok(()) => Next::job(Job::CleanUp),
+                    Err(_) => Next::default(),
+                }
             }
             Ok(()) if asked => {
                 self.go(State::Installing {
@@ -821,7 +825,12 @@ mod tests {
     fn a_cancelled_download_is_offered_again() {
         // The last answer is a download that was done just before Cancel: what
         // is staged must not install at the next start.
-        for (answer, cleans) in [(Err(UpdateError::Cancelled), false), (Ok(()), true)] {
+        for (answer, cleans) in [
+            (Err(UpdateError::Cancelled), false),
+            // A download that stalled only notices the cancel when it fails.
+            (Err(offline()), false),
+            (Ok(()), true),
+        ] {
             for mut u in [preparing(), preparing_by_itself()] {
                 let State::Preparing { progress, .. } = u.state() else {
                     panic!()
