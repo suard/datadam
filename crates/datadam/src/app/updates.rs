@@ -1,18 +1,15 @@
 //! Updating Datadam itself: checking, the strip under the menu bar, and
 //! restarting. The rules are in `datadam_core::usecase::update`.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use super::*;
+use crate::version;
+use crate::worker::update_panicked;
 use datadam_core::domain::{Release, Version};
 use datadam_core::error::UpdateError;
 use datadam_core::ports::SettingsStore;
 use datadam_core::usecase::update::{Job, Next, Say, StartStep, State, Updater, at_start};
-
-/// The version of this program.
-pub fn version() -> Version {
-    env!("CARGO_PKG_VERSION")
-        .parse()
-        .expect("the workspace version is major.minor.patch")
-}
 
 #[derive(Debug, Clone)]
 pub enum UpdateMessage {
@@ -44,23 +41,42 @@ pub struct Updates {
     pub relaunching: bool,
     /// The check at the start follows once the clean-up is done.
     starting: bool,
-    /// The tabs whose open transaction the user agreed to lose in a restart.
-    agreed: Vec<TabId>,
+    /// The new version runs, but this one was kept for a transaction: a
+    /// restart only has to quit.
+    relaunched: bool,
+    /// The tabs whose open transaction the user agreed to lose in a restart,
+    /// as long as nothing else runs in them.
+    pub(super) agreed: Vec<TabId>,
     store: Arc<dyn SettingsStore>,
 }
 
 /// Installs a version that waits, before the window opens. Returns the first
 /// message for the app, or `None` when the new version runs and this process
-/// is done.
+/// is done. Nothing that goes wrong here, not even a panic, may keep the
+/// window from opening.
 pub fn before_start(ports: &Ports) -> Option<UpdateMessage> {
-    match at_start(&*ports.installer, &ports.settings.load(), version()) {
+    let installer = &*ports.installer;
+    let settings = ports.settings.load();
+    let step = caught(|| at_start(installer, &settings, version())).unwrap_or_else(|| {
+        // As after any other failure: not again at every start.
+        let _ = caught(|| installer.clean_up());
+        StartStep::Failed(update_panicked())
+    });
+    match step {
         StartStep::Continue => Some(UpdateMessage::Started),
         StartStep::Failed(e) => Some(UpdateMessage::StartFailed(e)),
-        StartStep::Relaunch(installed) => match ports.installer.relaunch() {
-            Ok(()) => None,
-            Err(e) => Some(UpdateMessage::NotRelaunched(installed, e)),
-        },
+        StartStep::Relaunch(installed) => {
+            match caught(|| installer.relaunch()).unwrap_or_else(|| Err(update_panicked())) {
+                Ok(()) => None,
+                Err(e) => Some(UpdateMessage::NotRelaunched(installed, e)),
+            }
+        }
     }
+}
+
+/// What `f` returns, or `None` when it panicked.
+fn caught<T>(f: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(f)).ok()
 }
 
 fn unix_now() -> u64 {
@@ -79,6 +95,7 @@ impl Updates {
             updater: Updater::new(version(), blocked.err(), ports.settings.load()),
             notes: false,
             relaunching: false,
+            relaunched: false,
             starting: false,
             agreed: Vec::new(),
             store: ports.settings.clone(),
@@ -139,6 +156,7 @@ impl App {
                 self.follow_update(next);
             }
             UpdateMessage::Cancel => self.updates.updater.cancel(),
+            UpdateMessage::Restart if self.updates.relaunched => return self.request_quit(),
             UpdateMessage::Restart => {
                 if !self.updates.relaunching && !self.ask_before_discard(PendingDiscard::Restart) {
                     self.restart();
@@ -193,18 +211,26 @@ impl App {
         }
         let next = self.updates.updater.installed(result);
         self.log_failed_update();
-        // Installing takes a moment, and the user may have gone on working.
-        let unasked = |tab: &TabId| !self.updates.agreed.contains(tab);
-        if matches!(next.job, Some(Job::Relaunch))
-            && self
-                .open_transactions(PendingDiscard::Restart)
-                .iter()
-                .any(unasked)
-        {
-            self.ask_before_discard(PendingDiscard::Restart);
+        if matches!(next.job, Some(Job::Relaunch)) && self.held_back(PendingDiscard::Restart) {
             return;
         }
         self.follow_update(next);
+    }
+
+    /// Whether a restart must wait for a transaction the user did not agree
+    /// to lose: each step takes a moment, and they may have gone on working.
+    /// Asks about it, unless another question is open: a click meant for that
+    /// one must not land here. The strip still offers the restart.
+    fn held_back(&mut self, what: PendingDiscard) -> bool {
+        let agreed = &self.updates.agreed;
+        let new = self
+            .open_transactions(what)
+            .iter()
+            .any(|tab| !agreed.contains(tab));
+        if new && self.confirm_discard.is_none() {
+            self.ask_before_discard(what);
+        }
+        new
     }
 
     /// The new version runs: this one can go. Otherwise it stays as it is,
@@ -212,7 +238,13 @@ impl App {
     pub(super) fn update_relaunched(&mut self, result: Result<(), UpdateError>) -> Task<Message> {
         self.updates.relaunching = false;
         match result {
-            Ok(()) => self.quit(),
+            Ok(()) => {
+                self.updates.relaunched = true;
+                if self.held_back(PendingDiscard::Quit) {
+                    return Task::none();
+                }
+                self.quit()
+            }
             Err(e) => {
                 let next = self.updates.updater.relaunch_failed(e);
                 self.log_failed_update();

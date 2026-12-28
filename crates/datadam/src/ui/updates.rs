@@ -5,8 +5,9 @@ use iced::widget::{button, column, container, progress_bar, row, scrollable, spa
 use iced::{Alignment, Element, Fill};
 
 use super::{Item, check, style};
-use crate::app::updates::{UpdateMessage, version};
+use crate::app::updates::UpdateMessage;
 use crate::app::{App, Message};
+use crate::version;
 use datadam_core::domain::update::RELEASES_URL;
 use datadam_core::domain::{Blocked, Release};
 use datadam_core::usecase::update::State;

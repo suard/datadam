@@ -169,8 +169,8 @@ pub trait Installer: Send + Sync {
     fn clean_up(&self);
 }
 
-/// Where the user's settings live. Calls may block, so they are made off the
-/// UI thread.
+/// Where the user's settings live. It is a small local file, so the app calls
+/// this directly.
 pub trait SettingsStore: Send + Sync {
     /// The saved settings; the defaults when there are none or they can't be
     /// read.

@@ -5,8 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use datadam::app::updates::{UpdateMessage, before_start, version};
+use datadam::app::updates::{UpdateMessage, before_start};
 use datadam::app::{Action, App, Menu, Message, OpenMenu, PendingDiscard, TabKind};
+use datadam::version;
 use datadam::worker::Response;
 use datadam_core::domain::{
     Blocked, ConnectionConfig, DriverKind, Progress, Release, ServerInfo, Settings, Version,
@@ -195,6 +196,8 @@ fn installed() -> Setup {
     s
 }
 
+const WRITE: &str = "UPDATE t SET a = 1 WHERE id = 1";
+
 /// Connects and runs a write in a new SQL tab, which leaves a transaction open.
 fn open_transaction(app: &mut App) -> u64 {
     let mut c = ConnectionConfig::new(DriverKind::MariaDb);
@@ -211,26 +214,43 @@ fn open_transaction(app: &mut App) -> u64 {
             }),
         ),
     );
-    let sql = "UPDATE t SET a = 1 WHERE id = 1";
     let _ = app.update(Message::Do(Action::OpenSql {
         conn,
         database: None,
-        sql: sql.into(),
+        sql: WRITE.into(),
     }));
     let tab = app.active_tab.unwrap();
+    write_in(app, tab);
+    tab
+}
+
+/// Runs a write in this SQL tab, which leaves a transaction open.
+fn write_in(app: &mut App, tab: u64) {
     let _ = app.update(Message::Run { tab, script: true });
     let _ = answer(
         app,
         Response::QueryDone {
             tab,
-            sql: sql.into(),
+            sql: WRITE.into(),
             result: Ok(vec![]),
             lost_session: false,
             in_transaction: Some(true),
         },
     );
     assert!(has_open_transaction(app, tab));
-    tab
+}
+
+fn commit(app: &mut App, tab: u64) {
+    let _ = answer(
+        app,
+        Response::TransactionEnded {
+            tab,
+            commit: true,
+            result: Ok(()),
+            in_transaction: Some(false),
+        },
+    );
+    assert!(!has_open_transaction(app, tab));
 }
 
 fn has_open_transaction(app: &App, tab: u64) -> bool {
@@ -727,7 +747,12 @@ async fn a_cancel_just_after_staging_removes_what_is_staged() {
 }
 
 /// Adapters with a bug: every call that does something panics.
-struct Broken;
+#[derive(Default)]
+struct Broken {
+    staged: Option<Version>,
+    /// Installing is the one thing that works.
+    installs: bool,
+}
 
 impl ReleaseSource for Broken {
     fn ready(&self) -> Result<(), Blocked> {
@@ -752,10 +777,11 @@ impl Installer for Broken {
         panic!("stage")
     }
     fn staged(&self) -> Option<Version> {
-        None
+        self.staged
     }
     fn install(&self) -> Result<Version, UpdateError> {
-        panic!("install")
+        assert!(self.installs, "install");
+        Ok(new_version())
     }
     fn relaunch(&self) -> Result<(), UpdateError> {
         panic!("relaunch")
@@ -769,8 +795,8 @@ impl Installer for Broken {
 #[tokio::test]
 async fn every_job_is_answered_even_when_it_panics() {
     let mut app = App::new(Ports {
-        releases: Arc::new(Broken),
-        installer: Arc::new(Broken),
+        releases: Arc::new(Broken::default()),
+        installer: Arc::new(Broken::default()),
         ..datadam_core::testing::ports()
     });
     app.motion.enabled = false;
@@ -866,6 +892,74 @@ fn a_transaction_opened_while_installing_is_asked_about() {
     assert!(s.app.updates.relaunching);
 }
 
+/// Agreeing to lose one transaction says nothing about the next one.
+#[test]
+fn a_new_transaction_in_a_tab_that_was_agreed_to_is_asked_about() {
+    let mut s = staged();
+    let tab = open_transaction(&mut s.app);
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    let _ = s.app.update(Message::ConfirmDiscard);
+    commit(&mut s.app, tab);
+    write_in(&mut s.app, tab);
+    let _ = answer(&mut s.app, Response::UpdateInstalled(Ok(new_version())));
+    assert_eq!(s.app.confirm_discard, Some(PendingDiscard::Restart));
+    assert!(!s.app.updates.relaunching);
+}
+
+/// The new version runs already, so all that is left is to quit this one.
+#[tokio::test]
+async fn a_transaction_opened_while_the_new_version_starts_is_asked_about() {
+    let mut s = installed();
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    let tab = open_transaction(&mut s.app);
+    let task = answer(&mut s.app, Response::UpdateRelaunched(Ok(())));
+    assert!(!settle(&mut s.app, task).await);
+    assert_eq!(s.app.confirm_discard, Some(PendingDiscard::Quit));
+
+    // Keeping the transaction, and restarting later.
+    let _ = s.app.update(Message::CancelDiscard);
+    assert!(has_open_transaction(&s.app, tab));
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert_eq!(s.app.confirm_discard, Some(PendingDiscard::Quit));
+    assert!(press(&mut s.app, "Roll back and quit").await);
+    assert!(calls(&s).is_empty(), "no second copy");
+}
+
+#[tokio::test]
+async fn a_transaction_that_was_agreed_to_does_not_stop_the_restart() {
+    let mut s = installed();
+    open_transaction(&mut s.app);
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    let _ = s.app.update(Message::ConfirmDiscard);
+    let task = answer(&mut s.app, Response::UpdateRelaunched(Ok(())));
+    assert!(settle(&mut s.app, task).await);
+}
+
+/// Someone about to click "Roll back and close" must not hit another button.
+#[tokio::test]
+async fn an_open_question_is_not_replaced() {
+    let mut s = staged();
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    let tab = open_transaction(&mut s.app);
+    let _ = s.app.update(Message::Do(Action::CloseTab(tab)));
+    let question = Some(PendingDiscard::CloseTab(tab));
+    assert_eq!(s.app.confirm_discard, question);
+    let _ = answer(&mut s.app, Response::UpdateInstalled(Ok(new_version())));
+    assert_eq!(s.app.confirm_discard, question);
+    assert!(!s.app.updates.relaunching);
+    let _ = s.app.update(Message::CancelDiscard);
+    assert!(shows(&s.app, "Restart now"));
+
+    // The same once the new version runs.
+    commit(&mut s.app, tab);
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    write_in(&mut s.app, tab);
+    let _ = s.app.update(Message::Do(Action::CloseTab(tab)));
+    let task = answer(&mut s.app, Response::UpdateRelaunched(Ok(())));
+    assert!(!settle(&mut s.app, task).await);
+    assert_eq!(s.app.confirm_discard, question);
+}
+
 #[tokio::test]
 async fn a_second_restart_click_does_not_start_two_copies() {
     let mut s = installed();
@@ -918,6 +1012,29 @@ async fn a_staged_version_that_does_not_install_is_reported() {
     // The rest of the start goes on as usual.
     settle(&mut s.app, task).await;
     assert!(!s.releases.fetched.lock().unwrap().is_empty());
+}
+
+/// Otherwise a damaged folder could keep Datadam from ever opening.
+#[test]
+fn a_panic_at_the_start_does_not_stop_datadam_from_opening() {
+    let mut s = setup_with(auto(), None);
+    s.ports.installer = Arc::new(Broken {
+        staged: Some(new_version()),
+        installs: false,
+    });
+    let first = before_start(&s.ports).expect("this version goes on");
+    assert!(matches!(first, UpdateMessage::StartFailed(_)));
+    let _ = update(&mut s.app, first);
+    let toast = s.app.toasts.last().unwrap();
+    assert_eq!(toast.title, "Could not install the update");
+    assert_eq!(toast.body, "Something went wrong in Datadam");
+
+    s.ports.installer = Arc::new(Broken {
+        staged: Some(new_version()),
+        installs: true,
+    });
+    let first = before_start(&s.ports).expect("this version goes on");
+    assert!(matches!(first, UpdateMessage::NotRelaunched(..)));
 }
 
 #[tokio::test]

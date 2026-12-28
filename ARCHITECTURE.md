@@ -42,7 +42,9 @@ first, and an update to this file.
    only turns the outcome into UI state.
 5. **`App::update` is the only place UI state changes.** Message handlers live
    in `crates/datadam/src/app/`, one module per topic. I/O never runs in
-   `update`: it goes to the worker and comes back as a message.
+   `update`: it goes to the worker and comes back as a message. The exception
+   is saving the two small local files: `save_config` writes
+   `connections.json` and `follow_update` writes `settings.json` directly.
 6. **Only `main.rs` picks the adapters.** The worker and the app receive them
    as `Arc<dyn …>` and never name a concrete adapter. `DriverConnector` in the
    app picks one of them by the connection's `DriverKind`, but only `main.rs`

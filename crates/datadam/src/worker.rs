@@ -17,7 +17,7 @@ use datadam_core::ports::{Connector, Database, Installer, ReleaseSource, SecretS
 use datadam_core::usecase::run::check_table_select;
 use datadam_core::usecase::update;
 
-use crate::app::updates;
+use crate::version;
 
 pub type TabId = u64;
 
@@ -266,16 +266,36 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .expect("keychain task panicked")
 }
 
-/// Runs a blocking update call. It always gives an answer, also when the call
+/// Runs a blocking update call that changes the app on disk or starts it:
+/// quitting waits for it. It always gives an answer, also when the call
 /// panics: the app waits for one.
 async fn updating<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, UpdateError> + Send + 'static,
 ) -> Result<T, UpdateError> {
-    tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| {
-        Err(UpdateError::Install(
-            "Something went wrong in Datadam".into(),
-        ))
-    })
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|_| Err(update_panicked()))
+}
+
+/// Like [`updating`], for calls that wait for the network. On a thread of its
+/// own, which dies with the process: the runtime would wait for it, and keep
+/// a Datadam that was quit alive until the network gives up.
+async fn downloading<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, UpdateError> + Send + 'static,
+) -> Result<T, UpdateError> {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    // A panic, or no thread at all, drops `answer`.
+    let _ = std::thread::Builder::new()
+        .name("update".into())
+        .spawn(move || {
+            let _ = answer.send(f());
+        });
+    answered.await.unwrap_or_else(|_| Err(update_panicked()))
+}
+
+/// What the user hears when an update call panicked.
+pub(crate) fn update_panicked() -> UpdateError {
+    UpdateError::Install("Something went wrong in Datadam".into())
 }
 
 /// Fills in the password from the keychain; no saved password means none.
@@ -430,15 +450,17 @@ async fn handle(req: Request, env: Env) -> Response {
         installing,
     } = env;
     match req {
-        Request::CheckUpdate => Response::UpdateChecked(updating(move || releases.latest()).await),
+        Request::CheckUpdate => {
+            Response::UpdateChecked(downloading(move || releases.latest()).await)
+        }
         Request::PrepareUpdate(release, progress) => {
             let turn = installing.lock_owned().await;
             let prepare = move || {
                 let _turn = turn;
-                let current = updates::version();
+                let current = version();
                 update::prepare(&*releases, &*installer, current, &release, &progress)
             };
-            Response::UpdatePrepared(updating(prepare).await)
+            Response::UpdatePrepared(downloading(prepare).await)
         }
         Request::InstallUpdate => {
             let turn = installing.lock_owned().await;
@@ -722,7 +744,13 @@ async fn handle(req: Request, env: Env) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datadam_core::domain::{Blocked, DriverKind};
+    use datadam_core::testing::{
+        FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, MemorySecrets,
+    };
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
 
     /// An installer whose clean-up takes a while, and that refuses to begin
     /// meanwhile.
@@ -762,6 +790,127 @@ mod tests {
         }
     }
 
+    const SLOW: Duration = Duration::from_secs(1);
+
+    /// Takes `SLOW` for everything, and tells when it has begun and ended.
+    #[derive(Default)]
+    struct Slow {
+        begun: AtomicBool,
+        ended: AtomicBool,
+    }
+
+    impl Slow {
+        fn work(&self) {
+            self.begun.store(true, Ordering::SeqCst);
+            std::thread::sleep(SLOW);
+            self.ended.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl ReleaseSource for Slow {
+        fn ready(&self) -> Result<(), Blocked> {
+            Ok(())
+        }
+        fn latest(&self) -> Result<Release, UpdateError> {
+            self.work();
+            Ok(release())
+        }
+        fn fetch(&self, _: &Release, _: &Path, _: &Progress) -> Result<(), UpdateError> {
+            self.work();
+            Ok(())
+        }
+    }
+
+    impl Installer for Slow {
+        fn ready(&self) -> Result<(), Blocked> {
+            Ok(())
+        }
+        fn begin(&self, _: &Release) -> Result<PathBuf, UpdateError> {
+            Ok(PathBuf::new())
+        }
+        fn stage(&self, _: &Release) -> Result<(), UpdateError> {
+            Ok(())
+        }
+        fn staged(&self) -> Option<Version> {
+            None
+        }
+        fn install(&self) -> Result<Version, UpdateError> {
+            self.work();
+            Ok(release().version)
+        }
+        fn relaunch(&self) -> Result<(), UpdateError> {
+            self.work();
+            Ok(())
+        }
+        fn clean_up(&self) {
+            self.work();
+        }
+    }
+
+    /// Runs `req` and drops the runtime meanwhile, as quitting does. Returns
+    /// how long that took, and whether the work was done.
+    fn quit_during(req: Request) -> (Duration, bool) {
+        let slow = Arc::new(Slow::default());
+        let worker = Worker::new(
+            Arc::new(FakeConnector::refusing()),
+            Arc::new(MemorySecrets::default()),
+            slow.clone(),
+            slow.clone(),
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.spawn(worker.run(req));
+        while !slow.begun.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let quit = Instant::now();
+        drop(runtime);
+        (quit.elapsed(), slow.ended.load(Ordering::SeqCst))
+    }
+
+    /// [`quit_during`] for each request, side by side.
+    fn at_once<const N: usize>(
+        reqs: [Request; N],
+    ) -> impl Iterator<Item = (String, Duration, bool)> {
+        let threads = reqs.map(|req| {
+            std::thread::spawn(move || {
+                let what = format!("{req:?}");
+                let (took, done) = quit_during(req);
+                (what, took, done)
+            })
+        });
+        threads.into_iter().map(|t| t.join().unwrap())
+    }
+
+    #[test]
+    fn quitting_does_not_wait_for_the_network() {
+        at_once([
+            Request::CheckUpdate,
+            Request::PrepareUpdate(release(), Arc::default()),
+        ])
+        .for_each(|(what, took, _)| assert!(took < SLOW / 2, "{what}: {took:?}"));
+    }
+
+    #[test]
+    fn quitting_waits_for_work_on_the_app_itself() {
+        at_once([
+            Request::InstallUpdate,
+            Request::RelaunchUpdate,
+            Request::CleanUpUpdate { staged_too: true },
+        ])
+        .for_each(|(what, _, done)| assert!(done, "{what} was cut off"));
+    }
+
+    fn release() -> Release {
+        Release {
+            version: "99.0.0".parse().unwrap(),
+            platform: "macos-arm64".into(),
+            file: "Datadam.zip".into(),
+            size: 1,
+            sha256: "0".repeat(64),
+            notes: String::new(),
+        }
+    }
+
     #[tokio::test]
     async fn update_jobs_run_one_after_the_other() {
         let installer = Arc::new(SlowCleanUp::default());
@@ -771,17 +920,9 @@ mod tests {
             Arc::new(FakeReleases::default()),
             installer.clone(),
         );
-        let release = Release {
-            version: "99.0.0".parse().unwrap(),
-            platform: "macos-arm64".into(),
-            file: "Datadam.zip".into(),
-            size: 1,
-            sha256: "0".repeat(64),
-            notes: String::new(),
-        };
         let (_, prepared) = tokio::join!(
             worker.run(Request::CleanUpUpdate { staged_too: true }),
-            worker.run(Request::PrepareUpdate(release, Arc::default())),
+            worker.run(Request::PrepareUpdate(release(), Arc::default())),
         );
         assert!(
             matches!(prepared, Response::UpdatePrepared(Ok(()))),
@@ -789,11 +930,6 @@ mod tests {
         );
         assert!(installer.staged().is_some(), "the download is still there");
     }
-    use datadam_core::domain::{Blocked, DriverKind};
-    use datadam_core::testing::{
-        FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, MemorySecrets,
-    };
-    use std::path::PathBuf;
 
     fn worker(db: &Arc<FakeDatabase>) -> (Worker, Arc<FakeConnector>, Arc<MemorySecrets>) {
         let connector = Arc::new(FakeConnector::to(db.clone()));

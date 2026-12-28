@@ -179,6 +179,8 @@ impl App {
         s.query.start();
         let begin = s.tx.begins_before(dialect, s.commit_mode, mode, &sql);
         s.began = begin;
+        // It may end the transaction the user agreed to lose and open another.
+        self.updates.agreed.retain(|agreed| *agreed != tab);
         let req = Request::Execute {
             conn,
             tab,
