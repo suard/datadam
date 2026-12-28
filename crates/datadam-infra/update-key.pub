@@ -2,3 +2,4 @@
 # A release signed with any of these is accepted, so a key can be replaced over
 # two releases. Without a key Datadam cannot update itself.
 # Make one with `cargo run -p datadam-release -- keygen --out <dir>`; see "Releasing" in the README.
+hslx7j5SWPL2+t0Uto8jBeEbW2nVtJvnSI1CZw36bbI=
