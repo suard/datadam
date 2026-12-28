@@ -2,6 +2,9 @@
 # docs/architecture/hexagonal-advice.md for what goes where.
 [workspace]
 members = ["crates/*"]
+# The app, so that a plain `cargo run` starts it and not the release tool. Other
+# commands then cover only the app too: use --workspace for every crate.
+default-members = ["crates/datadam"]
 resolver = "3"
 
 [workspace.package]
