@@ -88,18 +88,18 @@ impl MacInstaller {
         }
         // Someone may have removed the folder during the update. The lock is
         // then worth nothing: another Datadam can have made the folder anew.
-        self.free_own_lock();
+        if self.has_lock() {
+            self.free_lock();
+        }
         let lock = places.lock()?;
         *self.held() = Some(Held { lock, thread });
         Ok(())
     }
 
-    /// Frees the lock if this thread took it.
-    fn free_own_lock(&self) {
+    /// Whether this thread took the lock and still has it.
+    fn has_lock(&self) -> bool {
         let thread = std::thread::current().id();
-        if self.held().as_ref().is_some_and(|h| h.thread == thread) {
-            self.free_lock();
-        }
+        self.held().as_ref().is_some_and(|h| h.thread == thread)
     }
 
     fn free_lock(&self) {
@@ -135,6 +135,22 @@ impl Places<'_> {
     /// damaged. Its own first start cleans up.
     fn keeps_previous(&self, on_disk: Option<Version>) -> bool {
         self.previous().join(APP).exists() && (on_disk.is_none() || on_disk > self.running)
+    }
+
+    /// Removes what an update made before it was staged. Needs the lock.
+    fn abandon(&self) {
+        let _ = remove(&self.work());
+        // Only when it is empty: staging can fail just before the last step.
+        let _ = std::fs::remove_dir(self.ready());
+        if !self.ready().exists() && !self.previous().exists() {
+            self.remove_root();
+        }
+    }
+
+    /// Removes the lock, and the folder when nothing else is in it.
+    fn remove_root(&self) {
+        let _ = std::fs::remove_file(self.root.join("lock"));
+        let _ = std::fs::remove_dir(&self.root);
     }
 
     /// Whether `file` is still the lock file in the folder.
@@ -221,11 +237,7 @@ impl Places<'_> {
         let version = check(&staged)?;
         // After a crash, or an update by hand, this can be the old version.
         let current = version_of(self.bundle);
-        if let Some(current) = current
-            && version <= current
-        {
-            return Err(failed(format!("Version {current} is already installed")));
-        }
+        refuse_not_newer(version, current)?;
         swap(&staged, self.bundle)?;
         // From here on the new version is in place, so nothing fails any more.
         // The old one is kept, to put back when the new one does not start.
@@ -265,9 +277,13 @@ impl Installer for MacInstaller {
         self.ready()
             .map_err(|blocked| failed(blocked.to_string()))?;
         let places = self.places()?;
+        refuse_not_newer(release.version, version_of(places.bundle))?;
         self.take_lock(&places)?;
-        remove(&places.work())?;
-        make_dir(&places.work())?;
+        if let Err(e) = remove(&places.work()).and_then(|()| make_dir(&places.work())) {
+            places.abandon();
+            self.free_lock();
+            return Err(e);
+        }
         Ok(places.work().join(&release.file))
     }
 
@@ -318,9 +334,21 @@ impl Installer for MacInstaller {
         let Ok(places) = self.places() else {
             return;
         };
+        // This thread still has the lock, so its update failed before it was
+        // staged. What is staged was there before, maybe by another Datadam.
+        if self.has_lock() {
+            let ours = own_folder(&places.root) == Ok(true)
+                && self
+                    .held()
+                    .as_ref()
+                    .is_some_and(|h| places.is_lock(&h.lock));
+            if ours {
+                places.abandon();
+            }
+            self.free_lock();
+            return;
+        }
         if own_folder(&places.root) != Ok(true) || self.take_lock(&places).is_err() {
-            // The folder is gone or not ours any more; the lock must not stay.
-            self.free_own_lock();
             return;
         }
         // What cannot be removed now is removed the next time.
@@ -329,8 +357,7 @@ impl Installer for MacInstaller {
         if !places.keeps_previous(version_of(places.bundle)) {
             let _ = remove(&places.previous());
         }
-        let _ = std::fs::remove_file(places.root.join("lock"));
-        let _ = std::fs::remove_dir(&places.root);
+        places.remove_root();
         self.free_lock();
     }
 }
@@ -346,6 +373,14 @@ fn bundle_of(program: &Path) -> Option<PathBuf> {
     is_app.then(|| app.into())
 }
 
+/// `current` is on disk, and `None` when that app is damaged.
+fn refuse_not_newer(version: Version, current: Option<Version>) -> Result<(), UpdateError> {
+    match current {
+        Some(current) if version <= current => Err(UpdateError::AlreadyInstalled(current)),
+        _ => Ok(()),
+    }
+}
+
 fn untrusted(what: impl Into<String>) -> UpdateError {
     UpdateError::Untrusted(what.into())
 }
@@ -357,12 +392,15 @@ fn failed(what: impl Into<String>) -> UpdateError {
 fn disk_error(doing: &str, path: &Path, error: &Error) -> UpdateError {
     match error.kind() {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => UpdateError::DiskFull,
-        ErrorKind::PermissionDenied => not_allowed(),
+        ErrorKind::PermissionDenied => failed(format!(
+            "Datadam may not change what is in {}",
+            path.parent().unwrap_or(path).display()
+        )),
         _ => failed(format!("{doing} {} failed: {error}", path.display())),
     }
 }
 
-/// The folder was writable, so this is macOS guarding the app itself.
+/// Everything was writable, so this is macOS guarding the app itself.
 fn not_allowed() -> UpdateError {
     failed(
         "macOS did not allow Datadam to change itself. You can allow it in System Settings > \
@@ -428,7 +466,15 @@ fn swap(one: &Path, other: &Path) -> Result<(), UpdateError> {
         Some(libc::ENOTSUP | libc::EINVAL) => {
             failed("The disk that Datadam is on cannot replace an app in one step")
         }
-        Some(libc::EPERM) => not_allowed(),
+        Some(libc::EPERM | libc::EACCES) => {
+            let closed = [one, other]
+                .into_iter()
+                .find(|path| !path.parent().is_some_and(writable));
+            match closed {
+                Some(path) => disk_error("Replacing", path, &error),
+                None => not_allowed(),
+            }
+        }
         _ => disk_error("Replacing", other, &error),
     })
 }
@@ -969,9 +1015,89 @@ mod tests {
         assert_eq!(std::fs::read(&to).unwrap(), b"half", "not removed");
         assert_eq!(shown(&s.bundle), "0.1.0");
 
+        // The clean-up of a failed update leaves what was staged before it.
         s.installer.clean_up();
-        assert!(!s.root().exists());
+        assert!(!s.root().join("work").exists());
+        assert_eq!(s.installer.staged(), Some(new.version));
         assert!(other.begin(&new).is_ok());
+    }
+
+    #[test]
+    fn a_failed_update_leaves_what_another_datadam_staged() {
+        let s = setup();
+        s.stage("0.2.0").unwrap();
+        let server = Server::start();
+        let source = GitHubReleases::at(server.base.clone(), vec![]);
+        let other = running("0.1.0", &s.bundle);
+        let current = "0.1.0".parse().unwrap();
+        let attempt = |release: &Release, progress: &Progress| {
+            prepare(&source, &other, current, release, progress).unwrap_err()
+        };
+        // The download is missing, is not a zip, and is cancelled.
+        let missing = attempt(&release("0.2.0", b"x"), &Progress::default());
+        assert!(matches!(missing, UpdateError::Server(_)), "{missing:?}");
+        server.answer(ZIP, Answer::Body(b"x".to_vec()));
+        let broken = attempt(&release("0.2.0", b"x"), &Progress::default());
+        assert!(matches!(broken, UpdateError::Install(_)), "{broken:?}");
+        let progress = Progress::default();
+        progress.cancel();
+        let cancelled = attempt(&release("0.2.0", b"x"), &progress);
+        assert_eq!(cancelled, UpdateError::Cancelled);
+
+        assert!(!s.root().join("work").exists());
+        assert_eq!(s.installer.install(), Ok("0.2.0".parse().unwrap()));
+        assert_eq!(shown(&s.bundle), "0.2.0");
+    }
+
+    #[test]
+    fn a_version_that_is_on_disk_already_is_not_downloaded_again() {
+        let s = setup();
+        s.stage("0.2.0").unwrap();
+        s.installer.install().unwrap();
+        let before = snapshot(s.dir.path());
+        let other = running("0.1.0", &s.bundle);
+        let already = Err(UpdateError::AlreadyInstalled("0.2.0".parse().unwrap()));
+        assert_eq!(other.begin(&release("0.2.0", b"x")), already);
+        assert_eq!(other.begin(&release("0.1.9", b"x")), already);
+        assert!(snapshot(s.dir.path()) == before);
+        assert!(other.begin(&release("0.3.0", b"x")).is_ok());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_to_is_named() {
+        for file in ["", "lock"] {
+            let s = setup();
+            s.make_root("");
+            if !file.is_empty() {
+                std::fs::write(s.root().join(file), "").unwrap();
+            }
+            std::fs::set_permissions(s.root(), PermissionsExt::from_mode(0o555)).unwrap();
+            let result = s.installer.begin(&release("0.2.0", b"x"));
+            std::fs::set_permissions(s.root(), PermissionsExt::from_mode(0o755)).unwrap();
+            let Err(UpdateError::Install(why)) = result else {
+                panic!("{result:?}");
+            };
+            assert!(why.contains(s.root().to_str().unwrap()), "{why}");
+            assert!(!why.contains("App Management"), "{why}");
+            // A failed begin does not keep the lock.
+            let other = running("0.1.0", &s.bundle);
+            assert!(other.begin(&release("0.2.0", b"x")).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_staged_app_in_a_folder_that_cannot_be_written_to_stays() {
+        let s = setup();
+        s.stage("0.2.0").unwrap();
+        let ready = s.root().join("ready");
+        std::fs::set_permissions(&ready, PermissionsExt::from_mode(0o555)).unwrap();
+        let result = s.installer.install();
+        std::fs::set_permissions(&ready, PermissionsExt::from_mode(0o755)).unwrap();
+        let Err(UpdateError::Install(why)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(why.contains(ready.to_str().unwrap()), "{why}");
+        assert_eq!(shown(&s.bundle), "0.1.0");
     }
 
     #[test]
@@ -1033,8 +1159,11 @@ mod tests {
             app(&ready, ID, old);
             let before = snapshot(&s.bundle);
             assert_eq!(s.installer.staged(), Some(old.parse().unwrap()));
-            let result = s.installer.install();
-            assert!(matches!(result, Err(UpdateError::Install(_))), "{result:?}");
+            let current = "0.1.0".parse().unwrap();
+            assert_eq!(
+                s.installer.install(),
+                Err(UpdateError::AlreadyInstalled(current))
+            );
             assert!(snapshot(&s.bundle) == before);
             s.installer.clean_up();
             assert!(!s.root().exists());

@@ -152,7 +152,8 @@ pub trait Installer: Send + Sync {
     /// Whether this copy of the app can be replaced. Changes nothing.
     fn ready(&self) -> Result<(), Blocked>;
     /// Takes the update lock, empties the work folder, and says where the
-    /// download goes.
+    /// download goes. `AlreadyInstalled` when the app on disk is not older.
+    /// An `Err` leaves nothing behind.
     fn begin(&self, release: &Release) -> Result<PathBuf, UpdateError>;
     /// Unpacks and checks the download, then makes it the staged version in
     /// one step.
@@ -165,7 +166,8 @@ pub trait Installer: Send + Sync {
     /// Starts the app on disk as a new process.
     fn relaunch(&self) -> Result<(), UpdateError>;
     /// Removes everything the updater left behind, unless another Datadam is
-    /// updating.
+    /// updating. After a `begin` on the same thread that did not get to a
+    /// staged version, it removes only what that update made.
     fn clean_up(&self);
 }
 
