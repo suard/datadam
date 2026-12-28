@@ -3,6 +3,7 @@
 //! [`datadam_core::ports::ConfigStore`].
 
 pub mod config_file;
+pub mod envelope;
 pub mod keychain;
 
 pub use config_file::FileConfigStore;
