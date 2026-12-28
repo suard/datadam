@@ -2,25 +2,33 @@
 //! the keychain or the file system.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
-    AppConfig, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, ForeignKey, PeekRow, ResultSet,
-    RowEdit, RowKey, ServerInfo, TableInfo, TableProps, TableStructure,
+    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, ForeignKey, PeekRow,
+    Progress, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableInfo, TableProps,
+    TableStructure, Version,
 };
-use crate::error::{ConfigError, DbError, SecretError};
-use crate::ports::{ConfigStore, Connector, Database, Ports, SecretStore, Session};
+use crate::error::{ConfigError, DbError, SecretError, UpdateError};
+use crate::ports::{
+    ConfigStore, Connector, Database, Installer, Ports, ReleaseSource, SecretStore, Session,
+    SettingsStore,
+};
 
-/// Fakes for every port: no saved connections, no saved passwords, and no
-/// server to connect to.
+/// Fakes for every port: no saved connections, no saved passwords, no server
+/// to connect to, and a copy of the app that cannot update itself.
 pub fn ports() -> Ports {
     Ports {
         connector: Arc::new(FakeConnector::refusing()),
         secrets: Arc::new(MemorySecrets::default()),
         config: Arc::new(MemoryConfig::default()),
+        releases: Arc::new(FakeReleases::default()),
+        installer: Arc::new(FakeInstaller::blocked(Blocked::NotBundled)),
+        settings: Arc::new(MemorySettings::default()),
     }
 }
 
@@ -333,5 +341,157 @@ impl Session for FakeSession {
         self.log("CLOSE")?;
         self.set_in_transaction(false);
         Ok(())
+    }
+}
+
+/// Settings in memory.
+#[derive(Default)]
+pub struct MemorySettings {
+    pub saved: Mutex<Settings>,
+}
+
+impl SettingsStore for MemorySettings {
+    fn load(&self) -> Settings {
+        self.saved.lock().unwrap().clone()
+    }
+
+    fn save(&self, settings: &Settings) -> Result<(), ConfigError> {
+        *self.saved.lock().unwrap() = settings.clone();
+        Ok(())
+    }
+}
+
+/// A place with at most one release. A download writes nothing: it only
+/// counts as done.
+#[derive(Default)]
+pub struct FakeReleases {
+    /// When set, checking is blocked.
+    pub blocked: Mutex<Option<Blocked>>,
+    /// The newest release; without one the answer is `NoRelease`.
+    pub release: Mutex<Option<Release>>,
+    /// When set, `latest` fails with it.
+    pub latest_error: Mutex<Option<UpdateError>>,
+    /// When set, `fetch` fails with it.
+    pub fetch_error: Mutex<Option<UpdateError>>,
+    /// Where each download went.
+    pub fetched: Mutex<Vec<PathBuf>>,
+}
+
+impl FakeReleases {
+    pub fn offering(release: Release) -> Self {
+        Self {
+            release: Mutex::new(Some(release)),
+            ..Self::default()
+        }
+    }
+}
+
+impl ReleaseSource for FakeReleases {
+    fn ready(&self) -> Result<(), Blocked> {
+        self.blocked.lock().unwrap().clone().map_or(Ok(()), Err)
+    }
+
+    fn latest(&self) -> Result<Release, UpdateError> {
+        if let Some(e) = self.latest_error.lock().unwrap().clone() {
+            return Err(e);
+        }
+        let release = self.release.lock().unwrap().clone();
+        release.ok_or(UpdateError::NoRelease)
+    }
+
+    fn fetch(&self, release: &Release, to: &Path, progress: &Progress) -> Result<(), UpdateError> {
+        self.fetched.lock().unwrap().push(to.into());
+        if let Some(e) = self.fetch_error.lock().unwrap().clone() {
+            return Err(e);
+        }
+        if progress.is_cancelled() {
+            return Err(UpdateError::Cancelled);
+        }
+        progress.add(release.size);
+        Ok(())
+    }
+}
+
+/// A call to a [`FakeInstaller`] that does something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallerCall {
+    Begin,
+    Stage,
+    Install,
+    Relaunch,
+    CleanUp,
+}
+
+/// An installer that only remembers what it was asked.
+#[derive(Default)]
+pub struct FakeInstaller {
+    /// When set, this copy cannot be replaced.
+    pub blocked: Mutex<Option<Blocked>>,
+    /// The version that is staged.
+    pub staged: Mutex<Option<Version>>,
+    /// When set, this call fails with the error, every time.
+    pub failing: Mutex<Option<(InstallerCall, UpdateError)>>,
+    /// The calls so far, failed ones included.
+    pub calls: Mutex<Vec<InstallerCall>>,
+}
+
+impl FakeInstaller {
+    pub fn blocked(blocked: Blocked) -> Self {
+        Self {
+            blocked: Mutex::new(Some(blocked)),
+            ..Self::default()
+        }
+    }
+
+    pub fn failing(call: InstallerCall, error: UpdateError) -> Self {
+        Self {
+            failing: Mutex::new(Some((call, error))),
+            ..Self::default()
+        }
+    }
+
+    fn call(&self, call: InstallerCall) -> Result<(), UpdateError> {
+        self.calls.lock().unwrap().push(call);
+        match &*self.failing.lock().unwrap() {
+            Some((failing, e)) if *failing == call => Err(e.clone()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Installer for FakeInstaller {
+    fn ready(&self) -> Result<(), Blocked> {
+        self.blocked.lock().unwrap().clone().map_or(Ok(()), Err)
+    }
+
+    fn begin(&self, release: &Release) -> Result<PathBuf, UpdateError> {
+        self.call(InstallerCall::Begin)?;
+        Ok(Path::new("work").join(&release.file))
+    }
+
+    fn stage(&self, release: &Release) -> Result<(), UpdateError> {
+        self.call(InstallerCall::Stage)?;
+        *self.staged.lock().unwrap() = Some(release.version);
+        Ok(())
+    }
+
+    fn staged(&self) -> Option<Version> {
+        *self.staged.lock().unwrap()
+    }
+
+    fn install(&self) -> Result<Version, UpdateError> {
+        self.call(InstallerCall::Install)?;
+        let staged = self.staged.lock().unwrap().take();
+        staged.ok_or_else(|| UpdateError::Install("Nothing is staged".into()))
+    }
+
+    fn relaunch(&self) -> Result<(), UpdateError> {
+        self.call(InstallerCall::Relaunch)
+    }
+
+    fn clean_up(&self) {
+        // Has no result, so `failing` does not apply.
+        self.calls.lock().unwrap().push(InstallerCall::CleanUp);
+        *self.staged.lock().unwrap() = None;
     }
 }

@@ -2,15 +2,17 @@
 //! They take and return domain types, never driver or UI types. Adapters
 //! implement them; `main.rs` picks the adapters and hands them over.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::domain::{
-    AppConfig, Cell, ConnId, ConnectionConfig, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey,
-    ServerInfo, TableInfo, TableProps, TableStructure,
+    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, ForeignKey, PeekRow, Progress, Release,
+    ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableInfo, TableProps, TableStructure,
+    Version,
 };
-use crate::error::{ConfigError, DbError, SecretError};
+use crate::error::{ConfigError, DbError, SecretError, UpdateError};
 
 /// An open connection to a database server.
 #[async_trait]
@@ -131,10 +133,58 @@ pub trait ConfigStore: Send + Sync {
     fn location(&self) -> Option<String>;
 }
 
+/// Where new versions of Datadam come from. Calls may block, so they are made
+/// off the UI thread.
+pub trait ReleaseSource: Send + Sync {
+    /// Whether it can check at all (a public key, a known platform).
+    fn ready(&self) -> Result<(), Blocked>;
+    /// The newest published release for this platform. Its signature, its
+    /// platform and [`Release::check`] are verified.
+    fn latest(&self) -> Result<Release, UpdateError>;
+    /// Downloads the release's file to `to`; an `Ok` means size and hash
+    /// match.
+    fn fetch(&self, release: &Release, to: &Path, progress: &Progress) -> Result<(), UpdateError>;
+}
+
+/// Replaces the app on disk with a downloaded release. Calls may block, so
+/// they are made off the UI thread.
+pub trait Installer: Send + Sync {
+    /// Whether this copy of the app can be replaced. Changes nothing.
+    fn ready(&self) -> Result<(), Blocked>;
+    /// Takes the update lock, empties the work folder, and says where the
+    /// download goes.
+    fn begin(&self, release: &Release) -> Result<PathBuf, UpdateError>;
+    /// Unpacks and checks the download, then makes it the staged version in
+    /// one step.
+    fn stage(&self, release: &Release) -> Result<(), UpdateError>;
+    /// The version that is staged, complete and waiting.
+    fn staged(&self) -> Option<Version>;
+    /// Swaps the staged version with the app on disk. On `Err` the app on
+    /// disk is unchanged.
+    fn install(&self) -> Result<Version, UpdateError>;
+    /// Starts the app on disk as a new process.
+    fn relaunch(&self) -> Result<(), UpdateError>;
+    /// Removes everything the updater left behind, unless another Datadam is
+    /// updating.
+    fn clean_up(&self);
+}
+
+/// Where the user's settings live. Calls may block, so they are made off the
+/// UI thread.
+pub trait SettingsStore: Send + Sync {
+    /// The saved settings; the defaults when there are none or they can't be
+    /// read.
+    fn load(&self) -> Settings;
+    fn save(&self, settings: &Settings) -> Result<(), ConfigError>;
+}
+
 /// The adapters the app runs with.
 #[derive(Clone)]
 pub struct Ports {
     pub connector: Arc<dyn Connector>,
     pub secrets: Arc<dyn SecretStore>,
     pub config: Arc<dyn ConfigStore>,
+    pub releases: Arc<dyn ReleaseSource>,
+    pub installer: Arc<dyn Installer>,
+    pub settings: Arc<dyn SettingsStore>,
 }

@@ -42,3 +42,33 @@ pub enum ConfigError {
     #[error("{0}")]
     Write(String),
 }
+
+/// A failure of the [`crate::ports::ReleaseSource`] or
+/// [`crate::ports::Installer`] port. The texts leave out the technical
+/// details that some of them carry: those are for the log.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum UpdateError {
+    /// No answer from the server.
+    #[error("The update server could not be reached")]
+    Unreachable(String),
+    /// The server answered that there is no release (404).
+    #[error("No release has been published yet")]
+    NoRelease,
+    /// Any other unexpected answer.
+    #[error("The update server gave an unexpected answer")]
+    Server(String),
+    /// The signature, hash, size, platform, version or identity is wrong.
+    #[error("The download could not be verified, so it was not installed")]
+    Untrusted(String),
+    /// The user stopped the download.
+    #[error("The update was cancelled")]
+    Cancelled,
+    #[error("There is not enough disk space")]
+    DiskFull,
+    /// Another running Datadam holds the update lock.
+    #[error("Another Datadam is updating")]
+    Busy,
+    /// Unpacking, replacing or starting the app failed.
+    #[error("{0}")]
+    Install(String),
+}
