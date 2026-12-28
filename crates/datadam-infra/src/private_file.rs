@@ -1,13 +1,32 @@
 //! Files in the config directory that only their owner may read.
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 
 /// `name` in the OS config directory.
 pub(crate) fn in_config_dir(name: &str) -> Option<PathBuf> {
     directories::ProjectDirs::from("dev", "datadam", "datadam").map(|d| d.config_dir().join(name))
+}
+
+/// Reads a JSON file; `None` when there is none.
+pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let text = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        text => text?,
+    };
+    Ok(Some(serde_json::from_str(&text)?))
+}
+
+/// Like [`read`], with the default when there is no file or it can't be read.
+pub(crate) fn read_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
+    let found = read(path).unwrap_or_else(|e| {
+        eprintln!("Could not read {}: {e:#}", path.display());
+        None
+    });
+    found.unwrap_or_default()
 }
 
 /// Writes a JSON file atomically: a temporary file that is readable by the

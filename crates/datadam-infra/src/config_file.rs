@@ -1,7 +1,6 @@
 //! Saved connections as JSON in the OS config directory. Passwords are not
 //! in it: they live in the OS keychain (see [`crate::keychain`]).
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,15 +31,9 @@ impl FileConfigStore {
 
 impl ConfigStore for FileConfigStore {
     fn load(&self) -> AppConfig {
-        let Some(path) = &self.path else {
-            return AppConfig::default();
-        };
-        match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                eprintln!("Could not read {}: {e}", path.display());
-                AppConfig::default()
-            }),
-            Err(_) => AppConfig::default(),
+        match &self.path {
+            Some(path) => private_file::read_or_default(path),
+            None => AppConfig::default(),
         }
     }
 
@@ -61,10 +54,9 @@ impl ConfigStore for FileConfigStore {
 /// Renames a file that this version cannot read, so a save does not destroy
 /// the connections in it: it may be damaged, or written by a newer Datadam.
 fn set_aside_unreadable(path: &Path) -> Result<()> {
-    match std::fs::read(path) {
-        Ok(bytes) if serde_json::from_slice::<AppConfig>(&bytes).is_ok() => return Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        _ => {}
+    // The same read as `load`, so the two never disagree.
+    if private_file::read::<AppConfig>(path).is_ok() {
+        return Ok(());
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -121,7 +113,10 @@ mod tests {
     fn a_file_that_cannot_be_read_survives_a_save() {
         let unknown_driver = br#"{"connections":[{"id":1,"name":"x","driver":"Oracle",
             "host":"h","port":1,"user":"u"}]}"#;
-        for content in [&unknown_driver[..], b"{ broken", b"\xff\xfe", b""] {
+        // JSON but for one byte, in a field that is not ours.
+        let not_utf8 = b"{\"connections\":[{\"id\":7,\"name\":\"Shop\",\"driver\":\"Postgres\",\
+            \"host\":\"h\",\"port\":1,\"user\":\"u\",\"note\":\"caf\xE9\"}]}";
+        for content in [&unknown_driver[..], not_utf8, b"{ broken", b"\xff\xfe", b""] {
             let dir = TempDir::new();
             let path = dir.path().join("connections.json");
             std::fs::write(&path, content).unwrap();
@@ -167,6 +162,24 @@ mod tests {
             "{saved:?}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"{ broken");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_may_not_be_opened_survives_a_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let path = dir.path().join("connections.json");
+        std::fs::write(&path, "secret list").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let store = FileConfigStore::at(Some(path));
+        store.save(&one_connection()).unwrap();
+        assert_eq!(store.load().connections.len(), 1);
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let readable = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(entry.unwrap().path(), readable).unwrap();
+        }
+        assert_eq!(set_aside(&dir), [b"secret list"]);
     }
 
     #[test]

@@ -431,6 +431,8 @@ pub struct FakeInstaller {
     pub staged: Mutex<Option<Version>>,
     /// When set, this call fails with the error, every time.
     pub failing: Mutex<Option<(InstallerCall, UpdateError)>>,
+    /// When set, `stage` cancels this: the user presses Cancel meanwhile.
+    pub cancel_in_stage: Mutex<Option<Arc<Progress>>>,
     /// The calls so far, failed ones included.
     pub calls: Mutex<Vec<InstallerCall>>,
 }
@@ -471,6 +473,9 @@ impl Installer for FakeInstaller {
 
     fn stage(&self, release: &Release) -> Result<(), UpdateError> {
         self.call(InstallerCall::Stage)?;
+        if let Some(progress) = &*self.cancel_in_stage.lock().unwrap() {
+            progress.cancel();
+        }
         *self.staged.lock().unwrap() = Some(release.version);
         Ok(())
     }

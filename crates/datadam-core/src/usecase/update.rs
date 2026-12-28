@@ -34,10 +34,12 @@ pub enum State {
     },
     /// The app on disk is this version; it runs after a restart.
     Installed(Version),
-    /// Without a release there is nothing to try again: the new version is on
-    /// disk, but did not start.
+    /// With a release, updating to it failed and can be tried again. With
+    /// `installed`, that version is on disk but did not start, which Restart
+    /// tries again. It is one or the other.
     Failed {
         release: Option<Release>,
+        installed: Option<Version>,
         error: UpdateError,
     },
 }
@@ -53,6 +55,8 @@ pub enum Job {
     Install,
     /// [`Installer::relaunch`], then quit, or [`Updater::relaunch_failed`].
     Relaunch,
+    /// [`Installer::clean_up`]: what is staged is not wanted. No answer needed.
+    CleanUp,
 }
 
 /// Something to tell the user outside the strip.
@@ -113,6 +117,25 @@ impl Updater {
         }
     }
 
+    /// For a start at which `installed` was put on disk but could not be
+    /// started, so that `current` goes on.
+    pub fn not_relaunched(
+        current: Version,
+        blocked: Option<Blocked>,
+        settings: Settings,
+        installed: Version,
+        error: UpdateError,
+    ) -> Self {
+        Self {
+            state: State::Failed {
+                release: None,
+                installed: Some(installed),
+                error,
+            },
+            ..Self::new(current, blocked, settings)
+        }
+    }
+
     pub fn state(&self) -> &State {
         &self.state
     }
@@ -159,7 +182,11 @@ impl Updater {
             return Next::default();
         }
         match &mut self.state {
-            State::Idle | State::Available(_) | State::Failed { .. } => self.check(true),
+            State::Idle
+            | State::Available(_)
+            | State::Failed {
+                installed: None, ..
+            } => self.check(true),
             // The check at the start still runs: its answer is now wanted.
             State::Checking { asked } => {
                 *asked = true;
@@ -168,7 +195,11 @@ impl Updater {
             State::Preparing { .. }
             | State::Staged(_)
             | State::Installing { .. }
-            | State::Installed(_) => {
+            // A check could offer a version older than the one on disk.
+            | State::Installed(_)
+            | State::Failed {
+                installed: Some(_), ..
+            } => {
                 self.dismissed = false;
                 Next::default()
             }
@@ -235,13 +266,13 @@ impl Updater {
             return Next::default();
         };
         let (release, asked) = (release.clone(), *asked);
-        // Cancel may come just after the last step was done.
-        let r = if progress.is_cancelled() {
-            Err(UpdateError::Cancelled)
-        } else {
-            r
-        };
+        let cancelled = progress.is_cancelled();
         match r {
+            // Cancel came just after the last step was done.
+            Ok(()) if cancelled => {
+                self.go(State::Available(release));
+                Next::job(Job::CleanUp)
+            }
             Ok(()) if asked => {
                 self.go(State::Installing {
                     release,
@@ -261,6 +292,7 @@ impl Updater {
             Err(error) if asked => {
                 self.go(State::Failed {
                     release: Some(release),
+                    installed: None,
                     error,
                 });
                 Next::default()
@@ -295,6 +327,7 @@ impl Updater {
             Err(error) => {
                 self.go(State::Failed {
                     release: Some(release),
+                    installed: None,
                     error,
                 });
                 Next::default()
@@ -314,15 +347,23 @@ impl Updater {
                 Next::job(Job::Install)
             }
             State::Installed(_) => Next::job(Job::Relaunch),
+            State::Failed {
+                installed: Some(version),
+                ..
+            } => {
+                self.go(State::Installed(*version));
+                Next::job(Job::Relaunch)
+            }
             _ => Next::default(),
         }
     }
 
     /// [`Job::Relaunch`] failed: this version keeps running.
     pub fn relaunch_failed(&mut self, e: UpdateError) -> Next {
-        if matches!(self.state, State::Installed(_)) {
+        if let State::Installed(version) = self.state {
             self.go(State::Failed {
                 release: None,
+                installed: Some(version),
                 error: e,
             });
         }
@@ -425,8 +466,9 @@ pub fn prepare(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartStep {
     Continue,
-    /// A new version is in place: start that one instead.
-    Relaunch,
+    /// This version is now on disk: start that one instead. When that fails,
+    /// go on with [`Updater::not_relaunched`].
+    Relaunch(Version),
     /// Go on with this version, and tell the user.
     Failed(UpdateError),
 }
@@ -442,7 +484,7 @@ pub fn at_start(installer: &dyn Installer, settings: &Settings, current: Version
         return StartStep::Continue;
     }
     match installer.install() {
-        Ok(_) => StartStep::Relaunch,
+        Ok(version) => StartStep::Relaunch(version),
         Err(UpdateError::Busy) => StartStep::Continue,
         Err(e) => {
             // Without this, a broken update would be tried at every start.
@@ -751,6 +793,7 @@ mod tests {
             u.state(),
             State::Failed {
                 release: Some(_),
+                installed: None,
                 error: UpdateError::DiskFull
             }
         ));
@@ -776,8 +819,9 @@ mod tests {
 
     #[test]
     fn a_cancelled_download_is_offered_again() {
-        // The last answer is a download that was done just before Cancel.
-        for answer in [Err(UpdateError::Cancelled), Ok(())] {
+        // The last answer is a download that was done just before Cancel: what
+        // is staged must not install at the next start.
+        for (answer, cleans) in [(Err(UpdateError::Cancelled), false), (Ok(()), true)] {
             for mut u in [preparing(), preparing_by_itself()] {
                 let State::Preparing { progress, .. } = u.state() else {
                     panic!()
@@ -785,7 +829,10 @@ mod tests {
                 let progress = progress.clone();
                 u.cancel();
                 assert!(progress.is_cancelled());
-                assert!(is_nothing(&u.prepared(answer.clone())));
+                let next = u.prepared(answer.clone());
+                assert_eq!(matches!(next.job, Some(Job::CleanUp)), cleans);
+                assert_eq!(next.job.is_some(), cleans);
+                assert!(next.say.is_none() && !next.save);
                 assert!(matches!(u.state(), State::Available(_)));
             }
         }
@@ -825,6 +872,7 @@ mod tests {
             u.state(),
             State::Failed {
                 release: Some(_),
+                installed: None,
                 error: UpdateError::Busy
             }
         ));
@@ -836,8 +884,58 @@ mod tests {
         let mut u = installed();
         u.restart();
         assert!(is_nothing(&u.relaunch_failed(broken())));
-        assert!(matches!(u.state(), State::Failed { release: None, .. }));
+        assert!(matches!(
+            u.state(),
+            State::Failed { release: None, installed: Some(v), .. } if *v == version("0.10.0")
+        ));
         assert!(u.notice());
+    }
+
+    /// 0.10.0 is on disk but did not start: in this run, and at the start.
+    fn not_relaunched() -> [Updater; 2] {
+        let mut u = installed();
+        u.restart();
+        u.relaunch_failed(broken());
+        let at_start =
+            Updater::not_relaunched(version("0.9.0"), None, auto(), version("0.10.0"), broken());
+        [u, at_start]
+    }
+
+    #[test]
+    fn nothing_replaces_an_installed_version_that_did_not_start() {
+        for mut u in not_relaunched() {
+            u.dismiss();
+            assert!(is_nothing(&u.check_now()));
+            assert!(u.notice(), "the strip shows again");
+            assert!(is_nothing(&u.started(NOW)));
+            for text in ["0.9.5", "0.10.0"] {
+                assert!(is_nothing(&u.checked(NOW, Ok(release(text)))));
+            }
+            assert!(is_nothing(&u.update()));
+            assert!(u.set_auto(true).job.is_none());
+            assert!(matches!(
+                u.state(),
+                State::Failed { installed: Some(v), .. } if *v == version("0.10.0")
+            ));
+        }
+    }
+
+    #[test]
+    fn an_installed_version_that_did_not_start_can_be_started_again() {
+        for mut u in not_relaunched() {
+            for _ in 0..2 {
+                assert!(matches!(u.restart().job, Some(Job::Relaunch)));
+                assert!(matches!(u.state(), State::Installed(v) if *v == version("0.10.0")));
+                u.relaunch_failed(broken());
+                assert!(matches!(
+                    u.state(),
+                    State::Failed {
+                        installed: Some(_),
+                        ..
+                    }
+                ));
+            }
+        }
     }
 
     #[test]
@@ -971,6 +1069,16 @@ mod tests {
         assert_eq!(*calls, [InstallerCall::Begin, InstallerCall::CleanUp]);
     }
 
+    #[test]
+    fn a_cancel_while_staging_leaves_nothing_staged() {
+        let (source, installer) = (FakeReleases::default(), FakeInstaller::default());
+        let progress = Arc::new(Progress::default());
+        *installer.cancel_in_stage.lock().unwrap() = Some(progress.clone());
+        let r = run_prepare(&source, &installer, "0.10.0", &progress);
+        assert_eq!(r, Err(UpdateError::Cancelled));
+        assert_eq!(installer.staged(), None);
+    }
+
     // at_start
 
     fn with_staged(text: &str, failing: Option<UpdateError>) -> FakeInstaller {
@@ -995,7 +1103,8 @@ mod tests {
     #[test]
     fn a_start_installs_a_staged_version() {
         let installer = with_staged("0.10.0", None);
-        let expected = (StartStep::Relaunch, vec![InstallerCall::Install]);
+        let relaunch = StartStep::Relaunch(version("0.10.0"));
+        let expected = (relaunch, vec![InstallerCall::Install]);
         assert_eq!(start(&installer, &auto()), expected);
     }
 

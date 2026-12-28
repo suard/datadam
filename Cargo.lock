@@ -903,6 +903,7 @@ dependencies = [
  "datadam-core",
  "directories",
  "keyring",
+ "serde",
  "serde_json",
 ]
 
