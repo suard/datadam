@@ -50,3 +50,4 @@
 | D46 | QA U4 Q1 (the end-to-end test comes to the front) and Q2 ("installed when you quit" is not true for Cmd+Q) | Both go into the Cmd+Q ticket, the advised next task | Fixing Cmd+Q makes the text true; D2's loss of a transaction is now seen in the real app | - |
 | D47 | QA tested 5b9eadf, main is 0347c87 | Accepted without another QA round | The delta is one guard and texts, approved by the reviewer; the full suite is green on main, and dev-1 ran the end-to-end test on the same code | - |
 | D48 | What is committed from `.factory/` | This task's folder without the PNG files. The kickoff record, `task.md`, `rules.md` and `github.toml` stay local | The repo becomes public; the kickoff record has details about the organisation | Add them |
+| D49 | The repo name | `suard/datadam`, a new private repo (chosen by the human after closeout); `RELEASES_URL`, its test and the README follow | - | One constant |

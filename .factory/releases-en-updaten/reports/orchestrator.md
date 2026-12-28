@@ -28,7 +28,7 @@ Nine of ten are met (table in `qa-u4.md`). **Partly:** the release workflow. Its
 
 1. **Five checks on the real Mac**, H1 to H5 in `qa-u4.md`: first open, Applications, restart, keychain, looks. Before the first
    release, because installed apps update with the code they have.
-2. The transfer to `suard`, Tim's agreement on the licence, the final repo name (`RELEASES_URL`), then making the repo public.
+2. Done differently: a new private repo `suard/datadam` instead of a transfer (D49). Open: Tim's agreement on the licence, then making the repo public.
    Before that: a last scan of the history, with the three older screenshots.
 3. The signing key and the GitHub settings: "Releasing" in the README.
 
