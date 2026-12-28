@@ -13,7 +13,10 @@ const APP: &str = "Datadam.app";
 
 /// How a 64-bit Mach-O program for Apple Silicon starts: the magic number and
 /// the processor type.
-const ARM64_PROGRAM: [u8; 8] = [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
+const ARM64: [u8; 8] = [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
+
+/// The file type of a program, at byte 12. A library has another one.
+const PROGRAM: [u8; 4] = [2, 0, 0, 0];
 
 /// Puts `binary` in a signed `Datadam.app` in `out`, zips it, and gives the
 /// path of the zip. `test` allows a build with another update address or key.
@@ -26,7 +29,7 @@ pub fn bundle(
 ) -> Result<PathBuf> {
     let program = read(binary)?;
     ensure!(
-        program.starts_with(&ARM64_PROGRAM),
+        program.starts_with(&ARM64) && program.get(12..16) == Some(&PROGRAM[..]),
         "{} is not a program for Apple Silicon",
         binary.display()
     );
@@ -50,27 +53,40 @@ pub fn bundle(
         }
     }
 
+    let icon = read(icon)?;
+    std::fs::create_dir_all(out).with_context(|| format!("Creating {} failed", out.display()))?;
+    // Fails when someone else just made it, so what is removed below is ours.
+    std::fs::create_dir(&app).with_context(|| format!("Creating {} failed", app.display()))?;
+    if let Err(error) = fill(&app, &zip, &program, &icon, version) {
+        let _ = std::fs::remove_dir_all(&app);
+        let _ = std::fs::remove_file(&zip);
+        return Err(error);
+    }
+    Ok(zip)
+}
+
+/// Fills the empty `app`, signs it, and zips it.
+fn fill(app: &Path, zip: &Path, program: &[u8], icon: &[u8], version: Version) -> Result<()> {
     // Written, not copied: a copy takes extended attributes along, which end
     // up in the zip and which `codesign` refuses.
     let contents = app.join("Contents");
     let packed = contents.join("MacOS/datadam");
     write(&contents.join("Info.plist"), info_plist(version).as_bytes())?;
-    write(&contents.join("Resources/datadam.icns"), &read(icon)?)?;
-    write(&packed, &program)?;
+    write(&contents.join("Resources/datadam.icns"), icon)?;
+    write(&packed, program)?;
     make_executable(&packed)?;
 
     // The linker's own signature covers only the program, not the bundle.
     run(Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", "-"])
-        .arg(&app))?;
+        .arg(app))?;
     run(Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict"])
-        .arg(&app))?;
+        .arg(app))?;
     // Without the first two flags the zip fills with `._` files.
     run(Command::new("/usr/bin/ditto")
         .args(["-c", "-k", "--norsrc", "--noextattr", "--keepParent"])
-        .args([&app, &zip]))?;
-    Ok(zip)
+        .args([app, zip]))
 }
 
 fn info_plist(version: Version) -> String {

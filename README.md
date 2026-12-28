@@ -205,8 +205,9 @@ For each release:
 The app shows the notes from `CHANGELOG.md`, because those are signed. Editing the text of the draft
 changes only the page on GitHub.
 
-To make the files by hand (build the tool before you give it the key: `cargo run` would show the key
-to every program that takes part in compiling):
+To make the files by hand, start without a `dist` folder: `bundle` never replaces an app or zip that is
+already there. (Build the tool before you give it the key: `cargo run` would show the key
+to every program that takes part in compiling.)
 
 ```bash
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release -p datadam
