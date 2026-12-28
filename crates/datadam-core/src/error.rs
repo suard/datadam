@@ -4,6 +4,8 @@
 
 use thiserror::Error;
 
+use crate::domain::update::Version;
+
 /// A failure of the [`crate::ports::Database`] or
 /// [`crate::ports::Connector`] port.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -68,6 +70,10 @@ pub enum UpdateError {
     /// Another running Datadam holds the update lock.
     #[error("Another Datadam is updating")]
     Busy,
+    /// The app on disk is this version, which is as new or newer. It was
+    /// probably installed by another running Datadam.
+    #[error("Datadam {0} is already installed")]
+    AlreadyInstalled(Version),
     /// Unpacking, replacing or starting the app failed.
     #[error("{0}")]
     Install(String),

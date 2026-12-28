@@ -277,6 +277,10 @@ impl Updater {
                     Err(_) => Next::default(),
                 }
             }
+            Err(UpdateError::AlreadyInstalled(version)) if version > self.current => {
+                self.go(State::Installed(version));
+                Next::default()
+            }
             Ok(()) if asked => {
                 self.go(State::Installing {
                     release,
@@ -319,6 +323,11 @@ impl Updater {
             return Next::default();
         };
         let (release, restart) = (release.clone(), *restart);
+        let r = match r {
+            // Another Datadam was first: the outcome is the same.
+            Err(UpdateError::AlreadyInstalled(version)) if version > self.current => Ok(version),
+            r => r,
+        };
         match r {
             Ok(version) => {
                 self.go(State::Installed(version));
@@ -456,8 +465,10 @@ pub fn prepare(
         true => Err(UpdateError::Cancelled),
         false => Ok(()),
     };
+    // When this fails nothing was started, so there is nothing to clean up:
+    // what is there can belong to another Datadam.
+    let to = installer.begin(release)?;
     let steps = || {
-        let to = installer.begin(release)?;
         source.fetch(release, &to, progress)?;
         go_on()?;
         installer.stage(release)?;
@@ -489,6 +500,9 @@ pub fn at_start(installer: &dyn Installer, settings: &Settings, current: Version
     }
     match installer.install() {
         Ok(version) => StartStep::Relaunch(version),
+        Err(UpdateError::AlreadyInstalled(version)) if version > current => {
+            StartStep::Relaunch(version)
+        }
         Err(UpdateError::Busy) => StartStep::Continue,
         Err(e) => {
             // Without this, a broken update would be tried at every start.
@@ -889,6 +903,46 @@ mod tests {
     }
 
     #[test]
+    fn a_version_that_another_datadam_installed_only_needs_a_restart() {
+        let already = || Err(UpdateError::AlreadyInstalled(version("0.10.1")));
+        let on_disk =
+            |u: &Updater| matches!(u.state(), State::Installed(v) if *v == version("0.10.1"));
+        // Found before the download, asked for and by itself.
+        let mut by_itself = updater(auto());
+        by_itself.check_now();
+        by_itself.checked(NOW, Ok(release("0.10.0")));
+        for mut u in [preparing(), by_itself] {
+            assert!(is_nothing(&u.prepared(already())));
+            assert!(on_disk(&u), "{:?}", u.state());
+            assert!(u.notice());
+            assert!(matches!(u.restart().job, Some(Job::Relaunch)));
+        }
+        // Found while installing: a restart that was asked for goes on.
+        let mut u = staged();
+        u.restart();
+        assert!(matches!(
+            u.installed(already().map(|()| version("0.10.1"))).job,
+            Some(Job::Relaunch)
+        ));
+        assert!(on_disk(&u));
+    }
+
+    #[test]
+    fn a_restart_is_no_use_when_the_app_on_disk_is_not_newer() {
+        let mut u = staged();
+        u.restart();
+        let same = UpdateError::AlreadyInstalled(version("0.9.0"));
+        assert!(is_nothing(&u.installed(Err(same))));
+        assert!(matches!(
+            u.state(),
+            State::Failed {
+                installed: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn a_failed_relaunch_is_shown() {
         let mut u = installed();
         u.restart();
@@ -1049,7 +1103,8 @@ mod tests {
     fn a_failure_at_any_step_cleans_up() {
         use InstallerCall::{Begin, CleanUp, Stage};
         for (call, calls) in [
-            (Begin, vec![Begin, CleanUp]),
+            // Nothing was started, and what is there can be another Datadam's.
+            (Begin, vec![Begin]),
             (Stage, vec![Begin, Stage, CleanUp]),
         ] {
             let source = FakeReleases::default();
@@ -1134,6 +1189,15 @@ mod tests {
     fn a_start_leaves_an_update_by_another_datadam_alone() {
         let installer = with_staged("0.10.0", Some(UpdateError::Busy));
         let expected = (StartStep::Continue, vec![InstallerCall::Install]);
+        assert_eq!(start(&installer, &auto()), expected);
+    }
+
+    #[test]
+    fn a_start_opens_a_newer_version_that_is_already_on_disk() {
+        let already = UpdateError::AlreadyInstalled(version("0.10.1"));
+        let installer = with_staged("0.10.0", Some(already));
+        let relaunch = StartStep::Relaunch(version("0.10.1"));
+        let expected = (relaunch, vec![InstallerCall::Install]);
         assert_eq!(start(&installer, &auto()), expected);
     }
 
