@@ -936,6 +936,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "datadam-release"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "datadam-core",
+ "datadam-infra",
+ "ring",
+ "serde_json",
+]
+
+[[package]]
 name = "deadpool"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

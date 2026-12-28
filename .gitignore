@@ -1,1 +1,4 @@
 /target
+/dist
+# The private key that signs releases. It never belongs in the repo.
+datadam-update.key

@@ -1,0 +1,145 @@
+//! Makes `Datadam.app` and the zip that people and the updater download.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use datadam_core::domain::update::Version;
+use datadam_infra::envelope;
+
+use crate::zip_name;
+
+const APP: &str = "Datadam.app";
+
+/// How a 64-bit Mach-O program for Apple Silicon starts: the magic number and
+/// the processor type.
+const ARM64_PROGRAM: [u8; 8] = [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
+
+/// Puts `binary` in a signed `Datadam.app` in `out`, zips it, and gives the
+/// path of the zip. `test` allows a build with another update address.
+pub fn bundle(
+    binary: &Path,
+    icon: &Path,
+    out: &Path,
+    version: Version,
+    test: bool,
+) -> Result<PathBuf> {
+    let program = read(binary)?;
+    ensure!(
+        program.starts_with(&ARM64_PROGRAM),
+        "{} is not a program for Apple Silicon",
+        binary.display()
+    );
+    let test_build = envelope::is_test_build(&program)
+        || envelope::base_url_replaced()
+        || std::env::var_os("DATADAM_UPDATE_URL").is_some();
+    ensure!(
+        test || !test_build,
+        "This is a build with DATADAM_UPDATE_URL set, which does not look for updates at the \
+         real address. Build again without it, or give --test"
+    );
+
+    let app = out.join(APP);
+    let zip = out.join(zip_name(version));
+    // Never replaced: `out` may be a folder where someone keeps their Datadam.
+    for path in [&app, &zip] {
+        if path.symlink_metadata().is_ok() {
+            bail!("{} already exists; remove it first", path.display());
+        }
+    }
+
+    // Written, not copied: a copy takes extended attributes along, which end
+    // up in the zip and which `codesign` refuses.
+    let contents = app.join("Contents");
+    let packed = contents.join("MacOS/datadam");
+    write(&contents.join("Info.plist"), info_plist(version).as_bytes())?;
+    write(&contents.join("Resources/datadam.icns"), &read(icon)?)?;
+    write(&packed, &program)?;
+    make_executable(&packed)?;
+
+    // The linker's own signature covers only the program, not the bundle.
+    run(Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&app))?;
+    run(Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(&app))?;
+    // Without the first two flags the zip fills with `._` files.
+    run(Command::new("/usr/bin/ditto")
+        .args(["-c", "-k", "--norsrc", "--noextattr", "--keepParent"])
+        .args([&app, &zip]))?;
+    Ok(zip)
+}
+
+fn info_plist(version: Version) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.datadam.datadam</string>
+    <key>CFBundleName</key>
+    <string>Datadam</string>
+    <key>CFBundleDisplayName</key>
+    <string>Datadam</string>
+    <key>CFBundleExecutable</key>
+    <string>datadam</string>
+    <key>CFBundleIconFile</key>
+    <string>datadam</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{version}</string>
+    <key>CFBundleVersion</key>
+    <string>{version}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Datadam connects to database servers on your network.</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("Reading {} failed", path.display()))
+}
+
+/// Writes a file, and makes the folder it is in.
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(path, bytes))
+        .with_context(|| format!("Writing {} failed", path.display()))
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("Making {} executable failed", path.display()))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> Result<()> {
+    bail!("A Datadam.app can only be made on macOS")
+}
+
+/// Runs a system tool, and fails with what it said.
+fn run(command: &mut Command) -> Result<()> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let output = command
+        .output()
+        .with_context(|| format!("Starting {program} failed; is this macOS?"))?;
+    ensure!(
+        output.status.success(),
+        "{program} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}

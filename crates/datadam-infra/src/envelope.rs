@@ -92,16 +92,32 @@ const RELEASES_URL: &str = "https://github.com/suard/nos-data-dam/releases";
 const URL_OVERRIDE: Option<&str> = option_env!("DATADAM_UPDATE_URL");
 
 /// Is in every program that looks for releases at another address, so that the
-/// release tool can refuse it. The tool looks for the text itself, not for the
-/// address.
+/// release tool can refuse it.
+pub const TEST_BUILD_MARK: &str = "datadam test build: update address replaced";
+
 const TEST_BUILD: &str = if URL_OVERRIDE.is_some() {
     TEST_BUILD_MARK
 } else {
     ""
 };
 
-/// See [`base_url`].
-pub const TEST_BUILD_MARK: &str = "datadam test build: update address replaced";
+/// Whether this program itself was compiled with `DATADAM_UPDATE_URL`.
+pub fn base_url_replaced() -> bool {
+    URL_OVERRIDE.is_some()
+}
+
+/// Whether the bytes of a program hold [`TEST_BUILD_MARK`].
+pub fn is_test_build(program: &[u8]) -> bool {
+    // Written backwards, so that a program that calls this does not hold the
+    // mark itself. Two halves are not enough: they can end up side by side.
+    let mut mark = *b"decalper sserdda etadpu :dliub tset madatad";
+    mark.reverse();
+    let first = mark[0];
+    program
+        .iter()
+        .enumerate()
+        .any(|(i, byte)| *byte == first && program[i..].starts_with(&mark))
+}
 
 /// The address releases are looked for under. `DATADAM_UPDATE_URL`, set while
 /// compiling, replaces it in tests; the program then holds [`TEST_BUILD_MARK`].
@@ -228,5 +244,15 @@ mod tests {
         let lines = committed.lines().map(str::trim);
         let keys = lines.filter(|l| !l.is_empty() && !l.starts_with('#'));
         assert_eq!(parse_keys(committed).len(), keys.count());
+    }
+
+    #[test]
+    fn a_program_with_another_address_is_recognized() {
+        let program = |text: &str| [b"\xcf\xfa ", text.as_bytes(), b"\0"].concat();
+        assert!(is_test_build(&program(TEST_BUILD_MARK)));
+        assert!(!is_test_build(&program(&TEST_BUILD_MARK[1..])));
+        assert!(!is_test_build(&program(
+            &TEST_BUILD_MARK[..TEST_BUILD_MARK.len() - 1]
+        )));
     }
 }
