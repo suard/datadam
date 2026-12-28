@@ -57,11 +57,13 @@ pub fn button<'a, Message: Clone + 'a>(
     })
 }
 
-/// A menu entry: a [`button`] that can have the focus from the start.
+/// A menu entry: a [`button`] that can have the focus from the start. While a
+/// submenu is open (`in_submenu`) that one shows where the focus is.
 pub fn entry<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
     message: Message,
     starts_focused: bool,
+    in_submenu: bool,
 ) -> Element<'a, Message> {
     let on_key = move |key| match key {
         Named::Space | Named::Enter => Reaction::Send(message.clone()),
@@ -69,23 +71,23 @@ pub fn entry<'a, Message: Clone + 'a>(
     };
     Element::new(Keys {
         starts_focused,
+        ring_hidden: in_submenu,
         ..keys(content, stop_role(true, on_key))
     })
 }
 
 /// A menu entry that opens a submenu: Right, Space or Enter sends `message`.
-/// While `is_open` the submenu shows where the focus is.
 pub fn submenu_entry<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
     message: Message,
-    is_open: bool,
+    in_submenu: bool,
 ) -> Element<'a, Message> {
     let on_key = move |key| match key {
         Named::ArrowRight | Named::Space | Named::Enter => Reaction::Send(message.clone()),
         _ => Reaction::Pass,
     };
     Element::new(Keys {
-        ring_hidden: is_open,
+        ring_hidden: in_submenu,
         ..keys(content, stop_role(true, on_key))
     })
 }

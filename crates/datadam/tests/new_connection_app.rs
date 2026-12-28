@@ -143,6 +143,35 @@ impl Window {
         self.send(iced_test::simulator::tap_key(key, None).collect());
     }
 
+    /// Whether the menu entry with this label, in a menu that starts at `x`,
+    /// has the focus ring: looks for its colour at the right edge.
+    fn has_ring(&mut self, label: &str, x: f32) -> bool {
+        let y = self.bounds(label).expect("the entry").center_y() as usize;
+        let mut ui = UserInterface::build(
+            self.app.view(),
+            self.size,
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        let theme = iced::Theme::Light;
+        let text_color = theme.palette().text;
+        let style = iced::advanced::renderer::Style { text_color };
+        ui.draw(
+            &mut self.renderer,
+            &theme,
+            &style,
+            mouse::Cursor::Unavailable,
+        );
+        self.cache = ui.into_cache();
+        let size = Size::new(self.size.width as u32, self.size.height as u32);
+        let pixels = self.renderer.screenshot(size, 1.0, iced::Color::WHITE);
+        let ring = theme.palette().primary.into_rgba8();
+        (0..6).any(|dx| {
+            let at = (y * size.width as usize + x as usize + 255 + dx) * 4;
+            (0..3).all(|i| pixels[at + i].abs_diff(ring[i]) < 40)
+        })
+    }
+
     fn submenu_is_open(&self) -> bool {
         let shown = DriverKind::ALL.map(|kind| self.shows(kind.label()));
         assert!(shown.iter().all(|s| *s == shown[0]), "{shown:?}");
@@ -356,6 +385,21 @@ fn a_long_name_stays_on_its_row_and_keeps_the_mark_visible() {
             }
         }
     }
+}
+
+#[test]
+fn only_the_submenu_shows_the_focus_while_it_is_open() {
+    let mut window = Window::file();
+    window.key(Named::ArrowDown);
+    window.key(Named::ArrowDown);
+    assert!(window.has_ring("Quit", 4.0));
+    window.hover("New connection");
+    window.key(Named::Enter);
+    assert!(window.has_ring("MySQL", 264.0));
+    assert!(!window.has_ring("Quit", 4.0));
+    // Back in the File menu the ring is there again.
+    window.key(Named::ArrowLeft);
+    assert!(window.has_ring("Quit", 4.0));
 }
 
 #[test]

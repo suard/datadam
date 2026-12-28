@@ -861,27 +861,39 @@ fn menu_list<'a>(
     // With a check mark somewhere, every entry leaves room for one, so that
     // the labels line up.
     let marks = items.iter().any(|i| matches!(i, Item::Check(..)));
+    let in_submenu = opened.is_some();
     // Only the first entry that can be chosen starts with the focus.
     let mut focus = this.is_some_and(|sub| sub.focus);
     let list = column(items.into_iter().map(|item| match item {
         Item::Entry(label, message) => {
             let first = message.is_some() && std::mem::take(&mut focus);
-            menu_entry(mark(marks.then_some(false), label), message, first)
+            menu_entry(
+                mark(marks.then_some(false), label),
+                message,
+                first,
+                in_submenu,
+            )
         }
         Item::Check(label, on, message) => {
             let first = message.is_some() && std::mem::take(&mut focus);
-            menu_entry(mark(Some(on), label), message, first)
+            menu_entry(mark(Some(on), label), message, first, in_submenu)
         }
         Item::Connection(kind) => {
             let label = row![driver_icon(kind), text(kind.label())]
                 .spacing(8)
                 .align_y(Alignment::Center);
             let message = Message::Do(Action::NewConnection(kind));
-            menu_entry(label.into(), Some(message), std::mem::take(&mut focus))
+            let first = std::mem::take(&mut focus);
+            menu_entry(label.into(), Some(message), first, in_submenu)
         }
         Item::Submenu(label, menu) => {
             let is_open = opened == Some(&menu);
-            submenu_entry(mark(marks.then_some(false), label), menu, is_open)
+            submenu_entry(
+                mark(marks.then_some(false), label),
+                menu,
+                is_open,
+                in_submenu,
+            )
         }
         Item::Separator => container(rule::horizontal(1)).padding([4, 4]).into(),
     }));
@@ -907,10 +919,11 @@ fn menu_entry<'a>(
     label: Element<'a, Message>,
     message: Option<Message>,
     starts_focused: bool,
+    in_submenu: bool,
 ) -> Element<'a, Message> {
     let entry = menu_button(label).on_press_maybe(message.clone());
     match message {
-        Some(m) => focus::entry(entry, m, starts_focused),
+        Some(m) => focus::entry(entry, m, starts_focused, in_submenu),
         None => entry.into(),
     }
 }
@@ -921,6 +934,7 @@ fn submenu_entry<'a>(
     label: Element<'a, Message>,
     menu: Menu,
     is_open: bool,
+    in_submenu: bool,
 ) -> Element<'a, Message> {
     let open = |focus| Message::OpenSubmenu {
         menu: menu.clone(),
@@ -939,7 +953,7 @@ fn submenu_entry<'a>(
         })
         .on_press(open(false));
     let entry = mouse_area(entry).on_enter(open(false));
-    focus::submenu_entry(entry, open(true), is_open)
+    focus::submenu_entry(entry, open(true), in_submenu)
 }
 
 #[cfg(test)]
