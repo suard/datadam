@@ -30,15 +30,9 @@ impl FileSettingsStore {
 
 impl SettingsStore for FileSettingsStore {
     fn load(&self) -> Settings {
-        let Some(path) = &self.path else {
-            return Settings::default();
-        };
-        match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                eprintln!("Could not read {}: {e}", path.display());
-                Settings::default()
-            }),
-            Err(_) => Settings::default(),
+        match &self.path {
+            Some(path) => private_file::read_or_default(path),
+            None => Settings::default(),
         }
     }
 

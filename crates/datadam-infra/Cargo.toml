@@ -9,4 +9,5 @@ datadam-core.workspace = true
 anyhow.workspace = true
 directories.workspace = true
 keyring.workspace = true
+serde.workspace = true
 serde_json.workspace = true
