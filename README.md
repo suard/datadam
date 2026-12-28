@@ -213,7 +213,7 @@ tested on macOS 26. It is not signed with an Apple Developer ID.
 
 Once, before the first release:
 
-1. Check that `RELEASES_URL` in `crates/datadam-infra/src/envelope.rs` is the address of this
+1. Check that `RELEASES_URL` in `crates/datadam-core/src/domain/update.rs` is the address of this
    repo. Installed apps keep looking there.
 2. Make the key that signs updates, in a folder outside the repo:
    `cargo run -p datadam-release -- keygen --out <dir>`. Add the public key it prints to

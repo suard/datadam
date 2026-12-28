@@ -10,6 +10,7 @@
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
+use datadam_core::domain::update::RELEASES_URL;
 use datadam_core::error::UpdateError;
 use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 
@@ -86,9 +87,6 @@ fn parse_keys(text: &str) -> Vec<Vec<u8>> {
 pub fn platform() -> Option<&'static str> {
     cfg!(all(target_os = "macos", target_arch = "aarch64")).then_some("macos-arm64")
 }
-
-/// Where releases are published.
-const RELEASES_URL: &str = "https://github.com/suard/nos-data-dam/releases";
 
 const KEY_OVERRIDE: Option<&str> = option_env!("DATADAM_UPDATE_PUBLIC_KEY");
 
