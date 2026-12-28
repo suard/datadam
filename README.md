@@ -174,32 +174,45 @@ Once, before the first release:
    `cargo run -p datadam-release -- keygen --out <dir>`. Add the public key it prints to
    `crates/datadam-infra/update-key.pub` and commit that.
 3. Store the file `datadam-update.key` in a password manager.
-4. On GitHub, make an environment `release` that only tags `v*` can use, and give it the key:
-   `gh secret set DATADAM_UPDATE_KEY --env release < <dir>/datadam-update.key`.
+4. On GitHub, make an environment `release` that only tags `v*` can use, **with yourself as
+   required reviewer**, and give it the key:
+   `gh secret set DATADAM_UPDATE_KEY --env release < <dir>/datadam-update.key`. GitHub runs the
+   workflow as it is in the tagged commit, so without your approval anyone who can push a tag could
+   read the key. For the same reason, add a tag ruleset for `v*` that lets only you create, change
+   and delete those tags.
 5. Delete the file.
 
 **Losing the key** means installed apps can never update again: everyone has to download the next
 version by hand. **Leaking it** means that whoever has it, and can also publish a release here, can
-install any program on the Macs of everyone who uses Datadam. To replace a key, first release a
-version, signed with the old key, that lists both public keys; sign the versions after it with the
-new one.
+install any program on the Macs of everyone who uses Datadam.
+
+**Replacing the key** takes more than one release, because an installed app knows only the keys it was
+built with, and looks only at the latest release. Add the new public key to `update-key.pub` and
+keep the old one. Go on signing with the old key for at least one release, until everybody has
+installed one that lists both. Only then sign with the new key, and remove the old one. Whoever
+skipped those releases has to download the next version by hand once. `sign` cannot warn about this:
+it knows only the current key file.
 
 For each release:
 
-1. Set `version` in `Cargo.toml`, and add a section `## <version>` to `CHANGELOG.md`.
+1. Set `version` in `Cargo.toml`, and add a section `## <version>` to `CHANGELOG.md`. Then run
+   `cargo run -p datadam-release -- check --tag v<version>`: it says what is missing, and updates
+   `Cargo.lock`. Commit that file too, or the release build stops.
 2. Merge to `main`, and push a tag `v<version>` on that commit.
-3. `.github/workflows/release.yml` tests, builds and signs, and makes a draft release. Check the
-   draft and publish it as the latest release: from then on Datadam finds it.
+3. `.github/workflows/release.yml` tests and builds, waits for your approval, signs, and makes a draft
+   release. Check the draft and publish it as the latest release: from then on Datadam finds it.
 
 The app shows the notes from `CHANGELOG.md`, because those are signed. Editing the text of the draft
 changes only the page on GitHub.
 
-To make the files by hand:
+To make the files by hand (build the tool before you give it the key: `cargo run` would show the key
+to every program that takes part in compiling):
 
 ```bash
 MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release -p datadam
-cargo run -p datadam-release -- bundle --binary target/release/datadam --out dist
-DATADAM_UPDATE_KEY=$(cat <dir>/datadam-update.key) cargo run -p datadam-release -- sign --dist dist
+cargo build --locked -p datadam-release
+./target/debug/datadam-release bundle --binary target/release/datadam --out dist
+DATADAM_UPDATE_KEY=$(cat <dir>/datadam-update.key) ./target/debug/datadam-release sign --dist dist
 ```
 
 ## Architecture
