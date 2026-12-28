@@ -4,7 +4,7 @@
 use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
 use iced::{Alignment, Element, Fill};
 
-use super::{Item, check, style};
+use super::{Item, style};
 use crate::app::updates::UpdateMessage;
 use crate::app::{App, Message};
 use crate::version;
@@ -30,7 +30,11 @@ pub fn strip(app: &App) -> Element<'_, Message> {
         release, progress, ..
     } = updater.state()
     {
-        body = body.push(progress_bar(0.0..=release.size as f32, progress.done() as f32).girth(3));
+        body = body.push(
+            progress_bar(0.0..=release.size as f32, progress.done() as f32)
+                .girth(6)
+                .style(style::notice_progress),
+        );
     }
     if let Some(release) = notes.filter(|_| updates.notes) {
         body = body
@@ -41,14 +45,20 @@ pub fn strip(app: &App) -> Element<'_, Message> {
             .push(
                 text("After an update macOS may ask for your keychain password again.")
                     .size(style::size::SMALL)
-                    .style(style::weak_text),
+                    .style(style::notice_small_print),
             );
     }
-    container(body)
-        .padding([6, 10])
-        .width(Fill)
-        .style(style::bar)
-        .into()
+    let failed = matches!(updater.state(), State::Failed { .. });
+    column![
+        container(space().height(1))
+            .width(Fill)
+            .style(style::notice_line(failed)),
+        container(body)
+            .padding([6, 10])
+            .width(Fill)
+            .style(style::notice(failed)),
+    ]
+    .into()
 }
 
 /// The text with its buttons, and the release whose notes can be unfolded.
@@ -57,11 +67,7 @@ fn notice(app: &App) -> Option<(Element<'_, Message>, Option<&Release>)> {
     let primary = |label, message: Option<UpdateMessage>| {
         button(label).on_press_maybe(message.map(Message::Update))
     };
-    let other = |label, message| {
-        button(label)
-            .style(style::secondary)
-            .on_press_maybe(Some(message))
-    };
+    let other = |label, message| button(label).style(style::notice_button).on_press(message);
     let whats_new = || other("What's new", Message::Update(UpdateMessage::ToggleNotes));
     let later = || other("Later", Message::Update(UpdateMessage::Dismiss));
     let restart = || {
@@ -102,7 +108,7 @@ fn notice(app: &App) -> Option<(Element<'_, Message>, Option<&Release>)> {
                 mb(release.size)
             );
             let cancel = (!progress.is_cancelled()).then_some(UpdateMessage::Cancel);
-            let cancel = primary("Cancel", cancel).style(style::secondary);
+            let cancel = primary("Cancel", cancel).style(style::notice_button);
             (line, vec![cancel], None)
         }
         State::Installing { release, .. } => (
@@ -149,26 +155,29 @@ pub(super) fn help_menu(app: &App) -> Vec<Item> {
     let updater = &app.updates.updater;
     let settings = updater.settings();
     let blocked = updater.blocked().filter(|b| !b.allows_check());
-    let item = |label: String, message: UpdateMessage, on: bool| {
-        Item::Entry(label, on.then_some(Message::Update(message)))
-    };
     let on = blocked.is_none();
+    let setting = |label: &str, checked: bool, message: UpdateMessage| {
+        Item::Check(
+            label.into(),
+            checked,
+            on.then_some(Message::Update(message)),
+        )
+    };
     let checking = matches!(updater.state(), State::Checking { .. });
     let mut items = vec![
-        item(
+        Item::Entry(
             "Check for updates…".into(),
-            UpdateMessage::CheckNow,
-            on && !checking,
+            (on && !checking).then_some(Message::Update(UpdateMessage::CheckNow)),
         ),
-        item(
-            format!("{}Check automatically", check(settings.check_updates)),
+        setting(
+            "Check automatically",
+            settings.check_updates,
             UpdateMessage::SetCheck(!settings.check_updates),
-            on,
         ),
-        item(
-            format!("{}Update automatically", check(settings.auto_update)),
+        setting(
+            "Update automatically",
+            settings.auto_update,
             UpdateMessage::SetAuto(!settings.auto_update),
-            on,
         ),
     ];
     if let Some(blocked) = blocked {

@@ -19,6 +19,7 @@ use datadam_core::usecase::update::State;
 use iced::{Point, Task};
 use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::{Action as RuntimeAction, task};
+use iced_test::selector::Candidate;
 
 const NEW: &str = "99.0.0";
 
@@ -542,6 +543,36 @@ fn greyed_out(app: &App, label: &str) -> bool {
         .any(|m| matches!(m, Message::Update(_)))
 }
 
+/// Whether there is a check mark on the line of this menu entry.
+fn is_checked(app: &App, label: &str) -> bool {
+    let mut ui = simulator(app);
+    let y = ui.find(label).unwrap().bounds().center_y();
+    ui.find(move |found: Candidate<'_>| match found {
+        Candidate::Text {
+            content: "✔",
+            bounds,
+            ..
+        } => ((bounds.center_y() - y).abs() < 5.0).then_some(()),
+        _ => None,
+    })
+    .is_ok()
+}
+
+#[test]
+fn the_labels_in_the_help_menu_line_up() {
+    let mut s = setup();
+    help(&mut s.app);
+    assert!(is_checked(&s.app, "Check automatically"));
+    assert!(!is_checked(&s.app, "Update automatically"));
+    let mut ui = simulator(&s.app);
+    let version = format!("Datadam {}", version());
+    let mut left = |label: &str| ui.find(label).unwrap().bounds().x;
+    let first = left(CHECK);
+    for label in ["Check automatically", "Update automatically", &version] {
+        assert_eq!(left(label), first, "{label}");
+    }
+}
+
 #[test]
 fn the_menu_bar_has_help() {
     assert!(matches!(
@@ -574,20 +605,20 @@ fn the_help_menu_checks_and_shows_the_version() {
 fn the_help_menu_changes_the_settings() {
     let mut s = setup();
     help(&mut s.app);
-    for message in click(&s.app, "    Update automatically") {
+    for message in click(&s.app, "Update automatically") {
         let _ = s.app.update(message);
     }
     assert!(s.app.menu.is_none());
     assert_eq!(*s.settings.saved.lock().unwrap(), auto());
     help(&mut s.app);
-    assert!(shows(&s.app, "✔ Update automatically"));
-    for message in click(&s.app, "✔ Check automatically") {
+    assert!(is_checked(&s.app, "Update automatically"));
+    for message in click(&s.app, "Check automatically") {
         let _ = s.app.update(message);
     }
     let saved = s.settings.saved.lock().unwrap().clone();
     assert!(!saved.check_updates && saved.auto_update);
     help(&mut s.app);
-    assert!(shows(&s.app, "    Check automatically"));
+    assert!(!is_checked(&s.app, "Check automatically"));
 }
 
 #[test]
@@ -599,14 +630,12 @@ fn a_blocked_copy_says_why_in_the_help_menu() {
     ] {
         let mut s = setup_with(Settings::default(), Some(blocked));
         help(&mut s.app);
-        for label in [
-            CHECK,
-            "✔ Check automatically",
-            "    Update automatically",
-            reason,
-        ] {
+        for label in [CHECK, "Check automatically", "Update automatically", reason] {
             assert!(greyed_out(&s.app, label), "{label} works");
         }
+        let mut ui = simulator(&s.app);
+        let mut height = |label: &str| ui.find(label).unwrap().bounds().height;
+        assert_eq!(height(reason), height(CHECK), "{reason} fits on a line");
     }
     for blocked in [Blocked::Translocated, Blocked::NotWritable("/x".into())] {
         let mut s = setup_with(Settings::default(), Some(blocked));

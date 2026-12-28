@@ -1,6 +1,6 @@
 //! Shared styles, so the views stay readable.
 
-use iced::widget::{button, container, text};
+use iced::widget::{button, container, progress_bar, text};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector, font};
 
 use crate::app::ToastKind;
@@ -364,6 +364,81 @@ pub fn bar(theme: &Theme) -> container::Style {
     }
 }
 
+/// What makes the strip under the menu bar stand out: orange when something
+/// failed, the primary color otherwise.
+fn notice_accent(theme: &Theme, failed: bool) -> Color {
+    if failed {
+        caution_color()
+    } else {
+        theme.palette().primary
+    }
+}
+
+/// The strip under the menu bar, in a light tint of its accent.
+pub fn notice(failed: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let base = theme.extended_palette().background.base;
+        container::Style {
+            background: Some(Background::Color(super::anim::mix(
+                base.color,
+                notice_accent(theme, failed),
+                0.15,
+            ))),
+            text_color: Some(base.text),
+            ..container::Style::default()
+        }
+    }
+}
+
+/// The line between the menu bar and the strip.
+pub fn notice_line(failed: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| container::Style {
+        background: Some(Background::Color(notice_accent(theme, failed))),
+        ..container::Style::default()
+    }
+}
+
+/// The outline of what is in the strip, clear enough on its tint.
+fn notice_outline(theme: &Theme) -> Border {
+    let base = theme.extended_palette().background.base;
+    Border {
+        color: super::anim::mix(base.color, base.text, 0.55),
+        width: 1.0,
+        radius: 4.0.into(),
+    }
+}
+
+/// [`secondary`] in the strip.
+pub fn notice_button(theme: &Theme, status: button::Status) -> button::Style {
+    let base = secondary(theme, status);
+    button::Style {
+        background: match status {
+            button::Status::Active => Some(Background::Color(
+                theme.extended_palette().background.base.color,
+            )),
+            _ => base.background,
+        },
+        border: notice_outline(theme),
+        ..base
+    }
+}
+
+/// The progress of a download in the strip: the outline shows how far 100% is.
+pub fn notice_progress(theme: &Theme) -> progress_bar::Style {
+    progress_bar::Style {
+        background: Background::Color(theme.extended_palette().background.base.color),
+        border: notice_outline(theme),
+        ..progress_bar::primary(theme)
+    }
+}
+
+/// Small print in the strip, where [`weak_text`] is too weak.
+pub fn notice_small_print(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(theme.palette().text.scale_alpha(0.7)),
+    }
+}
+
 /// Header row of a result grid.
 pub fn grid_header(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();
@@ -474,5 +549,40 @@ pub fn selected_cell(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(theme.palette().primary.scale_alpha(0.22))),
         ..container::Style::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn color(background: Option<Background>) -> Color {
+        match background {
+            Some(Background::Color(color)) => color,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The usual minimums: 4.5 for text, 3 for the outline of a control.
+    #[test]
+    fn the_strip_is_readable_in_both_themes() {
+        for theme in [Theme::Light, Theme::Dark] {
+            for failed in [false, true] {
+                let strip = notice(failed)(&theme);
+                let tint = color(strip.background);
+                let contrast = |c: Color| {
+                    let solid = super::super::anim::mix(tint, Color { a: 1.0, ..c }, c.a);
+                    tint.relative_contrast(solid)
+                };
+                let what = format!("{theme}, failed: {failed}");
+                assert!(contrast(strip.text_color.unwrap()) >= 4.5, "{what}");
+                let small = notice_small_print(&theme).color.unwrap();
+                assert!(contrast(small) >= 4.5, "{what}: {}", contrast(small));
+                let outline = notice_button(&theme, button::Status::Active).border.color;
+                assert!(contrast(outline) >= 3.0, "{what}: {}", contrast(outline));
+                assert_eq!(notice_progress(&theme).border.color, outline);
+                assert_ne!(tint, color(bar(&theme).background), "{what}");
+            }
+        }
     }
 }

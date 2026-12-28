@@ -30,7 +30,7 @@ use crate::app::{
 use datadam_core::domain::{ConnectionMode, DriverKind};
 
 const MENU_BAR_HEIGHT: f32 = 32.0;
-const MENU_WIDTH: f32 = 240.0;
+const MENU_WIDTH: f32 = 260.0;
 const MENU_ITEM_HEIGHT: f32 = 30.0;
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -586,6 +586,8 @@ fn toast_card<'a>(app: &App, toast: &'a Toast, alpha: f32) -> Element<'a, Messag
 
 enum Item {
     Entry(String, Option<Message>),
+    /// An entry that is on or off.
+    Check(String, bool, Option<Message>),
     Separator,
 }
 
@@ -627,16 +629,15 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
             ]
             .into_iter()
             .map(|(label, choice)| {
-                entry(
-                    format!("{}{label}", check(app.theme == choice)),
-                    Message::SetTheme(choice),
-                )
+                let set = Message::SetTheme(choice);
+                Item::Check(label.into(), app.theme == choice, Some(set))
             })
             .collect();
             items.push(Item::Separator);
-            items.push(entry(
-                format!("{}Animations", check(app.motion.enabled)),
-                Message::ToggleAnimations,
+            items.push(Item::Check(
+                "Animations".into(),
+                app.motion.enabled,
+                Some(Message::ToggleAnimations),
             ));
             items
         }
@@ -777,7 +778,7 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
     let height: f32 = items
         .iter()
         .map(|i| match i {
-            Item::Entry(..) => MENU_ITEM_HEIGHT,
+            Item::Entry(..) | Item::Check(..) => MENU_ITEM_HEIGHT,
             Item::Separator => 9.0,
         })
         .sum::<f32>()
@@ -814,26 +815,34 @@ fn menu_layer<'a>(menu: impl Into<Element<'a, Message>>) -> Element<'a, Message>
 
 /// The entries of a popup menu; the arrow keys and Enter work too.
 fn menu_list<'a>(items: Vec<Item>) -> Element<'a, Message> {
+    // With a check mark somewhere, every entry leaves room for one, so that
+    // the labels line up.
+    let marks = items.iter().any(|i| matches!(i, Item::Check(..)));
     let list = column(items.into_iter().map(|item| match item {
-        Item::Entry(label, message) => {
-            let entry = button(text(label).size(style::size::BODY))
-                .width(Fill)
-                .height(MENU_ITEM_HEIGHT)
-                .padding([5, 10])
-                .style(style::flat)
-                .on_press_maybe(message.clone());
-            match message {
-                Some(m) => focus::button(entry, Some(m)),
-                None => entry.into(),
-            }
-        }
+        Item::Entry(label, message) => menu_entry(marks.then_some(false), label, message),
+        Item::Check(label, on, message) => menu_entry(Some(on), label, message),
         Item::Separator => container(rule::horizontal(1)).padding([4, 4]).into(),
     }));
     focus::scope(list, None)
 }
 
-fn check(on: bool) -> &'static str {
-    if on { "✔ " } else { "    " }
+/// `mark`: whether there is a check mark, or `None` for no room for one.
+fn menu_entry<'a>(
+    mark: Option<bool>,
+    label: String,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    let mark = mark.map(|on| text(if on { "✔" } else { "" }).width(18));
+    let entry = button(row![mark, text(label)])
+        .width(Fill)
+        .height(MENU_ITEM_HEIGHT)
+        .padding([5, 10])
+        .style(style::flat)
+        .on_press_maybe(message.clone());
+    match message {
+        Some(m) => focus::button(entry, Some(m)),
+        None => entry.into(),
+    }
 }
 
 #[cfg(test)]
