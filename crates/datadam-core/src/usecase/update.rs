@@ -446,8 +446,8 @@ impl Updater {
 }
 
 /// Downloads and stages a release. A version that is not newer than
-/// `current` is refused before anything happens; after any other failure
-/// nothing is left behind.
+/// `current` is refused before anything happens; after any other failure, a
+/// panic too, nothing is left behind.
 pub fn prepare(
     source: &dyn ReleaseSource,
     installer: &dyn Installer,
@@ -468,13 +468,23 @@ pub fn prepare(
     // When this fails nothing was started, so there is nothing to clean up:
     // what is there can belong to another Datadam.
     let to = installer.begin(release)?;
-    let steps = || {
-        source.fetch(release, &to, progress)?;
-        go_on()?;
-        installer.stage(release)?;
-        go_on()
-    };
-    steps().inspect_err(|_| installer.clean_up())
+    let unfinished = CleanUp(installer);
+    source.fetch(release, &to, progress)?;
+    go_on()?;
+    installer.stage(release)?;
+    go_on()?;
+    std::mem::forget(unfinished);
+    Ok(())
+}
+
+/// Cleans up when it is dropped, so also on a panic. That is then still on the
+/// thread that began, which the installer may need to know its own update.
+struct CleanUp<'a>(&'a dyn Installer);
+
+impl Drop for CleanUp<'_> {
+    fn drop(&mut self) {
+        self.0.clean_up();
+    }
 }
 
 /// What the app does before its window opens.
@@ -514,6 +524,9 @@ pub fn at_start(installer: &dyn Installer, settings: &Settings, current: Version
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::Path;
+
     use super::*;
     use crate::testing::{FakeInstaller, FakeReleases, InstallerCall};
 
@@ -1119,6 +1132,40 @@ mod tests {
         let r = run_prepare(&source, &installer, "0.10.0", &Progress::default());
         assert_eq!(r, Err(offline()));
         assert_eq!(*installer.calls.lock().unwrap(), [Begin, CleanUp]);
+    }
+
+    #[test]
+    fn a_panic_cleans_up_too() {
+        struct Broken;
+
+        impl ReleaseSource for Broken {
+            fn ready(&self) -> Result<(), Blocked> {
+                Ok(())
+            }
+
+            fn latest(&self) -> Result<Release, UpdateError> {
+                Err(UpdateError::NoRelease)
+            }
+
+            fn fetch(&self, _: &Release, _: &Path, _: &Progress) -> Result<(), UpdateError> {
+                panic!("fetch")
+            }
+        }
+
+        let installer = FakeInstaller::default();
+        let new = release("0.10.0");
+        let prepared = catch_unwind(AssertUnwindSafe(|| {
+            prepare(
+                &Broken,
+                &installer,
+                version("0.9.0"),
+                &new,
+                &Progress::default(),
+            )
+        }));
+        assert!(prepared.is_err(), "the panic goes on");
+        let calls = installer.calls.lock().unwrap();
+        assert_eq!(*calls, [InstallerCall::Begin, InstallerCall::CleanUp]);
     }
 
     #[test]

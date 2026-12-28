@@ -621,7 +621,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use datadam_core::domain::update::Progress;
-    use datadam_core::ports::ReleaseSource as _;
+    use datadam_core::ports::ReleaseSource;
     use datadam_core::usecase::update::prepare;
 
     use super::*;
@@ -1385,5 +1385,35 @@ mod tests {
         let program = std::fs::read_to_string(&started).unwrap();
         std::fs::remove_file(started).unwrap();
         assert!(program.starts_with(s.bundle.to_str().unwrap()), "{program}");
+    }
+
+    #[test]
+    fn a_panic_while_downloading_does_not_keep_the_lock() {
+        struct Broken;
+
+        impl ReleaseSource for Broken {
+            fn ready(&self) -> Result<(), Blocked> {
+                Ok(())
+            }
+
+            fn latest(&self) -> Result<Release, UpdateError> {
+                Err(UpdateError::NoRelease)
+            }
+
+            fn fetch(&self, _: &Release, _: &Path, _: &Progress) -> Result<(), UpdateError> {
+                panic!("fetch")
+            }
+        }
+
+        let s = setup();
+        let new = release("0.2.0", b"zip");
+        let current = "0.1.0".parse().unwrap();
+        // On a thread of its own, as the app does.
+        std::thread::scope(|scope| {
+            let download =
+                scope.spawn(|| prepare(&Broken, &s.installer, current, &new, &Progress::default()));
+            assert!(download.join().is_err());
+        });
+        assert_eq!(s.installer.begin(&new).map(drop), Ok(()));
     }
 }
