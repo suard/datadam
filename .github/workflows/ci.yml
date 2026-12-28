@@ -1,5 +1,5 @@
 # Tests every push on Linux. The tests that need macOS run at each release, in
-# release.yml.
+# release.yml, except the two that need DATADAM_TEST_UPDATE: no workflow sets it.
 name: CI
 
 on:

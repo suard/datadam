@@ -197,7 +197,8 @@ cargo test --workspace
 ```
 
 GitHub runs the format check, clippy and these tests on Linux at every push (`ci.yml`); the tests that
-need macOS run there at each release (`release.yml`).
+need macOS run there at each release (`release.yml`), except the two that are skipped without
+`DATADAM_TEST_UPDATE`: a whole update (see below) and starting the app again after one.
 
 Integration tests against real servers (skipped without `DATADAM_TEST_PORT` or, for
 PostgreSQL, `DATADAM_TEST_PG_PORT`):
