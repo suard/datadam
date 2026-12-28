@@ -72,3 +72,16 @@ pub enum UpdateError {
     #[error("{0}")]
     Install(String),
 }
+
+impl UpdateError {
+    /// The text for the log: the one for the user, with the technical details
+    /// when there are any.
+    pub fn details(&self) -> String {
+        match self {
+            UpdateError::Unreachable(e) | UpdateError::Server(e) | UpdateError::Untrusted(e) => {
+                format!("{self} ({e})")
+            }
+            _ => self.to_string(),
+        }
+    }
+}
