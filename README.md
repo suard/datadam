@@ -104,6 +104,18 @@ platform. Text sizes come from one type scale in `ui/style.rs` (`style::size`).
 water, a dam for data. The PNGs and the raw 128×128 RGBA window icon are rendered from it,
 e.g. `rsvg-convert -w 128 -h 128 datadam-icon.svg | magick - -depth 8 rgba:datadam-icon-128.rgba`.
 
+The icon of the macOS app, `datadam.icns`, is made with (in `assets/logo`):
+
+```bash
+mkdir datadam.iconset
+for size in 16 32 128 256 512; do
+  rsvg-convert -w $size -h $size datadam-icon.svg -o datadam.iconset/icon_${size}x${size}.png
+  rsvg-convert -w $((size * 2)) -h $((size * 2)) datadam-icon.svg -o datadam.iconset/icon_${size}x${size}@2x.png
+done
+iconutil -c icns datadam.iconset
+rm -r datadam.iconset
+```
+
 ## Building and running
 
 ```bash
@@ -149,6 +161,47 @@ Round trip through the real OS keychain (writes and removes a temporary entry):
 DATADAM_TEST_KEYCHAIN=1 cargo test -p datadam-infra --test keychain
 ```
 
+## Releasing
+
+A release is for macOS on Apple Silicon. The app is built for macOS 13 and later, but only
+tested on macOS 26. It is not signed with an Apple Developer ID.
+
+Once, before the first release:
+
+1. Check that `RELEASES_URL` in `crates/datadam-infra/src/envelope.rs` is the address of this
+   repo. Installed apps keep looking there.
+2. Make the key that signs updates, in a folder outside the repo:
+   `cargo run -p datadam-release -- keygen --out <dir>`. Add the public key it prints to
+   `crates/datadam-infra/update-key.pub` and commit that.
+3. Store the file `datadam-update.key` in a password manager.
+4. On GitHub, make an environment `release` that only tags `v*` can use, and give it the key:
+   `gh secret set DATADAM_UPDATE_KEY --env release < <dir>/datadam-update.key`.
+5. Delete the file.
+
+**Losing the key** means installed apps can never update again: everyone has to download the next
+version by hand. **Leaking it** means that whoever has it, and can also publish a release here, can
+install any program on the Macs of everyone who uses Datadam. To replace a key, first release a
+version, signed with the old key, that lists both public keys; sign the versions after it with the
+new one.
+
+For each release:
+
+1. Set `version` in `Cargo.toml`, and add a section `## <version>` to `CHANGELOG.md`.
+2. Merge to `main`, and push a tag `v<version>` on that commit.
+3. `.github/workflows/release.yml` tests, builds and signs, and makes a draft release. Check the
+   draft and publish it as the latest release: from then on Datadam finds it.
+
+The app shows the notes from `CHANGELOG.md`, because those are signed. Editing the text of the draft
+changes only the page on GitHub.
+
+To make the files by hand:
+
+```bash
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release -p datadam
+cargo run -p datadam-release -- bundle --binary target/release/datadam --out dist
+DATADAM_UPDATE_KEY=$(cat <dir>/datadam-update.key) cargo run -p datadam-release -- sign --dist dist
+```
+
 ## Architecture
 
 Ports and adapters (hexagonal), as a Cargo workspace. The core holds the domain
@@ -171,6 +224,7 @@ crates/
 ├── datadam-mysql/       Database + Connector for MySQL/MariaDB (mysql_async)
 ├── datadam-postgres/    Database + Connector for PostgreSQL (tokio-postgres)
 ├── datadam-infra/       SecretStore (OS keychain), ConfigStore (JSON file)
+├── datadam-release/     makes the files of a release; never shipped
 └── datadam/             the iced app
     └── src/
         ├── main.rs      picks the adapters and starts the application
