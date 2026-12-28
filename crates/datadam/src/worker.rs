@@ -11,9 +11,13 @@ use datadam_core::domain::{
     TableStructure,
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode};
-use datadam_core::error::DbError;
-use datadam_core::ports::{Connector, Database, SecretStore, Session};
+use datadam_core::domain::{Progress, Release, Version};
+use datadam_core::error::{DbError, UpdateError};
+use datadam_core::ports::{Connector, Database, Installer, ReleaseSource, SecretStore, Session};
 use datadam_core::usecase::run::check_table_select;
+use datadam_core::usecase::update;
+
+use crate::app::updates;
 
 pub type TabId = u64;
 
@@ -110,6 +114,14 @@ pub enum Request {
         tab: TabId,
         edit: RowEdit,
     },
+    CheckUpdate,
+    /// Downloads a release and makes it ready to install.
+    PrepareUpdate(Release, Arc<Progress>),
+    InstallUpdate,
+    /// Starts the version that is now on disk.
+    RelaunchUpdate,
+    /// Removes what earlier updates left behind, unless a version still waits.
+    CleanUpUpdate,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +164,11 @@ pub enum Response {
         edit: RowEdit,
         result: Result<u64, String>,
     },
+    UpdateChecked(Result<Release, UpdateError>),
+    UpdatePrepared(Result<(), UpdateError>),
+    UpdateInstalled(Result<Version, UpdateError>),
+    UpdateRelaunched(Result<(), UpdateError>),
+    UpdateCleanedUp,
 }
 
 type ConnMap = Arc<Mutex<HashMap<ConnId, Arc<dyn Database>>>>;
@@ -186,6 +203,8 @@ pub struct Worker {
     sessions: SessionMap,
     connector: Arc<dyn Connector>,
     secrets: Arc<dyn SecretStore>,
+    releases: Arc<dyn ReleaseSource>,
+    installer: Arc<dyn Installer>,
 }
 
 /// What a request runs with.
@@ -195,15 +214,24 @@ struct Env {
     sessions: SessionMap,
     connector: Arc<dyn Connector>,
     secrets: Arc<dyn SecretStore>,
+    releases: Arc<dyn ReleaseSource>,
+    installer: Arc<dyn Installer>,
 }
 
 impl Worker {
-    pub fn new(connector: Arc<dyn Connector>, secrets: Arc<dyn SecretStore>) -> Self {
+    pub fn new(
+        connector: Arc<dyn Connector>,
+        secrets: Arc<dyn SecretStore>,
+        releases: Arc<dyn ReleaseSource>,
+        installer: Arc<dyn Installer>,
+    ) -> Self {
         Self {
             conns: ConnMap::default(),
             sessions: SessionMap::default(),
             connector,
             secrets,
+            releases,
+            installer,
         }
     }
 
@@ -215,16 +243,18 @@ impl Worker {
                 sessions: self.sessions.clone(),
                 connector: self.connector.clone(),
                 secrets: self.secrets.clone(),
+                releases: self.releases.clone(),
+                installer: self.installer.clone(),
             },
         )
     }
 }
 
-/// Runs a blocking keychain call off the async runtime's threads.
+/// Runs a blocking call (keychain, updating) off the async runtime's threads.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f)
         .await
-        .expect("keychain task panicked")
+        .expect("blocking task panicked")
 }
 
 /// Fills in the password from the keychain; no saved password means none.
@@ -374,8 +404,33 @@ async fn handle(req: Request, env: Env) -> Response {
         sessions,
         connector,
         secrets,
+        releases,
+        installer,
     } = env;
     match req {
+        Request::CheckUpdate => Response::UpdateChecked(blocking(move || releases.latest()).await),
+        Request::PrepareUpdate(release, progress) => Response::UpdatePrepared(
+            blocking(move || {
+                let current = updates::version();
+                update::prepare(&*releases, &*installer, current, &release, &progress)
+            })
+            .await,
+        ),
+        Request::InstallUpdate => {
+            Response::UpdateInstalled(blocking(move || installer.install()).await)
+        }
+        Request::RelaunchUpdate => {
+            Response::UpdateRelaunched(blocking(move || installer.relaunch()).await)
+        }
+        Request::CleanUpUpdate => {
+            blocking(move || {
+                if installer.staged().is_none() {
+                    installer.clean_up();
+                }
+            })
+            .await;
+            Response::UpdateCleanedUp
+        }
         Request::Connect { cfg, from_keychain } => {
             let id = cfg.id;
             let cfg = match with_keychain_password(&secrets, cfg, from_keychain).await {
@@ -630,12 +685,19 @@ async fn handle(req: Request, env: Env) -> Response {
 mod tests {
     use super::*;
     use datadam_core::domain::DriverKind;
-    use datadam_core::testing::{FakeConnector, FakeDatabase, MemorySecrets};
+    use datadam_core::testing::{
+        FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, MemorySecrets,
+    };
 
     fn worker(db: &Arc<FakeDatabase>) -> (Worker, Arc<FakeConnector>, Arc<MemorySecrets>) {
         let connector = Arc::new(FakeConnector::to(db.clone()));
         let secrets = Arc::new(MemorySecrets::default());
-        let worker = Worker::new(connector.clone(), secrets.clone());
+        let worker = Worker::new(
+            connector.clone(),
+            secrets.clone(),
+            Arc::new(FakeReleases::default()),
+            Arc::new(FakeInstaller::default()),
+        );
         (worker, connector, secrets)
     }
 

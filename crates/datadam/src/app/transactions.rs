@@ -12,7 +12,7 @@ impl App {
             .filter(|t| match what {
                 PendingDiscard::CloseTab(id) => t.id == id,
                 PendingDiscard::Disconnect(conn) => t.conn == conn,
-                PendingDiscard::Quit => true,
+                PendingDiscard::Quit | PendingDiscard::Restart => true,
             })
             // A first write still running will open one too.
             .filter(
@@ -38,6 +38,7 @@ impl App {
             Some(PendingDiscard::CloseTab(id)) => self.close_tab(id),
             Some(PendingDiscard::Disconnect(id)) => self.send(Request::Disconnect(id)),
             Some(PendingDiscard::Quit) => return self.quit(),
+            Some(PendingDiscard::Restart) => self.restart(),
             None => {}
         }
         Task::none()

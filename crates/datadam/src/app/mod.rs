@@ -13,6 +13,7 @@
 //! - `query`: the SQL editor; `data`: the data viewer and row edits;
 //!   `structure`: the Structure tab; `grid`: the result grid
 //! - `peek`: foreign keys and the peek window; `exporting`: the export dialog
+//! - `updates`: updating Datadam itself
 //! - `responses`: worker responses; `actions`: menu and button actions
 //!
 //! The topic modules share the imports below through `use super::*`.
@@ -72,10 +73,12 @@ mod shell;
 mod state;
 mod structure;
 mod transactions;
+pub mod updates;
 
 use grid::{TakeAt, reset_grid_scroll};
 use keys::shortcut;
 use navigator::parent_of;
+use updates::{UpdateMessage, Updates};
 
 pub use connections::password_prompt_id;
 pub use grid::{grid_body_id, grid_header_id};
@@ -102,6 +105,7 @@ pub struct App {
     /// Worker tasks queued during the current `update`.
     tasks: Vec<Task<Message>>,
     pub config: AppConfig,
+    pub updates: Updates,
     pub conns: HashMap<ConnId, ConnState>,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<TabId>,
@@ -178,8 +182,15 @@ impl App {
                 b: Box::new(Configuration::Pane(MainPane::Log)),
             }),
         });
+        let updates = Updates::new(&ports);
         let mut app = Self {
-            worker: Worker::new(ports.connector, ports.secrets),
+            updates,
+            worker: Worker::new(
+                ports.connector,
+                ports.secrets,
+                ports.releases,
+                ports.installer,
+            ),
             tasks: Vec::new(),
             config: ports.config.load(),
             config_store: ports.config,
@@ -286,6 +297,11 @@ impl App {
                 | Message::ToggleAnimations
                 | Message::SetTheme(_)
                 | Message::CloseRequested
+                | Message::Update(
+                    UpdateMessage::CheckNow
+                        | UpdateMessage::SetCheck(_)
+                        | UpdateMessage::SetAuto(_)
+                )
         ) {
             self.menu = None;
         }
@@ -369,6 +385,7 @@ impl App {
             Message::GridHeaderScrolled(tab, x) => self.grid_header_scrolled(tab, x),
             Message::GridScrolled(tab, viewport) => self.grid_scrolled(tab, viewport),
             Message::Dialog(msg) => self.dialog_message(msg),
+            Message::Update(msg) => self.update_message(msg),
         };
 
         let worker = Task::batch(std::mem::take(&mut self.tasks));

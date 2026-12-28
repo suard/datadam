@@ -375,6 +375,7 @@ pub enum Menu {
     File,
     Sql,
     View,
+    Help,
     NewConnection,
     Conn(ConnId),
     Db(ConnId, String),
@@ -463,6 +464,8 @@ pub enum PendingDiscard {
     CloseTab(TabId),
     Disconnect(ConnId),
     Quit,
+    /// Restarting into a new version.
+    Restart,
 }
 
 /// SQL waiting for "Run anyway": it changes data on a cautious connection, or

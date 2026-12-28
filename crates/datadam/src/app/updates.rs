@@ -1,0 +1,272 @@
+//! Updating Datadam itself: checking, the strip under the menu bar, and
+//! restarting. The rules are in `datadam_core::usecase::update`.
+
+use super::*;
+use datadam_core::domain::{Release, Version};
+use datadam_core::error::UpdateError;
+use datadam_core::ports::SettingsStore;
+use datadam_core::usecase::update::{Job, Next, Say, StartStep, State, Updater, at_start};
+
+/// The version of this program.
+pub fn version() -> Version {
+    env!("CARGO_PKG_VERSION")
+        .parse()
+        .expect("the workspace version is major.minor.patch")
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateMessage {
+    /// The app runs.
+    Started,
+    /// The app runs, but the staged version could not be installed.
+    StartFailed(UpdateError),
+    /// The new version was installed at the start but did not open, so this
+    /// one goes on.
+    NotRelaunched(UpdateError),
+    CheckNow,
+    SetCheck(bool),
+    SetAuto(bool),
+    /// Update, and Try again.
+    Update,
+    Cancel,
+    Restart,
+    /// Later.
+    Dismiss,
+    /// What's new.
+    ToggleNotes,
+}
+
+pub struct Updates {
+    pub updater: Updater,
+    /// The notes are unfolded.
+    pub notes: bool,
+    /// The new version is being started; this one quits when that worked.
+    pub relaunching: bool,
+    /// The tabs whose open transaction the user agreed to lose in a restart.
+    agreed: Vec<TabId>,
+    store: Arc<dyn SettingsStore>,
+}
+
+/// Installs a version that waits, before the window opens. Returns the first
+/// message for the app, or `None` when the new version runs and this process
+/// is done.
+pub fn before_start(ports: &Ports) -> Option<UpdateMessage> {
+    match at_start(&*ports.installer, &ports.settings.load(), version()) {
+        StartStep::Continue => Some(UpdateMessage::Started),
+        StartStep::Failed(e) => Some(UpdateMessage::StartFailed(e)),
+        StartStep::Relaunch => match ports.installer.relaunch() {
+            Ok(()) => None,
+            Err(e) => Some(UpdateMessage::NotRelaunched(e)),
+        },
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl Updates {
+    pub(super) fn new(ports: &Ports) -> Self {
+        let blocked = ports
+            .releases
+            .ready()
+            .and_then(|()| ports.installer.ready());
+        Self {
+            updater: Updater::new(version(), blocked.err(), ports.settings.load()),
+            notes: false,
+            relaunching: false,
+            agreed: Vec::new(),
+            store: ports.settings.clone(),
+        }
+    }
+
+    /// Something runs in the background (the view follows it).
+    pub(super) fn is_busy(&self) -> bool {
+        self.relaunching
+            || matches!(
+                self.updater.state(),
+                State::Checking { .. } | State::Preparing { .. } | State::Installing { .. }
+            )
+    }
+}
+
+impl App {
+    pub(super) fn update_message(&mut self, message: UpdateMessage) -> Task<Message> {
+        match message {
+            UpdateMessage::Started => self.updates_started(),
+            UpdateMessage::StartFailed(e) => {
+                self.log(format!("Could not install the update: {}", e.details()));
+                self.toast(
+                    ToastKind::Error,
+                    "Could not install the update",
+                    e.to_string(),
+                );
+                self.updates_started();
+            }
+            // No clean-up and no check: the old version is only kept until
+            // the new one has shown that it starts.
+            UpdateMessage::NotRelaunched(e) => {
+                self.log(format!(
+                    "The new version is installed, but did not open: {}",
+                    e.details()
+                ));
+                self.toast(
+                    ToastKind::Error,
+                    "The new version did not open",
+                    e.to_string(),
+                );
+            }
+            UpdateMessage::CheckNow => {
+                let next = self.updates.updater.check_now();
+                self.follow_update(next);
+            }
+            UpdateMessage::SetCheck(on) => {
+                let next = self.updates.updater.set_check(on);
+                self.follow_update(next);
+            }
+            UpdateMessage::SetAuto(on) => {
+                let next = self.updates.updater.set_auto(on);
+                self.follow_update(next);
+            }
+            UpdateMessage::Update => {
+                self.updates.notes = false;
+                let next = self.updates.updater.update();
+                self.follow_update(next);
+            }
+            UpdateMessage::Cancel => self.updates.updater.cancel(),
+            UpdateMessage::Restart => {
+                if !self.updates.relaunching && !self.ask_before_discard(PendingDiscard::Restart) {
+                    self.restart();
+                }
+            }
+            UpdateMessage::Dismiss => {
+                self.updates.notes = false;
+                self.updates.updater.dismiss();
+            }
+            UpdateMessage::ToggleNotes => self.updates.notes = !self.updates.notes,
+        }
+        Task::none()
+    }
+
+    /// This version has shown that it starts, so what the last update left
+    /// behind can go. The check waits for that: both use the same folder.
+    fn updates_started(&mut self) {
+        if self.updates.updater.blocked().is_none() {
+            self.send(Request::CleanUpUpdate);
+        } else {
+            self.check_at_start();
+        }
+    }
+
+    pub(super) fn check_at_start(&mut self) {
+        let next = self.updates.updater.started(unix_now());
+        self.follow_update(next);
+    }
+
+    pub(super) fn update_checked(&mut self, result: Result<Release, UpdateError>) {
+        self.updates.notes = false;
+        let next = self.updates.updater.checked(unix_now(), result);
+        self.follow_update(next);
+    }
+
+    pub(super) fn update_prepared(&mut self, result: Result<(), UpdateError>) {
+        let next = self.updates.updater.prepared(result);
+        self.log_failed_update();
+        self.follow_update(next);
+    }
+
+    pub(super) fn update_installed(&mut self, result: Result<Version, UpdateError>) {
+        if let Ok(version) = &result {
+            self.log(format!("Installed Datadam {version}"));
+        }
+        let next = self.updates.updater.installed(result);
+        self.log_failed_update();
+        // Installing takes a moment, and the user may have gone on working.
+        let unasked = |tab: &TabId| !self.updates.agreed.contains(tab);
+        if matches!(next.job, Some(Job::Relaunch))
+            && self
+                .open_transactions(PendingDiscard::Restart)
+                .iter()
+                .any(unasked)
+        {
+            self.ask_before_discard(PendingDiscard::Restart);
+            return;
+        }
+        self.follow_update(next);
+    }
+
+    /// The new version runs: this one can go. Otherwise it stays as it is,
+    /// with its connections and transactions.
+    pub(super) fn update_relaunched(&mut self, result: Result<(), UpdateError>) -> Task<Message> {
+        self.updates.relaunching = false;
+        match result {
+            Ok(()) => self.quit(),
+            Err(e) => {
+                let next = self.updates.updater.relaunch_failed(e);
+                self.log_failed_update();
+                self.follow_update(next);
+                Task::none()
+            }
+        }
+    }
+
+    /// Restarts into the new version, after the question about transactions.
+    pub(super) fn restart(&mut self) {
+        self.updates.agreed = self.open_transactions(PendingDiscard::Restart);
+        let next = self.updates.updater.restart();
+        self.follow_update(next);
+    }
+
+    /// What updating still has to do when the app quits.
+    pub(super) fn finish_updates(&mut self) -> Option<Request> {
+        // The app would wait for a running download.
+        self.updates.updater.cancel();
+        matches!(self.updates.updater.state(), State::Staged(_)).then_some(Request::InstallUpdate)
+    }
+
+    fn log_failed_update(&mut self) {
+        if let State::Failed { error, .. } = self.updates.updater.state() {
+            let line = format!("Updating failed: {}", error.details());
+            self.log(line);
+        }
+    }
+
+    fn follow_update(&mut self, next: Next) {
+        if next.save
+            && let Err(e) = self.updates.store.save(self.updates.updater.settings())
+        {
+            self.log(format!("Saving the settings failed: {e}"));
+        }
+        match next.say {
+            Some(Say::UpToDate) => self.toast(
+                ToastKind::Success,
+                "Datadam is up to date",
+                format!("You have the newest version, {}.", version()),
+            ),
+            Some(Say::CheckFailed(e)) => {
+                self.log(format!("Could not check for updates: {}", e.details()));
+                self.toast(
+                    ToastKind::Error,
+                    "Could not check for updates",
+                    e.to_string(),
+                );
+            }
+            Some(Say::Log(line)) => self.log(line),
+            None => {}
+        }
+        match next.job {
+            Some(Job::Check) => self.send(Request::CheckUpdate),
+            Some(Job::Prepare(release, progress)) => {
+                self.send(Request::PrepareUpdate(release, progress));
+            }
+            Some(Job::Install) => self.send(Request::InstallUpdate),
+            Some(Job::Relaunch) if !self.updates.relaunching => {
+                self.updates.relaunching = true;
+                self.send(Request::RelaunchUpdate);
+            }
+            Some(Job::Relaunch) | None => {}
+        }
+    }
+}

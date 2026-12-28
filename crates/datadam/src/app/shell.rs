@@ -128,6 +128,7 @@ impl App {
                 .dialog
                 .as_ref()
                 .is_some_and(|d| matches!(d.test, TestState::Running))
+            || self.updates.is_busy()
     }
 
     /// Keeps frames coming for a one-shot animation of `ms` milliseconds.
@@ -213,7 +214,6 @@ impl App {
         iced::clipboard::write(text)
     }
 
-    /// Disconnects everything, then quits.
     /// Quits, after asking when that would roll back open transactions.
     pub(super) fn request_quit(&mut self) -> Task<Message> {
         if self.ask_before_discard(PendingDiscard::Quit) {
@@ -222,11 +222,16 @@ impl App {
         self.quit()
     }
 
+    /// Disconnects everything and installs a version that waits, then quits.
+    /// Nothing that fails here stops the quitting.
     pub(super) fn quit(&mut self) -> Task<Message> {
+        let install = self.finish_updates();
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();
         let closing = ids
             .into_iter()
-            .map(|id| Task::future(self.worker.run(Request::Disconnect(id))).discard());
+            .map(Request::Disconnect)
+            .chain(install)
+            .map(|req| Task::future(self.worker.run(req)).discard());
         Task::batch(closing).chain(iced::exit())
     }
 }

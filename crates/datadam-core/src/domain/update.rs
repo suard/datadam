@@ -10,6 +10,9 @@ use thiserror::Error;
 
 use crate::error::UpdateError;
 
+/// Where people find the releases. The updater looks under the same address.
+pub const RELEASES_URL: &str = "https://github.com/suard/nos-data-dam/releases";
+
 /// The largest download a release may ask for.
 const MAX_SIZE: u64 = 200 * 1024 * 1024;
 

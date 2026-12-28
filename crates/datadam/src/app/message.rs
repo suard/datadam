@@ -153,4 +153,6 @@ pub enum Message {
     /// Go ahead with `App::confirm_discard`, rolling back open transactions.
     ConfirmDiscard,
     CancelDiscard,
+    /// Updating Datadam itself.
+    Update(updates::UpdateMessage),
 }

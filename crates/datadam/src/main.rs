@@ -1,16 +1,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use datadam::app::App;
 use datadam::app::connector::DriverConnector;
+use datadam::app::updates::before_start;
+use datadam::app::{App, Message};
 use datadam::ui::style;
-use datadam_core::domain::{Blocked, Progress, Release, Settings, Version};
-use datadam_core::error::{ConfigError, UpdateError};
-use datadam_core::ports::{Installer, Ports, ReleaseSource, SettingsStore};
-use datadam_infra::{FileConfigStore, KeyringStore};
+use datadam_core::domain::{Blocked, Progress, Release, Version};
+use datadam_core::error::UpdateError;
+use datadam_core::ports::{Installer, Ports, ReleaseSource};
+use datadam_infra::{FileConfigStore, FileSettingsStore, KeyringStore};
 use datadam_mysql::MySqlConnector;
 use datadam_postgres::PgConnector;
-use iced::{Size, window};
+use iced::{Size, Task, window};
 
 /// The adapters the app runs with: the only place they are chosen.
 fn ports() -> Ports {
@@ -23,12 +24,11 @@ fn ports() -> Ports {
         config: Arc::new(FileConfigStore::system()),
         releases: Arc::new(NoUpdates),
         installer: Arc::new(NoUpdates),
-        settings: Arc::new(NoUpdates),
+        settings: Arc::new(FileSettingsStore::system()),
     }
 }
 
-/// Stands in for the update adapters until they exist: updating is blocked
-/// and settings are not kept.
+/// Stands in for the update adapters until they exist: updating is blocked.
 struct NoUpdates;
 
 impl NoUpdates {
@@ -79,18 +79,19 @@ impl Installer for NoUpdates {
     fn clean_up(&self) {}
 }
 
-impl SettingsStore for NoUpdates {
-    fn load(&self) -> Settings {
-        Settings::default()
-    }
-
-    fn save(&self, _: &Settings) -> Result<(), ConfigError> {
-        Err(ConfigError::NoLocation)
-    }
-}
-
 fn main() -> iced::Result {
-    iced::application(|| App::new(ports()), App::update, App::view)
+    let ports = ports();
+    // A new version that waits is installed first, and runs instead.
+    let Some(first) = before_start(&ports) else {
+        return Ok(());
+    };
+    let boot = move || {
+        // As a message, not a call: `App::update` must only run once the
+        // application has launched.
+        let first = Task::done(Message::Update(first.clone()));
+        (App::new(ports.clone()), first)
+    };
+    iced::application(boot, App::update, App::view)
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)

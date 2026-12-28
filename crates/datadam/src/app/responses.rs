@@ -29,12 +29,21 @@ impl App {
     }
 
     pub(super) fn on_response(&mut self, resp: Response) -> Task<Message> {
+        if let Response::UpdateRelaunched(result) = resp {
+            return self.update_relaunched(result);
+        }
         self.handle_response(resp);
         Task::none()
     }
 
     pub(super) fn handle_response(&mut self, resp: Response) {
         match resp {
+            Response::UpdateChecked(result) => self.update_checked(result),
+            Response::UpdatePrepared(result) => self.update_prepared(result),
+            Response::UpdateInstalled(result) => self.update_installed(result),
+            Response::UpdateCleanedUp => self.check_at_start(),
+            // Can quit the app: see `on_response`.
+            Response::UpdateRelaunched(_) => {}
             Response::ForeignKeys(conn, database, result) => {
                 if let Err(e) = &result {
                     self.log(format!("Loading foreign keys of {database} failed: {e}"));

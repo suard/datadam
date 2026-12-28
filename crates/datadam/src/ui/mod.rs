@@ -14,6 +14,7 @@ pub mod results;
 pub mod row_editor;
 pub mod style;
 pub mod tabs;
+pub mod updates;
 pub mod widgets;
 
 use iced::widget::{
@@ -54,7 +55,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .on_resize(8, Message::PaneResized)
     .spacing(3);
 
-    let mut layers = stack![column![menu_bar(), panes]];
+    let mut layers = stack![column![menu_bar(), updates::strip(app), panes]];
     // Always a layer, even when empty: widget state goes by position, so a
     // toast that comes or goes would reset the focus in an open dialog.
     layers = layers.push(if app.toasts.is_empty() {
@@ -110,6 +111,7 @@ fn menu_bar<'a>() -> Element<'a, Message> {
         ("File", Menu::File),
         ("SQL", Menu::Sql),
         ("View", Menu::View),
+        ("Help", Menu::Help),
     ];
     let width = 64.0;
     let buttons = row(entries.into_iter().enumerate().map(|(i, (label, menu))| {
@@ -406,7 +408,7 @@ fn statement_list<'a>(statements: &'a [String]) -> Element<'a, Message> {
         .into()
 }
 
-/// Asks before closing a tab, disconnecting or quitting rolls back open
+/// Asks before closing a tab, disconnecting, quitting or restarting rolls back open
 /// transactions.
 fn confirm_discard<'a>(app: &'a App, what: PendingDiscard) -> Element<'a, Message> {
     let tabs = app.open_transactions(what);
@@ -414,6 +416,7 @@ fn confirm_discard<'a>(app: &'a App, what: PendingDiscard) -> Element<'a, Messag
         PendingDiscard::CloseTab(_) => ("Close the tab?", "Roll back and close"),
         PendingDiscard::Disconnect(_) => ("Disconnect?", "Roll back and disconnect"),
         PendingDiscard::Quit => ("Quit Datadam?", "Roll back and quit"),
+        PendingDiscard::Restart => ("Restart Datadam?", "Roll back and restart"),
     };
     let note = match tabs.len() {
         1 => {
@@ -637,6 +640,7 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
             ));
             items
         }
+        Menu::Help => updates::help_menu(app),
         Menu::NewConnection => DriverKind::ALL
             .into_iter()
             .map(|kind| entry(kind.label(), Message::Do(Action::NewConnection(kind))))

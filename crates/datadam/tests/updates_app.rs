@@ -1,0 +1,805 @@
+//! Updating Datadam from within the app: the Help menu, the strip under the
+//! menu bar, installing on quit and restarting. The rules themselves are
+//! tested in `datadam_core::usecase::update`.
+
+use std::sync::Arc;
+
+use datadam::app::updates::{UpdateMessage, before_start, version};
+use datadam::app::{Action, App, Menu, Message, OpenMenu, PendingDiscard, TabKind};
+use datadam::worker::Response;
+use datadam_core::domain::{
+    Blocked, ConnectionConfig, DriverKind, Release, ServerInfo, Settings, Version,
+};
+use datadam_core::error::UpdateError;
+use datadam_core::ports::Ports;
+use datadam_core::testing::{FakeInstaller, FakeReleases, InstallerCall, MemorySettings};
+use datadam_core::usecase::update::State;
+use iced::{Point, Task};
+use iced_test::futures::futures::StreamExt;
+use iced_test::runtime::{Action as RuntimeAction, task};
+
+const NEW: &str = "99.0.0";
+
+fn new_version() -> Version {
+    NEW.parse().unwrap()
+}
+
+fn release() -> Release {
+    Release {
+        version: new_version(),
+        platform: "macos-arm64".into(),
+        file: "Datadam.zip".into(),
+        size: 9_123_456,
+        sha256: "0".repeat(64),
+        notes: "Exports are twice as fast".into(),
+    }
+}
+
+/// An app with fakes that the test can look into.
+struct Setup {
+    app: App,
+    ports: Ports,
+    releases: Arc<FakeReleases>,
+    installer: Arc<FakeInstaller>,
+    settings: Arc<MemorySettings>,
+}
+
+/// An app that can update, with `release()` published. Without animations: a
+/// menu that is still moving in would miss a click.
+fn setup_with(settings: Settings, blocked: Option<Blocked>) -> Setup {
+    let releases = Arc::new(FakeReleases::offering(release()));
+    let installer = Arc::new(FakeInstaller::default());
+    *installer.blocked.lock().unwrap() = blocked;
+    let store = Arc::new(MemorySettings::default());
+    *store.saved.lock().unwrap() = settings;
+    let ports = Ports {
+        releases: releases.clone(),
+        installer: installer.clone(),
+        settings: store.clone(),
+        ..datadam_core::testing::ports()
+    };
+    let mut app = App::new(ports.clone());
+    app.motion.enabled = false;
+    Setup {
+        app,
+        ports,
+        releases,
+        installer,
+        settings: store,
+    }
+}
+
+fn setup() -> Setup {
+    setup_with(Settings::default(), None)
+}
+
+fn auto() -> Settings {
+    Settings {
+        auto_update: true,
+        ..Settings::default()
+    }
+}
+
+/// Lets the worker do the task, and the app follow its answers to the end.
+/// Returns whether the app quit.
+async fn settle(app: &mut App, task: Task<Message>) -> bool {
+    let mut quit = false;
+    let mut tasks = vec![task];
+    while let Some(task) = tasks.pop() {
+        let Some(mut actions) = task::into_stream(task) else {
+            continue;
+        };
+        while let Some(action) = actions.next().await {
+            match action {
+                RuntimeAction::Output(message) => tasks.push(app.update(message)),
+                RuntimeAction::Exit => quit = true,
+                _ => {}
+            }
+        }
+    }
+    quit
+}
+
+fn update(app: &mut App, message: UpdateMessage) -> Task<Message> {
+    app.update(Message::Update(message))
+}
+
+fn answer(app: &mut App, response: Response) -> Task<Message> {
+    app.update(Message::Worker(response))
+}
+
+fn calls(setup: &Setup) -> Vec<InstallerCall> {
+    setup.installer.calls.lock().unwrap().clone()
+}
+
+fn simulator(app: &App) -> iced_test::Simulator<'_, Message> {
+    iced_test::Simulator::with_size(datadam::ui::style::settings(), (1280.0, 800.0), app.view())
+}
+
+fn shows(app: &App, text: &str) -> bool {
+    simulator(app).find(text).is_ok()
+}
+
+/// Clicks `label` and returns what it sends.
+fn click(app: &App, label: &str) -> Vec<Message> {
+    let mut ui = simulator(app);
+    ui.click(label).unwrap_or_else(|e| panic!("{label}: {e}"));
+    ui.into_messages().collect()
+}
+
+/// Clicks `label` and lets everything that follows happen. Returns whether
+/// the app quit.
+async fn press(app: &mut App, label: &str) -> bool {
+    let messages = click(app, label);
+    assert!(!messages.is_empty(), "{label} does nothing");
+    let mut quit = false;
+    for message in messages {
+        let task = app.update(message);
+        quit |= settle(app, task).await;
+    }
+    quit
+}
+
+const BUTTONS: [&str; 7] = [
+    "What's new",
+    "Update",
+    "Later",
+    "Cancel",
+    "Restart now",
+    "Try again",
+    "Copy link",
+];
+
+/// The strip shows this text and exactly these buttons, and they work.
+fn assert_strip(app: &App, text: &str, buttons: &[&str]) {
+    assert!(shows(app, text), "{text:?} is not shown");
+    for label in BUTTONS {
+        assert_eq!(shows(app, label), buttons.contains(&label), "{label}");
+    }
+    for label in buttons {
+        assert!(!click(app, label).is_empty(), "{label} does nothing");
+    }
+}
+
+/// The user asked for a check, and 99.0.0 was found.
+fn available_with(settings: Settings, blocked: Option<Blocked>) -> Setup {
+    let mut s = setup_with(settings, blocked);
+    let _ = update(&mut s.app, UpdateMessage::CheckNow);
+    let _ = answer(&mut s.app, Response::UpdateChecked(Ok(release())));
+    s
+}
+
+fn available() -> Setup {
+    available_with(Settings::default(), None)
+}
+
+fn preparing() -> Setup {
+    let mut s = available();
+    let _ = update(&mut s.app, UpdateMessage::Update);
+    s
+}
+
+fn staged() -> Setup {
+    let mut s = available_with(auto(), None);
+    let _ = answer(&mut s.app, Response::UpdatePrepared(Ok(())));
+    *s.installer.staged.lock().unwrap() = Some(new_version());
+    assert!(matches!(s.app.updates.updater.state(), State::Staged(_)));
+    s
+}
+
+fn installed() -> Setup {
+    let mut s = preparing();
+    let _ = answer(&mut s.app, Response::UpdatePrepared(Ok(())));
+    let _ = answer(&mut s.app, Response::UpdateInstalled(Ok(new_version())));
+    s
+}
+
+/// Connects and runs a write in a new SQL tab, which leaves a transaction open.
+fn open_transaction(app: &mut App) -> u64 {
+    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
+    c.password = "secret".into();
+    let conn = c.id;
+    app.config.upsert(c);
+    let _ = answer(
+        app,
+        Response::Connected(
+            conn,
+            Ok(ServerInfo {
+                version: "11.4.5-MariaDB".into(),
+                flavor: DriverKind::MariaDb,
+            }),
+        ),
+    );
+    let sql = "UPDATE t SET a = 1 WHERE id = 1";
+    let _ = app.update(Message::Do(Action::OpenSql {
+        conn,
+        database: None,
+        sql: sql.into(),
+    }));
+    let tab = app.active_tab.unwrap();
+    let _ = app.update(Message::Run { tab, script: true });
+    let _ = answer(
+        app,
+        Response::QueryDone {
+            tab,
+            sql: sql.into(),
+            result: Ok(vec![]),
+            lost_session: false,
+            in_transaction: Some(true),
+        },
+    );
+    assert!(has_open_transaction(app, tab));
+    tab
+}
+
+fn has_open_transaction(app: &App, tab: u64) -> bool {
+    app.tab(tab)
+        .is_some_and(|t| matches!(&t.kind, TabKind::Sql(s) if s.tx.open))
+}
+
+// The strip
+
+#[test]
+fn nothing_shows_until_there_is_something_to_say() {
+    let mut s = setup();
+    assert!(BUTTONS.iter().all(|label| !shows(&s.app, label)));
+    let _ = update(&mut s.app, UpdateMessage::CheckNow);
+    assert!(BUTTONS.iter().all(|label| !shows(&s.app, label)));
+}
+
+#[test]
+fn an_available_version_is_offered() {
+    assert_strip(
+        &available().app,
+        "Datadam 99.0.0 is available",
+        &["What's new", "Update", "Later"],
+    );
+}
+
+#[test]
+fn a_translocated_copy_says_where_to_move_it() {
+    let s = available_with(Settings::default(), Some(Blocked::Translocated));
+    assert_strip(
+        &s.app,
+        "Datadam 99.0.0 is available. Move Datadam to your Applications folder with Finder and \
+         open it there to update.",
+        &["What's new", "Later"],
+    );
+}
+
+#[test]
+fn a_copy_that_may_not_be_changed_gives_the_link() {
+    let blocked = Blocked::NotWritable("/Applications".into());
+    let s = available_with(Settings::default(), Some(blocked));
+    assert_strip(
+        &s.app,
+        "Datadam 99.0.0 is available, but you may not change /Applications. Download it from the \
+         releases page.",
+        &["What's new", "Copy link", "Later"],
+    );
+    assert!(matches!(
+        &click(&s.app, "Copy link")[..],
+        [Message::Copy(link, _)] if link.starts_with("https://") && link.ends_with("/releases")
+    ));
+}
+
+#[test]
+fn a_download_shows_how_far_it_is_and_can_be_cancelled() {
+    let mut s = preparing();
+    let State::Preparing { progress, .. } = s.app.updates.updater.state() else {
+        panic!()
+    };
+    let progress = progress.clone();
+    progress.add(4_300_000);
+    assert_strip(
+        &s.app,
+        "Downloading Datadam 99.0.0… 4.1 of 8.7 MB",
+        &["Cancel"],
+    );
+    for message in click(&s.app, "Cancel") {
+        let _ = s.app.update(message);
+    }
+    assert!(progress.is_cancelled());
+    assert!(click(&s.app, "Cancel").is_empty(), "it is stopping already");
+    let _ = answer(
+        &mut s.app,
+        Response::UpdatePrepared(Err(UpdateError::Cancelled)),
+    );
+    assert!(shows(&s.app, "Datadam 99.0.0 is available"));
+}
+
+#[test]
+fn installing_has_no_buttons() {
+    let mut s = preparing();
+    let _ = answer(&mut s.app, Response::UpdatePrepared(Ok(())));
+    assert_strip(&s.app, "Installing Datadam 99.0.0…", &[]);
+}
+
+#[test]
+fn a_staged_version_waits_for_the_quit() {
+    assert_strip(
+        &staged().app,
+        "Datadam 99.0.0 is ready. It is installed when you quit.",
+        &["What's new", "Restart now", "Later"],
+    );
+}
+
+#[test]
+fn an_installed_version_asks_for_a_restart() {
+    assert_strip(
+        &installed().app,
+        "Datadam 99.0.0 is installed. Restart to use it.",
+        &["Restart now", "Later"],
+    );
+}
+
+#[test]
+fn every_failure_has_its_reason_and_its_details_are_in_the_log() {
+    for (error, reason, detail) in [
+        (
+            UpdateError::Unreachable("dns".into()),
+            "The update server could not be reached",
+            "dns",
+        ),
+        (
+            UpdateError::NoRelease,
+            "No release has been published yet",
+            "",
+        ),
+        (
+            UpdateError::Server("HTTP 500".into()),
+            "The update server gave an unexpected answer",
+            "HTTP 500",
+        ),
+        (
+            UpdateError::Untrusted("hash".into()),
+            "The download could not be verified, so it was not installed",
+            "hash",
+        ),
+        (UpdateError::DiskFull, "There is not enough disk space", ""),
+        (UpdateError::Busy, "Another Datadam is updating", ""),
+        (
+            UpdateError::Install("ditto failed.".into()),
+            "ditto failed",
+            "ditto",
+        ),
+    ] {
+        let mut s = preparing();
+        let _ = answer(&mut s.app, Response::UpdatePrepared(Err(error)));
+        assert_strip(
+            &s.app,
+            &format!("Updating failed: {reason}. You can keep using this version."),
+            &["Try again", "Later"],
+        );
+        let line = s.app.log.last().unwrap();
+        assert!(line.contains(reason) && line.contains(detail), "{line}");
+    }
+}
+
+#[test]
+fn whats_new_unfolds_the_notes() {
+    let mut s = available();
+    let keychain = "After an update macOS may ask for your keychain password again.";
+    assert!(!shows(&s.app, "Exports are twice as fast"));
+    for message in click(&s.app, "What's new") {
+        let _ = s.app.update(message);
+    }
+    assert!(shows(&s.app, "Exports are twice as fast") && shows(&s.app, keychain));
+    for message in click(&s.app, "What's new") {
+        let _ = s.app.update(message);
+    }
+    assert!(!shows(&s.app, "Exports are twice as fast") && !shows(&s.app, keychain));
+}
+
+#[test]
+fn long_notes_leave_room_for_the_work() {
+    let mut s = setup();
+    let _ = update(&mut s.app, UpdateMessage::CheckNow);
+    let long = Release {
+        notes: "A line\n".repeat(500) + "The end",
+        ..release()
+    };
+    let _ = answer(&mut s.app, Response::UpdateChecked(Ok(long)));
+    let _ = update(&mut s.app, UpdateMessage::ToggleNotes);
+    let mut ui = simulator(&s.app);
+    let below = ui
+        .find("After an update macOS may ask for your keychain password again.")
+        .unwrap();
+    assert!(below.bounds().y < 300.0, "{:?}", below.bounds());
+}
+
+#[test]
+fn later_hides_the_strip_and_a_check_brings_it_back() {
+    let mut s = staged();
+    for message in click(&s.app, "Later") {
+        let _ = s.app.update(message);
+    }
+    assert!(!shows(&s.app, "Restart now"));
+    let _ = update(&mut s.app, UpdateMessage::CheckNow);
+    assert!(shows(&s.app, "Restart now"));
+}
+
+/// Widget state goes by position, so a strip that comes must not move what
+/// is around it.
+#[test]
+fn an_open_dialog_keeps_its_focus_when_the_strip_comes() {
+    use iced_test::core::renderer::Headless;
+    use iced_test::core::widget::operation::focusable;
+    use iced_test::core::{Size, clipboard, mouse};
+    use iced_test::runtime::{UserInterface, user_interface::Cache};
+
+    let mut s = setup();
+    let _ = s
+        .app
+        .update(Message::Do(Action::NewConnection(DriverKind::MySql)));
+    let size = Size::new(1280.0, 800.0);
+    let mut renderer = iced_test::futures::futures::executor::block_on(
+        <iced::Renderer as Headless>::new(iced::Font::DEFAULT, 14.0.into(), None),
+    )
+    .unwrap();
+
+    let mut ui = UserInterface::build(s.app.view(), size, Cache::default(), &mut renderer);
+    let name = datadam::ui::connection_dialog::name_input_id();
+    ui.operate(&renderer, &mut focusable::focus::<()>(name));
+    let cache = ui.into_cache();
+
+    let _ = update(&mut s.app, UpdateMessage::CheckNow);
+    let _ = answer(&mut s.app, Response::UpdateChecked(Ok(release())));
+    assert!(s.app.updates.updater.notice());
+
+    let mut ui = UserInterface::build(s.app.view(), size, cache, &mut renderer);
+    let mut messages = Vec::new();
+    let events: Vec<_> = iced_test::simulator::typewrite("a").collect();
+    let _ = ui.update(
+        &events,
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    assert!(
+        messages.iter().any(|m| matches!(m, Message::Dialog(_))),
+        "{messages:?}"
+    );
+}
+
+// The Help menu
+
+fn help(app: &mut App) {
+    app.menu = Some(OpenMenu {
+        menu: Menu::Help,
+        at: Point::new(200.0, 32.0),
+        opened: std::time::Instant::now(),
+    });
+}
+
+const CHECK: &str = "Check for updates…";
+
+/// Whether a menu entry is greyed out: a click only closes the menu.
+fn greyed_out(app: &App, label: &str) -> bool {
+    !click(app, label)
+        .iter()
+        .any(|m| matches!(m, Message::Update(_)))
+}
+
+#[test]
+fn the_menu_bar_has_help() {
+    assert!(matches!(
+        click(&setup().app, "Help")[..],
+        [Message::ShowMenuAt(Menu::Help, _)]
+    ));
+}
+
+#[test]
+fn the_help_menu_checks_and_shows_the_version() {
+    let mut s = setup();
+    help(&mut s.app);
+    let version = format!("Datadam {}", version());
+    assert!(shows(&s.app, &version));
+    assert!(greyed_out(&s.app, &version));
+    for message in click(&s.app, CHECK) {
+        let _ = s.app.update(message);
+    }
+    assert!(s.app.menu.is_none());
+    assert!(matches!(
+        s.app.updates.updater.state(),
+        State::Checking { asked: true }
+    ));
+    // A second check waits for the first one.
+    help(&mut s.app);
+    assert!(greyed_out(&s.app, CHECK));
+}
+
+#[test]
+fn the_help_menu_changes_the_settings() {
+    let mut s = setup();
+    help(&mut s.app);
+    for message in click(&s.app, "    Update automatically") {
+        let _ = s.app.update(message);
+    }
+    assert!(s.app.menu.is_none());
+    assert_eq!(*s.settings.saved.lock().unwrap(), auto());
+    help(&mut s.app);
+    assert!(shows(&s.app, "✔ Update automatically"));
+    for message in click(&s.app, "✔ Check automatically") {
+        let _ = s.app.update(message);
+    }
+    let saved = s.settings.saved.lock().unwrap().clone();
+    assert!(!saved.check_updates && saved.auto_update);
+    help(&mut s.app);
+    assert!(shows(&s.app, "    Check automatically"));
+}
+
+#[test]
+fn a_blocked_copy_says_why_in_the_help_menu() {
+    for (blocked, reason) in [
+        (Blocked::NoKey, "Updates: no signing key"),
+        (Blocked::Platform, "Updates: not on this system"),
+        (Blocked::NotBundled, "Updates: only in Datadam.app"),
+    ] {
+        let mut s = setup_with(Settings::default(), Some(blocked));
+        help(&mut s.app);
+        for label in [
+            CHECK,
+            "✔ Check automatically",
+            "    Update automatically",
+            reason,
+        ] {
+            assert!(greyed_out(&s.app, label), "{label} works");
+        }
+    }
+    for blocked in [Blocked::Translocated, Blocked::NotWritable("/x".into())] {
+        let mut s = setup_with(Settings::default(), Some(blocked));
+        help(&mut s.app);
+        assert!(!greyed_out(&s.app, CHECK));
+    }
+}
+
+#[test]
+fn a_source_that_is_not_ready_blocks_too() {
+    let releases = FakeReleases::default();
+    *releases.blocked.lock().unwrap() = Some(Blocked::NoKey);
+    let app = App::new(Ports {
+        releases: Arc::new(releases),
+        installer: Arc::new(FakeInstaller::default()),
+        ..datadam_core::testing::ports()
+    });
+    assert_eq!(app.updates.updater.blocked(), Some(&Blocked::NoKey));
+}
+
+// Checking
+
+#[tokio::test]
+async fn an_asked_check_always_gets_an_answer() {
+    let mut s = setup();
+    s.releases.release.lock().unwrap().as_mut().unwrap().version = version();
+    let task = update(&mut s.app, UpdateMessage::CheckNow);
+    settle(&mut s.app, task).await;
+    let toast = s.app.toasts.last().unwrap();
+    assert_eq!(toast.title, "Datadam is up to date");
+    let body = format!("You have the newest version, {}.", version());
+    assert_eq!(toast.body, body);
+
+    *s.releases.latest_error.lock().unwrap() = Some(UpdateError::Unreachable("dns".into()));
+    let task = update(&mut s.app, UpdateMessage::CheckNow);
+    settle(&mut s.app, task).await;
+    let toast = s.app.toasts.last().unwrap();
+    assert_eq!(toast.title, "Could not check for updates");
+    assert_eq!(toast.body, "The update server could not be reached");
+    assert!(s.app.log.last().unwrap().contains("dns"));
+}
+
+#[tokio::test]
+async fn a_start_checks_and_only_offers_the_new_version() {
+    let mut s = setup();
+    let task = update(&mut s.app, UpdateMessage::Started);
+    assert!(!settle(&mut s.app, task).await);
+    assert!(matches!(s.app.updates.updater.state(), State::Available(_)));
+    assert!(s.releases.fetched.lock().unwrap().is_empty());
+    assert!(s.settings.saved.lock().unwrap().last_check.is_some());
+    // What the last update left behind is gone: this version has started.
+    assert_eq!(calls(&s), [InstallerCall::CleanUp]);
+}
+
+#[tokio::test]
+async fn a_failed_check_at_the_start_is_only_logged() {
+    let mut s = setup();
+    *s.releases.latest_error.lock().unwrap() = Some(UpdateError::Unreachable("dns".into()));
+    let task = update(&mut s.app, UpdateMessage::Started);
+    settle(&mut s.app, task).await;
+    assert!(s.app.toasts.is_empty());
+    assert!(s.app.log.last().unwrap().contains("dns"));
+}
+
+#[tokio::test]
+async fn a_start_keeps_a_version_that_is_staged() {
+    let mut s = setup();
+    *s.installer.staged.lock().unwrap() = Some(new_version());
+    let task = update(&mut s.app, UpdateMessage::Started);
+    settle(&mut s.app, task).await;
+    assert!(!calls(&s).contains(&InstallerCall::CleanUp));
+}
+
+// Updating
+
+#[tokio::test]
+async fn one_click_updates_and_another_restarts() {
+    use InstallerCall::{Begin, Install, Relaunch, Stage};
+    let mut s = available();
+    assert!(!press(&mut s.app, "Update").await);
+    assert!(shows(
+        &s.app,
+        "Datadam 99.0.0 is installed. Restart to use it."
+    ));
+    assert_eq!(calls(&s), [Begin, Stage, Install]);
+    assert!(press(&mut s.app, "Restart now").await, "it quits");
+    assert_eq!(calls(&s), [Begin, Stage, Install, Relaunch]);
+}
+
+#[tokio::test]
+async fn an_automatic_update_installs_on_quit_and_never_restarts_by_itself() {
+    use InstallerCall::{Begin, CleanUp, Install, Stage};
+    let mut s = setup_with(auto(), None);
+    let task = update(&mut s.app, UpdateMessage::Started);
+    assert!(!settle(&mut s.app, task).await);
+    assert_eq!(calls(&s), [CleanUp, Begin, Stage]);
+    let task = s.app.update(Message::CloseRequested);
+    assert!(settle(&mut s.app, task).await);
+    assert_eq!(calls(&s), [CleanUp, Begin, Stage, Install]);
+}
+
+#[tokio::test]
+async fn a_failed_install_does_not_stop_quitting() {
+    let mut s = staged();
+    let busy = (InstallerCall::Install, UpdateError::Busy);
+    *s.installer.failing.lock().unwrap() = Some(busy);
+    let task = s.app.update(Message::CloseRequested);
+    assert!(settle(&mut s.app, task).await);
+    assert_eq!(calls(&s), [InstallerCall::Install]);
+}
+
+#[tokio::test]
+async fn quitting_stops_a_download() {
+    let mut s = preparing();
+    let State::Preparing { progress, .. } = s.app.updates.updater.state() else {
+        panic!()
+    };
+    let progress = progress.clone();
+    let task = s.app.update(Message::CloseRequested);
+    assert!(progress.is_cancelled());
+    assert!(settle(&mut s.app, task).await);
+    assert!(calls(&s).is_empty(), "nothing to install");
+}
+
+// Restarting
+
+#[tokio::test]
+async fn a_restart_installs_a_staged_version_first() {
+    let mut s = staged();
+    assert!(press(&mut s.app, "Restart now").await);
+    assert_eq!(calls(&s), [InstallerCall::Install, InstallerCall::Relaunch]);
+}
+
+#[tokio::test]
+async fn a_restart_with_an_open_transaction_asks_first() {
+    let mut s = staged();
+    let tab = open_transaction(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert_eq!(s.app.confirm_discard, Some(PendingDiscard::Restart));
+    assert!(shows(&s.app, "Restart Datadam?"));
+    assert!(calls(&s).is_empty());
+
+    let _ = s.app.update(Message::CancelDiscard);
+    assert!(has_open_transaction(&s.app, tab));
+    assert!(calls(&s).is_empty());
+
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(press(&mut s.app, "Roll back and restart").await);
+    assert_eq!(calls(&s), [InstallerCall::Install, InstallerCall::Relaunch]);
+}
+
+#[tokio::test]
+async fn a_failed_install_or_relaunch_keeps_connections_and_transactions() {
+    for (call, again) in [
+        (InstallerCall::Install, true),
+        // The new version is on disk: there is nothing to try again.
+        (InstallerCall::Relaunch, false),
+    ] {
+        let mut s = staged();
+        let tab = open_transaction(&mut s.app);
+        let conn = s.app.tab(tab).unwrap().conn;
+        let error = UpdateError::Install("No permission".into());
+        *s.installer.failing.lock().unwrap() = Some((call, error));
+        assert!(!press(&mut s.app, "Restart now").await);
+        assert!(
+            !press(&mut s.app, "Roll back and restart").await,
+            "{call:?}"
+        );
+        assert!(has_open_transaction(&s.app, tab));
+        assert!(s.app.conns[&conn].is_connected());
+        assert!(shows(
+            &s.app,
+            "Updating failed: No permission. You can keep using this version."
+        ));
+        assert_eq!(shows(&s.app, "Try again"), again);
+        assert!(s.app.log.last().unwrap().contains("No permission"));
+    }
+}
+
+#[test]
+fn a_transaction_opened_while_installing_is_asked_about() {
+    let mut s = staged();
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    open_transaction(&mut s.app);
+    let _ = answer(&mut s.app, Response::UpdateInstalled(Ok(new_version())));
+    assert_eq!(s.app.confirm_discard, Some(PendingDiscard::Restart));
+    assert!(!s.app.updates.relaunching);
+    let _ = s.app.update(Message::ConfirmDiscard);
+    assert!(s.app.updates.relaunching);
+}
+
+#[tokio::test]
+async fn a_second_restart_click_does_not_start_two_copies() {
+    let mut s = installed();
+    let first = update(&mut s.app, UpdateMessage::Restart);
+    assert!(click(&s.app, "Restart now").is_empty());
+    let second = update(&mut s.app, UpdateMessage::Restart);
+    settle(&mut s.app, second).await;
+    assert!(calls(&s).is_empty());
+    assert!(settle(&mut s.app, first).await);
+    assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+}
+
+// Before the window opens
+
+/// `before_start` with a staged version.
+fn started_with_staged(failing: Option<InstallerCall>) -> (Option<UpdateMessage>, Setup) {
+    let s = setup_with(auto(), None);
+    *s.installer.staged.lock().unwrap() = Some(new_version());
+    *s.installer.failing.lock().unwrap() =
+        failing.map(|call| (call, UpdateError::Install("No permission".into())));
+    (before_start(&s.ports), s)
+}
+
+#[test]
+fn a_normal_start_opens_the_window() {
+    let s = setup();
+    assert!(matches!(
+        before_start(&s.ports),
+        Some(UpdateMessage::Started)
+    ));
+    assert!(calls(&s).is_empty());
+}
+
+#[test]
+fn a_start_with_a_staged_version_installs_it_and_starts_that() {
+    let (first, s) = started_with_staged(None);
+    assert!(first.is_none(), "this process stops");
+    assert_eq!(calls(&s), [InstallerCall::Install, InstallerCall::Relaunch]);
+}
+
+#[tokio::test]
+async fn a_staged_version_that_does_not_install_is_reported() {
+    let (first, mut s) = started_with_staged(Some(InstallerCall::Install));
+    let first = first.expect("this version goes on");
+    assert!(matches!(first, UpdateMessage::StartFailed(_)));
+    let task = update(&mut s.app, first);
+    let toast = s.app.toasts.last().unwrap();
+    assert_eq!(toast.title, "Could not install the update");
+    assert_eq!(toast.body, "No permission");
+    // The rest of the start goes on as usual.
+    settle(&mut s.app, task).await;
+    assert!(!s.releases.fetched.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_version_that_does_not_start_keeps_the_old_one_on_disk() {
+    let (first, mut s) = started_with_staged(Some(InstallerCall::Relaunch));
+    let first = first.expect("this version goes on");
+    assert!(matches!(first, UpdateMessage::NotRelaunched(_)));
+    let task = update(&mut s.app, first);
+    settle(&mut s.app, task).await;
+    assert_eq!(s.app.toasts.last().unwrap().body, "No permission");
+    assert!(!calls(&s).contains(&InstallerCall::CleanUp));
+    assert!(s.releases.fetched.lock().unwrap().is_empty());
+}
