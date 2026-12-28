@@ -29,6 +29,7 @@ use iced::widget::pane_grid::{self, Axis, Configuration};
 use iced::widget::{Id, scrollable, text_editor};
 use iced::{Element, Event, Point, Subscription, Task, Theme, event, window};
 
+use crate::platform::Logout;
 use crate::ui;
 use crate::ui::anim::Motion;
 use crate::ui::connection_dialog::{
@@ -127,6 +128,10 @@ pub struct App {
     /// Closing a tab, disconnecting or quiting would roll back open
     /// transactions: waiting for the user's go-ahead.
     pub confirm_discard: Option<PendingDiscard>,
+    /// macOS holds up a logout until this gets its answer.
+    logout: Option<Logout>,
+    /// Quitting has been agreed to and is under way.
+    quitting: bool,
     /// Shift/Cmd state, for Shift+click in the result grid.
     modifiers: keyboard::Modifiers,
     /// Whether the Dock icon has been set (macOS; done once the app runs).
@@ -211,6 +216,8 @@ impl App {
             password_prompt: None,
             confirm_run: None,
             confirm_discard: None,
+            logout: None,
+            quitting: false,
             modifiers: keyboard::Modifiers::default(),
             log: Vec::new(),
             panes,
@@ -277,6 +284,7 @@ impl App {
             // Done here rather than at startup: macOS would reset an icon set
             // before the application finished launching.
             crate::platform::set_app_icon();
+            crate::platform::watch_quitting();
             self.icon_set = true;
         }
         self.motion.now = match message {
@@ -297,6 +305,7 @@ impl App {
                 | Message::ToggleAnimations
                 | Message::SetTheme(_)
                 | Message::CloseRequested
+                | Message::QuitRequested(_)
                 | Message::Update(
                     UpdateMessage::CheckNow
                         | UpdateMessage::SetCheck(_)
@@ -307,6 +316,7 @@ impl App {
         }
 
         let task = self.handle(message);
+        self.release_logout();
         // An export dialog whose rows changed (new result, sort, closed tab)
         // would export the wrong cells: close it.
         if self.export_dialog.is_some() && self.export_source().is_none() {
@@ -322,6 +332,8 @@ impl App {
             Message::DismissToast(id) => self.dismiss_toast(id),
             Message::ToggleAnimations => self.toggle_animations(),
             Message::CloseRequested => self.request_quit(),
+            Message::QuitRequested(logout) => self.system_quit(logout),
+            Message::Exit => self.exit(),
             Message::NavKey { key, shift } => self.nav_key(key, shift),
             Message::PaneClicked(pane) => self.pane_clicked(pane),
             Message::Escape => self.escape(),

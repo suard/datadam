@@ -877,6 +877,7 @@ dependencies = [
  "datadam-postgres",
  "iced",
  "iced_test",
+ "iced_winit",
  "jiff",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

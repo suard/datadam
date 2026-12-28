@@ -27,6 +27,8 @@ impl App {
     pub(super) fn escape(&mut self) -> Task<Message> {
         if self.menu.is_some() {
             self.menu = None;
+        } else if self.confirm_discard.is_some() {
+            self.confirm_discard = None;
         } else if self.fk_peek.is_some() {
             self.fk_peek = None;
         } else if self.dialog.is_some() {
@@ -35,8 +37,6 @@ impl App {
             return self.update(Message::PromptCancel);
         } else if self.confirm_run.is_some() {
             self.confirm_run = None;
-        } else if self.confirm_discard.is_some() {
-            self.confirm_discard = None;
         } else if self.export_dialog.is_some() {
             self.export_dialog = None;
         } else if self.confirm_delete.is_some() && !self.deleting {
@@ -109,6 +109,8 @@ impl App {
             window::close_requests().map(|_| Message::CloseRequested),
             event::listen_with(shortcut),
         ];
+        #[cfg(target_os = "macos")]
+        subs.push(Subscription::run(crate::platform::quit_requests).map(Message::QuitRequested));
         let waiting = self.is_busy() || !self.toasts.is_empty();
         if self.motion.enabled && (waiting || self.motion.now < self.animate_until) {
             // Draw every frame while something moves.
@@ -216,15 +218,41 @@ impl App {
 
     /// Quits, after asking when that would roll back open transactions.
     pub(super) fn request_quit(&mut self) -> Task<Message> {
-        if self.ask_before_discard(PendingDiscard::Quit) {
+        if self.quitting || self.ask_before_discard(PendingDiscard::Quit) {
             return Task::none();
         }
         self.quit()
     }
 
+    /// Like the close button, but Datadam may be hidden, minimized or behind
+    /// other windows, where nobody would see the question.
+    pub(super) fn system_quit(&mut self, logout: Option<Logout>) -> Task<Message> {
+        if logout.is_some() {
+            self.logout = logout;
+        }
+        let quit = self.request_quit();
+        if self.confirm_discard != Some(PendingDiscard::Quit) {
+            return quit;
+        }
+        crate::platform::come_forward();
+        window::latest().and_then(|id| window::minimize(id, false))
+    }
+
+    /// Cancels a waiting logout once nothing here leads to quitting any more,
+    /// however the question went away.
+    pub(super) fn release_logout(&mut self) {
+        if !self.quitting
+            && self.confirm_discard != Some(PendingDiscard::Quit)
+            && let Some(logout) = self.logout.take()
+        {
+            logout.answer(false);
+        }
+    }
+
     /// Disconnects everything and installs a version that waits, then quits.
     /// Nothing that fails here stops the quitting.
     pub(super) fn quit(&mut self) -> Task<Message> {
+        self.quitting = true;
         let install = self.finish_updates();
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();
         let closing = ids
@@ -232,6 +260,18 @@ impl App {
             .map(Request::Disconnect)
             .chain(install)
             .map(|req| Task::future(self.worker.run(req)).discard());
-        Task::batch(closing).chain(iced::exit())
+        Task::batch(closing).chain(Task::done(Message::Exit))
+    }
+
+    /// The end. For a logout macOS ends the app itself: that is how it knows
+    /// that it can go on.
+    pub(super) fn exit(&mut self) -> Task<Message> {
+        match self.logout.take() {
+            Some(logout) => {
+                logout.answer(true);
+                Task::none()
+            }
+            None => iced::exit(),
+        }
     }
 }

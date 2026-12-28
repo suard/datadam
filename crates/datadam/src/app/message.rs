@@ -50,7 +50,12 @@ pub enum Message {
     Frame(Instant),
     DismissToast(u64),
     ToggleAnimations,
+    /// The close button, or Quit in the File menu.
     CloseRequested,
+    /// The system wants Datadam to quit; with a [`Logout`] it waits for that.
+    QuitRequested(Option<Logout>),
+    /// Everything that had to happen before quitting is done.
+    Exit,
     Escape,
     Do(Action),
     /// Opens a context menu at the mouse cursor.

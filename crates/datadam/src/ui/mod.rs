@@ -90,15 +90,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
         let shown = app.motion.progress(Some(run.asked), 220);
         layers = layers.push(modal(confirm_run(app, run), shown));
     }
-    if let Some(what) = app.confirm_discard {
-        layers = layers.push(modal(confirm_discard(app, what), 1.0));
-    }
     if let Some((_, key, asked)) = &app.confirm_delete {
         let shown = app.motion.progress(Some(*asked), 220);
         layers = layers.push(modal(confirm_delete(app, key), shown));
     }
     if let Some(peek) = &app.fk_peek {
         layers = layers.push(fk_peek::view(app, peek));
+    }
+    // Quitting can be asked at any moment, so its question is on top.
+    if let Some(what) = app.confirm_discard {
+        layers = layers.push(modal(confirm_discard(app, what), 1.0));
     }
     if let Some(open) = &app.menu {
         layers = layers.push(popup_menu(app, open));

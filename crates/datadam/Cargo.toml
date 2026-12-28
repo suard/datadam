@@ -17,9 +17,20 @@ tokio.workspace = true
 [dev-dependencies]
 datadam-core = { workspace = true, features = ["test-support"] }
 iced_test.workspace = true
+
+# `quit_hook` needs the main thread, which `cargo test` keeps for itself.
+[[test]]
+name = "quit_hook"
+harness = false
+
 # Sets the Dock icon at runtime: macOS ignores window icons and only reads an
-# app bundle's icon, so a plain binary would show the generic "exec" icon.
+# app bundle's icon, so a plain binary would show the generic "exec" icon. And
+# hears from macOS that the app has to quit.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSAppleEventDescriptor", "NSAppleEventManager"] }
+
+# For `quit_hook`: the winit that iced uses, whichever version that is.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+iced_winit = "0.14"
