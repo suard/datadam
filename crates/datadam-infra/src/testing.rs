@@ -56,7 +56,7 @@ pub fn release(version: &str, zip: &[u8]) -> Release {
         platform: "macos-arm64".into(),
         file: format!("Datadam-{version}-macos-arm64.zip"),
         size: zip.len() as u64,
-        sha256: hash.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
+        sha256: envelope::hex(hash.as_ref()),
         notes: "- Faster".into(),
     }
 }

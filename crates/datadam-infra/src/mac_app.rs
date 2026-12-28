@@ -9,12 +9,16 @@
 //! .datadam-update/ready/Datadam.app      complete and checked: the staged version
 //! .datadam-update/previous/Datadam.app   the old version, after the swap
 //! ```
+//!
+//! That folder may be in a place where other users can make files too, such as
+//! `/Users/Shared`. So it is only used when it is this user's own: otherwise
+//! someone else could plant an app in it, or have files elsewhere deleted.
 
 use std::ffi::{CString, OsStr};
-use std::fs::{File, TryLockError};
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{Error, ErrorKind};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -29,6 +33,8 @@ const APP: &str = "Datadam.app";
 
 pub struct MacInstaller {
     bundle: Option<PathBuf>,
+    /// The version of this process, which can be older than the app on disk.
+    running: Option<Version>,
     held: Mutex<Option<Held>>,
 }
 
@@ -50,6 +56,7 @@ impl MacInstaller {
     pub fn at(bundle: Option<PathBuf>) -> Self {
         Self {
             bundle,
+            running: env!("CARGO_PKG_VERSION").parse().ok(),
             held: Mutex::default(),
         }
     }
@@ -58,7 +65,11 @@ impl MacInstaller {
         let blocked = || failed(Blocked::NotBundled.to_string());
         let bundle = self.bundle.as_deref().ok_or_else(blocked)?;
         let root = bundle.parent().ok_or_else(blocked)?.join(".datadam-update");
-        Ok(Places { bundle, root })
+        Ok(Places {
+            bundle,
+            root,
+            running: self.running,
+        })
     }
 
     fn held(&self) -> MutexGuard<'_, Option<Held>> {
@@ -70,7 +81,12 @@ impl MacInstaller {
         let mut held = self.held();
         let thread = std::thread::current().id();
         match &*held {
-            Some(held) if held.thread == thread => return Ok(()),
+            Some(held) if held.thread == thread => {
+                return match own_folder(&places.root)? {
+                    true => Ok(()),
+                    false => Err(failed("The folder of the update is gone")),
+                };
+            }
             Some(_) => return Err(UpdateError::Busy),
             None => {}
         }
@@ -93,6 +109,7 @@ impl MacInstaller {
 struct Places<'a> {
     bundle: &'a Path,
     root: PathBuf,
+    running: Option<Version>,
 }
 
 impl Places<'_> {
@@ -108,16 +125,36 @@ impl Places<'_> {
         self.root.join("previous")
     }
 
+    /// Whether `previous` holds the last version that worked, now that
+    /// `on_disk` is in place: nobody has started that one yet, or it is
+    /// damaged. Its own first start cleans up.
+    fn keeps_previous(&self, on_disk: Option<Version>) -> bool {
+        self.previous().join(APP).exists() && (on_disk.is_none() || on_disk > self.running)
+    }
+
     fn lock(&self) -> Result<File, UpdateError> {
         let path = self.root.join("lock");
         let failure = |e: Error| disk_error("Locking", &path, &e);
         // Another Datadam that cleans up removes the file. A lock on a file
         // that is gone keeps nobody out, so then it starts again.
         for _ in 0..100 {
-            make_dir(&self.root)?;
-            let file = match File::create(&path) {
+            make_private_dir(&self.root)?;
+            if !own_folder(&self.root)? {
+                continue;
+            }
+            let opened = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path);
+            let file = match opened {
                 Ok(file) => file,
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                // Both can mean that the folder was removed just now.
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => {
+                    continue;
+                }
                 Err(e) => return Err(failure(e)),
             };
             match file.try_lock() {
@@ -166,7 +203,8 @@ impl Places<'_> {
         }
         let version = check(&staged)?;
         // After a crash, or an update by hand, this can be the old version.
-        if let Some(current) = version_of(self.bundle)
+        let current = version_of(self.bundle);
+        if let Some(current) = current
             && version <= current
         {
             return Err(failed(format!("Version {current} is already installed")));
@@ -174,10 +212,16 @@ impl Places<'_> {
         swap(&staged, self.bundle)?;
         // From here on the new version is in place, so nothing fails any more.
         // The old one is kept, to put back when the new one does not start.
+        // Unless an even older one is still there: then the version that was
+        // just replaced never started, and that older one is the last that did.
         let previous = self.previous();
-        let _ = remove(&previous)
-            .and_then(|()| make_dir(&previous))
-            .and_then(|()| rename(&staged, &previous.join(APP)));
+        if self.keeps_previous(current) {
+            let _ = remove(&self.ready());
+        } else {
+            let _ = remove(&previous)
+                .and_then(|()| make_dir(&previous))
+                .and_then(|()| rename(&staged, &previous.join(APP)));
+        }
         Ok(version)
     }
 }
@@ -220,14 +264,18 @@ impl Installer for MacInstaller {
     }
 
     fn staged(&self) -> Option<Version> {
-        version_of(&self.places().ok()?.ready().join(APP))
+        let places = self.places().ok()?;
+        match own_folder(&places.root) {
+            Ok(true) => version_of(&places.ready().join(APP)),
+            _ => None,
+        }
     }
 
     fn install(&self) -> Result<Version, UpdateError> {
         let places = self.places()?;
         // Without this, looking for an update that is not there would make
         // the folder.
-        if !places.root.exists() {
+        if !own_folder(&places.root)? {
             return Err(failed("There is no update ready to install"));
         }
         self.take_lock(&places)?;
@@ -253,12 +301,14 @@ impl Installer for MacInstaller {
         let Ok(places) = self.places() else {
             return;
         };
-        if !places.root.exists() || self.take_lock(&places).is_err() {
+        if own_folder(&places.root) != Ok(true) || self.take_lock(&places).is_err() {
             return;
         }
         // What cannot be removed now is removed the next time.
-        for dir in [places.work(), places.ready(), places.previous()] {
-            let _ = remove(&dir);
+        let _ = remove(&places.work());
+        let _ = remove(&places.ready());
+        if !places.keeps_previous(version_of(places.bundle)) {
+            let _ = remove(&places.previous());
         }
         let _ = std::fs::remove_file(places.root.join("lock"));
         let _ = std::fs::remove_dir(&places.root);
@@ -308,6 +358,33 @@ fn make_dir(path: &Path) -> Result<(), UpdateError> {
     }
 }
 
+/// Makes a folder that only this user can use.
+fn make_private_dir(path: &Path) -> Result<(), UpdateError> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(disk_error("Creating", path, &e)),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `path` is there. It must then be a real folder, not a link, that
+/// belongs to this user and that nobody else can write to.
+fn own_folder(path: &Path) -> Result<bool, UpdateError> {
+    let found = match path.symlink_metadata() {
+        Ok(found) => found,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(disk_error("Reading", path, &e)),
+    };
+    // SAFETY: takes nothing and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if found.is_dir() && found.uid() == me && found.mode() & 0o022 == 0 {
+        return Ok(true);
+    }
+    Err(failed(format!(
+        "{} is a link, or others can change it, so Datadam does not use it. Remove it and try again",
+        path.display()
+    )))
+}
+
 fn remove(path: &Path) -> Result<(), UpdateError> {
     match std::fs::remove_dir_all(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(disk_error("Removing", path, &e)),
@@ -338,8 +415,12 @@ fn swap(one: &Path, other: &Path) -> Result<(), UpdateError> {
 }
 
 fn writable(path: &Path) -> bool {
+    allows(path, libc::W_OK)
+}
+
+fn allows(path: &Path, mode: libc::c_int) -> bool {
     // SAFETY: a valid C string that lives until after the call.
-    c_path(path).is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
+    c_path(path).is_ok_and(|path| unsafe { libc::access(path.as_ptr(), mode) } == 0)
 }
 
 fn c_path(path: &Path) -> Result<CString, UpdateError> {
@@ -377,7 +458,8 @@ fn only_app(dir: &Path) -> Result<PathBuf, UpdateError> {
     Err(untrusted("The download does not hold exactly one app"))
 }
 
-/// Whether this is Datadam, whole and unchanged. Gives its version.
+/// Whether this is Datadam, whole and unchanged, and can start on this Mac.
+/// Gives its version.
 fn check(app: &Path) -> Result<Version, UpdateError> {
     let identifier = info(app, "CFBundleIdentifier");
     if identifier.as_deref() != Some(IDENTIFIER) {
@@ -388,7 +470,46 @@ fn check(app: &Path) -> Result<Version, UpdateError> {
         .args(["--verify", "--strict"])
         .arg(app))
     .map_err(|e| untrusted(format!("The app was changed: {e}")))?;
+    can_start(app, version)?;
     Ok(version)
+}
+
+/// Without this, an update could replace a working app with one that macOS
+/// refuses to open.
+fn can_start(app: &Path, version: Version) -> Result<(), UpdateError> {
+    if let Some(needed) = info(app, "LSMinimumSystemVersion") {
+        let system = output(Command::new("/usr/bin/sw_vers").arg("-productVersion"))
+            .ok_or_else(|| failed("The version of macOS is unknown"))?;
+        if !runs_on(&needed, &system) {
+            return Err(failed(format!(
+                "Datadam {version} needs macOS {needed} or newer, and this is macOS {system}"
+            )));
+        }
+    }
+    let program = info(app, "CFBundleExecutable")
+        .map(|name| app.join("Contents/MacOS").join(name))
+        .filter(|program| program.is_file() && allows(program, libc::X_OK));
+    match program {
+        Some(_) => Ok(()),
+        None => Err(failed(format!("Datadam {version} cannot be started"))),
+    }
+}
+
+/// Whether macOS `system` is at least `needed`. A part that is missing is 0;
+/// a text that is not a version is never enough.
+fn runs_on(needed: &str, system: &str) -> bool {
+    let parts = |text: &str| -> Option<Vec<u64>> {
+        let mut parts: Vec<u64> = text
+            .split('.')
+            .map(|part| part.parse().ok())
+            .collect::<Option<_>>()?;
+        parts.resize(parts.len().max(3), 0);
+        Some(parts)
+    };
+    match (parts(needed), parts(system)) {
+        (Some(needed), Some(system)) => system >= needed,
+        _ => false,
+    }
 }
 
 fn version_of(app: &Path) -> Option<Version> {
@@ -401,11 +522,13 @@ fn info(app: &Path, key: &str) -> Option<String> {
     if !plist.exists() {
         return None;
     }
-    let output = Command::new("/usr/bin/plutil")
-        .args(["-extract", key, "raw", "-o", "-"])
-        .arg(plist)
-        .output()
-        .ok()?;
+    let args = ["-extract", key, "raw", "-o", "-"];
+    output(Command::new("/usr/bin/plutil").args(args).arg(plist))
+}
+
+/// What a tool of macOS answers, or `None` when it fails.
+fn output(command: &mut Command) -> Option<String> {
+    let output = command.output().ok()?;
     let text = String::from_utf8(output.stdout).ok()?;
     output.status.success().then(|| text.trim_end().into())
 }
@@ -474,6 +597,11 @@ mod tests {
 
     /// Makes a signed `Datadam.app` in `dir`.
     fn app(dir: &Path, id: &str, version: &str) -> PathBuf {
+        app_with(dir, id, version, "13.0", 0o755)
+    }
+
+    /// The same, for this macOS and with this mode of the program.
+    fn app_with(dir: &Path, id: &str, version: &str, system_version: &str, mode: u32) -> PathBuf {
         let app = dir.join("Datadam.app");
         let contents = app.join("Contents");
         std::fs::create_dir_all(contents.join("MacOS")).unwrap();
@@ -485,12 +613,13 @@ mod tests {
             <key>CFBundleExecutable</key><string>datadam</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>{version}</string>
+            <key>LSMinimumSystemVersion</key><string>{system_version}</string>
             </dict></plist>"#
         );
         std::fs::write(contents.join("Info.plist"), plist).unwrap();
         let binary = contents.join("MacOS/datadam");
         std::fs::write(&binary, program()).unwrap();
-        std::fs::set_permissions(&binary, PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&binary, PermissionsExt::from_mode(mode)).unwrap();
         let args = ["--force", "--sign", "-"].map(Path::new);
         system("/usr/bin/codesign", &[&args[..], &[&app]].concat());
         app
@@ -536,10 +665,18 @@ mod tests {
         installer: MacInstaller,
     }
 
+    /// The installer of a Datadam of this version, started from `bundle`.
+    fn running(version: &str, bundle: &Path) -> MacInstaller {
+        MacInstaller {
+            running: version.parse().ok(),
+            ..MacInstaller::at(Some(bundle.into()))
+        }
+    }
+
     fn setup() -> Setup {
         let dir = TempDir::new();
         let bundle = app(dir.path(), ID, "0.1.0");
-        let installer = MacInstaller::at(Some(bundle.clone()));
+        let installer = running("0.1.0", &bundle);
         Setup {
             dir,
             bundle,
@@ -599,7 +736,10 @@ mod tests {
         let marks = String::from_utf8(marks.stdout).unwrap();
         assert!(!marks.contains("quarantine"), "{marks}");
 
+        // The old version stays until the new one has started.
         s.installer.clean_up();
+        assert_eq!(shown(&s.root().join("previous/Datadam.app")), "0.1.0");
+        running("0.2.0", &s.bundle).clean_up();
         assert!(!s.root().exists());
         assert_eq!(shown(&s.bundle), "0.2.0");
     }
@@ -891,6 +1031,145 @@ mod tests {
             "{result:?}"
         );
         assert!(snapshot(&s.bundle) == before);
+    }
+
+    #[test]
+    fn a_second_datadam_never_loses_the_last_version_that_worked() {
+        let s = setup();
+        let other = running("0.1.0", &s.bundle);
+        s.stage("0.2.0").unwrap();
+        s.installer.install().unwrap();
+        // Another 0.1.0 is still running, and its download fails.
+        let previous = s.root().join("previous/Datadam.app");
+        other.begin(&release("0.3.0", b"x")).unwrap();
+        other.clean_up();
+        assert_eq!(shown(&previous), "0.1.0");
+        assert!(!s.root().join("work").exists());
+        // Or it installs a newer one, while 0.2.0 was never started.
+        s.stage("0.3.0").unwrap();
+        other.install().unwrap();
+        assert_eq!(shown(&s.bundle), "0.3.0");
+        assert_eq!(shown(&previous), "0.1.0");
+        assert_eq!(s.installer.staged(), None);
+        // Least of all when the app on disk is damaged.
+        std::fs::remove_file(s.bundle.join("Contents/Info.plist")).unwrap();
+        running("0.3.0", &s.bundle).clean_up();
+        assert_eq!(shown(&previous), "0.1.0");
+    }
+
+    #[test]
+    fn a_version_for_a_newer_macos_or_that_cannot_start_is_refused() {
+        for (system_version, mode, expected) in [
+            ("99.0", 0o755, "macOS 99.0"),
+            ("99", 0o755, "macOS 99"),
+            ("new", 0o755, "macOS new"),
+            ("13.0", 0o644, "cannot be started"),
+        ] {
+            let dir = TempDir::new();
+            app_with(dir.path(), ID, "0.2.0", system_version, mode);
+            let error = fails(expected, &zip(dir.path()), None, None);
+            assert!(
+                matches!(&error, UpdateError::Install(why) if why.contains(expected)),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn versions_of_macos_are_compared_by_number() {
+        for (needed, system, enough) in [
+            ("13.0", "26.7.3", true),
+            ("26.7.3", "26.7.3", true),
+            ("26", "26.0.0", true),
+            ("26.0.0", "26", true),
+            ("26.10", "26.9.1", false),
+            ("9.0", "26.0", true),
+            ("27.0", "26.7.3", false),
+            ("", "26.0", false),
+            ("26.x", "27.0", false),
+        ] {
+            assert_eq!(runs_on(needed, system), enough, "{needed} on {system}");
+        }
+    }
+
+    #[test]
+    fn the_folder_is_only_for_this_user() {
+        let s = setup();
+        s.installer.begin(&release("0.2.0", b"x")).unwrap();
+        let mode = s.root().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // Made by another user, here root.
+        assert!(own_folder(Path::new("/usr/bin")).is_err());
+    }
+
+    /// Checks that the installer refuses the folder as it is and leaves
+    /// everything in `dir` alone.
+    fn refuses_folder(s: &Setup, dir: &Path) {
+        let before = (snapshot(s.dir.path()), snapshot(dir));
+        let begun = s.installer.begin(&release("0.9.0", b"x"));
+        assert!(matches!(begun, Err(UpdateError::Install(_))), "{begun:?}");
+        s.installer.clean_up();
+        let installed = s.installer.install();
+        assert!(
+            matches!(installed, Err(UpdateError::Install(_))),
+            "{installed:?}"
+        );
+        assert!((snapshot(s.dir.path()), snapshot(dir)) == before);
+    }
+
+    #[test]
+    fn a_folder_that_is_a_link_is_refused() {
+        let s = setup();
+        let target = TempDir::new();
+        for name in ["work", "ready", "previous"] {
+            std::fs::create_dir(target.path().join(name)).unwrap();
+            app(&target.path().join(name), ID, "0.9.0");
+        }
+        std::os::unix::fs::symlink(target.path(), s.root()).unwrap();
+        assert_eq!(s.installer.staged(), None);
+        refuses_folder(&s, target.path());
+    }
+
+    #[test]
+    fn a_folder_that_others_can_write_to_is_refused() {
+        for mode in [0o777, 0o770, 0o702] {
+            let s = setup();
+            std::fs::create_dir_all(s.root().join("ready")).unwrap();
+            app(&s.root().join("ready"), ID, "0.9.0");
+            std::fs::set_permissions(s.root(), PermissionsExt::from_mode(mode)).unwrap();
+            assert_eq!(s.installer.staged(), None);
+            refuses_folder(&s, s.dir.path());
+        }
+    }
+
+    #[test]
+    fn a_lock_that_is_a_link_is_refused() {
+        let s = setup();
+        let target = TempDir::new();
+        let file = target.path().join("file");
+        std::fs::write(&file, "precious").unwrap();
+        std::fs::create_dir(s.root()).unwrap();
+        std::os::unix::fs::symlink(&file, s.root().join("lock")).unwrap();
+        refuses_folder(&s, target.path());
+    }
+
+    #[test]
+    fn many_that_begin_and_clean_up_at_once_only_find_each_other_busy() {
+        let s = setup();
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let installer = running("0.1.0", &s.bundle);
+                    while std::time::Instant::now() < end {
+                        match installer.begin(&release("0.2.0", b"x")) {
+                            Ok(_) => installer.clean_up(),
+                            Err(e) => assert_eq!(e, UpdateError::Busy),
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[test]
