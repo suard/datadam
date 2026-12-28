@@ -10,6 +10,49 @@ For **MySQL**, **MariaDB** and **PostgreSQL**.
 
 ![Screenshot](docs/screenshot.png)
 
+## Installing on macOS
+
+For Macs with Apple Silicon. Datadam asks for macOS 13 or newer; only macOS 26 is tested.
+
+1. Download `Datadam-<version>-macos-arm64.zip` from the
+   [releases page](https://github.com/suard/nos-data-dam/releases) and open it.
+2. Move `Datadam.app` to your **Applications** folder with Finder. From another place, such as
+   Downloads, macOS may run a read-only copy that cannot update itself.
+3. Open Datadam. It is not signed with an Apple Developer ID, so macOS blocks it the first time.
+   Go to System Settings > Privacy & Security, scroll down, and choose **Open Anyway**.
+
+On other systems, or for an Intel Mac, [build it yourself](#building-and-running).
+
+### Updating
+
+Datadam looks for a new version when it starts, at most once a day, or when you choose
+Help > Check for updates…. A strip under the menu bar then offers it. **Update** downloads,
+checks and installs it; the new version runs after a restart, and Restart now asks first when a
+transaction is still open. Nothing about you or your databases is sent.
+
+- Help > Update automatically (off by default) downloads new versions by itself and installs them
+  when you quit, or at the next start. It never closes Datadam while you work.
+- Help > Check automatically turns the check at the start off.
+- **After an update macOS may ask for your keychain password again**, once for each saved
+  password: Datadam has no Apple Developer ID, so macOS sees every version as another program.
+  Choose *Always Allow*; that lasts until the next update. macOS may also ask again whether
+  Datadam may use the local network.
+- If macOS stops the update, allow Datadam under System Settings > Privacy & Security >
+  App Management.
+- Updating works only in `Datadam.app`, not in a program you built with `cargo`.
+- Settings are in `settings.json`, beside `connections.json`. An update keeps both files.
+
+### Going back to the previous version
+
+An update keeps the version it replaced until the new one has started. If the new version does not
+start, put the old one back. For a Datadam in Applications:
+
+1. In Finder, choose Go > Go to Folder… and enter `/Applications/.datadam-update/previous`.
+2. Move the `Datadam.app` in that folder to Applications, and choose *Replace*.
+
+Once the new version has started, that copy is gone: download an older version from the releases
+page. Turn *Update automatically* off first, or it updates again.
+
 ## What it can do
 
 - **Manage connections**: create, edit, test and delete them (MySQL, MariaDB or PostgreSQL,
@@ -86,6 +129,8 @@ For **MySQL**, **MariaDB** and **PostgreSQL**.
 - A MySQL or MariaDB server is recognized on connect (`VERSION()`), so you get a notice
   when a "MySQL" connection is actually a MariaDB server (or the other way round).
 - Light and dark theme, or follow the system (View menu).
+- **Updates itself** on macOS, when you ask it to or automatically (Help menu); see
+  [Updating](#updating).
 - **Visible progress everywhere**: connection status dots, spinners and progress lines while
   connecting, loading or running a query (with elapsed time), toasts when work finishes or
   fails, flashes and shakes on new results and errors, and a pulsing dot on background tabs
@@ -148,6 +193,43 @@ Round trip through the real OS keychain (writes and removes a temporary entry):
 ```bash
 DATADAM_TEST_KEYCHAIN=1 cargo test -p datadam-infra --test keychain
 ```
+
+## Making a release
+
+GitHub Actions makes a release from a tag, as a draft that you publish by hand.
+
+1. Set the new version under `[workspace.package]` in `Cargo.toml`, as `major.minor.patch`.
+2. Add a section `## <version>` to `CHANGELOG.md`. Users see it under *What's new*, as plain text
+   of at most 8,000 characters.
+3. Merge to `main`, then tag that commit and push the tag, for example
+   `git tag v0.2.0 && git push origin v0.2.0`.
+4. The workflow tests, builds and signs, and makes a draft release with two files: the zip and
+   `datadam-macos-arm64.update`. Try the zip, then publish the draft.
+
+Published versions reach users with their next check. Leave both files as they are: Datadam
+verifies them. If you change the text of the draft, Datadam still shows the notes from
+`CHANGELOG.md`, because those are signed.
+
+### The signing key
+
+Datadam only installs a release that is signed with a key it knows. Make that key once, before the
+first release:
+
+1. Make a key in a folder outside the repo. This prints the public key:
+   `cargo run -p datadam-release -- keygen --out <folder>`
+2. Store the file `datadam-update.key` in a password manager. **This is the only backup.**
+3. On GitHub, make an environment `release` that only allows tags `v*`, and store the key there:
+   `gh secret set DATADAM_UPDATE_KEY --env release < <folder>/datadam-update.key`
+4. Delete the file from the folder.
+5. Add the public key to `crates/datadam-infra/update-key.pub` and commit it.
+
+- **When the key is lost**, installed copies cannot update any more: everyone has to download the
+  next version by hand once.
+- **When the key leaks**, whoever has it and can also publish a release here can install programs on
+  the Macs of everyone who uses Datadam. Replace it right away.
+- **To replace the key**, add the new public key as a second line and make a release signed with the
+  old key. Sign the releases after that with the new key, and remove the old line. Someone who
+  skipped the release in between has to download once by hand.
 
 ## Architecture
 
