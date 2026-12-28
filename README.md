@@ -194,43 +194,6 @@ Round trip through the real OS keychain (writes and removes a temporary entry):
 DATADAM_TEST_KEYCHAIN=1 cargo test -p datadam-infra --test keychain
 ```
 
-## Making a release
-
-GitHub Actions makes a release from a tag, as a draft that you publish by hand.
-
-1. Set the new version under `[workspace.package]` in `Cargo.toml`, as `major.minor.patch`.
-2. Add a section `## <version>` to `CHANGELOG.md`. Users see it under *What's new*, as plain text
-   of at most 8,000 characters.
-3. Merge to `main`, then tag that commit and push the tag, for example
-   `git tag v0.2.0 && git push origin v0.2.0`.
-4. The workflow tests, builds and signs, and makes a draft release with two files: the zip and
-   `datadam-macos-arm64.update`. Try the zip, then publish the draft.
-
-Published versions reach users with their next check. Leave both files as they are: Datadam
-verifies them. If you change the text of the draft, Datadam still shows the notes from
-`CHANGELOG.md`, because those are signed.
-
-### The signing key
-
-Datadam only installs a release that is signed with a key it knows. Make that key once, before the
-first release:
-
-1. Make a key in a folder outside the repo. This prints the public key:
-   `cargo run -p datadam-release -- keygen --out <folder>`
-2. Store the file `datadam-update.key` in a password manager. **This is the only backup.**
-3. On GitHub, make an environment `release` that only allows tags `v*`, and store the key there:
-   `gh secret set DATADAM_UPDATE_KEY --env release < <folder>/datadam-update.key`
-4. Delete the file from the folder.
-5. Add the public key to `crates/datadam-infra/update-key.pub` and commit it.
-
-- **When the key is lost**, installed copies cannot update any more: everyone has to download the
-  next version by hand once.
-- **When the key leaks**, whoever has it and can also publish a release here can install programs on
-  the Macs of everyone who uses Datadam. Replace it right away.
-- **To replace the key**, add the new public key as a second line and make a release signed with the
-  old key. Sign the releases after that with the new key, and remove the old line. Someone who
-  skipped the release in between has to download once by hand.
-
 ## Architecture
 
 Ports and adapters (hexagonal), as a Cargo workspace. The core holds the domain

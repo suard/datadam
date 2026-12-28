@@ -377,6 +377,21 @@ fn every_failure_has_its_reason_and_its_details_are_in_the_log() {
     }
 }
 
+/// The longest text, in the smallest window `main.rs` allows.
+#[test]
+fn a_long_text_leaves_room_for_its_buttons() {
+    let folder = "/Users/someone/Applications/Database tools".into();
+    let s = available_with(Settings::default(), Some(Blocked::NotWritable(folder)));
+    let settings = datadam::ui::style::settings();
+    let mut ui = iced_test::Simulator::with_size(settings, (800.0, 500.0), s.app.view());
+    for label in ["What's new", "Copy link", "Later"] {
+        let found = ui.find(label).unwrap();
+        let (all, seen) = (found.bounds(), found.visible_bounds().expect("on screen"));
+        assert!((all.width - seen.width).abs() < 0.1, "{label} is cut off");
+        assert!(all.height < 30.0, "{label} wraps: {all:?}");
+    }
+}
+
 #[test]
 fn whats_new_unfolds_the_notes() {
     let mut s = available();

@@ -3,7 +3,7 @@
 //! a [`Response`] back as a message.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datadam_core::domain::{
@@ -208,8 +208,8 @@ pub struct Worker {
     secrets: Arc<dyn SecretStore>,
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
-    /// Held by the job that uses the update folder: one at a time.
-    installing: Arc<Mutex<()>>,
+    /// Held by the job that uses the update folder: one at a time, in order.
+    installing: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// What a request runs with.
@@ -221,8 +221,8 @@ struct Env {
     secrets: Arc<dyn SecretStore>,
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
-    /// Held by the job that uses the update folder: one at a time.
-    installing: Arc<Mutex<()>>,
+    /// Held by the job that uses the update folder: one at a time, in order.
+    installing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Worker {
@@ -276,12 +276,6 @@ async fn updating<T: Send + 'static>(
             "Something went wrong in Datadam".into(),
         ))
     })
-}
-
-/// Waits until no other job uses the update folder. A job that panicked is
-/// done too.
-fn turn(installing: &Mutex<()>) -> MutexGuard<'_, ()> {
-    installing.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Fills in the password from the keychain; no saved password means none.
@@ -438,26 +432,34 @@ async fn handle(req: Request, env: Env) -> Response {
     match req {
         Request::CheckUpdate => Response::UpdateChecked(updating(move || releases.latest()).await),
         Request::PrepareUpdate(release, progress) => {
+            let turn = installing.lock_owned().await;
             let prepare = move || {
-                let _turn = turn(&installing);
+                let _turn = turn;
                 let current = updates::version();
                 update::prepare(&*releases, &*installer, current, &release, &progress)
             };
             Response::UpdatePrepared(updating(prepare).await)
         }
         Request::InstallUpdate => {
+            let turn = installing.lock_owned().await;
             let install = move || {
-                let _turn = turn(&installing);
+                let _turn = turn;
                 installer.install()
             };
             Response::UpdateInstalled(updating(install).await)
         }
         Request::RelaunchUpdate => {
-            Response::UpdateRelaunched(updating(move || installer.relaunch()).await)
+            let turn = installing.lock_owned().await;
+            let relaunch = move || {
+                let _turn = turn;
+                installer.relaunch()
+            };
+            Response::UpdateRelaunched(updating(relaunch).await)
         }
         Request::CleanUpUpdate { staged_too } => {
+            let turn = installing.lock_owned().await;
             let clean_up = move || {
-                let _turn = turn(&installing);
+                let _turn = turn;
                 if staged_too || installer.staged().is_none() {
                     installer.clean_up();
                 }
@@ -720,10 +722,78 @@ async fn handle(req: Request, env: Env) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datadam_core::domain::DriverKind;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// An installer whose clean-up takes a while, and that refuses to begin
+    /// meanwhile.
+    #[derive(Default)]
+    struct SlowCleanUp {
+        inner: FakeInstaller,
+        cleaning: AtomicBool,
+    }
+
+    impl Installer for SlowCleanUp {
+        fn ready(&self) -> Result<(), Blocked> {
+            self.inner.ready()
+        }
+        fn begin(&self, release: &Release) -> Result<PathBuf, UpdateError> {
+            if self.cleaning.load(Ordering::SeqCst) {
+                return Err(UpdateError::Busy);
+            }
+            self.inner.begin(release)
+        }
+        fn stage(&self, release: &Release) -> Result<(), UpdateError> {
+            self.inner.stage(release)
+        }
+        fn staged(&self) -> Option<Version> {
+            self.inner.staged()
+        }
+        fn install(&self) -> Result<Version, UpdateError> {
+            self.inner.install()
+        }
+        fn relaunch(&self) -> Result<(), UpdateError> {
+            self.inner.relaunch()
+        }
+        fn clean_up(&self) {
+            self.cleaning.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            self.inner.clean_up();
+            self.cleaning.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn update_jobs_run_one_after_the_other() {
+        let installer = Arc::new(SlowCleanUp::default());
+        let worker = Worker::new(
+            Arc::new(FakeConnector::refusing()),
+            Arc::new(MemorySecrets::default()),
+            Arc::new(FakeReleases::default()),
+            installer.clone(),
+        );
+        let release = Release {
+            version: "99.0.0".parse().unwrap(),
+            platform: "macos-arm64".into(),
+            file: "Datadam.zip".into(),
+            size: 1,
+            sha256: "0".repeat(64),
+            notes: String::new(),
+        };
+        let (_, prepared) = tokio::join!(
+            worker.run(Request::CleanUpUpdate { staged_too: true }),
+            worker.run(Request::PrepareUpdate(release, Arc::default())),
+        );
+        assert!(
+            matches!(prepared, Response::UpdatePrepared(Ok(()))),
+            "{prepared:?}"
+        );
+        assert!(installer.staged().is_some(), "the download is still there");
+    }
+    use datadam_core::domain::{Blocked, DriverKind};
     use datadam_core::testing::{
         FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, MemorySecrets,
     };
+    use std::path::PathBuf;
 
     fn worker(db: &Arc<FakeDatabase>) -> (Worker, Arc<FakeConnector>, Arc<MemorySecrets>) {
         let connector = Arc::new(FakeConnector::to(db.clone()));
