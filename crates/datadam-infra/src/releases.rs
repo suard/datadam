@@ -65,6 +65,21 @@ impl GitHubReleases {
         }
     }
 
+    /// Gives up soon, and has the same rules on a machine without releases.
+    #[cfg(test)]
+    pub fn with_short_waits(base: String, keys: Vec<Vec<u8>>) -> Self {
+        let short = Duration::from_millis(500);
+        Self {
+            platform: Some("macos-arm64"),
+            waits: Waits {
+                connect: short,
+                answer: short,
+                data: short,
+            },
+            ..Self::at(base, keys)
+        }
+    }
+
     /// `path` is under the base address. `whole` limits the time for the whole
     /// body, however steadily it comes in.
     fn request(&self, path: &str, whole: Option<Duration>) -> Request {
@@ -336,16 +351,7 @@ mod tests {
     fn setup() -> Setup {
         let server = Server::start();
         let (key, public) = throwaway_key();
-        let source = GitHubReleases {
-            // The rules are the same on a machine without releases.
-            platform: Some("macos-arm64"),
-            waits: Waits {
-                connect: Duration::from_millis(500),
-                answer: Duration::from_millis(500),
-                data: Duration::from_millis(500),
-            },
-            ..GitHubReleases::at(server.base.clone(), vec![public])
-        };
+        let source = GitHubReleases::with_short_waits(server.base.clone(), vec![public]);
         Setup {
             server,
             source,

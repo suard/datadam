@@ -1,0 +1,927 @@
+//! Replaces the running `Datadam.app` on macOS, behind [`Installer`].
+//!
+//! Everything happens in a hidden folder beside the app, because an app can
+//! only be swapped in one step within a volume:
+//!
+//! ```text
+//! .datadam-update/lock                   held while one Datadam is updating
+//! .datadam-update/work/                  the download and its unpacking
+//! .datadam-update/ready/Datadam.app      complete and checked: the staged version
+//! .datadam-update/previous/Datadam.app   the old version, after the swap
+//! ```
+
+use std::ffi::{CString, OsStr};
+use std::fs::{File, TryLockError};
+use std::io::{Error, ErrorKind};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::ThreadId;
+
+use datadam_core::domain::update::{Blocked, Release, Version};
+use datadam_core::error::UpdateError;
+use datadam_core::ports::Installer;
+
+const IDENTIFIER: &str = "dev.datadam.datadam";
+const APP: &str = "Datadam.app";
+
+pub struct MacInstaller {
+    bundle: Option<PathBuf>,
+    held: Mutex<Option<Held>>,
+}
+
+/// The update lock, and the thread that took it. One update runs on one
+/// thread, so its own clean-up can be told from another one in this process.
+struct Held {
+    lock: File,
+    thread: ThreadId,
+}
+
+impl MacInstaller {
+    /// For the app that is running now.
+    pub fn system() -> Self {
+        let program = std::env::current_exe().and_then(|path| path.canonicalize());
+        Self::at(program.ok().and_then(|path| bundle_of(&path)))
+    }
+
+    /// For the app at `bundle`; `None` when Datadam does not run from one.
+    pub fn at(bundle: Option<PathBuf>) -> Self {
+        Self {
+            bundle,
+            held: Mutex::default(),
+        }
+    }
+
+    fn places(&self) -> Result<Places<'_>, UpdateError> {
+        let blocked = || failed(Blocked::NotBundled.to_string());
+        let bundle = self.bundle.as_deref().ok_or_else(blocked)?;
+        let root = bundle.parent().ok_or_else(blocked)?.join(".datadam-update");
+        Ok(Places { bundle, root })
+    }
+
+    fn held(&self) -> MutexGuard<'_, Option<Held>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the update lock, unless this thread has it already.
+    fn take_lock(&self, places: &Places) -> Result<(), UpdateError> {
+        let mut held = self.held();
+        let thread = std::thread::current().id();
+        match &*held {
+            Some(held) if held.thread == thread => return Ok(()),
+            Some(_) => return Err(UpdateError::Busy),
+            None => {}
+        }
+        *held = Some(Held {
+            lock: places.lock()?,
+            thread,
+        });
+        Ok(())
+    }
+
+    fn free_lock(&self) {
+        if let Some(held) = self.held().take() {
+            // Closing the file is not enough: a program that another thread is
+            // starting right now can share it for a moment.
+            let _ = held.lock.unlock();
+        }
+    }
+}
+
+struct Places<'a> {
+    bundle: &'a Path,
+    root: PathBuf,
+}
+
+impl Places<'_> {
+    fn work(&self) -> PathBuf {
+        self.root.join("work")
+    }
+
+    fn ready(&self) -> PathBuf {
+        self.root.join("ready")
+    }
+
+    fn previous(&self) -> PathBuf {
+        self.root.join("previous")
+    }
+
+    fn lock(&self) -> Result<File, UpdateError> {
+        let path = self.root.join("lock");
+        let failure = |e: Error| disk_error("Locking", &path, &e);
+        // Another Datadam that cleans up removes the file. A lock on a file
+        // that is gone keeps nobody out, so then it starts again.
+        for _ in 0..100 {
+            make_dir(&self.root)?;
+            let file = match File::create(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(failure(e)),
+            };
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Err(UpdateError::Busy),
+                Err(TryLockError::Error(e)) => return Err(failure(e)),
+            }
+            let locked = file.metadata().map_err(failure)?;
+            if path.metadata().is_ok_and(|now| now.ino() == locked.ino()) {
+                return Ok(file);
+            }
+        }
+        Err(UpdateError::Busy)
+    }
+
+    fn stage(&self, release: &Release) -> Result<(), UpdateError> {
+        let unpacked = self.work().join("unpacked");
+        run(Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .arg(self.work().join(&release.file))
+            .arg(&unpacked))?;
+        let app = only_app(&unpacked)?;
+        let version = check(&app)?;
+        if version != release.version {
+            return Err(untrusted(format!(
+                "The app is version {version}, not {}",
+                release.version
+            )));
+        }
+        // The rename below may reach the disk before the files do.
+        sync(&app)?;
+
+        let ready = self.ready();
+        remove(&ready)?;
+        make_dir(&ready)?;
+        rename(&app, &ready.join(APP))?;
+        // Only saves space.
+        let _ = remove(&self.work());
+        Ok(())
+    }
+
+    fn install(&self) -> Result<Version, UpdateError> {
+        let staged = self.ready().join(APP);
+        if !staged.exists() {
+            return Err(failed("There is no update ready to install"));
+        }
+        let version = check(&staged)?;
+        // After a crash, or an update by hand, this can be the old version.
+        if let Some(current) = version_of(self.bundle)
+            && version <= current
+        {
+            return Err(failed(format!("Version {current} is already installed")));
+        }
+        swap(&staged, self.bundle)?;
+        // From here on the new version is in place, so nothing fails any more.
+        // The old one is kept, to put back when the new one does not start.
+        let previous = self.previous();
+        let _ = remove(&previous)
+            .and_then(|()| make_dir(&previous))
+            .and_then(|()| rename(&staged, &previous.join(APP)));
+        Ok(version)
+    }
+}
+
+impl Installer for MacInstaller {
+    fn ready(&self) -> Result<(), Blocked> {
+        let bundle = self.bundle.as_deref().ok_or(Blocked::NotBundled)?;
+        let parent = bundle.parent().ok_or(Blocked::NotBundled)?;
+        if bundle
+            .components()
+            .any(|part| part.as_os_str() == "AppTranslocation")
+        {
+            return Err(Blocked::Translocated);
+        }
+        if !writable(bundle) || !writable(parent) {
+            return Err(Blocked::NotWritable(parent.display().to_string()));
+        }
+        Ok(())
+    }
+
+    fn begin(&self, release: &Release) -> Result<PathBuf, UpdateError> {
+        // The file name becomes a part of the path.
+        release.check()?;
+        self.ready()
+            .map_err(|blocked| failed(blocked.to_string()))?;
+        let places = self.places()?;
+        self.take_lock(&places)?;
+        remove(&places.work())?;
+        make_dir(&places.work())?;
+        Ok(places.work().join(&release.file))
+    }
+
+    fn stage(&self, release: &Release) -> Result<(), UpdateError> {
+        let places = self.places()?;
+        self.take_lock(&places)?;
+        // After a failure `clean_up` still needs the lock, and frees it.
+        places.stage(release)?;
+        self.free_lock();
+        Ok(())
+    }
+
+    fn staged(&self) -> Option<Version> {
+        version_of(&self.places().ok()?.ready().join(APP))
+    }
+
+    fn install(&self) -> Result<Version, UpdateError> {
+        let places = self.places()?;
+        // Without this, looking for an update that is not there would make
+        // the folder.
+        if !places.root.exists() {
+            return Err(failed("There is no update ready to install"));
+        }
+        self.take_lock(&places)?;
+        let result = places.install();
+        self.free_lock();
+        result
+    }
+
+    fn relaunch(&self) -> Result<(), UpdateError> {
+        let mut open = Command::new("/usr/bin/open");
+        open.arg("-n");
+        // macOS starts apps with the user's own home folder, also when this
+        // Datadam was given another one.
+        if let Some(home) = std::env::var_os("HOME") {
+            let mut value = std::ffi::OsString::from("HOME=");
+            value.push(home);
+            open.arg("--env").arg(value);
+        }
+        run(open.arg(self.places()?.bundle))
+    }
+
+    fn clean_up(&self) {
+        let Ok(places) = self.places() else {
+            return;
+        };
+        if !places.root.exists() || self.take_lock(&places).is_err() {
+            return;
+        }
+        // What cannot be removed now is removed the next time.
+        for dir in [places.work(), places.ready(), places.previous()] {
+            let _ = remove(&dir);
+        }
+        let _ = std::fs::remove_file(places.root.join("lock"));
+        let _ = std::fs::remove_dir(&places.root);
+        self.free_lock();
+    }
+}
+
+/// The app that `program` is in: `X.app/Contents/MacOS/program`.
+fn bundle_of(program: &Path) -> Option<PathBuf> {
+    let macos = program.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    let is_app = macos.ends_with("MacOS")
+        && contents.ends_with("Contents")
+        && app.extension().is_some_and(|e| e == "app");
+    is_app.then(|| app.into())
+}
+
+fn untrusted(what: impl Into<String>) -> UpdateError {
+    UpdateError::Untrusted(what.into())
+}
+
+fn failed(what: impl Into<String>) -> UpdateError {
+    UpdateError::Install(what.into())
+}
+
+fn disk_error(doing: &str, path: &Path, error: &Error) -> UpdateError {
+    match error.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => UpdateError::DiskFull,
+        ErrorKind::PermissionDenied => not_allowed(),
+        _ => failed(format!("{doing} {} failed: {error}", path.display())),
+    }
+}
+
+/// The folder was writable, so this is macOS guarding the app itself.
+fn not_allowed() -> UpdateError {
+    failed(
+        "macOS did not allow Datadam to change itself. You can allow it in System Settings > \
+         Privacy & Security > App Management",
+    )
+}
+
+fn make_dir(path: &Path) -> Result<(), UpdateError> {
+    match std::fs::create_dir(path) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(disk_error("Creating", path, &e)),
+        _ => Ok(()),
+    }
+}
+
+fn remove(path: &Path) -> Result<(), UpdateError> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(disk_error("Removing", path, &e)),
+        _ => Ok(()),
+    }
+}
+
+fn rename(from: &Path, to: &Path) -> Result<(), UpdateError> {
+    std::fs::rename(from, to).map_err(|e| disk_error("Moving", from, &e))
+}
+
+/// Exchanges two apps in one step: at every moment there is a whole one.
+fn swap(one: &Path, other: &Path) -> Result<(), UpdateError> {
+    let (from, to) = (c_path(one)?, c_path(other)?);
+    // SAFETY: both are valid C strings that live until after the call.
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = Error::last_os_error();
+    Err(match error.raw_os_error() {
+        Some(libc::ENOTSUP | libc::EINVAL) => {
+            failed("The disk that Datadam is on cannot replace an app in one step")
+        }
+        Some(libc::EPERM) => not_allowed(),
+        _ => disk_error("Replacing", other, &error),
+    })
+}
+
+fn writable(path: &Path) -> bool {
+    // SAFETY: a valid C string that lives until after the call.
+    c_path(path).is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
+}
+
+fn c_path(path: &Path) -> Result<CString, UpdateError> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| failed("A path with a NUL character"))
+}
+
+/// Waits until everything in `path` is on the disk.
+fn sync(path: &Path) -> Result<(), UpdateError> {
+    let failure = |e: Error| disk_error("Writing", path, &e);
+    let kind = path.symlink_metadata().map_err(failure)?.file_type();
+    if kind.is_dir() {
+        for entry in std::fs::read_dir(path).map_err(failure)? {
+            sync(&entry.map_err(failure)?.path())?;
+        }
+    } else if kind.is_file() {
+        File::open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(failure)?;
+    }
+    Ok(())
+}
+
+/// The one thing in `dir`, which must be an app.
+fn only_app(dir: &Path) -> Result<PathBuf, UpdateError> {
+    let failure = |e: Error| disk_error("Reading", dir, &e);
+    let entries: Vec<_> = std::fs::read_dir(dir)
+        .and_then(Iterator::collect)
+        .map_err(failure)?;
+    if let [entry] = &entries[..]
+        && entry.path().extension() == Some(OsStr::new("app"))
+        && entry.file_type().map_err(failure)?.is_dir()
+    {
+        return Ok(entry.path());
+    }
+    Err(untrusted("The download does not hold exactly one app"))
+}
+
+/// Whether this is Datadam, whole and unchanged. Gives its version.
+fn check(app: &Path) -> Result<Version, UpdateError> {
+    let identifier = info(app, "CFBundleIdentifier");
+    if identifier.as_deref() != Some(IDENTIFIER) {
+        return Err(untrusted(format!("The app is not Datadam: {identifier:?}")));
+    }
+    let version = version_of(app).ok_or_else(|| untrusted("The app has no version"))?;
+    run(Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(app))
+    .map_err(|e| untrusted(format!("The app was changed: {e}")))?;
+    Ok(version)
+}
+
+fn version_of(app: &Path) -> Option<Version> {
+    info(app, "CFBundleShortVersionString")?.parse().ok()
+}
+
+/// A text from the app's `Info.plist`.
+fn info(app: &Path, key: &str) -> Option<String> {
+    let plist = app.join("Contents/Info.plist");
+    if !plist.exists() {
+        return None;
+    }
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-extract", key, "raw", "-o", "-"])
+        .arg(plist)
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    output.status.success().then(|| text.trim_end().into())
+}
+
+/// Runs a tool of macOS, and fails with what it said.
+fn run(command: &mut Command) -> Result<(), UpdateError> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let output = command
+        .output()
+        .map_err(|e| failed(format!("Starting {program} failed: {e}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&output.stderr);
+    if said.contains("No space left on device") {
+        return Err(UpdateError::DiskFull);
+    }
+    Err(failed(format!("{program} failed: {}", said.trim())))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::OnceLock;
+
+    use datadam_core::domain::update::Progress;
+    use datadam_core::ports::ReleaseSource as _;
+
+    use super::*;
+    use crate::releases::GitHubReleases;
+    use crate::testing::{Answer, Server, TempDir, release, sealed, throwaway_key};
+
+    const ID: &str = "dev.datadam.datadam";
+    const LATEST: &str = "/latest/download/datadam-macos-arm64.update";
+    const ZIP: &str = "/download/v0.2.0/Datadam-0.2.0-macos-arm64.zip";
+
+    fn system(program: &str, args: &[&Path]) {
+        let output = Command::new(program).args(args).output().unwrap();
+        assert!(output.status.success(), "{program} {args:?}: {output:?}");
+    }
+
+    /// A program that notes in its `HOME` that it was started, and ends.
+    fn program() -> &'static [u8] {
+        static PROGRAM: OnceLock<Vec<u8>> = OnceLock::new();
+        PROGRAM.get_or_init(|| {
+            let dir = TempDir::new();
+            let source = dir.path().join("app.c");
+            let code = r#"
+                #include <stdio.h>
+                #include <stdlib.h>
+                int main(int n, char **args) {
+                    char path[2000];
+                    snprintf(path, sizeof path, "%s/started", getenv("HOME"));
+                    FILE *f = fopen(path, "w");
+                    if (f) { fputs(args[0], f); fclose(f); }
+                    return 0;
+                }"#;
+            std::fs::write(&source, code).unwrap();
+            let built = dir.path().join("app");
+            system("/usr/bin/cc", &[&source, Path::new("-o"), &built]);
+            std::fs::read(built).unwrap()
+        })
+    }
+
+    /// Makes a signed `Datadam.app` in `dir`.
+    fn app(dir: &Path, id: &str, version: &str) -> PathBuf {
+        let app = dir.join("Datadam.app");
+        let contents = app.join("Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::create_dir_all(contents.join("Resources")).unwrap();
+        std::fs::write(contents.join("Resources/note"), version).unwrap();
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>{id}</string>
+            <key>CFBundleExecutable</key><string>datadam</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>{version}</string>
+            </dict></plist>"#
+        );
+        std::fs::write(contents.join("Info.plist"), plist).unwrap();
+        let binary = contents.join("MacOS/datadam");
+        std::fs::write(&binary, program()).unwrap();
+        std::fs::set_permissions(&binary, PermissionsExt::from_mode(0o755)).unwrap();
+        let args = ["--force", "--sign", "-"].map(Path::new);
+        system("/usr/bin/codesign", &[&args[..], &[&app]].concat());
+        app
+    }
+
+    /// Zips what is in `dir`.
+    fn zip(dir: &Path) -> Vec<u8> {
+        let out = TempDir::new();
+        let zip = out.path().join("zip");
+        let args = ["-c", "-k", "--norsrc", "--noextattr"].map(Path::new);
+        system("/usr/bin/ditto", &[&args[..], &[dir, &zip]].concat());
+        std::fs::read(zip).unwrap()
+    }
+
+    /// The zip of a release with only this app.
+    fn app_zip(id: &str, version: &str) -> Vec<u8> {
+        let dir = TempDir::new();
+        app(dir.path(), id, version);
+        zip(dir.path())
+    }
+
+    /// Everything in a folder: path to mode and content.
+    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+        let mut found = BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let mode = path.symlink_metadata().unwrap().permissions().mode();
+            if path.is_dir() {
+                found.extend(snapshot(&path));
+                found.insert(path, (mode, vec![]));
+            } else {
+                let content = std::fs::read(&path).unwrap();
+                found.insert(path, (mode, content));
+            }
+        }
+        found
+    }
+
+    /// A folder with version 0.1.0 of the app.
+    struct Setup {
+        dir: TempDir,
+        bundle: PathBuf,
+        installer: MacInstaller,
+    }
+
+    fn setup() -> Setup {
+        let dir = TempDir::new();
+        let bundle = app(dir.path(), ID, "0.1.0");
+        let installer = MacInstaller::at(Some(bundle.clone()));
+        Setup {
+            dir,
+            bundle,
+            installer,
+        }
+    }
+
+    impl Setup {
+        fn root(&self) -> PathBuf {
+            self.dir.path().join(".datadam-update")
+        }
+
+        /// Downloads and stages without a server.
+        fn stage(&self, version: &str) -> Result<(), UpdateError> {
+            let zip = app_zip(ID, version);
+            let release = release(version, &zip);
+            let to = self.installer.begin(&release)?;
+            std::fs::write(to, zip).unwrap();
+            self.installer.stage(&release)
+        }
+    }
+
+    fn shown(bundle: &Path) -> String {
+        std::fs::read_to_string(bundle.join("Contents/Resources/note")).unwrap()
+    }
+
+    /// The whole path of the core's `prepare`, and then installing.
+    fn update(source: &GitHubReleases, installer: &MacInstaller) -> Result<Version, UpdateError> {
+        let steps = || {
+            let release = source.latest()?;
+            let to = installer.begin(&release)?;
+            source.fetch(&release, &to, &Progress::default())?;
+            installer.stage(&release)
+        };
+        steps().inspect_err(|_| installer.clean_up())?;
+        installer.install()
+    }
+
+    #[test]
+    fn a_release_is_downloaded_checked_and_swapped_in() {
+        let s = setup();
+        let (key, public) = throwaway_key();
+        let server = Server::start();
+        let zip = app_zip(ID, "0.2.0");
+        server.answer(LATEST, Answer::Body(sealed(&release("0.2.0", &zip), &key)));
+        server.answer(ZIP, Answer::Body(zip));
+        let source = GitHubReleases::at(server.base.clone(), vec![public]);
+
+        assert_eq!(s.installer.ready(), Ok(()));
+        assert_eq!(s.installer.staged(), None);
+        assert_eq!(update(&source, &s.installer), Ok("0.2.0".parse().unwrap()));
+        assert_eq!(shown(&s.bundle), "0.2.0");
+        assert_eq!(shown(&s.root().join("previous/Datadam.app")), "0.1.0");
+        assert_eq!(s.installer.staged(), None);
+        // No quarantine: macOS would ask about every update.
+        let marks = Command::new("/usr/bin/xattr")
+            .arg("-r")
+            .arg(&s.bundle)
+            .output()
+            .unwrap();
+        let marks = String::from_utf8(marks.stdout).unwrap();
+        assert!(!marks.contains("quarantine"), "{marks}");
+
+        s.installer.clean_up();
+        assert!(!s.root().exists());
+        assert_eq!(shown(&s.bundle), "0.2.0");
+    }
+
+    /// Tries to update with this zip and these answers, and checks that the
+    /// app stays exactly as it was.
+    fn fails(
+        what: &str,
+        zip: &[u8],
+        latest: Option<Answer>,
+        download: Option<Answer>,
+    ) -> UpdateError {
+        let s = setup();
+        let (key, public) = throwaway_key();
+        let server = Server::start();
+        let described = Answer::Body(sealed(&release("0.2.0", zip), &key));
+        server.answer(LATEST, latest.unwrap_or(described));
+        server.answer(ZIP, download.unwrap_or(Answer::Body(zip.to_vec())));
+        let source = GitHubReleases::with_short_waits(server.base.clone(), vec![public]);
+        let before = snapshot(s.dir.path());
+        let Err(error) = update(&source, &s.installer) else {
+            panic!("{what} was installed");
+        };
+        // Also: nothing else is left in the folder.
+        assert!(snapshot(s.dir.path()) == before, "{what}: {error:?}");
+        error
+    }
+
+    #[test]
+    fn a_failed_download_leaves_the_app_as_it_was() {
+        let zip = app_zip(ID, "0.2.0");
+        let (other_key, _) = throwaway_key();
+        let foreign = sealed(&release("0.2.0", &zip), &other_key);
+        let longer = [&zip[..], b"x"].concat();
+        let shorter = zip[..zip.len() - 1].to_vec();
+        let mut changed = zip.clone();
+        changed[zip.len() / 2] ^= 1;
+        let elsewhere = || Answer::Redirect("http://192.0.2.1/x".into());
+
+        let untrusted = |e: &UpdateError| matches!(e, UpdateError::Untrusted(_));
+        let server = |e: &UpdateError| matches!(e, UpdateError::Server(_));
+        let unreachable = |e: &UpdateError| matches!(e, UpdateError::Unreachable(_));
+        type Case<'a> = (
+            &'a str,
+            Option<Answer>,
+            Option<Answer>,
+            &'a dyn Fn(&UpdateError) -> bool,
+        );
+        let cases: [Case; 11] = [
+            (
+                "wrongly signed",
+                Some(Answer::Body(foreign)),
+                None,
+                &untrusted,
+            ),
+            ("no release", Some(Answer::Status(404)), None, &|e| {
+                *e == UpdateError::NoRelease
+            }),
+            ("latest 500", Some(Answer::Status(500)), None, &server),
+            ("latest elsewhere", Some(elsewhere()), None, &server),
+            ("too long", None, Some(Answer::Body(longer)), &untrusted),
+            ("too short", None, Some(Answer::Body(shorter)), &untrusted),
+            ("wrong hash", None, Some(Answer::Body(changed)), &untrusted),
+            ("zip 404", None, Some(Answer::Status(404)), &server),
+            ("zip 500", None, Some(Answer::Status(500)), &server),
+            ("zip elsewhere", None, Some(elsewhere()), &server),
+            (
+                "stalls",
+                None,
+                Some(Answer::Stall(zip[..100].to_vec())),
+                &unreachable,
+            ),
+        ];
+        for (what, latest, download, expected) in cases {
+            let error = fails(what, &zip, latest, download);
+            assert!(expected(&error), "{what}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_app_in_a_signed_zip_leaves_the_app_as_it_was() {
+        let changed = |change: &dyn Fn(&Path)| {
+            let dir = TempDir::new();
+            app(dir.path(), ID, "0.2.0");
+            change(dir.path());
+            zip(dir.path())
+        };
+        for (what, zip) in [
+            ("another version", app_zip(ID, "0.3.0")),
+            ("another program", app_zip("com.example.other", "0.2.0")),
+            (
+                "a changed file",
+                changed(&|dir| {
+                    let file = dir.join("Datadam.app/Contents/Resources/note");
+                    std::fs::write(file, "changed").unwrap();
+                }),
+            ),
+            (
+                "two apps",
+                changed(&|dir| {
+                    std::fs::create_dir(dir.join("Other.app")).unwrap();
+                }),
+            ),
+            (
+                "no app",
+                changed(&|dir| {
+                    std::fs::rename(dir.join("Datadam.app"), dir.join("Datadam")).unwrap();
+                }),
+            ),
+            (
+                "a link to an app",
+                changed(&|dir| {
+                    std::fs::rename(dir.join("Datadam.app"), dir.join(".hidden")).unwrap();
+                    std::os::unix::fs::symlink("/Applications", dir.join("Datadam.app")).unwrap();
+                }),
+            ),
+        ] {
+            let error = fails(what, &zip, None, None);
+            assert!(
+                matches!(error, UpdateError::Untrusted(_)),
+                "{what}: {error:?}"
+            );
+        }
+        let error = fails("not a zip", b"not a zip", None, None);
+        assert!(matches!(error, UpdateError::Install(_)), "{error:?}");
+    }
+
+    #[test]
+    fn cancelling_leaves_the_app_as_it_was() {
+        let s = setup();
+        let before = snapshot(s.dir.path());
+        let server = Server::start();
+        server.answer(ZIP, Answer::Stall(b"1".to_vec()));
+        let source = GitHubReleases::at(server.base.clone(), vec![]);
+        let release = release("0.2.0", b"12345");
+        let to = s.installer.begin(&release).unwrap();
+        let progress = Progress::default();
+        progress.cancel();
+        assert_eq!(
+            source.fetch(&release, &to, &progress),
+            Err(UpdateError::Cancelled)
+        );
+        s.installer.clean_up();
+        assert!(snapshot(s.dir.path()) == before);
+    }
+
+    #[test]
+    fn the_bundle_is_found_from_the_program_in_it() {
+        let found = |path: &str| bundle_of(Path::new(path));
+        assert_eq!(
+            found("/Applications/Datadam.app/Contents/MacOS/datadam"),
+            Some("/Applications/Datadam.app".into())
+        );
+        assert_eq!(found("/src/target/debug/datadam"), None);
+        assert_eq!(found("/src/Contents/MacOS/datadam"), None);
+        assert_eq!(found("/Applications/Datadam.app/datadam"), None);
+        assert_eq!(MacInstaller::at(None).ready(), Err(Blocked::NotBundled));
+    }
+
+    #[test]
+    fn an_app_in_the_wrong_place_is_not_ready_and_stays_untouched() {
+        let s = setup();
+        let moved = s.dir.path().join("AppTranslocation/x/d");
+        std::fs::create_dir_all(&moved).unwrap();
+        let moved = app(&moved, ID, "0.1.0");
+        let before = snapshot(s.dir.path());
+        assert_eq!(
+            MacInstaller::at(Some(moved)).ready(),
+            Err(Blocked::Translocated)
+        );
+
+        let read_only = |path: &Path| {
+            std::fs::set_permissions(path, PermissionsExt::from_mode(0o555)).unwrap();
+            let ready = s.installer.ready();
+            let begun = s.installer.begin(&release("0.2.0", b"x"));
+            std::fs::set_permissions(path, PermissionsExt::from_mode(0o755)).unwrap();
+            assert!(begun.is_err());
+            ready
+        };
+        let parent = s.dir.path().display().to_string();
+        let blocked = Err(Blocked::NotWritable(parent));
+        assert_eq!(read_only(s.dir.path()), blocked);
+        assert_eq!(read_only(&s.bundle), blocked);
+        assert_eq!(s.installer.ready(), Ok(()));
+        assert!(snapshot(s.dir.path()) == before);
+    }
+
+    #[test]
+    fn a_second_datadam_waits_its_turn() {
+        let s = setup();
+        let other = MacInstaller::at(Some(s.bundle.clone()));
+        let new = release("0.2.0", b"x");
+        s.stage("0.2.0").unwrap();
+        let to = s.installer.begin(&new).unwrap();
+        std::fs::write(&to, "half").unwrap();
+
+        assert_eq!(other.begin(&new), Err(UpdateError::Busy));
+        assert_eq!(other.install(), Err(UpdateError::Busy));
+        other.clean_up();
+        assert_eq!(std::fs::read(&to).unwrap(), b"half", "not removed");
+        assert_eq!(shown(&s.bundle), "0.1.0");
+
+        s.installer.clean_up();
+        assert!(!s.root().exists());
+        assert!(other.begin(&new).is_ok());
+    }
+
+    #[test]
+    fn cleaning_up_spares_an_update_on_another_thread() {
+        let s = setup();
+        let to = s.installer.begin(&release("0.2.0", b"x")).unwrap();
+        std::fs::write(&to, "half").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                s.installer.clean_up();
+                let again = s.installer.begin(&release("0.2.0", b"x"));
+                assert_eq!(again, Err(UpdateError::Busy));
+                assert_eq!(s.installer.install(), Err(UpdateError::Busy));
+            });
+        });
+        assert_eq!(std::fs::read(&to).unwrap(), b"half", "not removed");
+        // The thread that prepares may clean up after its own failure.
+        s.installer.clean_up();
+        assert!(!s.root().exists());
+        // And then the lock is free, also for other threads.
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(s.installer.begin(&release("0.2.0", b"x")).is_ok()));
+        });
+    }
+
+    #[test]
+    fn a_staged_version_waits_and_a_newer_one_replaces_it() {
+        let s = setup();
+        s.stage("0.2.0").unwrap();
+        assert_eq!(s.installer.staged(), Some("0.2.0".parse().unwrap()));
+        assert_eq!(shown(&s.bundle), "0.1.0");
+        // Staging frees the lock: another thread installs.
+        s.stage("0.3.0").unwrap();
+        let installed = std::thread::scope(|scope| {
+            let install = scope.spawn(|| s.installer.install());
+            install.join().unwrap()
+        });
+        assert_eq!(installed, Ok("0.3.0".parse().unwrap()));
+        assert_eq!(shown(&s.bundle), "0.3.0");
+    }
+
+    #[test]
+    fn leftovers_of_a_download_are_removed_at_the_next() {
+        let s = setup();
+        std::fs::create_dir_all(s.root().join("work/unpacked/old")).unwrap();
+        let to = s.installer.begin(&release("0.2.0", b"x")).unwrap();
+        let work = to.parent().unwrap();
+        assert_eq!(work, s.root().join("work"));
+        assert_eq!(std::fs::read_dir(work).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_older_version_that_is_left_ready_is_never_swapped_back() {
+        // As after a crash right after the swap.
+        let s = setup();
+        let ready = s.root().join("ready");
+        for old in ["0.0.9", "0.1.0"] {
+            std::fs::create_dir_all(&ready).unwrap();
+            app(&ready, ID, old);
+            let before = snapshot(&s.bundle);
+            assert_eq!(s.installer.staged(), Some(old.parse().unwrap()));
+            let result = s.installer.install();
+            assert!(matches!(result, Err(UpdateError::Install(_))), "{result:?}");
+            assert!(snapshot(&s.bundle) == before);
+            s.installer.clean_up();
+            assert!(!s.root().exists());
+        }
+    }
+
+    #[test]
+    fn a_staged_app_that_was_changed_is_not_installed() {
+        let s = setup();
+        assert!(matches!(
+            s.installer.install(),
+            Err(UpdateError::Install(_))
+        ));
+        s.stage("0.2.0").unwrap();
+        let before = snapshot(&s.bundle);
+        let file = s.root().join("ready/Datadam.app/Contents/Resources/note");
+        std::fs::write(file, "changed").unwrap();
+        let result = s.installer.install();
+        assert!(
+            matches!(result, Err(UpdateError::Untrusted(_))),
+            "{result:?}"
+        );
+        assert!(snapshot(&s.bundle) == before);
+    }
+
+    #[test]
+    fn starting_an_app_that_is_gone_fails() {
+        let dir = TempDir::new();
+        let installer = MacInstaller::at(Some(dir.path().join("Datadam.app")));
+        let result = installer.relaunch();
+        assert!(matches!(result, Err(UpdateError::Install(_))), "{result:?}");
+    }
+
+    /// Registers a temporary app with macOS and starts it, so only on request.
+    #[test]
+    fn relaunching_starts_the_app_with_the_same_home() {
+        if std::env::var_os("DATADAM_TEST_UPDATE").is_none() {
+            return;
+        }
+        let s = setup();
+        s.installer.relaunch().unwrap();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let started = home.join("started");
+        for _ in 0..50 {
+            if started.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let program = std::fs::read_to_string(&started).unwrap();
+        std::fs::remove_file(started).unwrap();
+        assert!(program.starts_with(s.bundle.to_str().unwrap()), "{program}");
+    }
+}
