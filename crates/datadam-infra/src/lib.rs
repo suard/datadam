@@ -4,6 +4,7 @@
 //! [`datadam_core::ports::SettingsStore`].
 
 pub mod config_file;
+pub mod envelope;
 pub mod keychain;
 mod private_file;
 pub mod settings_file;

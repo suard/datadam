@@ -900,9 +900,11 @@ name = "datadam-infra"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "datadam-core",
  "directories",
  "keyring",
+ "ring",
  "serde",
  "serde_json",
 ]
@@ -932,6 +934,18 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "webpki-roots",
+]
+
+[[package]]
+name = "datadam-release"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "datadam-core",
+ "datadam-infra",
+ "ring",
+ "serde_json",
 ]
 
 [[package]]

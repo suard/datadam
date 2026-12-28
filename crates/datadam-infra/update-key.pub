@@ -1,0 +1,4 @@
+# The public keys that Datadam accepts updates from: one base64 line per key.
+# A release signed with any of these is accepted, so a key can be replaced over
+# two releases. Without a key Datadam cannot update itself.
+# Make one with `cargo run -p datadam-release -- keygen --out <dir>`; see "Releasing" in the README.

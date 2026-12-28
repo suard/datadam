@@ -15,6 +15,7 @@ datadam-mysql = { path = "crates/datadam-mysql" }
 datadam-postgres = { path = "crates/datadam-postgres" }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
+base64 = "0.22"
 bytes = "1.11"
 deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
 directories = "6.0.0"
@@ -25,6 +26,7 @@ jiff = "1.1.1"
 keyring = "4.2"
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "default-rustls-ring"] }
 rfd = "0.18"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

@@ -1,0 +1,13 @@
+[package]
+name = "datadam-release"
+description = "Makes the files of a Datadam release: the app bundle and its signed description. Never shipped"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+datadam-core.workspace = true
+datadam-infra.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+ring.workspace = true
+serde_json.workspace = true
