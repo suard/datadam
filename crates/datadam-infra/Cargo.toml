@@ -1,6 +1,6 @@
 [package]
 name = "datadam-infra"
-description = "Datadam's OS adapters: the keychain (SecretStore) and the config file (ConfigStore)"
+description = "Datadam's OS adapters: the keychain (SecretStore) and the config files (ConfigStore, SettingsStore)"
 version.workspace = true
 edition.workspace = true
 

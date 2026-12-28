@@ -170,7 +170,7 @@ crates/
 │       └── testing.rs   in-memory fakes of the ports (feature test-support)
 ├── datadam-mysql/       Database + Connector for MySQL/MariaDB (mysql_async)
 ├── datadam-postgres/    Database + Connector for PostgreSQL (tokio-postgres)
-├── datadam-infra/       SecretStore (OS keychain), ConfigStore (JSON file)
+├── datadam-infra/       SecretStore (OS keychain), ConfigStore and SettingsStore (JSON files)
 └── datadam/             the iced app
     └── src/
         ├── main.rs      picks the adapters and starts the application
@@ -237,9 +237,10 @@ keychain or file-system crate, so such an import does not compile.
   it also leaves out changes to inherited columns.
 - A result shows the base type of a column with a domain type; the Structure tab shows the domain.
 - Text that is not UTF-8 (after `SET client_encoding`) shows as binary, without its real length.
-- **Going back to an older Datadam loses your connections**: a version without PostgreSQL cannot
-  read a `connections.json` that holds a PostgreSQL connection, starts with an empty list, and
-  overwrites the file at the next save. Copy the file first.
+- **Going back to Datadam 0.1.0 or older can lose your connections**: a version that cannot read
+  `connections.json` (one without PostgreSQL, when the file holds a PostgreSQL connection) starts
+  with an empty list and overwrites the file at the next save. Copy the file first. Newer versions
+  keep a file they cannot read beside the new one, as `connections-unreadable-<time>.json`.
 
 ## Known limitations / roadmap
 
