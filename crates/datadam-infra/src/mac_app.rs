@@ -78,23 +78,28 @@ impl MacInstaller {
 
     /// Takes the update lock, unless this thread has it already.
     fn take_lock(&self, places: &Places) -> Result<(), UpdateError> {
-        let mut held = self.held();
         let thread = std::thread::current().id();
-        match &*held {
-            Some(held) if held.thread == thread => {
-                return match own_folder(&places.root)? {
-                    true => Ok(()),
-                    false => Err(failed("The folder of the update is gone")),
-                };
+        match &*self.held() {
+            Some(held) if held.thread != thread => return Err(UpdateError::Busy),
+            Some(held) if own_folder(&places.root)? && places.is_lock(&held.lock) => {
+                return Ok(());
             }
-            Some(_) => return Err(UpdateError::Busy),
-            None => {}
+            _ => {}
         }
-        *held = Some(Held {
-            lock: places.lock()?,
-            thread,
-        });
+        // Someone may have removed the folder during the update. The lock is
+        // then worth nothing: another Datadam can have made the folder anew.
+        self.free_own_lock();
+        let lock = places.lock()?;
+        *self.held() = Some(Held { lock, thread });
         Ok(())
+    }
+
+    /// Frees the lock if this thread took it.
+    fn free_own_lock(&self) {
+        let thread = std::thread::current().id();
+        if self.held().as_ref().is_some_and(|h| h.thread == thread) {
+            self.free_lock();
+        }
     }
 
     fn free_lock(&self) {
@@ -132,6 +137,15 @@ impl Places<'_> {
         self.previous().join(APP).exists() && (on_disk.is_none() || on_disk > self.running)
     }
 
+    /// Whether `file` is still the lock file in the folder.
+    fn is_lock(&self, file: &File) -> bool {
+        let now = self.root.join("lock").symlink_metadata();
+        match (now, file.metadata()) {
+            (Ok(now), Ok(file)) => (now.dev(), now.ino()) == (file.dev(), file.ino()),
+            _ => false,
+        }
+    }
+
     fn lock(&self) -> Result<File, UpdateError> {
         let path = self.root.join("lock");
         let failure = |e: Error| disk_error("Locking", &path, &e);
@@ -162,8 +176,7 @@ impl Places<'_> {
                 Err(TryLockError::WouldBlock) => return Err(UpdateError::Busy),
                 Err(TryLockError::Error(e)) => return Err(failure(e)),
             }
-            let locked = file.metadata().map_err(failure)?;
-            if path.metadata().is_ok_and(|now| now.ino() == locked.ino()) {
+            if self.is_lock(&file) {
                 return Ok(file);
             }
         }
@@ -171,10 +184,14 @@ impl Places<'_> {
     }
 
     fn stage(&self, release: &Release) -> Result<(), UpdateError> {
+        let zip = self.work().join(&release.file);
+        if !zip.is_file() {
+            return Err(failed("The download is gone"));
+        }
         let unpacked = self.work().join("unpacked");
         run(Command::new("/usr/bin/ditto")
             .args(["-x", "-k"])
-            .arg(self.work().join(&release.file))
+            .arg(zip)
             .arg(&unpacked))?;
         let app = only_app(&unpacked)?;
         let version = check(&app)?;
@@ -302,6 +319,8 @@ impl Installer for MacInstaller {
             return;
         };
         if own_folder(&places.root) != Ok(true) || self.take_lock(&places).is_err() {
+            // The folder is gone or not ours any more; the lock must not stay.
+            self.free_own_lock();
             return;
         }
         // What cannot be removed now is removed the next time.
@@ -689,6 +708,13 @@ mod tests {
             self.dir.path().join(".datadam-update")
         }
 
+        /// Makes the folder of the updater, whatever the umask is, with
+        /// `inner` in it.
+        fn make_root(&self, inner: &str) {
+            std::fs::create_dir_all(self.root().join(inner)).unwrap();
+            std::fs::set_permissions(self.root(), PermissionsExt::from_mode(0o755)).unwrap();
+        }
+
         /// Downloads and stages without a server.
         fn stage(&self, version: &str) -> Result<(), UpdateError> {
             let zip = app_zip(ID, version);
@@ -912,10 +938,11 @@ mod tests {
         );
 
         let read_only = |path: &Path| {
+            let usual = path.metadata().unwrap().permissions();
             std::fs::set_permissions(path, PermissionsExt::from_mode(0o555)).unwrap();
             let ready = s.installer.ready();
             let begun = s.installer.begin(&release("0.2.0", b"x"));
-            std::fs::set_permissions(path, PermissionsExt::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(path, usual).unwrap();
             assert!(begun.is_err());
             ready
         };
@@ -989,7 +1016,7 @@ mod tests {
     #[test]
     fn leftovers_of_a_download_are_removed_at_the_next() {
         let s = setup();
-        std::fs::create_dir_all(s.root().join("work/unpacked/old")).unwrap();
+        s.make_root("work/unpacked/old");
         let to = s.installer.begin(&release("0.2.0", b"x")).unwrap();
         let work = to.parent().unwrap();
         assert_eq!(work, s.root().join("work"));
@@ -1002,7 +1029,7 @@ mod tests {
         let s = setup();
         let ready = s.root().join("ready");
         for old in ["0.0.9", "0.1.0"] {
-            std::fs::create_dir_all(&ready).unwrap();
+            s.make_root("ready");
             app(&ready, ID, old);
             let before = snapshot(&s.bundle);
             assert_eq!(s.installer.staged(), Some(old.parse().unwrap()));
@@ -1118,6 +1145,36 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_is_removed_during_an_update_does_not_stop_the_next() {
+        let s = setup();
+        let new = release("0.2.0", b"x");
+        let begin_elsewhere =
+            || std::thread::scope(|scope| scope.spawn(|| s.installer.begin(&new)).join().unwrap());
+        s.installer.begin(&new).unwrap();
+        std::fs::remove_dir_all(s.root()).unwrap();
+        assert!(s.installer.stage(&new).is_err());
+        s.installer.clean_up();
+        assert!(begin_elsewhere().is_ok());
+    }
+
+    #[test]
+    fn a_folder_that_another_datadam_made_anew_is_left_alone() {
+        let s = setup();
+        let new = release("0.2.0", b"x");
+        s.installer.begin(&new).unwrap();
+        std::fs::remove_dir_all(s.root()).unwrap();
+        let other = running("0.1.0", &s.bundle);
+        let to = other.begin(&new).unwrap();
+        std::fs::write(&to, "half").unwrap();
+        assert!(s.installer.stage(&new).is_err());
+        s.installer.clean_up();
+        assert_eq!(std::fs::read(&to).unwrap(), b"half", "not removed");
+        assert_eq!(s.installer.begin(&new), Err(UpdateError::Busy));
+        other.clean_up();
+        assert!(s.installer.begin(&new).is_ok());
+    }
+
+    #[test]
     fn a_folder_that_is_a_link_is_refused() {
         let s = setup();
         let target = TempDir::new();
@@ -1134,7 +1191,7 @@ mod tests {
     fn a_folder_that_others_can_write_to_is_refused() {
         for mode in [0o777, 0o770, 0o702] {
             let s = setup();
-            std::fs::create_dir_all(s.root().join("ready")).unwrap();
+            s.make_root("ready");
             app(&s.root().join("ready"), ID, "0.9.0");
             std::fs::set_permissions(s.root(), PermissionsExt::from_mode(mode)).unwrap();
             assert_eq!(s.installer.staged(), None);
@@ -1148,7 +1205,7 @@ mod tests {
         let target = TempDir::new();
         let file = target.path().join("file");
         std::fs::write(&file, "precious").unwrap();
-        std::fs::create_dir(s.root()).unwrap();
+        s.make_root("");
         std::os::unix::fs::symlink(&file, s.root().join("lock")).unwrap();
         refuses_folder(&s, target.path());
     }
