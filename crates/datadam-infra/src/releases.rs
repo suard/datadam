@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn plain_http_is_only_for_a_loopback_base() {
-        let real = "https://github.com/suard/nos-data-dam/releases";
+        let real = "https://github.com/suard/datadam/releases";
         let test = "http://127.0.0.1:8000";
         assert!(allowed("https://example.com/x", real));
         assert!(allowed("https://example.com/x", test));

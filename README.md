@@ -15,7 +15,7 @@ For **MySQL**, **MariaDB** and **PostgreSQL**.
 For Macs with Apple Silicon. Datadam needs macOS 13 or newer; only macOS 26 is tested.
 
 1. Download `Datadam-<version>-macos-arm64.zip` from the
-   [releases page](https://github.com/suard/nos-data-dam/releases) and open it.
+   [releases page](https://github.com/suard/datadam/releases) and open it.
 2. Move `Datadam.app` to your **Applications** folder with Finder. From another place, such as
    Downloads, macOS may run a read-only copy that cannot update itself.
 3. Open Datadam. It is not signed with an Apple Developer ID, so macOS blocks it the first time. Choose
