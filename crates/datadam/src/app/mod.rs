@@ -134,8 +134,9 @@ pub struct App {
     quitting: bool,
     /// Shift/Cmd state, for Shift+click in the result grid.
     modifiers: keyboard::Modifiers,
-    /// Whether the Dock icon has been set (macOS; done once the app runs).
-    icon_set: bool,
+    /// Whether the first `update` came: what macOS needs once the application
+    /// has launched is then done.
+    launched: bool,
     pub log: Vec<String>,
     pub panes: pane_grid::State<MainPane>,
     pub expanded: HashSet<Node>,
@@ -212,7 +213,7 @@ impl App {
             export_opened: None,
             confirm_delete: None,
             deleting: false,
-            icon_set: false,
+            launched: false,
             password_prompt: None,
             confirm_run: None,
             confirm_discard: None,
@@ -280,12 +281,18 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        if !self.icon_set {
+        if !self.launched {
             // Done here rather than at startup: macOS would reset an icon set
-            // before the application finished launching.
+            // before the application finished launching, and winit must have
+            // started before quitting can be watched.
             crate::platform::set_app_icon();
-            crate::platform::watch_quitting();
-            self.icon_set = true;
+            if !crate::platform::watch_quitting() && cfg!(target_os = "macos") {
+                self.log(
+                    "Cmd+Q and logging out will not ask about open transactions; \
+                     File > Quit does",
+                );
+            }
+            self.launched = true;
         }
         self.motion.now = match message {
             Message::Frame(at) => at,

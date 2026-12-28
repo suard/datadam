@@ -268,3 +268,13 @@ async fn the_question_to_quit_is_above_everything_else() {
     assert!(s.app.dialog.is_some());
     assert_eq!(s.answers(), [false]);
 }
+
+/// Tests do not run on the main thread, so here macOS cannot be watched.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_log_says_when_macos_can_quit_without_asking() {
+    let s = setup();
+    let lines = s.app.log.iter();
+    let warnings = lines.filter(|line| line.contains("Cmd+Q")).count();
+    assert_eq!(warnings, 1, "{:?}", s.app.log);
+}
