@@ -24,7 +24,6 @@ use testing::TempDir;
 
 const OLD: &str = "0.1.0";
 const NEW: &str = "0.2.0";
-const DAY: u64 = 24 * 60 * 60;
 
 #[test]
 fn datadam_updates_itself() {
@@ -55,7 +54,7 @@ fn a_download_with_one_changed_byte(server: &Server, made: &Made) {
     let mut zip = made.zip.clone();
     let middle = zip.len() / 2;
     zip[middle] ^= 1;
-    server.serve(made, zip);
+    server.serve(made, zip.clone());
 
     let mac = Mac::new(made);
     let before = files(&mac.app());
@@ -66,9 +65,14 @@ fn a_download_with_one_changed_byte(server: &Server, made: &Made) {
     mac.keeps_running();
     mac.stop();
 
+    // The next start looks again, and must not fall for it either.
+    server.serve(made, zip);
     mac.start();
+    wait("the second download", || server.sent_the_zip());
+    wait("the second download to be thrown away", || {
+        !mac.updates().exists()
+    });
     mac.keeps_running();
-    assert!(!mac.updates().exists(), "nothing is staged");
     assert!(files(&mac.app()) == before, "the app was changed");
     mac.left_the_connections_alone();
 }
@@ -88,14 +92,15 @@ fn a_quit_while_unpacking(server: &Server, made: &Made) {
     assert!(so_far < made.program_size, "it was unpacked already");
     assert!(!mac.staged());
 
+    // Without a release, so that the clean-up is all that happens.
+    server.serve_nothing();
     mac.start();
     wait("the half update to be removed", || !mac.updates().exists());
     mac.keeps_running();
     assert!(files(&mac.app()) == before, "the app was changed");
     mac.stop();
 
-    // It looks once a day, so the update comes a day later.
-    mac.let_a_day_pass();
+    server.serve(made, made.zip.clone());
     mac.start();
     wait("the update to be ready", || mac.staged());
     mac.stop();
@@ -249,13 +254,6 @@ impl Mac {
 
     fn write_settings(&self, settings: &Value) {
         std::fs::write(self.config("settings.json"), settings.to_string()).unwrap();
-    }
-
-    fn let_a_day_pass(&self) {
-        let mut settings = self.settings();
-        let last = settings["last_check"].as_u64().expect("it has looked");
-        settings["last_check"] = (last - DAY).into();
-        self.write_settings(&settings);
     }
 
     fn version(&self) -> String {
@@ -439,6 +437,10 @@ impl Server {
             files: HashMap::from([(update.into(), made.update.clone()), (zip_path(), zip)]),
             asked: Vec::new(),
         };
+    }
+
+    fn serve_nothing(&self) {
+        *self.state.lock().unwrap() = Served::default();
     }
 
     fn sent_the_zip(&self) -> bool {

@@ -20,6 +20,9 @@ pub enum UpdateMessage {
     /// The new version was installed at the start but did not open, so this
     /// one goes on.
     NotRelaunched(Version, UpdateError),
+    /// It is this late, in Unix seconds. Comes often while Datadam looks for
+    /// new versions by itself.
+    Time(u64),
     CheckNow,
     SetCheck(bool),
     SetAuto(bool),
@@ -102,6 +105,24 @@ impl Updates {
         }
     }
 
+    /// The version in the strip, while there is a choice to update to it.
+    fn offered(&self) -> Option<Release> {
+        match self.updater.state() {
+            State::Available(release) => Some(release.clone()),
+            _ => None,
+        }
+    }
+
+    /// Tells the time while Datadam looks for new versions by itself. A timer
+    /// stands still while the computer sleeps, so this one is short and the
+    /// clock decides.
+    pub(super) fn subscription(&self) -> Option<Subscription<Message>> {
+        self.updater.checks_itself().then(|| {
+            iced::time::every(Duration::from_secs(60))
+                .map(|_| Message::Update(UpdateMessage::Time(unix_now())))
+        })
+    }
+
     /// Something runs in the background (the view follows it).
     pub(super) fn is_busy(&self) -> bool {
         self.relaunching
@@ -138,6 +159,7 @@ impl App {
                 );
                 self.log_failed_update();
             }
+            UpdateMessage::Time(now) => self.check_when_due(now),
             UpdateMessage::CheckNow => {
                 let next = self.updates.updater.check_now();
                 self.follow_update(next);
@@ -145,6 +167,7 @@ impl App {
             UpdateMessage::SetCheck(on) => {
                 let next = self.updates.updater.set_check(on);
                 self.follow_update(next);
+                self.check_when_due(unix_now());
             }
             UpdateMessage::SetAuto(on) => {
                 let next = self.updates.updater.set_auto(on);
@@ -189,13 +212,26 @@ impl App {
     }
 
     fn check_at_start(&mut self) {
-        let next = self.updates.updater.started(unix_now());
+        let next = self.updates.updater.started();
+        self.follow_update(next);
+    }
+
+    fn check_when_due(&mut self, now: u64) {
+        // The check at the start still comes, and quitting would wait for one.
+        if self.updates.starting || self.quitting {
+            return;
+        }
+        let next = self.updates.updater.time_passed(now);
         self.follow_update(next);
     }
 
     pub(super) fn update_checked(&mut self, result: Result<Release, UpdateError>) {
-        self.updates.notes = false;
+        let before = self.updates.offered();
         let next = self.updates.updater.checked(unix_now(), result);
+        // A daily check often finds what someone is reading about already.
+        if self.updates.offered() != before {
+            self.updates.notes = false;
+        }
         self.follow_update(next);
     }
 

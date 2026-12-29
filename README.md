@@ -27,14 +27,14 @@ On other systems, or for an Intel Mac, [build it yourself](#building-and-running
 
 ### Updating
 
-Datadam looks for a new version when it starts, at most once a day, or when you choose
-Help > Check for updates…. A strip under the menu bar then offers it. **Update** downloads,
+Datadam looks for a new version every time it starts, once a day while it stays open, and when you
+choose Help > Check for updates…. A strip under the menu bar then offers it. **Update** downloads,
 checks and installs it; the new version runs after a restart, and Restart now asks first when a
 transaction is still open. Datadam gets updates from GitHub, which sees your IP address and your
 version of Datadam, and nothing about your databases.
 
-- Help > Check automatically (on by default) is the check at the start. With it off, Datadam only looks
-  when you choose Check for updates….
+- Help > Check automatically (on by default) is the check at the start and the daily one. With it off,
+  Datadam only looks when you choose Check for updates….
 - Help > Update automatically (off by default) downloads a new version as soon as a check finds one, and
   installs it when you quit, or at the next start. It needs Check automatically to work by itself. It
   never closes Datadam while you work.

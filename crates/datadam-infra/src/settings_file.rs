@@ -61,7 +61,6 @@ mod tests {
         let settings = Settings {
             check_updates: false,
             auto_update: true,
-            last_check: Some(1_800_000_000),
         };
         store.save(&settings).unwrap();
         store.save(&settings).unwrap();
@@ -92,7 +91,6 @@ mod tests {
         std::fs::write(&path, r#"{"auto_update":true,"theme":"dark"}"#).unwrap();
         let settings = FileSettingsStore::at(Some(path)).load();
         assert!(settings.auto_update && settings.check_updates);
-        assert_eq!(settings.last_check, None);
     }
 
     #[test]

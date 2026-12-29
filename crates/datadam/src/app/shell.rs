@@ -132,6 +132,7 @@ impl App {
         ];
         #[cfg(target_os = "macos")]
         subs.push(Subscription::run(crate::platform::quit_requests).map(Message::QuitRequested));
+        subs.extend(self.updates.subscription());
         let waiting = self.is_busy() || !self.toasts.is_empty();
         if self.motion.enabled && (waiting || self.motion.now < self.animate_until) {
             // Draw every frame while something moves.

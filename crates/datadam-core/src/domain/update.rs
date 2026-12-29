@@ -111,12 +111,10 @@ impl Release {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Look for a new version at the start, at most once a day.
+    /// Look for a new version at every start, and daily while Datadam is open.
     pub check_updates: bool,
     /// Download and install a new version without asking.
     pub auto_update: bool,
-    /// When a server last answered, in Unix seconds.
-    pub last_check: Option<u64>,
 }
 
 impl Default for Settings {
@@ -124,7 +122,6 @@ impl Default for Settings {
         Self {
             check_updates: true,
             auto_update: false,
-            last_check: None,
         }
     }
 }
@@ -311,7 +308,38 @@ mod tests {
             Settings {
                 check_updates: true,
                 auto_update: true,
-                last_check: None
+            }
+        );
+    }
+
+    /// Versions 0.1.0 and 0.2.0 also kept the time of the last check.
+    #[test]
+    fn settings_are_exchanged_with_the_first_versions() {
+        #[derive(Debug, PartialEq, Default, Serialize, Deserialize)]
+        #[serde(default)]
+        struct First {
+            check_updates: bool,
+            auto_update: bool,
+            last_check: Option<u64>,
+        }
+        let first = First {
+            check_updates: false,
+            auto_update: true,
+            last_check: Some(1_800_000_000),
+        };
+        let ours = Settings {
+            check_updates: false,
+            auto_update: true,
+        };
+        let read: Settings = serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
+        assert_eq!(read, ours);
+        let read: First = serde_json::from_str(&serde_json::to_string(&ours).unwrap()).unwrap();
+        let last_check = None;
+        assert_eq!(
+            read,
+            First {
+                last_check,
+                ..first
             }
         );
     }

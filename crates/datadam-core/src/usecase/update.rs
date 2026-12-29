@@ -9,8 +9,9 @@ use crate::domain::{Blocked, Progress, Release, Settings, Version};
 use crate::error::UpdateError;
 use crate::ports::{Installer, ReleaseSource};
 
-/// How long the check at the start waits after the last one.
-const DAY: u64 = 24 * 60 * 60;
+const HOUR: u64 = 60 * 60;
+/// How long Datadam waits with the next check after a server answered.
+const DAY: u64 = 24 * HOUR;
 
 #[derive(Clone, Debug)]
 pub enum State {
@@ -103,6 +104,19 @@ pub struct Updater {
     settings: Settings,
     state: State,
     dismissed: bool,
+    recheck: Option<Recheck>,
+    /// When a server last answered a check in this run, in Unix seconds.
+    answered: Option<u64>,
+    /// When a check last got no answer in this run.
+    unanswered: Option<u64>,
+}
+
+/// A daily check that runs while [`Updater::state`] stays what it is, so that
+/// what was found before is not lost when it fails.
+#[derive(Debug)]
+struct Recheck {
+    /// The user chose Later in the meantime.
+    later: bool,
 }
 
 impl Updater {
@@ -114,6 +128,9 @@ impl Updater {
             settings,
             state: State::Idle,
             dismissed: false,
+            recheck: None,
+            answered: None,
+            unanswered: None,
         }
     }
 
@@ -157,20 +174,39 @@ impl Updater {
         !self.dismissed && !matches!(self.state, State::Idle | State::Checking { .. })
     }
 
-    /// The app has started: checks at most once a day. `now` is in Unix
-    /// seconds.
-    pub fn started(&mut self, now: u64) -> Next {
-        // A last check in the future means the clock was set back.
-        let due = match self.settings.last_check {
-            Some(last) => now.checked_sub(last).is_none_or(|past| past >= DAY),
-            None => true,
-        };
-        if matches!(self.state, State::Idle)
-            && self.settings.check_updates
-            && self.may_check()
-            && due
-        {
+    /// Whether Datadam looks for a new version without being asked. If so, it
+    /// wants to hear about [`Updater::time_passed`].
+    pub fn checks_itself(&self) -> bool {
+        self.settings.check_updates && self.may_check()
+    }
+
+    /// The app has started.
+    pub fn started(&mut self) -> Next {
+        if matches!(self.state, State::Idle) && self.checks_itself() {
             self.check(false)
+        } else {
+            Next::default()
+        }
+    }
+
+    /// It is `now`, in Unix seconds: checks when the last answer is a day old,
+    /// and not more than once an hour without an answer. To be called often,
+    /// because a timer of a day would stand still while the computer sleeps.
+    pub fn time_passed(&mut self, now: u64) -> Next {
+        // A moment in the future means that the clock was set back.
+        let past = |moment: Option<u64>, wait| {
+            moment
+                .and_then(|moment| now.checked_sub(moment))
+                .is_none_or(|passed| passed >= wait)
+        };
+        let due = past(self.answered, DAY) && past(self.unanswered, HOUR);
+        if !due || !self.checks_itself() || self.recheck.is_some() {
+            Next::default()
+        } else if matches!(self.state, State::Idle) {
+            self.check(false)
+        } else if self.may_recheck() {
+            self.recheck = Some(Recheck { later: false });
+            Next::job(Job::Check)
         } else {
             Next::default()
         }
@@ -186,8 +222,15 @@ impl Updater {
             | State::Available(_)
             | State::Failed {
                 installed: None, ..
-            } => self.check(true),
-            // The check at the start still runs: its answer is now wanted.
+            } => match self.recheck.take() {
+                // One request is enough: its answer is now wanted.
+                Some(_) => {
+                    self.go(State::Checking { asked: true });
+                    Next::default()
+                }
+                None => self.check(true),
+            },
+            // An automatic check still runs: its answer is now wanted.
             State::Checking { asked } => {
                 *asked = true;
                 Next::default()
@@ -208,31 +251,50 @@ impl Updater {
 
     /// The answer to [`Job::Check`]. An older version is never offered.
     pub fn checked(&mut self, now: u64, r: Result<Release, UpdateError>) -> Next {
-        let State::Checking { asked } = self.state else {
-            return Next::default();
+        let recheck = self.recheck.take();
+        let asked = match self.state {
+            State::Checking { asked } => asked,
+            _ if recheck.is_some() => false,
+            _ => return Next::default(),
         };
-        self.go(State::Idle);
-        // Being offline does not use up the day.
-        let answered = !matches!(r, Err(UpdateError::Unreachable(_)));
-        if answered {
-            self.settings.last_check = Some(now);
+        if matches!(r, Err(UpdateError::Unreachable(_))) {
+            self.unanswered = Some(now);
+        } else {
+            self.answered = Some(now);
         }
-        let next = match r {
+        if recheck.is_some() && !self.may_recheck() {
+            // An update began in the meantime.
+            return Next::default();
+        }
+        match r {
             Ok(release) if release.version > self.current => {
+                let same =
+                    matches!(&self.state, State::Available(r) if r.version == release.version);
                 self.go(State::Available(release));
-                self.prepare_by_itself()
+                self.dismissed = same && recheck.is_some_and(|r| r.later);
+                if asked || self.settings.check_updates {
+                    self.prepare_by_itself()
+                } else {
+                    // Turned off during the check.
+                    Next::default()
+                }
             }
-            Ok(_) if asked => Next::say(Say::UpToDate),
-            Ok(_) => Next::default(),
-            Err(e) if asked => Next::say(Say::CheckFailed(e)),
-            Err(e) => Next::say(Say::Log(format!(
-                "Could not check for updates: {}",
-                e.details()
-            ))),
-        };
-        Next {
-            save: answered,
-            ..next
+            Ok(_) => {
+                self.go(State::Idle);
+                match asked {
+                    true => Next::say(Say::UpToDate),
+                    false => Next::default(),
+                }
+            }
+            Err(e) => {
+                if recheck.is_none() {
+                    self.go(State::Idle);
+                }
+                Next::say(match asked {
+                    true => Say::CheckFailed(e),
+                    false => Say::Log(format!("Could not check for updates: {}", e.details())),
+                })
+            }
         }
     }
 
@@ -383,9 +445,13 @@ impl Updater {
         Next::default()
     }
 
-    /// Later: hides the strip until something changes.
+    /// Later: hides the strip until something changes, or until the next
+    /// automatic check finds the same version.
     pub fn dismiss(&mut self) {
         self.dismissed = true;
+        if let Some(recheck) = &mut self.recheck {
+            recheck.later = true;
+        }
     }
 
     pub fn set_check(&mut self, on: bool) -> Next {
@@ -409,6 +475,18 @@ impl Updater {
 
     fn may_check(&self) -> bool {
         self.blocked.as_ref().is_none_or(Blocked::allows_check)
+    }
+
+    /// Whether an automatic check may replace what was found before. It leaves
+    /// a failed update alone while the strip shows it.
+    fn may_recheck(&self) -> bool {
+        match self.state {
+            State::Available(_) => true,
+            State::Failed {
+                installed: None, ..
+            } => self.dismissed,
+            _ => false,
+        }
     }
 
     fn go(&mut self, state: State) {
@@ -574,7 +652,7 @@ mod tests {
     /// 0.10.0 was found by a check at the start.
     fn available() -> Updater {
         let mut u = updater(Settings::default());
-        u.started(NOW);
+        u.started();
         u.checked(NOW, Ok(release("0.10.0")));
         assert!(matches!(u.state(), State::Available(_)));
         u
@@ -590,7 +668,7 @@ mod tests {
     /// Datadam is downloading 0.10.0 by itself.
     fn preparing_by_itself() -> Updater {
         let mut u = updater(auto());
-        u.started(NOW);
+        u.started();
         u.checked(NOW, Ok(release("0.10.0")));
         assert!(matches!(u.state(), State::Preparing { asked: false, .. }));
         u
@@ -618,19 +696,15 @@ mod tests {
     // started
 
     #[test]
-    fn a_start_checks_once_a_day() {
-        let checks = |last_check| {
-            let mut u = updater(Settings {
-                last_check,
-                ..Settings::default()
-            });
-            matches!(u.started(NOW).job, Some(Job::Check))
-        };
-        assert!(checks(None));
-        assert!(!checks(Some(NOW)));
-        assert!(!checks(Some(NOW - (23 * 3600 + 59 * 60))));
-        assert!(checks(Some(NOW - 24 * 3600)));
-        assert!(checks(Some(NOW + 1)), "the clock was set back");
+    fn every_start_checks() {
+        for settings in [Settings::default(), auto()] {
+            // An earlier run had an answer just before.
+            let mut earlier = updater(settings);
+            earlier.started();
+            earlier.checked(NOW, Ok(release("0.10.0")));
+            let mut u = updater(earlier.settings().clone());
+            assert!(checks(&u.started()));
+        }
     }
 
     #[test]
@@ -639,7 +713,7 @@ mod tests {
             check_updates: false,
             ..auto()
         });
-        assert!(is_nothing(&u.started(NOW)));
+        assert!(is_nothing(&u.started()));
         assert!(matches!(u.state(), State::Idle));
     }
 
@@ -647,23 +721,22 @@ mod tests {
     fn only_a_copy_that_may_check_does() {
         for why in [Blocked::NoKey, Blocked::Platform, Blocked::NotBundled] {
             let mut u = blocked(why, Settings::default());
-            assert!(is_nothing(&u.started(NOW)));
+            assert!(is_nothing(&u.started()));
             assert!(is_nothing(&u.check_now()));
             assert!(matches!(u.state(), State::Idle));
         }
         for why in [Blocked::Translocated, Blocked::NotWritable("/x".into())] {
             let mut u = blocked(why, Settings::default());
-            assert!(matches!(u.started(NOW).job, Some(Job::Check)));
+            assert!(matches!(u.started().job, Some(Job::Check)));
         }
     }
 
     // check_now
 
     #[test]
-    fn check_now_ignores_the_settings_and_the_last_check() {
+    fn check_now_ignores_the_settings() {
         let mut u = updater(Settings {
             check_updates: false,
-            last_check: Some(NOW),
             ..Settings::default()
         });
         assert!(matches!(u.check_now().job, Some(Job::Check)));
@@ -686,7 +759,7 @@ mod tests {
     #[test]
     fn check_now_during_the_check_at_the_start_gives_an_answer() {
         let mut u = updater(Settings::default());
-        u.started(NOW);
+        u.started();
         assert!(u.check_now().job.is_none());
         let next = u.checked(NOW, Ok(release("0.9.0")));
         assert_eq!(next.say, Some(Say::UpToDate));
@@ -706,7 +779,7 @@ mod tests {
     #[test]
     fn a_newer_version_is_offered() {
         let mut u = updater(Settings::default());
-        u.started(NOW);
+        u.started();
         let next = u.checked(NOW, Ok(release("0.10.0")));
         assert!(next.job.is_none() && next.say.is_none());
         assert!(matches!(u.state(), State::Available(r) if r.version == version("0.10.0")));
@@ -716,17 +789,16 @@ mod tests {
     #[test]
     fn a_newer_version_is_prepared_when_updating_is_automatic() {
         let mut u = updater(auto());
-        u.started(NOW);
+        u.started();
         let next = u.checked(NOW, Ok(release("0.10.0")));
         assert!(matches!(next.job, Some(Job::Prepare(r, _)) if r == release("0.10.0")));
-        assert!(next.save);
         assert!(matches!(u.state(), State::Preparing { asked: false, .. }));
     }
 
     #[test]
     fn a_blocked_copy_only_offers_a_newer_version() {
         let mut u = blocked(Blocked::Translocated, auto());
-        u.started(NOW);
+        u.started();
         assert!(u.checked(NOW, Ok(release("0.10.0"))).job.is_none());
         assert!(matches!(u.state(), State::Available(_)));
         assert!(is_nothing(&u.update()));
@@ -739,7 +811,7 @@ mod tests {
         for text in ["0.9.0", "0.8.9"] {
             for settings in [Settings::default(), auto()] {
                 let mut u = updater(settings.clone());
-                u.started(NOW);
+                u.started();
                 let next = u.checked(NOW, Ok(release(text)));
                 assert!(next.job.is_none() && next.say.is_none());
                 assert!(matches!(u.state(), State::Idle));
@@ -757,7 +829,7 @@ mod tests {
     #[test]
     fn a_failed_check_is_only_shown_when_asked() {
         let mut u = updater(Settings::default());
-        u.started(NOW);
+        u.started();
         let next = u.checked(NOW, Err(offline()));
         let Some(Say::Log(line)) = next.say else {
             panic!("no log line")
@@ -771,8 +843,22 @@ mod tests {
         assert!(matches!(u.state(), State::Idle));
     }
 
+    // time_passed
+
+    fn checks(next: &Next) -> bool {
+        matches!(next.job, Some(Job::Check))
+    }
+
+    /// Started at `NOW`, with this answer to the check.
+    fn started_with(settings: Settings, answer: Result<Release, UpdateError>) -> Updater {
+        let mut u = updater(settings);
+        assert!(checks(&u.started()));
+        u.checked(NOW, answer);
+        u
+    }
+
     #[test]
-    fn the_day_counts_from_the_last_answer_of_a_server() {
+    fn it_checks_again_a_day_after_the_last_answer_of_a_server() {
         for answer in [
             Ok(release("0.10.0")),
             Ok(release("0.9.0")),
@@ -780,15 +866,228 @@ mod tests {
             Err(UpdateError::Server("500".into())),
             Err(UpdateError::Untrusted("signature".into())),
         ] {
-            let mut u = updater(Settings::default());
-            u.started(NOW);
-            assert!(u.checked(NOW, answer).save);
-            assert_eq!(u.settings().last_check, Some(NOW));
+            let mut u = started_with(Settings::default(), answer);
+            for early in [0, HOUR, DAY - 1] {
+                assert!(is_nothing(&u.time_passed(NOW + early)), "{early}");
+            }
+            // The Mac slept for a while.
+            let late = NOW + 3 * DAY;
+            assert!(checks(&u.time_passed(late)));
+            assert!(is_nothing(&u.time_passed(late + DAY)), "one at a time");
+            u.checked(late, Ok(release("0.9.0")));
+            assert!(is_nothing(&u.time_passed(late + DAY - 1)));
+            assert!(checks(&u.time_passed(late + DAY)));
         }
-        let mut u = updater(Settings::default());
-        u.started(NOW);
-        assert!(!u.checked(NOW, Err(offline())).save);
-        assert_eq!(u.settings().last_check, None);
+    }
+
+    #[test]
+    fn a_check_the_user_asked_for_counts_for_the_day() {
+        let mut u = started_with(Settings::default(), Ok(release("0.9.0")));
+        u.check_now();
+        u.checked(NOW + DAY - 1, Ok(release("0.9.0")));
+        assert!(is_nothing(&u.time_passed(NOW + DAY)));
+        // One that fails later does not make the next one come sooner.
+        u.check_now();
+        u.checked(NOW + DAY, Err(offline()));
+        assert!(is_nothing(&u.time_passed(NOW + DAY + HOUR)));
+        assert!(checks(&u.time_passed(NOW + 2 * DAY - 1)));
+    }
+
+    #[test]
+    fn a_check_that_failed_is_repeated_after_an_hour() {
+        let mut u = started_with(Settings::default(), Err(offline()));
+        for hour in 1..4 {
+            let now = NOW + hour * HOUR;
+            assert!(is_nothing(&u.time_passed(now - 1)));
+            assert!(checks(&u.time_passed(now)));
+            let next = u.checked(now, Err(offline()));
+            assert!(matches!(next.say, Some(Say::Log(_))), "only in the log");
+        }
+    }
+
+    #[test]
+    fn a_clock_that_was_set_back_does_not_stop_the_checks() {
+        for answer in [Ok(release("0.9.0")), Err(offline())] {
+            let mut u = started_with(Settings::default(), answer);
+            assert!(checks(&u.time_passed(NOW - DAY)));
+        }
+    }
+
+    #[test]
+    fn it_does_not_check_by_itself_when_turned_off_or_blocked() {
+        let off = Settings {
+            check_updates: false,
+            ..auto()
+        };
+        let mut all = vec![updater(off)];
+        for why in [Blocked::NoKey, Blocked::Platform, Blocked::NotBundled] {
+            all.push(blocked(why, Settings::default()));
+        }
+        for mut u in all {
+            assert!(!u.checks_itself());
+            assert!(is_nothing(&u.time_passed(NOW)));
+        }
+        assert!(updater(Settings::default()).checks_itself());
+        assert!(blocked(Blocked::Translocated, auto()).checks_itself());
+    }
+
+    #[test]
+    fn turning_checking_on_or_off_works_at_once() {
+        let mut u = started_with(Settings::default(), Ok(release("0.9.0")));
+        u.set_check(false);
+        assert!(is_nothing(&u.time_passed(NOW + DAY)));
+        u.set_check(true);
+        assert!(is_nothing(&u.time_passed(NOW + DAY - 1)));
+        assert!(checks(&u.time_passed(NOW + DAY)));
+
+        // It was off at the start, so there was no check yet.
+        let mut u = updater(Settings {
+            check_updates: false,
+            ..Settings::default()
+        });
+        u.started();
+        u.set_check(true);
+        assert!(checks(&u.time_passed(NOW + 1)));
+    }
+
+    #[test]
+    fn turned_off_during_a_check_nothing_is_downloaded() {
+        let mut first = updater(auto());
+        first.started();
+        let mut later = started_with(auto(), Ok(release("0.10.0")));
+        later.prepared(Err(broken()));
+        assert!(checks(&later.time_passed(NOW + DAY)));
+        for mut u in [first, later] {
+            u.set_check(false);
+            assert!(u.checked(NOW + DAY, Ok(release("0.10.0"))).job.is_none());
+            assert!(matches!(u.state(), State::Available(_)));
+        }
+    }
+
+    #[test]
+    fn the_daily_check_leaves_an_update_alone() {
+        let mut installing = preparing();
+        installing.prepared(Ok(()));
+        let mut failed = preparing();
+        failed.prepared(Err(broken()));
+        let [in_this_run, at_the_start] = not_relaunched();
+        for mut u in [
+            preparing(),
+            preparing_by_itself(),
+            installing,
+            staged(),
+            installed(),
+            failed,
+            in_this_run,
+            at_the_start,
+        ] {
+            assert!(is_nothing(&u.time_passed(NOW + DAY)), "{:?}", u.state());
+            assert!(u.notice());
+        }
+    }
+
+    #[test]
+    fn a_version_on_offer_stays_during_the_daily_check() {
+        let answers = [
+            Err(offline()),
+            Err(UpdateError::Server("500".into())),
+            Ok(release("0.10.0")),
+        ];
+        for answer in answers {
+            let mut u = available();
+            assert!(checks(&u.time_passed(NOW + DAY)));
+            assert!(u.notice());
+            let next = u.checked(NOW + DAY, answer);
+            assert!(next.job.is_none());
+            assert!(matches!(u.state(), State::Available(r) if *r == release("0.10.0")));
+            assert!(u.notice());
+        }
+        // A newer one takes its place.
+        let mut u = available();
+        u.time_passed(NOW + DAY);
+        u.checked(NOW + DAY, Ok(release("0.11.0")));
+        assert!(matches!(u.state(), State::Available(r) if *r == release("0.11.0")));
+    }
+
+    #[test]
+    fn after_later_the_same_version_shows_again_with_the_next_daily_check() {
+        let mut u = available();
+        u.dismiss();
+        assert!(is_nothing(&u.time_passed(NOW + DAY - 1)));
+        assert!(checks(&u.time_passed(NOW + DAY)));
+        assert!(!u.notice());
+        u.checked(NOW + DAY, Err(offline()));
+        assert!(!u.notice(), "a check that failed says nothing");
+        let now = NOW + DAY + HOUR;
+        assert!(checks(&u.time_passed(now)));
+        u.checked(now, Ok(release("0.10.0")));
+        assert!(u.notice());
+    }
+
+    #[test]
+    fn later_during_the_daily_check_counts_for_that_version() {
+        for (found, shows) in [("0.10.0", false), ("0.11.0", true)] {
+            let mut u = available();
+            u.time_passed(NOW + DAY);
+            u.dismiss();
+            u.checked(NOW + DAY, Ok(release(found)));
+            assert_eq!(u.notice(), shows, "{found}");
+        }
+    }
+
+    #[test]
+    fn a_failed_update_the_user_put_away_does_not_stop_the_checks() {
+        let mut u = preparing();
+        u.prepared(Err(broken()));
+        u.dismiss();
+        assert!(checks(&u.time_passed(NOW + DAY)));
+        u.checked(NOW + DAY, Err(offline()));
+        assert!(matches!(u.state(), State::Failed { .. }) && !u.notice());
+        assert!(checks(&u.time_passed(NOW + DAY + HOUR)));
+        u.checked(NOW + DAY + HOUR, Ok(release("0.11.0")));
+        assert!(matches!(u.state(), State::Available(r) if *r == release("0.11.0")));
+    }
+
+    #[test]
+    fn updating_automatically_follows_the_daily_check() {
+        let mut idle = started_with(auto(), Ok(release("0.9.0")));
+        let mut offered = started_with(auto(), Ok(release("0.10.0")));
+        offered.prepared(Err(broken()));
+        for u in [&mut idle, &mut offered] {
+            assert!(checks(&u.time_passed(NOW + DAY)));
+            let next = u.checked(NOW + DAY, Ok(release("0.10.0")));
+            assert!(matches!(next.job, Some(Job::Prepare(..))));
+            assert!(matches!(u.state(), State::Preparing { asked: false, .. }));
+        }
+    }
+
+    #[test]
+    fn an_answer_does_not_touch_an_update_that_began_during_the_daily_check() {
+        let mut u = available();
+        u.time_passed(NOW + DAY);
+        u.update();
+        assert!(is_nothing(&u.checked(NOW + DAY, Ok(release("0.11.0")))));
+        assert!(matches!(u.state(), State::Preparing { asked: true, .. }));
+        // The answer still counts for the day.
+        u.cancel();
+        u.prepared(Err(UpdateError::Cancelled));
+        assert!(is_nothing(&u.time_passed(NOW + 2 * DAY - 1)));
+
+        let mut u = available();
+        u.time_passed(NOW + DAY);
+        u.update();
+        u.prepared(Err(broken()));
+        u.checked(NOW + DAY, Ok(release("0.11.0")));
+        assert!(matches!(u.state(), State::Failed { .. }) && u.notice());
+    }
+
+    #[test]
+    fn check_now_during_the_daily_check_asks_once_and_gets_an_answer() {
+        let mut u = available();
+        u.time_passed(NOW + DAY);
+        assert!(u.check_now().job.is_none(), "one request is enough");
+        let next = u.checked(NOW + DAY, Err(offline()));
+        assert_eq!(next.say, Some(Say::CheckFailed(offline())));
     }
 
     // update, cancel and prepared
@@ -983,7 +1282,7 @@ mod tests {
             u.dismiss();
             assert!(is_nothing(&u.check_now()));
             assert!(u.notice(), "the strip shows again");
-            assert!(is_nothing(&u.started(NOW)));
+            assert!(is_nothing(&u.started()));
             for text in ["0.9.5", "0.10.0"] {
                 assert!(is_nothing(&u.checked(NOW, Ok(release(text)))));
             }

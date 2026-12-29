@@ -387,6 +387,8 @@ pub struct FakeReleases {
     pub latest_error: Mutex<Option<UpdateError>>,
     /// When set, `fetch` fails with it.
     pub fetch_error: Mutex<Option<UpdateError>>,
+    /// How often `latest` was asked.
+    pub checks: Mutex<usize>,
     /// Where each download went.
     pub fetched: Mutex<Vec<PathBuf>>,
 }
@@ -406,6 +408,7 @@ impl ReleaseSource for FakeReleases {
     }
 
     fn latest(&self) -> Result<Release, UpdateError> {
+        *self.checks.lock().unwrap() += 1;
         if let Some(e) = self.latest_error.lock().unwrap().clone() {
             return Err(e);
         }

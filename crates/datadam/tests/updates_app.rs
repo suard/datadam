@@ -686,7 +686,6 @@ async fn a_start_checks_and_only_offers_the_new_version() {
     assert!(!settle(&mut s.app, task).await);
     assert!(matches!(s.app.updates.updater.state(), State::Available(_)));
     assert!(s.releases.fetched.lock().unwrap().is_empty());
-    assert!(s.settings.saved.lock().unwrap().last_check.is_some());
     // What the last update left behind is gone: this version has started.
     assert_eq!(calls(&s), [InstallerCall::CleanUp]);
 }
@@ -699,6 +698,105 @@ async fn a_failed_check_at_the_start_is_only_logged() {
     settle(&mut s.app, task).await;
     assert!(s.app.toasts.is_empty());
     assert!(s.app.log.last().unwrap().contains("dns"));
+}
+
+const DAY: u64 = 24 * 60 * 60;
+
+/// It is this many seconds from now.
+async fn time(s: &mut Setup, later: u64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    // Not to the second: the app looked at the clock a moment earlier.
+    let task = update(&mut s.app, UpdateMessage::Time(now.as_secs() + later));
+    settle(&mut s.app, task).await;
+}
+
+async fn send(s: &mut Setup, message: UpdateMessage) {
+    let task = update(&mut s.app, message);
+    settle(&mut s.app, task).await;
+}
+
+fn checks(s: &Setup) -> usize {
+    *s.releases.checks.lock().unwrap()
+}
+
+#[tokio::test]
+async fn an_open_datadam_checks_again_after_a_day() {
+    let mut s = setup();
+    let new = s.releases.release.lock().unwrap().take();
+    send(&mut s, UpdateMessage::Started).await;
+    time(&mut s, DAY - 60).await;
+    assert_eq!(checks(&s), 1);
+    *s.releases.release.lock().unwrap() = new;
+    time(&mut s, DAY).await;
+    assert_eq!(checks(&s), 2);
+    assert!(shows(&s.app, "Datadam 99.0.0 is available"));
+    assert!(s.app.toasts.is_empty());
+}
+
+#[tokio::test]
+async fn with_checking_off_nothing_is_sent_until_it_is_turned_on() {
+    let mut s = setup_with(
+        Settings {
+            check_updates: false,
+            ..auto()
+        },
+        None,
+    );
+    send(&mut s, UpdateMessage::Started).await;
+    time(&mut s, 3 * DAY).await;
+    assert_eq!(checks(&s), 0);
+    send(&mut s, UpdateMessage::SetCheck(true)).await;
+    assert_eq!(checks(&s), 1, "at once");
+    assert!(s.settings.saved.lock().unwrap().check_updates);
+    send(&mut s, UpdateMessage::SetCheck(false)).await;
+    send(&mut s, UpdateMessage::SetCheck(true)).await;
+    assert_eq!(checks(&s), 1, "there was an answer today");
+}
+
+#[tokio::test]
+async fn no_check_overtakes_the_clean_up_at_the_start() {
+    let mut s = setup();
+    let clean_up = update(&mut s.app, UpdateMessage::Started);
+    time(&mut s, 0).await;
+    send(&mut s, UpdateMessage::SetCheck(false)).await;
+    send(&mut s, UpdateMessage::SetCheck(true)).await;
+    assert_eq!(checks(&s), 0);
+    settle(&mut s.app, clean_up).await;
+    assert_eq!(checks(&s), 1);
+}
+
+#[test]
+fn a_timer_runs_only_while_datadam_checks_by_itself() {
+    let timers = |app: &App| iced::advanced::subscription::into_recipes(app.subscription()).len();
+    let off = Settings {
+        check_updates: false,
+        ..auto()
+    };
+    let without = timers(&setup_with(off, None).app);
+    for blocked in [Blocked::NoKey, Blocked::Platform, Blocked::NotBundled] {
+        let s = setup_with(auto(), Some(blocked));
+        assert_eq!(timers(&s.app), without);
+    }
+    let mut s = setup();
+    assert_eq!(timers(&s.app), without + 1);
+    let _ = update(&mut s.app, UpdateMessage::SetCheck(false));
+    assert_eq!(timers(&s.app), without);
+}
+
+#[tokio::test]
+async fn the_daily_check_does_not_fold_the_notes_someone_reads() {
+    let mut s = setup();
+    send(&mut s, UpdateMessage::Started).await;
+    send(&mut s, UpdateMessage::ToggleNotes).await;
+    time(&mut s, DAY).await;
+    assert_eq!(checks(&s), 2);
+    assert!(shows(&s.app, "Exports are twice as fast"));
+    s.releases.release.lock().unwrap().as_mut().unwrap().version = "99.0.1".parse().unwrap();
+    time(&mut s, 2 * DAY).await;
+    assert!(shows(&s.app, "Datadam 99.0.1 is available"));
+    assert!(!shows(&s.app, "Exports are twice as fast"));
 }
 
 #[tokio::test]
