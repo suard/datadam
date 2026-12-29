@@ -145,6 +145,7 @@ impl App {
         }
         self.fail_row_edits(conn, reason);
         self.fail_running_tabs(conn, reason);
+        self.fail_row_lookups(conn, reason);
     }
 
     fn fail_row_edits(&mut self, conn: ConnId, err: &str) {

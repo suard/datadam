@@ -12,6 +12,7 @@
 //! - `connector`: the adapter that fits a connection's type
 //! - `query`: the SQL editor; `data`: the data viewer and row edits;
 //!   `structure`: the Structure tab; `grid`: the result grid
+//! - `row_graph`: the drawing of a row and the rows related to it
 //! - `peek`: foreign keys and the peek window; `exporting`: the export dialog
 //! - `updates`: updating Datadam itself
 //! - `responses`: worker responses; `actions`: menu and button actions
@@ -49,7 +50,7 @@ use datadam_core::domain::{
 };
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
-    TableStructure,
+    TableRelations, TableStructure,
 };
 use datadam_core::ports::{ConfigStore, Ports};
 use datadam_core::usecase::fk_cache::FkCache;
@@ -70,6 +71,7 @@ mod navigator;
 mod peek;
 mod query;
 mod responses;
+mod row_graph;
 mod shell;
 mod state;
 mod structure;
@@ -84,6 +86,7 @@ use updates::{UpdateMessage, Updates};
 pub use connections::password_prompt_id;
 pub use grid::{grid_body_id, grid_header_id};
 pub use message::*;
+pub use row_graph::{RelationsMessage, RelationsTab, Spot};
 pub use state::*;
 
 pub const DEFAULT_MAX_ROWS: usize = 500;
@@ -410,6 +413,7 @@ impl App {
             Message::GridHeaderScrolled(tab, x) => self.grid_header_scrolled(tab, x),
             Message::GridScrolled(tab, viewport) => self.grid_scrolled(tab, viewport),
             Message::Dialog(msg) => self.dialog_message(msg),
+            Message::Relations(tab, msg) => self.relations_message(tab, msg),
             Message::Update(msg) => self.update_message(msg),
         };
 

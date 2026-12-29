@@ -5,12 +5,14 @@
 
 use datadam::app::{App, Message};
 use iced::advanced::renderer::Headless;
+use iced::advanced::widget::operation::{Outcome, black_box};
 use iced::advanced::widget::{Id, Operation};
 use iced::keyboard::key::Named;
-use iced::{Event, Point, Rectangle, Size, mouse, window};
+use iced::{Event, Point, Rectangle, Size, Task, mouse, window};
 use iced_test::core::clipboard;
 use iced_test::futures::futures::executor::block_on;
 use iced_test::runtime::user_interface::{Cache, UserInterface};
+use iced_test::selector::{Candidate, Selector};
 
 /// A window that keeps the widget state (hover, focus) between events, as the
 /// real one does, and handles every message.
@@ -22,6 +24,8 @@ pub struct Window {
     pub cursor: mouse::Cursor,
     /// Every message so far.
     pub sent: Vec<Message>,
+    /// What the app wants to have done, for a test to run or drop.
+    pub tasks: Vec<Task<Message>>,
 }
 
 impl Window {
@@ -33,6 +37,7 @@ impl Window {
             renderer: headless(),
             cursor: mouse::Cursor::Unavailable,
             sent: Vec::new(),
+            tasks: Vec::new(),
         };
         // The app knows the size of its window from the first frame on.
         window.move_to(Point::ORIGIN);
@@ -58,7 +63,7 @@ impl Window {
             self.cache = ui.into_cache();
             for message in messages {
                 self.sent.push(message.clone());
-                let _ = self.app.update(message);
+                self.tasks.push(self.app.update(message));
             }
         }
     }
@@ -81,6 +86,63 @@ impl Window {
     pub fn hover(&mut self, label: &str) {
         let bounds = self.bounds(label).unwrap_or_else(|| panic!("no {label}"));
         self.move_to(bounds.center());
+    }
+
+    /// Every place in view that shows this text, scrolled as it is now, from
+    /// the top down.
+    pub fn visible_all(&mut self, label: &str) -> Vec<Rectangle> {
+        let label = label.to_string();
+        let mut found = self.select(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text {
+                content,
+                visible_bounds,
+                ..
+            } if content == label => visible_bounds,
+            _ => None,
+        });
+        found.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap());
+        found
+    }
+
+    pub fn visible(&mut self, label: &str) -> Option<Rectangle> {
+        self.visible_all(label).into_iter().next()
+    }
+
+    /// Where the widget with this id is, before scrolling.
+    pub fn with_id(&mut self, wanted: Id) -> Option<Rectangle> {
+        let found = self.select(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Container { id, bounds, .. } if id == Some(&wanted) => Some(bounds),
+            _ => None,
+        });
+        found.first().copied()
+    }
+
+    /// The texts that start in a part of the window, before scrolling.
+    pub fn texts_in(&mut self, part: Rectangle) -> Vec<Rectangle> {
+        self.select(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text { bounds, .. } if part.contains(bounds.position()) => Some(bounds),
+            _ => None,
+        })
+    }
+
+    /// Unlike a [`iced_test::Simulator`], this keeps what was scrolled.
+    fn select(
+        &mut self,
+        pick: impl FnMut(Candidate<'_>) -> Option<Rectangle> + Send,
+    ) -> Vec<Rectangle> {
+        let mut ui = UserInterface::build(
+            self.app.view(),
+            self.size,
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        let mut find = pick.find_all();
+        ui.operate(&self.renderer, &mut black_box(&mut find));
+        self.cache = ui.into_cache();
+        match find.finish() {
+            Outcome::Some(found) => found,
+            _ => Vec::new(),
+        }
     }
 
     /// All texts on the screen.
@@ -151,6 +213,19 @@ impl Window {
             width: size.width as usize,
             scale,
         }
+    }
+}
+
+impl Window {
+    pub fn picture(&mut self, theme: &iced::Theme, path: &str) {
+        let p = self.pixels(theme, 1.0);
+        std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+        let mut f = Vec::new();
+        f.extend(format!("P6 {} {} 255\n", p.width, p.rgba.len() / 4 / p.width).bytes());
+        for c in p.rgba.chunks(4) {
+            f.extend(&c[..3]);
+        }
+        std::fs::write(path.replace(".png", ".ppm"), f).unwrap();
     }
 }
 

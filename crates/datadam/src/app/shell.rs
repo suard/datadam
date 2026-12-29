@@ -53,6 +53,8 @@ impl App {
             && let Some(q) = self.active_query_mut()
         {
             q.selection = None;
+        } else if self.active_pane() == ActivePane::Drawing {
+            self.leave_drawing();
         }
         Task::none()
     }

@@ -554,6 +554,80 @@ pub fn selected_cell(theme: &Theme) -> container::Style {
     }
 }
 
+/// Behind the blocks in a drawing of related rows.
+pub fn drawing(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(Background::Color(palette.background.weakest.color)),
+        ..container::Style::default()
+    }
+}
+
+/// The lines between the blocks.
+pub fn relation(theme: &Theme) -> Color {
+    let weak = super::anim::mix(theme.palette().background, theme.palette().text, 0.5);
+    super::anim::mix(theme.palette().primary, weak, 0.45)
+}
+
+/// A row, or a list of rows, in a drawing. The row it `starts` from has an
+/// accent border.
+pub fn block(starts: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let palette = theme.extended_palette();
+        let (color, width) = if starts {
+            (theme.palette().primary, 2.0)
+        } else {
+            (palette.background.strong.color, 1.0)
+        };
+        container::Style {
+            background: Some(Background::Color(palette.background.base.color)),
+            text_color: Some(palette.background.base.text),
+            border: Border {
+                color,
+                width,
+                radius: 6.0.into(),
+            },
+            shadow: Shadow {
+                color: Color::BLACK.scale_alpha(0.13),
+                offset: Vector::new(0.0, 1.0),
+                blur_radius: 4.0,
+            },
+            ..container::Style::default()
+        }
+    }
+}
+
+pub fn block_header(starts: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let palette = theme.extended_palette();
+        let color = if starts {
+            super::anim::mix(palette.background.base.color, theme.palette().primary, 0.22)
+        } else {
+            palette.background.weak.color
+        };
+        container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                radius: iced::border::top(if starts { 4.0 } else { 5.0 }),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        }
+    }
+}
+
+/// A button that is only a text in the accent color.
+pub fn link(theme: &Theme, status: button::Status) -> button::Style {
+    let base = flat(theme, status);
+    button::Style {
+        text_color: match status {
+            button::Status::Active => theme.palette().primary,
+            _ => base.text_color,
+        },
+        ..base
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

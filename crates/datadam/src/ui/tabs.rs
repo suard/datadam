@@ -18,7 +18,7 @@ use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
 use crate::ui::pane_click::pane_click;
 use crate::ui::results::result_grid;
-use crate::ui::{format, style};
+use crate::ui::{format, row_graph, style};
 use crate::worker::TabId;
 use datadam_core::domain::{ColumnInfo, IndexInfo, TableKind};
 use datadam_core::domain::{ConnId, ConnectionMode, Dialect, DriverKind};
@@ -61,6 +61,7 @@ pub fn view<'a>(app: &'a App, tab: &'a Tab, conn: Option<&'a ConnState>) -> Elem
     match &tab.kind {
         TabKind::Sql(t) => sql_tab(app, tab.id, app.dialect(tab.conn), t, conn),
         TabKind::Data(t) => data_tab(app, tab.id, t),
+        TabKind::Relations(t) => row_graph::view(app, tab.id, tab.conn, t),
         TabKind::Structure(t) => structure_tab(app, tab.id, tab.conn, t),
     }
 }

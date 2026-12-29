@@ -28,6 +28,8 @@ pub enum Action {
         table: String,
     },
     ReloadData(TabId),
+    /// Draws a row of a data tab with the rows related to it.
+    ShowRelations(TabId, usize),
     EditRow(TabId, usize),
     DuplicateRow(TabId, usize),
     AddRow(TabId),
@@ -166,6 +168,8 @@ pub enum Message {
     /// Go ahead with `App::confirm_discard`, rolling back open transactions.
     ConfirmDiscard,
     CancelDiscard,
+    /// Something in the drawing of a row and the rows related to it.
+    Relations(TabId, RelationsMessage),
     /// Updating Datadam itself.
     Update(updates::UpdateMessage),
 }

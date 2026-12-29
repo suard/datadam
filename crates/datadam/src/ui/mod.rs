@@ -13,6 +13,8 @@ pub mod navigator;
 pub mod pane_click;
 pub mod results;
 pub mod row_editor;
+pub mod row_graph;
+pub mod scroll_at;
 pub mod style;
 pub mod tabs;
 pub mod updates;
@@ -758,6 +760,10 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                 Message::Copy(table.clone(), format!("Table name {table}")),
             ),
         ],
+        Menu::Value(value) => vec![entry(
+            "Copy value",
+            Message::Copy(value.clone(), "Cell value".into()),
+        )],
         Menu::Cell { tab, row, col } => {
             let Some((value, row_tsv)) = app.cell_texts(*tab, *row, *col) else {
                 return Vec::new();
@@ -789,6 +795,10 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                 .is_some_and(|b| b.rows.len() * b.cols.len() > 1)
             {
                 items.insert(1, entry("Copy selection (TSV)", Message::CopySelection));
+            }
+            if app.data_tab(*tab).is_some() {
+                let show = Message::Do(Action::ShowRelations(*tab, *row));
+                items.extend([Item::Separator, entry("Show relations", show)]);
             }
             if app.rows_editable(*tab).is_ok() {
                 items.extend([

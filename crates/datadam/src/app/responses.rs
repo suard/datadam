@@ -97,6 +97,12 @@ impl App {
                     .fks
                     .loaded(database, result);
             }
+            Response::RowLookup {
+                conn,
+                tab,
+                lookup,
+                answer,
+            } => self.row_lookup_answered(conn, tab, lookup, answer),
             Response::Referenced(id, result) => {
                 if let Some(peek) = &mut self.fk_peek {
                     peek.loaded(id, result);
@@ -187,6 +193,7 @@ impl App {
                 ) {
                     self.fail_waiting(id, "The connection was closed; connect again");
                 }
+                self.fail_row_lookups(id, "Disconnected");
                 self.end_transactions_of(id);
                 let name = self.conn_name(id);
                 self.log(format!("Disconnected from {name}"));
