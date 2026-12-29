@@ -2,3 +2,5 @@
 /dist
 # The private key that signs releases. It never belongs in the repo.
 datadam-update.key
+# Working notes of the agents. They stay on this computer.
+/.factory/
