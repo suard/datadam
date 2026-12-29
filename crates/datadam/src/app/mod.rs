@@ -338,6 +338,7 @@ impl App {
     fn handle(&mut self, message: Message) -> Task<Message> {
         let task = match message {
             Message::Worker(resp) => self.on_response(resp),
+            Message::ConnectAnswered(sent, resp) => self.connect_answered(&sent, resp),
             Message::Frame(_) => self.on_frame(),
             Message::DismissToast(id) => self.dismiss_toast(id),
             Message::ToggleAnimations => self.toggle_animations(),

@@ -28,10 +28,7 @@ impl App {
             let state = self.conns.entry(id).or_default();
             state.set_status(ConnStatus::Connecting, now);
             self.log(format!("Connecting to {}…", cfg.display_name()));
-            self.send(Request::Connect {
-                cfg,
-                from_keychain: false,
-            });
+            self.send_connect(cfg, false);
         }
         Task::none()
     }
@@ -113,7 +110,15 @@ impl App {
         state.set_status(ConnStatus::Connecting, self.motion.now);
         self.log(format!("Connecting to {}…", cfg.display_name()));
         let from_keychain = cfg.password.is_empty();
-        self.send(Request::Connect { cfg, from_keychain });
+        self.send_connect(cfg, from_keychain);
+    }
+
+    fn send_connect(&mut self, cfg: ConnectionConfig, from_keychain: bool) {
+        let sent = Box::new(cfg.clone());
+        let answer = self.worker.run(Request::Connect { cfg, from_keychain });
+        self.tasks.push(Task::perform(answer, move |response| {
+            Message::ConnectAnswered(sent.clone(), response)
+        }));
     }
 
     pub(super) fn ask_password(&mut self, conn: ConnId, reason: String) {

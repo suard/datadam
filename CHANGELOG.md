@@ -11,6 +11,7 @@ Deleting a connection is safer, and Datadam finds new versions sooner.
 - Deleting a connection with an open transaction asks first, as disconnecting already did.
 - So does saving changes to a connection, when they need a new connection to the server.
 - Saving a connection with only a new name, or without changes, no longer disconnects.
+- When you change a connection while it is connecting, Datadam no longer uses the old settings.
 - A tooltip in the navigator no longer covers an open menu.
 - Orange warnings are easier to read.
 - The questions about open transactions work with Tab, Enter and Space, and start on Cancel.

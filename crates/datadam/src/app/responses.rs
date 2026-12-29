@@ -11,16 +11,59 @@ impl App {
             .is_some_and(|cfg| cfg.driver.dialect() != info.flavor.dialect())
     }
 
-    /// Drops a connection the app cannot guard. It stays "connecting" until it
-    /// is closed, so nothing is sent to it and no new connection crosses the
-    /// closing of this one.
-    fn refuse_connection(&mut self, id: ConnId, info: &ServerInfo) {
+    /// Uses a new connection only when it was made with the settings that are
+    /// saved now: they can change, or go, while it is connecting.
+    pub(super) fn connect_answered(
+        &mut self,
+        sent: &ConnectionConfig,
+        response: Response,
+    ) -> Task<Message> {
+        let id = sent.id;
+        let connected = match &response {
+            Response::Connected(_, Ok(info)) => Some(info),
+            _ => None,
+        };
+        let Some(saved) = self.config.get(id) else {
+            // Deleted: nobody waits for it, or wants to hear about it.
+            return match connected {
+                Some(_) => Task::future(self.worker.run(Request::Disconnect(id))).discard(),
+                None => Task::none(),
+            };
+        };
+        if connected.is_some_and(|info| !self.speaks_another_dialect(id, info))
+            && saved.needs_new_session(sent)
+        {
+            let name = self.conn_name(id);
+            self.refuse_connection(
+                id,
+                format!(
+                    "The settings of {name} changed while it was connecting. \
+                     Nothing was run; connect again."
+                ),
+            );
+            return Task::none();
+        }
+        self.on_response(response)
+    }
+
+    fn refuse_dialect(&mut self, id: ConnId, info: &ServerInfo) {
         let name = self.conn_name(id);
         let set_to = self.config.get(id).map_or("", |c| c.driver.label());
         let reason = format!(
             "{name} is set to {set_to}, but a {} server answered. Nothing was run; connect again.",
             info.flavor.label()
         );
+        self.refuse_connection(id, reason);
+    }
+
+    /// Drops a connection the app must not use. It stays "connecting" until it
+    /// is closed, so nothing is sent to it and no new connection crosses the
+    /// closing of this one.
+    fn refuse_connection(&mut self, id: ConnId, reason: String) {
+        let now = self.motion.now;
+        let state = self.conns.entry(id).or_default();
+        // It can be something else after a Disconnect.
+        state.set_status(ConnStatus::Connecting, now);
         self.log(reason.clone());
         self.toast(ToastKind::Error, "Not connected", reason.clone());
         self.animate(900);
@@ -61,7 +104,7 @@ impl App {
                 }
             }
             Response::Connected(id, Ok(info)) if self.speaks_another_dialect(id, &info) => {
-                self.refuse_connection(id, &info);
+                self.refuse_dialect(id, &info);
             }
             Response::Connected(id, Ok(info)) => {
                 let name = self.conn_name(id);

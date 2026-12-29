@@ -20,6 +20,7 @@ struct Setup {
     /// The connection that is deleted.
     shop: ConnId,
     database: Arc<FakeDatabase>,
+    connector: Arc<FakeConnector>,
     secrets: Arc<MemorySecrets>,
     config: Arc<MemoryConfig>,
 }
@@ -39,8 +40,9 @@ fn setup() -> Setup {
         passwords.insert(c.id, "secret".into());
         config.saved.lock().unwrap().upsert(c);
     }
+    let connector = Arc::new(FakeConnector::to(database.clone()));
     let mut app = App::new(Ports {
-        connector: Arc::new(FakeConnector::to(database.clone())),
+        connector: connector.clone(),
         secrets: secrets.clone(),
         config: config.clone(),
         ..datadam_core::testing::ports()
@@ -50,6 +52,7 @@ fn setup() -> Setup {
         app,
         shop,
         database,
+        connector,
         secrets,
         config,
     }
@@ -58,7 +61,12 @@ fn setup() -> Setup {
 impl Setup {
     /// Sends a message, and lets the worker and the app follow it to the end.
     async fn send(&mut self, message: Message) {
-        let mut tasks: Vec<Task<Message>> = vec![self.app.update(message)];
+        let task = self.app.update(message);
+        self.settle(task).await;
+    }
+
+    async fn settle(&mut self, task: Task<Message>) {
+        let mut tasks = vec![task];
         while let Some(task) = tasks.pop() {
             let Some(mut actions) = task::into_stream(task) else {
                 continue;
@@ -417,4 +425,96 @@ async fn cancelling_a_quit_during_the_question_leaves_the_form() {
     assert_eq!(form.host, "db2.example");
     s.assert_kept();
     assert!(s.in_transaction(tab));
+}
+
+/// Opens a SQL tab of Shop and runs `sql`. The server answers only when the
+/// task that this returns is settled.
+fn run_while_connecting(s: &mut Setup, sql: &str) -> (u64, Task<Message>) {
+    let connecting = s.app.update(Message::Do(Action::OpenSql {
+        conn: s.shop,
+        database: None,
+        sql: sql.into(),
+    }));
+    let tab = s.app.active_tab.unwrap();
+    let run = s.app.update(Message::Run { tab, script: true });
+    (tab, Task::batch([connecting, run]))
+}
+
+#[tokio::test]
+async fn a_server_from_before_the_saved_settings_is_not_used() {
+    for change in [
+        DialogMessage::Host("db2.example".into()),
+        DialogMessage::Password("changed".into()),
+        DialogMessage::Mode(ConnectionMode::ReadOnly),
+    ] {
+        let mut s = setup();
+        let (tab, connecting) = run_while_connecting(&mut s, UPDATE);
+        s.edit(std::slice::from_ref(&change)).await;
+        s.save().await;
+        assert!(s.app.dialog.is_none());
+        s.settle(connecting).await;
+
+        assert!(!s.is_connected(), "{change:?}");
+        assert!(!s.sent(UPDATE) && !s.in_transaction(tab), "{change:?}");
+        let query = s.app.tab(tab).unwrap().kind.query().unwrap();
+        let error = query.error.as_deref().expect("says why");
+        assert!(!query.running);
+        assert_eq!(
+            error,
+            "The settings of Shop changed while it was connecting. Nothing was run; connect again."
+        );
+
+        // Then it is the saved server.
+        let connect = Action::Connect(s.shop);
+        s.send(Message::Do(connect)).await;
+        assert!(s.is_connected(), "{change:?}");
+        let connects = s.connector.connects.lock().unwrap();
+        let last = connects.last().unwrap();
+        assert_eq!((&last.host, last.mode), (&s.saved().host, s.saved().mode));
+        assert_eq!(last.password, s.password());
+    }
+}
+
+#[tokio::test]
+async fn a_change_the_server_does_not_see_keeps_the_new_connection() {
+    let mut s = setup();
+    let (tab, connecting) = run_while_connecting(&mut s, UPDATE);
+    s.edit(&[DialogMessage::Name("Shop 2".into())]).await;
+    s.save().await;
+    s.settle(connecting).await;
+    assert!(s.is_connected() && s.in_transaction(tab));
+}
+
+/// Disconnect does not stop a connect, so its answer can come during the next.
+#[tokio::test]
+async fn the_answer_of_an_older_connect_is_not_taken_for_the_new_one() {
+    let mut s = setup();
+    let connect = Action::Connect(s.shop);
+    let old = s.app.update(Message::Do(connect.clone()));
+    let disconnect = Action::Disconnect(s.shop);
+    s.send(Message::Do(disconnect)).await;
+    s.edit(&[DialogMessage::Host("db2.example".into())]).await;
+    s.save().await;
+    let new = s.app.update(Message::Do(connect));
+    s.settle(old).await;
+    assert!(!s.is_connected());
+    s.settle(new).await;
+    assert!(s.is_connected());
+    let connects = s.connector.connects.lock().unwrap();
+    assert_eq!(connects.last().unwrap().host, "db2.example");
+}
+
+#[tokio::test]
+async fn a_connection_deleted_while_connecting_is_closed() {
+    let mut s = setup();
+    let before = Arc::strong_count(&s.database);
+    let connect = Action::Connect(s.shop);
+    let connecting = s.app.update(Message::Do(connect));
+    s.delete().await;
+    let said = s.app.log.len();
+    s.settle(connecting).await;
+    assert_eq!(Arc::strong_count(&s.database), before, "still open");
+    assert!(!s.app.conns.get(&s.shop).is_some_and(|c| c.is_connected()));
+    assert_eq!(s.app.log.len(), said, "{:?}", s.app.log);
+    s.assert_deleted();
 }

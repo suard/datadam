@@ -39,6 +39,8 @@ pub enum Action {
 #[derive(Debug, Clone)]
 pub enum Message {
     Worker(Response),
+    /// The answer to a connect, with the settings that were sent with it.
+    ConnectAnswered(Box<ConnectionConfig>, Response),
     /// Tab, an arrow key or Enter that no widget used.
     NavKey {
         key: key::Named,
