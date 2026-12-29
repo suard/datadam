@@ -26,9 +26,8 @@ pub struct ConnectionDialog {
     port_text: String,
     database_text: String,
     /// What is typed in the password field. Saved passwords are never loaded
-    /// into it: an untouched field keeps the saved one.
+    /// into it: an empty field keeps the saved one.
     password_text: String,
-    password_touched: bool,
     /// Whether the password was kept in the keychain when the dialog opened.
     was_saving: bool,
 }
@@ -66,7 +65,7 @@ pub enum DialogAction {
 /// What to save.
 pub struct SavedDialog {
     pub cfg: ConnectionConfig,
-    /// The new password, if the field was edited.
+    /// The new password, if there is one in the field.
     pub typed: Option<String>,
     /// Whether the password was kept in the keychain when the dialog opened.
     pub was_saving: bool,
@@ -85,13 +84,16 @@ impl ConnectionDialog {
             port_text: cfg.port.to_string(),
             database_text: cfg.database.clone().unwrap_or_default(),
             password_text: String::new(),
-            password_touched: false,
             was_saving: cfg.save_password,
             cfg,
             is_new,
             test: TestState::Idle,
             tested_at: None,
         }
+    }
+
+    fn typed_password(&self) -> Option<String> {
+        (!self.password_text.is_empty()).then(|| self.password_text.clone())
     }
 
     /// What leaving the database empty means.
@@ -136,10 +138,7 @@ impl ConnectionDialog {
             DialogMessage::Host(v) => self.cfg.host = v,
             DialogMessage::Port(v) => self.port_text = v,
             DialogMessage::User(v) => self.cfg.user = v,
-            DialogMessage::Password(v) => {
-                self.password_text = v;
-                self.password_touched = true;
-            }
+            DialogMessage::Password(v) => self.password_text = v,
             DialogMessage::SavePassword(v) => self.cfg.save_password = v,
             DialogMessage::Database(v) => self.database_text = v,
             DialogMessage::UseTls(v) => self.cfg.use_tls = v,
@@ -148,13 +147,14 @@ impl ConnectionDialog {
             DialogMessage::Test => match self.build() {
                 Ok(mut cfg) => {
                     self.test = TestState::Running;
-                    if self.password_touched {
-                        cfg.password = self.password_text.clone();
-                    }
-                    let from_keychain = !self.password_touched
+                    let typed = self.typed_password();
+                    let from_keychain = typed.is_none()
                         && !self.is_new
                         && self.was_saving
                         && cfg.password.is_empty();
+                    if let Some(typed) = typed {
+                        cfg.password = typed;
+                    }
                     return DialogAction::Test { cfg, from_keychain };
                 }
                 Err(e) => self.test = TestState::Failed(e),
@@ -163,7 +163,7 @@ impl ConnectionDialog {
                 Ok(cfg) => {
                     return DialogAction::Save(Box::new(SavedDialog {
                         cfg,
-                        typed: self.password_touched.then(|| self.password_text.clone()),
+                        typed: self.typed_password(),
                         was_saving: self.was_saving,
                     }));
                 }
@@ -672,6 +672,24 @@ mod tests {
         assert!(shows(DriverKind::Postgres, "(same as user)"));
         assert!(!shows(DriverKind::Postgres, "(optional)"));
         assert!(shows(DriverKind::MySql, "(optional)"));
+    }
+
+    #[test]
+    fn a_test_uses_the_saved_password_unless_another_is_typed() {
+        let cfg = ConnectionConfig::new(DriverKind::MySql);
+        let mut d = ConnectionDialog::new(cfg, false);
+        let mut test = |typed: &[&str]| {
+            for text in typed {
+                d.update(DialogMessage::Password((*text).into()));
+            }
+            match d.update(DialogMessage::Test) {
+                DialogAction::Test { cfg, from_keychain } => (cfg.password, from_keychain),
+                _ => panic!("a test"),
+            }
+        };
+        assert_eq!(test(&[]), (String::new(), true));
+        assert_eq!(test(&["x"]), ("x".into(), false));
+        assert_eq!(test(&[""]), (String::new(), true));
     }
 
     #[test]

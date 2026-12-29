@@ -518,3 +518,24 @@ async fn a_connection_deleted_while_connecting_is_closed() {
     assert_eq!(s.app.log.len(), said, "{:?}", s.app.log);
     s.assert_deleted();
 }
+
+#[tokio::test]
+async fn a_password_typed_and_emptied_again_keeps_the_saved_one() {
+    let mut s = setup();
+    let tab = s.run(s.shop, UPDATE).await;
+    let typed = DialogMessage::Password("x".into());
+    let emptied = DialogMessage::Password(String::new());
+    s.edit(&[typed, emptied]).await;
+    s.save().await;
+    assert!(s.app.confirm_discard.is_none() && s.app.dialog.is_none());
+    assert_eq!(s.password(), "secret");
+    assert!(s.in_transaction(tab) && s.is_connected());
+}
+
+#[tokio::test]
+async fn turning_off_saving_removes_the_password() {
+    let mut s = setup();
+    s.edit(&[DialogMessage::SavePassword(false)]).await;
+    s.save().await;
+    assert!(!s.has_password());
+}

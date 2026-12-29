@@ -12,6 +12,7 @@ Deleting a connection is safer, and Datadam finds new versions sooner.
 - So does saving changes to a connection, when they need a new connection to the server.
 - Saving a connection with only a new name, or without changes, no longer disconnects.
 - When you change a connection while it is connecting, Datadam no longer uses the old settings.
+- Emptying the password field again keeps the saved password, as the field says.
 - A tooltip in the navigator no longer covers an open menu.
 - Orange warnings are easier to read.
 - The questions about open transactions work with Tab, Enter and Space, and start on Cancel.
