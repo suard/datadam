@@ -128,6 +128,8 @@ pub struct App {
     /// Closing a tab, disconnecting or quiting would roll back open
     /// transactions: waiting for the user's go-ahead.
     pub confirm_discard: Option<PendingDiscard>,
+    /// How many times that was asked: each question starts with its own focus.
+    pub discards_asked: u64,
     /// macOS holds up a logout until this gets its answer.
     logout: Option<Logout>,
     /// Quitting has been agreed to and is under way.
@@ -217,6 +219,7 @@ impl App {
             password_prompt: None,
             confirm_run: None,
             confirm_discard: None,
+            discards_asked: 0,
             logout: None,
             quitting: false,
             modifiers: keyboard::Modifiers::default(),

@@ -13,6 +13,8 @@ Deleting a connection is safer, and Datadam finds new versions sooner.
 - Saving a connection with only a new name, or without changes, no longer disconnects.
 - A tooltip in the navigator no longer covers an open menu.
 - Orange warnings are easier to read.
+- The questions about open transactions work with Tab, Enter and Space, and start on Cancel.
+- They no longer say "0 transactions", and a very long name stays inside them.
 - Datadam looks for a new version every time it starts, and once a day while it stays open.
 
 ## 0.2.0

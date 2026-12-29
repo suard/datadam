@@ -417,70 +417,85 @@ fn statement_list<'a>(statements: &'a [String]) -> Element<'a, Message> {
 /// quitting or restarting rolls back open transactions.
 fn confirm_discard<'a>(app: &'a App, what: PendingDiscard) -> Element<'a, Message> {
     let tabs = app.open_transactions(what);
-    let (title, action) = match what {
-        PendingDiscard::CloseTab(_) => ("Close the tab?", "Roll back and close"),
-        PendingDiscard::Disconnect(_) => ("Disconnect?", "Roll back and disconnect"),
-        PendingDiscard::Delete(_) => ("Delete the connection?", "Roll back and delete"),
-        PendingDiscard::Save(_) => ("Save the changes?", "Roll back and save"),
-        PendingDiscard::Quit => ("Quit Datadam?", "Roll back and quit"),
-        PendingDiscard::Restart => ("Restart Datadam?", "Roll back and restart"),
+    let (title, roll_back, action) = match what {
+        PendingDiscard::CloseTab(_) => ("Close the tab?", "Roll back and close", "Close"),
+        PendingDiscard::Disconnect(_) => ("Disconnect?", "Roll back and disconnect", "Disconnect"),
+        PendingDiscard::Delete(_) => ("Delete the connection?", "Roll back and delete", "Delete"),
+        PendingDiscard::Save(_) => ("Save the changes?", "Roll back and save", "Save"),
+        PendingDiscard::Quit => ("Quit Datadam?", "Roll back and quit", "Quit"),
+        PendingDiscard::Restart => ("Restart Datadam?", "Roll back and restart", "Restart"),
     };
-    let note = match tabs.len() {
-        1 => {
-            "A transaction is still open. Its changes are lost unless you commit first.".to_string()
+    // A name can be one very long word.
+    let breaking = |line: String| text(line).wrapping(text::Wrapping::WordOrGlyph);
+    let mut body = column![text(title).size(style::size::TITLE).font(style::BOLD)].spacing(10);
+    // What happens, where the title does not say it all.
+    match what {
+        PendingDiscard::Delete(id) => {
+            body = body.push(breaking(format!(
+                "The connection {} is deleted and its tabs are closed.",
+                app.conn_name(id)
+            )));
         }
-        n => format!(
-            "{n} transactions are still open. Their changes are lost unless you commit first."
+        PendingDiscard::Save(id) => {
+            body = body.push(breaking(format!(
+                "Saving disconnects from {}: the changes need a new connection.",
+                app.conn_name(id)
+            )));
+        }
+        _ => {}
+    }
+    let note = match tabs.len() {
+        // The last one ended while the question was open.
+        0 => None,
+        1 => Some(
+            "A transaction is still open. Its changes are lost unless you commit first.".into(),
         ),
+        n => Some(format!(
+            "{n} transactions are still open. Their changes are lost unless you commit first."
+        )),
     };
-    let mut list = column![].spacing(4);
-    for id in &tabs {
-        if let Some(t) = app.tab(*id) {
+    let action = if note.is_some() { roll_back } else { action };
+    if let Some(note) = note {
+        let mut list = column![].spacing(4);
+        for t in tabs.iter().filter_map(|id| app.tab(*id)) {
             let statements = match &t.kind {
                 crate::app::TabKind::Sql(s) => s.tx.statements,
                 _ => 0,
             };
-            let what = match statements {
+            let count = match statements {
                 1 => "1 statement".to_string(),
                 n => format!("{n} statements"),
             };
-            list = list.push(text(format!("{} · {what}", t.title)).size(style::size::SMALL));
+            let line = format!("{} · {count}", t.title);
+            list = list.push(breaking(line).size(style::size::SMALL));
         }
+        let list = container(list).padding(8).width(Fill).style(style::pane);
+        body = body.push(caution_note(note)).push(list);
     }
-    // What happens, where the title does not say it all.
-    let effect = match what {
-        PendingDiscard::Delete(id) => Some(format!(
-            "The connection {} is deleted and its tabs are closed.",
-            app.conn_name(id)
-        )),
-        PendingDiscard::Save(id) => Some(format!(
-            "Saving disconnects from {}: the changes need a new connection.",
-            app.conn_name(id)
-        )),
-        _ => None,
-    };
-    let content = column![
-        text(title).size(style::size::TITLE).font(style::BOLD),
-        effect.map(text),
-        caution_note(note),
-        container(list).padding(8).width(Fill).style(style::pane),
-        row![
-            space().width(Fill),
+    let buttons = row![
+        space().width(Fill),
+        focus::button(
             button(action)
                 .style(style::caution_button)
                 .on_press(Message::ConfirmDiscard),
+            Some(Message::ConfirmDiscard),
+        ),
+        // Enter by habit must not lose work.
+        focus::default_button(
             button("Cancel")
                 .style(style::secondary)
                 .on_press(Message::CancelDiscard),
-        ]
-        .spacing(8),
+            Message::CancelDiscard,
+        ),
     ]
-    .spacing(10);
-    container(content)
+    .spacing(8);
+    // The body is one child, so that the buttons keep their focus when the
+    // warning goes away: widget state goes by position.
+    let dialog = container(column![body, buttons].spacing(10))
         .padding(16)
         .width(560)
-        .style(style::popup)
-        .into()
+        .style(style::popup);
+    focus::question(dialog, app.discards_asked)
 }
 
 /// A dialog over a dimmed backdrop. `shown` (0 → 1) fades the backdrop in

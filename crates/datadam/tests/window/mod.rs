@@ -3,8 +3,9 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
-use datadam::app::App;
+use datadam::app::{App, Message};
 use iced::advanced::renderer::Headless;
+use iced::advanced::widget::{Id, Operation};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, Size, mouse, window};
 use iced_test::core::clipboard;
@@ -19,21 +20,19 @@ pub struct Window {
     cache: Cache,
     renderer: iced::Renderer,
     pub cursor: mouse::Cursor,
+    /// Every message so far.
+    pub sent: Vec<Message>,
 }
 
 impl Window {
     pub fn new(app: App, size: (f32, f32)) -> Self {
-        let renderer = block_on(<iced::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            14.0.into(),
-            None,
-        ));
         let mut window = Self {
             app,
             size: size.into(),
             cache: Cache::default(),
-            renderer: renderer.expect("a headless renderer"),
+            renderer: headless(),
             cursor: mouse::Cursor::Unavailable,
+            sent: Vec::new(),
         };
         // The app knows the size of its window from the first frame on.
         window.move_to(Point::ORIGIN);
@@ -58,6 +57,7 @@ impl Window {
             );
             self.cache = ui.into_cache();
             for message in messages {
+                self.sent.push(message.clone());
                 let _ = self.app.update(message);
             }
         }
@@ -81,6 +81,31 @@ impl Window {
     pub fn hover(&mut self, label: &str) {
         let bounds = self.bounds(label).unwrap_or_else(|| panic!("no {label}"));
         self.move_to(bounds.center());
+    }
+
+    /// All texts on the screen.
+    pub fn texts(&self) -> Vec<String> {
+        #[derive(Default)]
+        struct Texts(Vec<String>);
+        impl Operation for Texts {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+
+            fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, text: &str) {
+                self.0.push(text.into());
+            }
+        }
+        let renderer = &mut headless();
+        let mut ui = UserInterface::build(self.app.view(), self.size, Cache::default(), renderer);
+        let mut texts = Texts::default();
+        ui.operate(renderer, &mut texts);
+        texts.0
+    }
+
+    pub fn click_at(&mut self, position: Point) {
+        self.move_to(position);
+        self.send(iced_test::simulator::click().collect());
     }
 
     pub fn click(&mut self, label: &str) {
@@ -151,4 +176,20 @@ impl Pixels {
             })
             .collect()
     }
+}
+
+fn headless() -> iced::Renderer {
+    // Loads the fonts of the app.
+    let settings = datadam::ui::style::settings();
+    drop(iced_test::Simulator::<()>::with_size(
+        settings,
+        Size::new(1.0, 1.0),
+        "",
+    ));
+    block_on(<iced::Renderer as Headless>::new(
+        iced::Font::DEFAULT,
+        14.0.into(),
+        None,
+    ))
+    .expect("a headless renderer")
 }

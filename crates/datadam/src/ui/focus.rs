@@ -40,6 +40,8 @@ struct Keys<'a, Message> {
     starts_focused: bool,
     /// The focus went on somewhere else and comes back here: no ring now.
     ring_hidden: bool,
+    /// Which question this is; for another one the focus starts again.
+    question: u64,
 }
 
 /// A button: Space or Enter sends `message`. With `None` it keeps the focus
@@ -55,6 +57,14 @@ pub fn button<'a, Message: Clone + 'a>(
         },
         _ => Reaction::Pass,
     })
+}
+
+/// A [`button`] that has the focus from the start.
+pub fn default_button<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    message: Message,
+) -> Element<'a, Message> {
+    entry(content, message, true, false)
 }
 
 /// A menu entry: a [`button`] that can have the focus from the start. While a
@@ -153,6 +163,7 @@ fn keys<'a, Message>(
         role,
         starts_focused: false,
         ring_hidden: false,
+        question: 0,
     }
 }
 
@@ -163,6 +174,19 @@ pub fn scope<'a, Message: Clone + 'a>(
     on_enter: Option<Message>,
 ) -> Element<'a, Message> {
     Element::new(keys(content, Role::Scope { on_enter }))
+}
+
+/// A [`scope`] for a question, in which the focus starts at its
+/// [`default_button`]. Another question can take its place; it has another
+/// `number`, so that it does not get the focus of the one before it.
+pub fn question<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    number: u64,
+) -> Element<'a, Message> {
+    Element::new(Keys {
+        question: number,
+        ..keys(content, Role::Scope { on_enter: None })
+    })
 }
 
 /// The entries of a popup menu: Tab, Shift+Tab, Up and Down move the focus.
@@ -189,6 +213,7 @@ struct State {
     focused: bool,
     /// Draw the ring: only when focused with the keyboard, not by a click.
     ring: bool,
+    question: u64,
 }
 
 impl Focusable for State {
@@ -298,6 +323,7 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
         tree::State::new(State {
             focused: self.starts_focused,
             ring: self.starts_focused,
+            question: self.question,
         })
     }
 
@@ -308,6 +334,11 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
     fn diff(&self, tree: &mut Tree) {
         if let Role::Stop { enabled: false, .. } = self.role {
             tree.state.downcast_mut::<State>().unfocus();
+        }
+        let state = tree.state.downcast_mut::<State>();
+        if state.question != self.question {
+            state.question = self.question;
+            tree.children = self.children();
         }
         tree.diff_children(std::slice::from_ref(&self.content));
     }
