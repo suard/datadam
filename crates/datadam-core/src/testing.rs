@@ -5,14 +5,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
     AppConfig, Blocked, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, ForeignKey, PeekRow,
-    Progress, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableInfo, TableProps,
-    TableStructure, Version,
+    Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableInfo,
+    TableProps, TableRelations, TableStructure, Version,
 };
 use crate::error::{ConfigError, DbError, SecretError, UpdateError};
 use crate::ports::{
@@ -110,6 +111,22 @@ impl Connector for FakeConnector {
     }
 }
 
+/// What a [`FakeDatabase`] answers to a lookup, by what is looked up:
+/// `shop.orders` for the relations of a table, `shop.orders: id = 1044` for
+/// rows. Anything else gets an empty answer.
+pub type Answers<T> = Arc<Mutex<HashMap<String, Result<T, DbError>>>>;
+
+/// What was looked up, as in [`Answers`], and with which time limit.
+pub type Lookups = Arc<Mutex<Vec<(String, Option<Duration>)>>>;
+
+fn answer<T: Clone + Default>(answers: &Answers<T>, wanted: &str) -> Result<T, DbError> {
+    let answers = answers.lock().unwrap();
+    answers
+        .get(wanted)
+        .cloned()
+        .unwrap_or_else(|| Ok(T::default()))
+}
+
 /// A database that answers every query with `result` and remembers the SQL
 /// it was sent, through sessions too (which also log `START TRANSACTION`,
 /// `COMMIT`, `ROLLBACK` and `CLOSE`).
@@ -130,6 +147,14 @@ pub struct FakeDatabase {
     pub in_transaction: Arc<Mutex<bool>>,
     /// When set, closing never ends, as with a server that stopped answering.
     pub close_hangs: Arc<AtomicBool>,
+    /// The answers of `table_relations`.
+    pub relations: Answers<TableRelations>,
+    /// The answers of `fetch_referenced`.
+    pub referenced: Answers<Option<PeekRow>>,
+    /// The answers of `fetch_referring`, cut to the limit that was asked.
+    pub referring: Answers<ReferringRows>,
+    /// The calls of those three so far.
+    pub lookups: Lookups,
 }
 
 impl Default for FakeDatabase {
@@ -159,7 +184,16 @@ impl FakeDatabase {
             probe_error: Arc::default(),
             in_transaction: Arc::default(),
             close_hangs: Arc::default(),
+            relations: Arc::default(),
+            referenced: Arc::default(),
+            referring: Arc::default(),
+            lookups: Arc::default(),
         }
+    }
+
+    fn log_lookup(&self, wanted: &str, time_limit: Option<Duration>) {
+        let mut lookups = self.lookups.lock().unwrap();
+        lookups.push((wanted.into(), time_limit));
     }
 }
 
@@ -244,11 +278,41 @@ impl Database for FakeDatabase {
 
     async fn fetch_referenced(
         &self,
-        _database: &str,
-        _table: &str,
-        _key: &RowKey,
+        database: &str,
+        table: &str,
+        key: &RowKey,
+        time_limit: Option<Duration>,
     ) -> Result<Option<PeekRow>, DbError> {
-        Ok(None)
+        let wanted = format!("{database}.{table}: {}", key.label());
+        self.log_lookup(&wanted, time_limit);
+        answer(&self.referenced, &wanted)
+    }
+
+    async fn table_relations(
+        &self,
+        database: &str,
+        table: &str,
+        time_limit: Duration,
+    ) -> Result<TableRelations, DbError> {
+        let wanted = format!("{database}.{table}");
+        self.log_lookup(&wanted, Some(time_limit));
+        answer(&self.relations, &wanted)
+    }
+
+    async fn fetch_referring(
+        &self,
+        database: &str,
+        table: &str,
+        key: &RowKey,
+        limit: usize,
+        time_limit: Duration,
+    ) -> Result<ReferringRows, DbError> {
+        let wanted = format!("{database}.{table}: {}", key.label());
+        self.log_lookup(&wanted, Some(time_limit));
+        let mut found = answer(&self.referring, &wanted)?;
+        found.truncated |= found.rows.len() > limit;
+        found.rows.truncate(limit);
+        Ok(found)
     }
 
     async fn close(&self) -> Result<(), DbError> {

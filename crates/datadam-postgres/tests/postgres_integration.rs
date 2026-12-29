@@ -13,11 +13,12 @@
 //! Every test has a schema of its own, so they run side by side.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use datadam_core::domain::sql;
 use datadam_core::domain::{
     Cell, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect, DriverKind, EditValue,
-    ResultSet, RowEdit, RowKey, TableKind,
+    ForeignKey, ResultSet, RowEdit, RowKey, TableKind,
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::{Connector, Database, Session};
@@ -679,7 +680,7 @@ async fn foreign_keys_and_referenced_row() {
     assert_eq!(sets[1].columns[0].origin, origin("names", "n"));
 
     let (columns, cells) = conn
-        .fetch_referenced(S, "customer", &key("id", "1"))
+        .fetch_referenced(S, "customer", &key("id", "1"), None)
         .await
         .unwrap()
         .expect("row 1 exists");
@@ -687,7 +688,7 @@ async fn foreign_keys_and_referenced_row() {
     assert_eq!(names, ["id", "name", "country"]);
     assert_eq!(shown(&cells), ["1", "Ada", "NL"]);
     let none = conn
-        .fetch_referenced(S, "customer", &key("id", "999"))
+        .fetch_referenced(S, "customer", &key("id", "999"), None)
         .await;
     assert!(none.unwrap().is_none());
     drop_schema(&conn, S).await;
@@ -805,7 +806,7 @@ async fn a_nul_character_gives_a_readable_error() {
     assert_eq!(columns, ["v", "id", "id", "id"]);
     let bad = key("id", "a\0' OR true --");
     errors.push(conn.fetch_row(S, "t", &bad).await.unwrap_err());
-    errors.push(conn.fetch_referenced(S, "t", &bad).await.unwrap_err());
+    errors.push(conn.fetch_referenced(S, "t", &bad, None).await.unwrap_err());
     errors.push(conn.execute("SELECT '\0'", None, 1).await.unwrap_err());
     for e in errors {
         assert!(matches!(e, DbError::Query(_)), "{e:?}");
@@ -1518,4 +1519,347 @@ async fn tls_checks_the_certificate_unless_told_not_to() {
     assert!(s.in_transaction().await.unwrap());
     s.execute("SELECT 1/0", None, 1).await.unwrap_err();
     assert!(s.commit().await.is_err());
+}
+
+/// A foreign key in one line: `orders.customer_id -> shop.customer.id`.
+fn arrow(k: &ForeignKey) -> String {
+    format!(
+        "{}.{} -> {}.{}.{}",
+        k.table,
+        k.columns.join("+"),
+        k.ref_database,
+        k.ref_table,
+        k.ref_columns.join("+")
+    )
+}
+
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// Primary key, outgoing and incoming keys of a table.
+async fn relations(
+    conn: &Conn,
+    schema: &str,
+    table: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let r = conn.table_relations(schema, table, LIMIT).await;
+    let r = r.unwrap_or_else(|e| panic!("{table}: {e}"));
+    let incoming = r
+        .incoming
+        .iter()
+        .map(|i| format!("{}: {}", i.database, arrow(&i.key)));
+    (
+        r.primary_key,
+        r.outgoing.iter().map(arrow).collect(),
+        incoming.collect(),
+    )
+}
+
+#[tokio::test]
+async fn relations_of_a_table() {
+    const S: &str = "dd_rel";
+    let Some(conn) = schema(S).await else { return };
+    run(
+        &conn,
+        "DROP SCHEMA IF EXISTS dd_rel2 CASCADE; CREATE SCHEMA dd_rel2;
+         CREATE TABLE customer (id INT PRIMARY KEY);
+         CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT,
+             CONSTRAINT o_customer FOREIGN KEY (customer_id) REFERENCES customer (id));
+         CREATE TABLE order_line (pos INT, order_id INT, PRIMARY KEY (order_id, pos),
+             CONSTRAINT l_order FOREIGN KEY (order_id) REFERENCES orders (id));
+         CREATE TABLE remark (pos INT, order_id INT,
+             CONSTRAINT r_line FOREIGN KEY (order_id, pos) REFERENCES order_line (order_id, pos));
+         CREATE TABLE person (id INT PRIMARY KEY, boss INT,
+             CONSTRAINT p_boss FOREIGN KEY (boss) REFERENCES person (id));
+         CREATE TABLE \"Orders\" (nr INT PRIMARY KEY);
+         CREATE VIEW order_view AS SELECT * FROM orders;
+         CREATE TABLE dd_rel2.refund (id INT PRIMARY KEY, order_id INT,
+             CONSTRAINT f_order FOREIGN KEY (order_id) REFERENCES dd_rel.orders (id))",
+        Some(S),
+    )
+    .await;
+
+    let (key, outgoing, incoming) = relations(&conn, S, "orders").await;
+    assert_eq!(key, ["id"]);
+    assert_eq!(outgoing, ["orders.customer_id -> dd_rel.customer.id"]);
+    assert_eq!(
+        incoming,
+        [
+            "dd_rel: order_line.order_id -> dd_rel.orders.id",
+            "dd_rel2: refund.order_id -> dd_rel.orders.id",
+        ]
+    );
+
+    let (key, _, incoming) = relations(&conn, S, "order_line").await;
+    assert_eq!(key, ["order_id", "pos"], "in key order");
+    assert_eq!(
+        incoming,
+        ["dd_rel: remark.order_id+pos -> dd_rel.order_line.order_id+pos"]
+    );
+
+    let (key, outgoing, incoming) = relations(&conn, S, "remark").await;
+    assert_eq!((key.len(), outgoing.len(), incoming.len()), (0, 1, 0));
+
+    let (_, outgoing, incoming) = relations(&conn, S, "person").await;
+    assert_eq!(outgoing, ["person.boss -> dd_rel.person.id"]);
+    assert_eq!(incoming, ["dd_rel: person.boss -> dd_rel.person.id"]);
+
+    let (key, outgoing, incoming) = relations(&conn, S, "Orders").await;
+    assert_eq!(key, ["nr"], "names keep their case");
+    assert_eq!((outgoing.len(), incoming.len()), (0, 0));
+    let (key, outgoing, incoming) = relations(&conn, S, "order_view").await;
+    assert_eq!((key.len(), outgoing.len(), incoming.len()), (0, 0, 0));
+
+    drop_schema(&conn, "dd_rel2").await;
+    drop_schema(&conn, S).await;
+}
+
+/// The server gives every partition a copy of a key, on both sides.
+#[tokio::test]
+async fn relations_name_a_partitioned_table_once() {
+    const S: &str = "dd_rel_part";
+    let Some(conn) = schema(S).await else { return };
+    run(
+        &conn,
+        "CREATE TABLE customer (id INT PRIMARY KEY);
+         CREATE TABLE sale (id INT, customer_id INT, PRIMARY KEY (id),
+             CONSTRAINT s_customer FOREIGN KEY (customer_id) REFERENCES customer (id))
+             PARTITION BY RANGE (id);
+         CREATE TABLE sale_1 PARTITION OF sale FOR VALUES FROM (0) TO (100);
+         CREATE TABLE sale_2 PARTITION OF sale FOR VALUES FROM (100) TO (200)
+             PARTITION BY RANGE (id);
+         CREATE TABLE sale_2a PARTITION OF sale_2 FOR VALUES FROM (100) TO (150);
+         CREATE TABLE refund (id INT PRIMARY KEY, sale_id INT,
+             CONSTRAINT f_sale FOREIGN KEY (sale_id) REFERENCES sale (id));
+         CREATE TABLE note (id INT, sale_id INT, PRIMARY KEY (id),
+             CONSTRAINT n_sale FOREIGN KEY (sale_id) REFERENCES sale (id))
+             PARTITION BY RANGE (id);
+         CREATE TABLE note_1 PARTITION OF note FOR VALUES FROM (0) TO (100)",
+        Some(S),
+    )
+    .await;
+
+    let (_, _, incoming) = relations(&conn, S, "customer").await;
+    assert_eq!(
+        incoming,
+        ["dd_rel_part: sale.customer_id -> dd_rel_part.customer.id"]
+    );
+    let (_, outgoing, incoming) = relations(&conn, S, "sale").await;
+    assert_eq!(outgoing, ["sale.customer_id -> dd_rel_part.customer.id"]);
+    assert_eq!(
+        incoming,
+        [
+            "dd_rel_part: note.sale_id -> dd_rel_part.sale.id",
+            "dd_rel_part: refund.sale_id -> dd_rel_part.sale.id",
+        ]
+    );
+    // A partition can be opened as a table too: its rows have the same
+    // relations.
+    for part in ["sale_1", "sale_2", "sale_2a"] {
+        let (key, outgoing, incoming) = relations(&conn, S, part).await;
+        assert_eq!(key, ["id"]);
+        assert_eq!(
+            outgoing,
+            [format!("{part}.customer_id -> dd_rel_part.customer.id")]
+        );
+        assert_eq!(
+            incoming,
+            [
+                format!("dd_rel_part: note.sale_id -> dd_rel_part.{part}.id"),
+                format!("dd_rel_part: refund.sale_id -> dd_rel_part.{part}.id"),
+            ]
+        );
+    }
+    drop_schema(&conn, S).await;
+}
+
+#[tokio::test]
+async fn referring_rows_are_limited() {
+    const S: &str = "dd_refer";
+    let Some(conn) = schema(S).await else { return };
+    run(
+        &conn,
+        "CREATE TABLE line (id INT PRIMARY KEY, order_id INT);
+         INSERT INTO line VALUES (1,5),(2,5),(3,5),(4,5),(5,5),(6,5),(7,5),(8,6),(9,NULL);
+         CREATE TABLE \"odd \"\"name\" (\"the \"\"key\" VARCHAR(20), y INT, long_text TEXT);
+         INSERT INTO \"odd \"\"name\" VALUES
+             ('it''s \\', 1, repeat('é', 10001)), ('it''s \\', 2, 'x'), ('other', 1, 'x')",
+        Some(S),
+    )
+    .await;
+
+    let five = key("order_id", "5");
+    let found = conn.fetch_referring(S, "line", &five, 5, LIMIT).await;
+    let found = found.unwrap();
+    assert_eq!((found.rows.len(), found.truncated), (5, true));
+    let names: Vec<_> = found.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "order_id"]);
+    assert_eq!(
+        found.columns[1].origin,
+        Some(ColumnOrigin {
+            database: S.into(),
+            table: "line".into(),
+            column: "order_id".into()
+        })
+    );
+    let found = conn.fetch_referring(S, "line", &five, 7, LIMIT).await;
+    let found = found.unwrap();
+    assert_eq!((found.rows.len(), found.truncated), (7, false));
+
+    let none = conn
+        .fetch_referring(S, "line", &key("order_id", "99"), 5, LIMIT)
+        .await
+        .unwrap();
+    assert_eq!((none.rows.len(), none.truncated), (0, false));
+    assert_eq!(none.columns.len(), 2, "the columns are known without rows");
+
+    // A text key and a composite one, with names and values to quote.
+    let odd = async |key: RowKey| {
+        let found = conn.fetch_referring(S, "odd \"name", &key, 5, LIMIT).await;
+        found.unwrap().rows
+    };
+    let mut by = key("the \"key", "it's \\");
+    assert_eq!(odd(by.clone()).await.len(), 2);
+    by.0.push(("y".into(), "1".into()));
+    let both = odd(by).await;
+    assert_eq!(both.len(), 1);
+    assert_eq!(
+        both[0][2].to_clipboard(),
+        "é".repeat(10_000) + "…",
+        "cut as in the grid"
+    );
+    drop_schema(&conn, S).await;
+}
+
+/// The connections the pool still has are used first, so of five queries at
+/// the same time one gets the connection of the lookup before it.
+async fn no_limit_is_left(conn: &Conn) {
+    let calls: Vec<_> = (0..5)
+        .map(|_| {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                let sql = "SELECT current_setting('statement_timeout'), pg_sleep(2)";
+                conn.execute(sql, None, 1).await
+            })
+        })
+        .collect();
+    for call in calls {
+        let sets = call.await.unwrap().expect("no time limit is left");
+        assert_eq!(sets[0].rows[0][0].to_clipboard(), "0");
+    }
+}
+
+#[tokio::test]
+async fn time_limit_stops_the_query_on_the_server() {
+    const S: &str = "dd_slow";
+    let Some(conn) = schema(S).await else { return };
+    run(
+        &conn,
+        "CREATE TABLE t (id INT, fk INT); INSERT INTO t VALUES (1,1),(2,1),(3,1);
+         CREATE VIEW slow_view AS SELECT id, fk, pg_sleep(20)::text AS s FROM t",
+        Some(S),
+    )
+    .await;
+    let mut cfg = config().unwrap();
+    cfg.mode = ConnectionMode::ReadOnly;
+    let read_only = connect(&cfg).await;
+
+    let by = key("fk", "1");
+    let second = Duration::from_secs(1);
+    let start = Instant::now();
+    let (a, b, c) = tokio::join!(
+        conn.fetch_referring(S, "slow_view", &by, 5, second),
+        conn.fetch_referenced(S, "slow_view", &by, Some(second)),
+        read_only.fetch_referring(S, "slow_view", &by, 5, second),
+    );
+    let took = start.elapsed();
+    let errors = [a.unwrap_err(), b.unwrap_err(), c.unwrap_err()];
+    for e in errors {
+        assert!(matches!(e, DbError::TimedOut(_)), "{e:?}");
+    }
+    assert!(took >= second && took < 3 * second, "{took:?}");
+
+    let busy = "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%slow_view%' \
+                AND state <> 'idle' AND pid <> pg_backend_pid()";
+    assert_eq!(value(&conn, busy, None).await, "0");
+    tokio::join!(no_limit_is_left(&conn), no_limit_is_left(&read_only));
+
+    // Any other failure stays what it was.
+    let missing = conn.fetch_referring(S, "no_such_table", &by, 5, second);
+    let e = missing.await.unwrap_err();
+    assert!(matches!(e, DbError::Query(_)), "{e:?}");
+    drop_schema(&conn, S).await;
+}
+
+/// Someone who cancels a query is no time limit.
+#[tokio::test]
+async fn a_cancelled_lookup_did_not_time_out() {
+    const S: &str = "dd_cancel";
+    let Some(conn) = schema(S).await else { return };
+    run(
+        &conn,
+        "CREATE TABLE t (id INT, fk INT); INSERT INTO t VALUES (1,1);
+         CREATE VIEW cancel_view AS SELECT id, fk, pg_sleep(20)::text AS s FROM t",
+        Some(S),
+    )
+    .await;
+    let lookup = {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            conn.fetch_referring(S, "cancel_view", &key("fk", "1"), 5, LIMIT)
+                .await
+        })
+    };
+    let cancel = "SELECT count(pg_cancel_backend(pid)) FROM pg_stat_activity \
+                  WHERE query LIKE 'SELECT%cancel_view%' AND state = 'active' \
+                  AND wait_event = 'PgSleep' AND pid <> pg_backend_pid()";
+    for _ in 0..50 {
+        if value(&conn, cancel, None).await != "0" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let e = lookup.await.unwrap().unwrap_err();
+    assert!(matches!(e, DbError::Query(_)), "{e:?}");
+    drop_schema(&conn, S).await;
+}
+
+#[tokio::test]
+async fn time_limit_covers_waiting_for_a_lock() {
+    const S: &str = "dd_lock";
+    let Some(conn) = schema(S).await else { return };
+    run(&conn, "CREATE TABLE t (id INT, fk INT)", Some(S)).await;
+    let holder = conn.open_session().await.unwrap();
+    holder.begin().await.unwrap();
+    holder.execute("LOCK TABLE t", Some(S), 1).await.unwrap();
+
+    let start = Instant::now();
+    let by = key("fk", "1");
+    let lookup = conn.fetch_referring(S, "t", &by, 5, Duration::from_secs(1));
+    let result = tokio::time::timeout(Duration::from_secs(5), lookup).await;
+    let took = start.elapsed();
+    holder.close().await.unwrap();
+    let e = result.expect("stops by itself").unwrap_err();
+    assert!(matches!(e, DbError::TimedOut(_)), "{e:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    drop_schema(&conn, S).await;
+}
+
+/// The user's own limit in a SQL tab: the error still says what is left to do.
+#[tokio::test]
+async fn a_time_limit_of_the_user_fails_the_transaction() {
+    let Some(cfg) = config() else { return };
+    let conn = connect(&cfg).await;
+    let s = conn.open_session().await.unwrap();
+    s.begin().await.unwrap();
+    let e = s
+        .execute(
+            "SET LOCAL statement_timeout = 50; SELECT pg_sleep(5)",
+            None,
+            1,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, DbError::TimedOut(_)), "{e:?}");
+    assert!(e.to_string().contains("can only be rolled back"), "{e}");
+    s.close().await.unwrap();
 }

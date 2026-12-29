@@ -3,8 +3,8 @@
 use std::str::FromStr;
 
 use datadam_core::domain::{
-    ColumnInfo, Dialect, EditValue, ForeignKey, IndexInfo, TableInfo, TableKind, TableProps,
-    TableStructure,
+    ColumnInfo, Dialect, EditValue, ForeignKey, IncomingKey, IndexInfo, TableInfo, TableKind,
+    TableProps, TableRelations, TableStructure,
 };
 use datadam_core::error::DbError;
 
@@ -186,48 +186,96 @@ async fn next_value(client: &PgClient, table_oid: &str) -> Result<Option<u64>, D
         .and_then(|r| Values::new(r).number()))
 }
 
-pub async fn foreign_keys(client: &PgClient, schema: &str) -> Result<Vec<ForeignKey>, DbError> {
-    // A key to a partitioned table has a copy per partition, on the same
-    // table; those are not declared by anyone.
+/// Both sides of every foreign key: `c` and `n` declare it, `rc` and `rn` are
+/// what it refers to.
+const FOREIGN_KEYS: &str = "SELECT k.oid, n.nspname, k.conname, c.relname, a.attname, \
+     rn.nspname, rc.relname, ra.attname \
+     FROM pg_catalog.pg_constraint k \
+     JOIN pg_catalog.pg_class c ON c.oid = k.conrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     JOIN pg_catalog.pg_class rc ON rc.oid = k.confrelid \
+     JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace \
+     CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(k.conkey), pg_catalog.unnest(k.confkey)) \
+         WITH ORDINALITY AS u(col, ref_col, ord) \
+     JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.col \
+     JOIN pg_catalog.pg_attribute ra ON ra.attrelid = k.confrelid AND ra.attnum = u.ref_col \
+     WHERE k.contype = 'f'";
+
+/// The keys among [`FOREIGN_KEYS`] that pass `filter`.
+async fn keys_where(client: &PgClient, filter: &str) -> Result<Vec<IncomingKey>, DbError> {
     let sql = format!(
-        "SELECT k.oid, k.conname, c.relname, a.attname, rn.nspname, rc.relname, ra.attname \
-         FROM pg_catalog.pg_constraint k \
-         JOIN pg_catalog.pg_class c ON c.oid = k.conrelid \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         JOIN pg_catalog.pg_class rc ON rc.oid = k.confrelid \
-         JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace \
-         CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(k.conkey), pg_catalog.unnest(k.confkey)) \
-             WITH ORDINALITY AS u(col, ref_col, ord) \
-         JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.col \
-         JOIN pg_catalog.pg_attribute ra ON ra.attrelid = k.confrelid AND ra.attnum = u.ref_col \
-         WHERE k.contype = 'f' AND n.nspname = {} \
-         AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint p \
-                         WHERE p.oid = k.conparentid AND p.conrelid = k.conrelid) \
-         ORDER BY c.relname, k.conname, u.ord",
-        string(schema)
+        "{FOREIGN_KEYS} AND {filter} ORDER BY n.nspname, c.relname, k.conname, k.oid, u.ord"
     );
-    let mut keys: Vec<ForeignKey> = Vec::new();
+    let mut keys: Vec<IncomingKey> = Vec::new();
     let mut last = String::new();
     for row in client.rows(&sql).await? {
         let mut v = Values::new(row);
         let oid = v.text();
-        if oid != last {
-            keys.push(ForeignKey {
-                name: v.text(),
-                table: v.text(),
-                columns: vec![v.text()],
-                ref_database: v.text(),
-                ref_table: v.text(),
-                ref_columns: vec![v.text()],
-            });
-            last = oid;
-        } else if let Some(key) = keys.last_mut() {
-            let mut v = v.0.skip(2).map(Option::unwrap_or_default);
-            key.columns.extend(v.next());
-            key.ref_columns.extend(v.nth(2));
+        let database = v.text();
+        let key = ForeignKey {
+            name: v.text(),
+            table: v.text(),
+            columns: vec![v.text()],
+            ref_database: v.text(),
+            ref_table: v.text(),
+            ref_columns: vec![v.text()],
+        };
+        match keys.last_mut() {
+            Some(k) if oid == last => {
+                k.key.columns.extend(key.columns);
+                k.key.ref_columns.extend(key.ref_columns);
+            }
+            _ => keys.push(IncomingKey { database, key }),
         }
+        last = oid;
     }
     Ok(keys)
+}
+
+/// A key to a partitioned table has a copy per partition, on the same table;
+/// those are not declared by anyone.
+const DECLARED: &str = "NOT EXISTS (SELECT FROM pg_catalog.pg_constraint p \
+     WHERE p.oid = k.conparentid AND p.conrelid = k.conrelid)";
+
+pub async fn foreign_keys(client: &PgClient, schema: &str) -> Result<Vec<ForeignKey>, DbError> {
+    let filter = format!("n.nspname = {} AND {DECLARED}", string(schema));
+    let keys = keys_where(client, &filter).await?;
+    Ok(keys.into_iter().map(|k| k.key).collect())
+}
+
+pub async fn relations(
+    client: &PgClient,
+    schema: &str,
+    table: &str,
+) -> Result<TableRelations, DbError> {
+    let (schema, table) = (string(schema), string(table));
+    let primary_key = names(
+        client,
+        &format!(
+            "SELECT a.attname FROM pg_catalog.pg_constraint k \
+             JOIN pg_catalog.pg_class c ON c.oid = k.conrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             CROSS JOIN LATERAL pg_catalog.unnest(k.conkey) WITH ORDINALITY AS u(col, ord) \
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.col \
+             WHERE k.contype = 'p' AND n.nspname = {schema} AND c.relname = {table} \
+             ORDER BY u.ord"
+        ),
+    )
+    .await?;
+    let outgoing = format!("n.nspname = {schema} AND c.relname = {table} AND {DECLARED}");
+    let outgoing = keys_where(client, &outgoing).await?;
+    // The partitions of a table have a copy of its keys; the table itself
+    // stands for them all.
+    let incoming = format!(
+        "rn.nspname = {schema} AND rc.relname = {table} \
+         AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint p \
+                         WHERE p.oid = k.conparentid AND p.confrelid = k.confrelid)"
+    );
+    Ok(TableRelations {
+        primary_key,
+        outgoing: outgoing.into_iter().map(|k| k.key).collect(),
+        incoming: keys_where(client, &incoming).await?,
+    })
 }
 
 pub async fn structure(

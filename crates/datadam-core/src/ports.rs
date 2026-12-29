@@ -4,13 +4,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::domain::{
-    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, ForeignKey, PeekRow, Progress, Release,
-    ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableInfo, TableProps, TableStructure,
-    Version,
+    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, ForeignKey, PeekRow, Progress,
+    ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableInfo,
+    TableProps, TableRelations, TableStructure, Version,
 };
 use crate::error::{ConfigError, DbError, SecretError, UpdateError};
 
@@ -66,13 +67,40 @@ pub trait Database: Send + Sync {
     async fn foreign_keys(&self, database: &str) -> Result<Vec<ForeignKey>, DbError>;
 
     /// The row `key` refers to, with its columns; `None` when no row matches.
-    /// Long values are cut like in the result grid.
+    /// Long values are cut like in the result grid. With a time limit it
+    /// ends as [`Self::fetch_referring`] does.
     async fn fetch_referenced(
         &self,
         database: &str,
         table: &str,
         key: &RowKey,
+        time_limit: Option<Duration>,
     ) -> Result<Option<PeekRow>, DbError>;
+
+    /// The primary key of a table, the foreign keys it declares and those
+    /// that refer to it, also from other databases. A view has none. The
+    /// time limit is as with [`Self::fetch_referring`].
+    async fn table_relations(
+        &self,
+        database: &str,
+        table: &str,
+        time_limit: Duration,
+    ) -> Result<TableRelations, DbError>;
+
+    /// The rows of `table` whose columns have the values of `key`, at most
+    /// `limit`. Long values are cut like in the result grid.
+    ///
+    /// The server itself stops a statement that takes longer than
+    /// `time_limit`, waiting for a lock included; the error is then
+    /// [`DbError::TimedOut`]. No later statement keeps that limit.
+    async fn fetch_referring(
+        &self,
+        database: &str,
+        table: &str,
+        key: &RowKey,
+        limit: usize,
+        time_limit: Duration,
+    ) -> Result<ReferringRows, DbError>;
 
     async fn close(&self) -> Result<(), DbError>;
 

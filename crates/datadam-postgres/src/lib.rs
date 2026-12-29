@@ -11,12 +11,13 @@ mod wire;
 
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::BytesMut;
 use datadam_core::domain::{
-    Cell, ConnectionConfig, Dialect, DriverKind, EditValue, ForeignKey, PeekRow, ResultSet,
-    RowEdit, RowKey, ServerInfo, TableInfo, TableProps, TableStructure,
+    Cell, ConnectionConfig, Dialect, DriverKind, EditValue, ForeignKey, PeekRow, ReferringRows,
+    ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableProps, TableRelations, TableStructure,
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::{Connector, Database, Session};
@@ -104,19 +105,27 @@ impl PgDatabase {
         })
     }
 
-    /// Up to `limit` rows with this key.
+    /// Up to `limit` rows with this key. No `ORDER BY`: with a `LIMIT` it can
+    /// make the server walk the primary key instead of using the index on the
+    /// key's columns.
     async fn rows_with_key(
         &self,
         table: &str,
         key: &RowKey,
         limit: usize,
         text: Text,
+        time_limit: Option<Duration>,
     ) -> Result<ResultSet, DbError> {
         let sql = format!(
             "SELECT * FROM {table} WHERE {} LIMIT {limit}",
             SQL.key_filter(key)
         );
-        run_statement(&*self.client().await?, &sql, limit, text).await
+        let client = self.client().await?;
+        let read = async || run_statement(&client, &sql, limit, text).await;
+        match time_limit {
+            Some(time) => run::with_time_limit(&client, time, read).await,
+            None => read().await,
+        }
     }
 }
 
@@ -177,7 +186,10 @@ impl Database for PgDatabase {
         key: &RowKey,
     ) -> Result<Vec<Cell>, DbError> {
         let table = SQL.table_ref(database, table);
-        let mut rows = self.rows_with_key(&table, key, 2, Text::Whole).await?.rows;
+        let mut rows = self
+            .rows_with_key(&table, key, 2, Text::Whole, None)
+            .await?
+            .rows;
         match (rows.pop(), rows.pop()) {
             (Some(row), None) => Ok(row),
             (None, _) => Err(DbError::NotFound(format!(
@@ -232,10 +244,48 @@ impl Database for PgDatabase {
         database: &str,
         table: &str,
         key: &RowKey,
+        time_limit: Option<Duration>,
     ) -> Result<Option<PeekRow>, DbError> {
         let table = SQL.table_ref(database, table);
-        let mut found = self.rows_with_key(&table, key, 1, Text::Cut).await?;
+        let mut found = self
+            .rows_with_key(&table, key, 1, Text::Cut, time_limit)
+            .await?;
         Ok(found.rows.pop().map(|row| (found.columns, row)))
+    }
+
+    async fn table_relations(
+        &self,
+        database: &str,
+        table: &str,
+        time_limit: Duration,
+    ) -> Result<TableRelations, DbError> {
+        let client = self.client().await?;
+        run::with_time_limit(&client, time_limit, async || {
+            catalog::relations(&client, database, table).await
+        })
+        .await
+    }
+
+    async fn fetch_referring(
+        &self,
+        database: &str,
+        table: &str,
+        key: &RowKey,
+        limit: usize,
+        time_limit: Duration,
+    ) -> Result<ReferringRows, DbError> {
+        let table = SQL.table_ref(database, table);
+        // One more, to know whether there are more.
+        let mut found = self
+            .rows_with_key(&table, key, limit + 1, Text::Cut, Some(time_limit))
+            .await?;
+        let truncated = found.rows.len() > limit;
+        found.rows.truncate(limit);
+        Ok(ReferringRows {
+            columns: found.columns,
+            rows: found.rows,
+            truncated,
+        })
     }
 
     async fn close(&self) -> Result<(), DbError> {
