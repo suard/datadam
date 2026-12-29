@@ -397,18 +397,25 @@ pub(super) fn bush() -> Shop {
     shop
 }
 
+/// Unfolds the rows of a [`bush`] until the drawing is full, and returns the
+/// first one that is still folded.
+fn fill(shop: &Shop, graph: &mut RowGraph) -> usize {
+    let mut next = 1;
+    while !graph.is_full() {
+        toggle(graph, &format!("t {next}"));
+        shop.settle(graph);
+        assert!(graph.blocks().len() <= MAX_BLOCKS);
+        next += 1;
+    }
+    next
+}
+
 #[test]
 fn stops_at_two_hundred_blocks() {
     let shop = bush();
     let first = shop.tables[0].3[0].clone();
     let mut graph = shop.open("t", &first);
-    let mut next = 1;
-    while !graph.is_full() {
-        toggle(&mut graph, &format!("t {next}"));
-        shop.settle(&mut graph);
-        assert!(graph.blocks().len() <= MAX_BLOCKS);
-        next += 1;
-    }
+    let next = fill(&shop, &mut graph);
     let before = names(&graph);
     assert_eq!(before.len(), MAX_BLOCKS);
     toggle(&mut graph, &format!("t {next}"));
@@ -417,4 +424,103 @@ fn stops_at_two_hundred_blocks() {
     // Folding in makes room.
     toggle(&mut graph, "t 1");
     assert!(!graph.is_full());
+}
+
+/// Otherwise it would appear by itself as soon as there is room.
+#[test]
+fn a_click_in_a_full_drawing_is_not_kept_for_later() {
+    let shop = bush()
+        .table("note", "id", "id t_id", &["1 0", "2 0"])
+        .key("note", "t_id", "t", "id");
+    let first = shop.tables[0].3[0].clone();
+    let mut graph = shop.open("t", &first);
+    let start = graph.blocks()[0].id;
+    // The list of notes is among the next twenty.
+    graph.more_relations(start);
+    shop.settle(&mut graph);
+    fill(&shop, &mut graph);
+    let before = names(&graph);
+    assert_eq!(row(&graph, start).more_relations, 1);
+
+    assert_eq!(toggle_line(&mut graph, "[note]", 0), None);
+    graph.more_relations(start);
+    assert_eq!(names(&graph), before);
+    assert_eq!(row(&graph, start).more_relations, 1);
+
+    toggle(&mut graph, "t 1");
+    assert!(!graph.is_full());
+    assert!(!names(&graph).contains(&"note 1".into()));
+}
+
+#[test]
+fn every_column_of_the_key_tells_rows_apart() {
+    let shop = Shop::usual();
+    let mut graph = shop.open("order_line", "1044 1 10");
+    let start = graph.blocks()[0].id;
+    toggle(&mut graph, "orders 1044");
+    shop.settle(&mut graph);
+    let lines = id(&graph, "[order_line]");
+    assert_eq!(list(&graph, lines).line_state(0).marked, Some(start));
+    assert_eq!(list(&graph, lines).line_state(1), LineState::default());
+    assert_eq!(graph.toggle_line(lines, 1), None);
+    shop.settle(&mut graph);
+    assert!(names(&graph).contains(&"order_line 1044 2".into()));
+}
+
+#[test]
+fn the_database_tells_rows_apart() {
+    let shop = Shop::default()
+        .table("item", "id", "id stock_id", &["1 1"])
+        .table("stock.item", "id", "id", &["1"])
+        .key("item", "stock_id", "stock.item", "id");
+    let graph = shop.open("item", "1 1");
+    assert_eq!(names(&graph), ["item 1", "stock.item 1"]);
+    assert_eq!(lines(&graph), ["item 1 -stock_id> stock.item 1"]);
+}
+
+/// The hub leads to x in two ways: by a and m, and by b.
+#[test]
+fn a_shared_row_comes_back_with_a_row_further_on() {
+    let shop = Shop::default()
+        .table("hub", "id", "id a_id b_id", &["1 1 1"])
+        .table("a", "id", "id m_id", &["1 1"])
+        .table("b", "id", "id x_id", &["1 1"])
+        .table("m", "id", "id x_id", &["1 1"])
+        .table("x", "id", "id", &["1"])
+        .key("hub", "a_id", "a", "id")
+        .key("hub", "b_id", "b", "id")
+        .key("a", "m_id", "m", "id")
+        .key("b", "x_id", "x", "id")
+        .key("m", "x_id", "x", "id");
+    let mut graph = shop.open("hub", "1 1 1");
+    for block in ["b 1", "a 1", "m 1"] {
+        toggle(&mut graph, block);
+        shop.settle(&mut graph);
+    }
+    let by_m = "m 1 -x_id> x 1".to_string();
+    let count = |graph: &RowGraph| names(graph).iter().filter(|n| *n == "x 1").count();
+    assert_eq!(count(&graph), 1);
+    assert!(lines(&graph).contains(&by_m));
+
+    toggle(&mut graph, "a 1");
+    toggle(&mut graph, "b 1");
+    assert_eq!(count(&graph), 0);
+    toggle(&mut graph, "a 1");
+    assert!(row(&graph, id(&graph, "m 1")).open);
+    assert_eq!(count(&graph), 1);
+    assert!(lines(&graph).contains(&by_m));
+}
+
+#[test]
+fn a_row_opened_from_its_line_again_has_its_relations() {
+    let shop = Shop::usual();
+    let mut graph = shop.open("customer", "222 Ann");
+    toggle_line(&mut graph, "[orders]", 0);
+    shop.settle(&mut graph);
+    let picture = (names(&graph), lines(&graph));
+    toggle(&mut graph, "orders 1044");
+    toggle_line(&mut graph, "[orders]", 0);
+    assert_eq!(names(&graph), ["customer 222", "[orders]"]);
+    toggle_line(&mut graph, "[orders]", 0);
+    assert_eq!((names(&graph), lines(&graph)), picture);
 }

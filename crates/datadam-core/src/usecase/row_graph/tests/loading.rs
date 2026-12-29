@@ -246,3 +246,36 @@ fn a_block_waits_until_it_is_complete() {
     assert_eq!(status(&graph, 1), &Status::Loading);
     assert_eq!(graph.blocks()[1].parts(), [Part::Spinner]);
 }
+
+/// The rows of a list come first, and only then the keys of its table.
+#[test]
+fn a_list_without_its_keys_has_no_lines_to_add() {
+    let rows: Vec<String> = (1..=20).map(|n| format!("{n} 1")).collect();
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let shop = Shop::default()
+        .table("customer", "id", "id", &["1"])
+        .table("orders", "id", "id customer_id", &rows)
+        .key("orders", "customer_id", "customer", "id");
+    let mut graph = shop.open_only("customer", "1");
+    for _ in 0..3 {
+        let lookup = graph.next_lookups().remove(0);
+        graph.answer(lookup.id, shop.answer(&lookup.wanted));
+    }
+    let orders = graph.blocks()[1].id;
+    let parts = |graph: &RowGraph| graph.block(orders).unwrap().parts();
+    assert_eq!(list(&graph, orders).count().as_deref(), Some("20 rows"));
+    assert_eq!(parts(&graph), [Part::Spinner]);
+    graph.show_more(orders);
+
+    let keys = graph.next_lookups().remove(0);
+    assert!(matches!(keys.wanted, Wanted::Relations { .. }));
+    graph.answer(keys.id, Answer::Relations(Err(failed("no"))));
+    assert_eq!(parts(&graph), [Part::Message, Part::Retry]);
+    graph.show_more(orders);
+
+    graph.retry(orders);
+    shop.settle(&mut graph);
+    let mut expected: Vec<Part> = (0..5).map(Part::Line).collect();
+    expected.push(Part::ShowMore);
+    assert_eq!(parts(&graph), expected);
+}

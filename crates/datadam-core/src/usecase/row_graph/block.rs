@@ -183,7 +183,10 @@ impl Block {
             }
             Content::List(list) => {
                 parts.extend((0..list.lines.len()).map(Part::Line));
-                if let Some(rows) = &list.rows {
+                // Without the keys of the table there are no lines yet.
+                if self.status == Status::Ready
+                    && let Some(rows) = &list.rows
+                {
                     if list.lines.len() < rows.rows.len() {
                         parts.push(Part::ShowMore);
                     } else if rows.truncated {
