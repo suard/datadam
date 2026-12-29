@@ -112,8 +112,8 @@ page, put it in Applications, and do step 3 as well.
     never open one, and your own `BEGIN` / `COMMIT` work across runs too. DDL such as
     `ALTER TABLE` commits the open transaction implicitly in MySQL and MariaDB; the log says
     so. PostgreSQL can roll DDL back, so there it opens a transaction and waits for Commit
-    like any other change. Closing the
-    tab, disconnecting or quitting with an open transaction asks first (and rolls back).
+    like any other change. Closing the tab, disconnecting, deleting the connection or
+    quitting with an open transaction asks first (and rolls back).
     Row edits in the data viewer are committed right away, outside the tab's transaction.
 - **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`.
 - **Edit, add, duplicate and delete rows** in the data viewer: double-click a row (or

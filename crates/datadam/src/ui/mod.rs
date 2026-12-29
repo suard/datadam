@@ -413,13 +413,14 @@ fn statement_list<'a>(statements: &'a [String]) -> Element<'a, Message> {
         .into()
 }
 
-/// Asks before closing a tab, disconnecting, quitting or restarting rolls back open
-/// transactions.
+/// Asks before closing a tab, disconnecting, deleting a connection, quitting or
+/// restarting rolls back open transactions.
 fn confirm_discard<'a>(app: &'a App, what: PendingDiscard) -> Element<'a, Message> {
     let tabs = app.open_transactions(what);
     let (title, action) = match what {
         PendingDiscard::CloseTab(_) => ("Close the tab?", "Roll back and close"),
         PendingDiscard::Disconnect(_) => ("Disconnect?", "Roll back and disconnect"),
+        PendingDiscard::Delete(_) => ("Delete the connection?", "Roll back and delete"),
         PendingDiscard::Quit => ("Quit Datadam?", "Roll back and quit"),
         PendingDiscard::Restart => ("Restart Datadam?", "Roll back and restart"),
     };
@@ -445,8 +446,17 @@ fn confirm_discard<'a>(app: &'a App, what: PendingDiscard) -> Element<'a, Messag
             list = list.push(text(format!("{} · {what}", t.title)).size(style::size::SMALL));
         }
     }
+    // Rolling back is not all that deleting does.
+    let deleted = match what {
+        PendingDiscard::Delete(id) => Some(text(format!(
+            "The connection {} is deleted and its tabs are closed.",
+            app.conn_name(id)
+        ))),
+        _ => None,
+    };
     let content = column![
         text(title).size(style::size::TITLE).font(style::BOLD),
+        deleted,
         caution_note(note),
         container(list).padding(8).width(Fill).style(style::pane),
         row![

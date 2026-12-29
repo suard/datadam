@@ -19,18 +19,9 @@ impl App {
                 }
             }
             Action::DeleteConnection(id) => {
-                let name = self.conn_name(id);
-                self.send(Request::Disconnect(id));
-                self.send(Request::SavePassword(id, None));
-                self.config.remove(id);
-                self.conns.remove(&id);
-                self.tabs.retain(|t| t.conn != id);
-                if self.active_tab.is_some_and(|a| self.tab(a).is_none()) {
-                    self.active_tab = self.tabs.last().map(|t| t.id);
+                if !self.ask_before_discard(PendingDiscard::Delete(id)) {
+                    self.delete_connection(id);
                 }
-                self.save_config();
-                self.log(format!("Connection {name} deleted"));
-                self.toast(ToastKind::Info, "Connection deleted", name);
             }
             Action::Connect(id) => {
                 self.expanded.insert(Node::Conn(id));
@@ -211,6 +202,23 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Deletes a connection with its password, and closes its tabs (rolling
+    /// back what is open).
+    pub(super) fn delete_connection(&mut self, id: ConnId) {
+        let name = self.conn_name(id);
+        self.send(Request::Disconnect(id));
+        self.send(Request::SavePassword(id, None));
+        self.config.remove(id);
+        self.conns.remove(&id);
+        self.tabs.retain(|t| t.conn != id);
+        if self.active_tab.is_some_and(|a| self.tab(a).is_none()) {
+            self.active_tab = self.tabs.last().map(|t| t.id);
+        }
+        self.save_config();
+        self.log(format!("Connection {name} deleted"));
+        self.toast(ToastKind::Info, "Connection deleted", name);
     }
 
     /// Closes a tab, and its session (rolling back what is open).

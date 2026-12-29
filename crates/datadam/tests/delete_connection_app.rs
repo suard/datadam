@@ -1,0 +1,260 @@
+//! Deleting a connection: it asks first when that would roll back an open
+//! transaction. The worker does what the app asks, on a fake server.
+
+use std::sync::Arc;
+
+use datadam::app::{Action, App, Message, PendingDiscard, TabKind};
+use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
+use datadam_core::ports::Ports;
+use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryConfig, MemorySecrets};
+use iced::Task;
+use iced_test::futures::futures::StreamExt;
+use iced_test::runtime::{Action as RuntimeAction, task};
+
+const UPDATE: &str = "UPDATE t SET a = 1 WHERE id = 1";
+
+struct Setup {
+    app: App,
+    /// The connection that is deleted.
+    shop: ConnId,
+    database: Arc<FakeDatabase>,
+    secrets: Arc<MemorySecrets>,
+    config: Arc<MemoryConfig>,
+}
+
+/// An app with two saved connections, "Shop" and "Blog", and their passwords.
+fn setup() -> Setup {
+    let database = Arc::new(FakeDatabase::default());
+    let secrets = Arc::new(MemorySecrets::default());
+    let config = Arc::new(MemoryConfig::default());
+    let mut shop = 0;
+    for name in ["Blog", "Shop"] {
+        let mut c = ConnectionConfig::new(DriverKind::MariaDb);
+        c.name = name.into();
+        c.save_password = true;
+        shop = c.id;
+        let mut passwords = secrets.passwords.lock().unwrap();
+        passwords.insert(c.id, "secret".into());
+        config.saved.lock().unwrap().upsert(c);
+    }
+    let mut app = App::new(Ports {
+        connector: Arc::new(FakeConnector::to(database.clone())),
+        secrets: secrets.clone(),
+        config: config.clone(),
+        ..datadam_core::testing::ports()
+    });
+    app.motion.enabled = false;
+    Setup {
+        app,
+        shop,
+        database,
+        secrets,
+        config,
+    }
+}
+
+impl Setup {
+    /// Sends a message, and lets the worker and the app follow it to the end.
+    async fn send(&mut self, message: Message) {
+        let mut tasks: Vec<Task<Message>> = vec![self.app.update(message)];
+        while let Some(task) = tasks.pop() {
+            let Some(mut actions) = task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = actions.next().await {
+                if let RuntimeAction::Output(message) = action {
+                    tasks.push(self.app.update(message));
+                }
+            }
+        }
+    }
+
+    /// Opens a SQL tab on a connection and runs `sql` in it.
+    async fn run(&mut self, conn: ConnId, sql: &str) -> u64 {
+        self.send(Message::Do(Action::OpenSql {
+            conn,
+            database: None,
+            sql: sql.into(),
+        }))
+        .await;
+        let tab = self.app.active_tab.unwrap();
+        self.send(Message::Run { tab, script: true }).await;
+        tab
+    }
+
+    async fn delete(&mut self) {
+        let delete = Action::DeleteConnection(self.shop);
+        self.send(Message::Do(delete)).await;
+    }
+
+    fn blog(&self) -> ConnId {
+        let blog = self.app.config.connections.iter();
+        blog.map(|c| c.id).find(|id| *id != self.shop).unwrap()
+    }
+
+    fn in_transaction(&self, tab: u64) -> bool {
+        let tab = self.app.tab(tab).expect("the tab is still there");
+        matches!(&tab.kind, TabKind::Sql(s) if s.tx.open)
+    }
+
+    fn sent(&self, sql: &str) -> bool {
+        self.database
+            .executed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == sql)
+    }
+
+    fn has_password(&self) -> bool {
+        self.secrets
+            .passwords
+            .lock()
+            .unwrap()
+            .contains_key(&self.shop)
+    }
+
+    fn assert_kept(&self) {
+        assert!(self.app.config.get(self.shop).is_some());
+        assert!(self.config.saved.lock().unwrap().get(self.shop).is_some());
+        assert!(self.has_password());
+        assert!(!self.sent("ROLLBACK") && !self.sent("CLOSE"));
+    }
+
+    fn assert_deleted(&self) {
+        assert!(self.app.config.get(self.shop).is_none());
+        assert!(self.config.saved.lock().unwrap().get(self.shop).is_none());
+        assert!(!self.has_password());
+        assert!(self.app.tabs.iter().all(|t| t.conn != self.shop));
+        // The other connection is left alone.
+        assert_eq!(self.config.saved.lock().unwrap().connections.len(), 1);
+        assert_eq!(self.secrets.passwords.lock().unwrap().len(), 1);
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        self.simulator().find(text).is_ok()
+    }
+
+    fn simulator(&self) -> iced_test::Simulator<'_, Message> {
+        let settings = datadam::ui::style::settings();
+        iced_test::Simulator::with_size(settings, (1280.0, 800.0), self.app.view())
+    }
+
+    async fn click(&mut self, label: &str) {
+        let mut ui = self.simulator();
+        ui.click(label).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let messages: Vec<Message> = ui.into_messages().collect();
+        for message in messages {
+            self.send(message).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn deleting_with_an_open_transaction_asks_first() {
+    let mut s = setup();
+    let tab = s.run(s.shop, UPDATE).await;
+    assert!(s.in_transaction(tab));
+    s.delete().await;
+    s.assert_kept();
+    assert!(s.in_transaction(tab));
+    assert!(s.shows("Delete the connection?"));
+    assert!(s.shows("The connection Shop is deleted and its tabs are closed."));
+    assert!(
+        s.shows("⚠ A transaction is still open. Its changes are lost unless you commit first.")
+    );
+    assert!(s.shows("SQL: Shop · 1 statement"));
+}
+
+#[tokio::test]
+async fn the_question_counts_the_transactions_of_all_its_tabs() {
+    let mut s = setup();
+    let first = s.run(s.shop, UPDATE).await;
+    let second = s.run(s.shop, UPDATE).await;
+    let elsewhere = s.run(s.blog(), UPDATE).await;
+    assert!(s.in_transaction(elsewhere));
+    s.delete().await;
+    let what = s.app.confirm_discard.expect("a question");
+    assert_eq!(s.app.open_transactions(what), [first, second]);
+    assert!(
+        s.shows("⚠ 2 transactions are still open. Their changes are lost unless you commit first.")
+    );
+}
+
+#[tokio::test]
+async fn a_first_write_that_still_runs_asks_too() {
+    let mut s = setup();
+    let tab = s.run(s.shop, "SELECT 1").await;
+    let paste = iced::widget::text_editor::Edit::Paste(Arc::new(format!("; {UPDATE}")));
+    let paste = iced::widget::text_editor::Action::Edit(paste);
+    s.send(Message::Editor(tab, paste)).await;
+    // The server has not answered yet.
+    let _running = s.app.update(Message::Run { tab, script: true });
+    assert!(!s.in_transaction(tab));
+    s.delete().await;
+    assert!(s.app.confirm_discard.is_some());
+    s.assert_kept();
+}
+
+#[tokio::test]
+async fn cancel_and_escape_keep_everything_and_commit_still_works() {
+    let mut s = setup();
+    let tab = s.run(s.shop, UPDATE).await;
+    s.delete().await;
+    s.click("Cancel").await;
+    assert!(s.app.confirm_discard.is_none());
+    s.assert_kept();
+    assert!(s.in_transaction(tab));
+
+    s.delete().await;
+    assert!(s.app.confirm_discard.is_some());
+    s.send(Message::Escape).await;
+    assert!(s.app.confirm_discard.is_none());
+    s.assert_kept();
+    assert!(s.in_transaction(tab));
+
+    s.click("Commit").await;
+    assert!(s.sent("COMMIT"));
+    assert!(!s.in_transaction(tab));
+}
+
+#[tokio::test]
+async fn agreeing_rolls_back_and_deletes() {
+    let mut s = setup();
+    let kept = s.run(s.blog(), "SELECT 1").await;
+    s.run(s.shop, UPDATE).await;
+    s.delete().await;
+    s.click("Roll back and delete").await;
+    assert!(s.app.confirm_discard.is_none());
+    s.assert_deleted();
+    assert!(s.sent("CLOSE") && !s.sent("COMMIT"));
+    assert!(!*s.database.in_transaction.lock().unwrap());
+    assert_eq!(s.app.active_tab, Some(kept));
+}
+
+#[tokio::test]
+async fn deleting_without_an_open_transaction_does_not_ask() {
+    let mut s = setup();
+    s.run(s.shop, "SELECT 1").await;
+    // This one is not lost: the connection it is on stays.
+    let elsewhere = s.run(s.blog(), UPDATE).await;
+    s.delete().await;
+    assert!(s.app.confirm_discard.is_none());
+    s.assert_deleted();
+    assert!(s.in_transaction(elsewhere));
+}
+
+#[tokio::test]
+async fn the_question_to_quit_replaces_this_one() {
+    let mut s = setup();
+    let tab = s.run(s.shop, UPDATE).await;
+    s.delete().await;
+    assert!(s.shows("Delete the connection?"));
+    s.send(Message::QuitRequested(None)).await;
+    assert_eq!(s.app.confirm_discard, Some(PendingDiscard::Quit));
+    assert!(s.shows("Quit Datadam?") && !s.shows("Delete the connection?"));
+    s.click("Cancel").await;
+    assert!(s.app.confirm_discard.is_none());
+    s.assert_kept();
+    assert!(s.in_transaction(tab));
+}

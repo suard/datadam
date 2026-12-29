@@ -472,6 +472,8 @@ pub enum ActivePane {
 pub enum PendingDiscard {
     CloseTab(TabId),
     Disconnect(ConnId),
+    /// Deleting the connection, which closes its tabs.
+    Delete(ConnId),
     Quit,
     /// Restarting into a new version.
     Restart,
