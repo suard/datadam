@@ -4,6 +4,7 @@
 
 pub mod fk_cache;
 pub mod passwords;
+pub mod row_graph;
 pub mod rows;
 pub mod run;
 pub mod transaction;
