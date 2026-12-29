@@ -147,6 +147,11 @@ page, put it in Applications, and do step 3 as well.
   window; follow keys in that row further, go back with `←`, or open the table filtered
   on that row. Foreign keys are read per database (PostgreSQL: per schema) the first
   time they are needed; Refresh reloads them.
+- **Show relations** in the menu of a row in the data viewer draws that row with the rows
+  it refers to on its left and the rows that refer to it on its right, in a tab of its own.
+  Click a row to see what is related to that one, and click again to fold it in; the arrow
+  keys and Enter work too. The drawing only reads. Every lookup stops after 10 seconds, so
+  a big table without an index does not hold up the rest.
 - A MySQL or MariaDB server is recognized on connect (`VERSION()`), so you get a notice
   when a "MySQL" connection is actually a MariaDB server (or the other way round).
 - Light and dark theme, or follow the system (View menu).
@@ -336,7 +341,8 @@ crates/
 │       │                (sql), export, foreign key links (fk), SQL text per
 │       │                kind of server (dialect)
 │       ├── usecase/     run (mode rules), rows (row edits), fk_cache, passwords,
-│       │                transaction, update
+│       │                row_graph (related rows and their places), transaction,
+│       │                update
 │       ├── ports.rs     Database, Connector, SecretStore, ConfigStore, SettingsStore,
 │       │                ReleaseSource, Installer
 │       ├── error.rs     DbError, SecretError, ConfigError, UpdateError
@@ -350,7 +356,7 @@ crates/
     └── src/
         ├── main.rs      picks the adapters and starts the application
         ├── app/         UI state, Message and App::update, one module per topic
-        │                (grid, query, data, connections, peek, keys, …)
+        │                (grid, query, data, connections, peek, row_graph, …)
         ├── worker.rs    runs port calls as async tasks, off the UI thread
         └── ui/          layout, navigator, tabs, result grid, dialogs, styles
 ```
