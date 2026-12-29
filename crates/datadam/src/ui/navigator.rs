@@ -33,12 +33,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .font(style::BOLD)
             .size(style::size::HEADING),
         space().width(Fill),
-        tooltip(
+        explained(
+            app,
             button(text("+").size(style::size::HEADING))
                 .style(style::flat)
                 .padding([0, 8])
                 .on_press(Message::ShowMenu(Menu::NewConnection)),
-            tip("New connection"),
+            "New connection",
             tooltip::Position::Bottom,
         ),
     ]
@@ -99,9 +100,10 @@ fn connection_rows<'a>(
     };
     let mut label = row![
         anim::status_dot(dot, state.since, app.motion),
-        tooltip(
+        explained(
+            app,
             driver_icon(driver),
-            tip(driver.label()),
+            driver.label(),
             tooltip::Position::Bottom,
         ),
     ]
@@ -117,7 +119,8 @@ fn connection_rows<'a>(
     };
     if let Some((icon, explanation)) = mode_tip {
         let cautious = app.mode(id) == ConnectionMode::Cautious;
-        label = label.push(tooltip(
+        label = label.push(explained(
+            app,
             text(icon).size(style::size::SMALL).style(move |t| {
                 if cautious {
                     style::caution_text(t)
@@ -125,7 +128,7 @@ fn connection_rows<'a>(
                     style::weak_text(t)
                 }
             }),
-            tip(explanation),
+            explanation,
             tooltip::Position::Bottom,
         ));
     }
@@ -254,12 +257,12 @@ fn table_row<'a>(
     let label = if tip_text.trim().is_empty() {
         label
     } else {
-        tooltip(
+        explained(
+            app,
             label,
-            tip(tip_text.trim_end().to_string()),
+            tip_text.trim_end().to_string(),
             tooltip::Position::Right,
         )
-        .into()
     };
 
     let node = Node::Table(conn, db.to_string(), t.name.clone());
@@ -398,6 +401,20 @@ fn error<'a>(app: &App, depth: usize, msg: &str, since: Option<Instant>) -> Elem
         })
         .into(),
     )
+}
+
+/// Content with a tooltip, but not while a menu is open: a tooltip is on top
+/// of everything, and it stays until the mouse moves.
+fn explained<'a>(
+    app: &App,
+    content: impl Into<Element<'a, Message>>,
+    explanation: impl text::IntoFragment<'a>,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    if app.menu.is_some() {
+        return content.into();
+    }
+    tooltip(content, tip(explanation), position).into()
 }
 
 pub fn tip<'a, M: 'a>(content: impl text::IntoFragment<'a>) -> Element<'a, M> {

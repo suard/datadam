@@ -1,13 +1,12 @@
 //! Every way to make a new connection offers every type of server.
 
+mod window;
+
 use datadam::app::{App, Menu, Message};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
-use iced::advanced::renderer::Headless;
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, Size, mouse};
-use iced_test::core::clipboard;
-use iced_test::futures::futures::executor::block_on;
-use iced_test::runtime::user_interface::{Cache, UserInterface};
+use window::Window;
 
 /// Without animations: a dialog that is still moving in would miss a click.
 fn app() -> App {
@@ -55,120 +54,31 @@ fn the_welcome_screen_offers_every_type_in_any_window() {
     }
 }
 
-/// A window that keeps the widget state (hover, focus) between events, as the
-/// real one does, and handles every message.
-struct Window {
-    app: App,
-    size: Size,
-    cache: Cache,
-    renderer: iced::Renderer,
-    cursor: mouse::Cursor,
+/// With the File menu open.
+fn file() -> Window {
+    let mut window = Window::new(app(), WINDOW);
+    window.click("File");
+    window
 }
 
-impl Window {
-    fn new(app: App, size: (f32, f32)) -> Self {
-        let renderer = block_on(<iced::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            14.0.into(),
-            None,
-        ));
-        let mut window = Self {
-            app,
-            size: size.into(),
-            cache: Cache::default(),
-            renderer: renderer.expect("a headless renderer"),
-            cursor: mouse::Cursor::Unavailable,
-        };
-        // The app knows the size of its window from the first frame on.
-        window.move_to(Point::ORIGIN);
-        window
-    }
+/// What only a menu for new connections has.
+trait NewConnection {
+    fn has_ring(&mut self, label: &str, x: f32) -> bool;
+    fn submenu_is_open(&self) -> bool;
+    fn new_connection(&self) -> Option<DriverKind>;
+}
 
-    /// With the File menu open.
-    fn file() -> Self {
-        let mut window = Self::new(app(), WINDOW);
-        window.click("File");
-        window
-    }
-
-    fn send(&mut self, events: Vec<Event>) {
-        for event in events {
-            let mut ui = UserInterface::build(
-                self.app.view(),
-                self.size,
-                std::mem::take(&mut self.cache),
-                &mut self.renderer,
-            );
-            let mut messages = Vec::new();
-            let _ = ui.update(
-                &[event],
-                self.cursor,
-                &mut self.renderer,
-                &mut clipboard::Null,
-                &mut messages,
-            );
-            self.cache = ui.into_cache();
-            for message in messages {
-                let _ = self.app.update(message);
-            }
-        }
-    }
-
-    fn bounds(&self, label: &str) -> Option<Rectangle> {
-        let settings = datadam::ui::style::settings();
-        let mut ui = iced_test::Simulator::with_size(settings, self.size, self.app.view());
-        ui.find(label).ok().map(|found| found.bounds())
-    }
-
-    fn shows(&self, label: &str) -> bool {
-        self.bounds(label).is_some()
-    }
-
-    fn move_to(&mut self, position: Point) {
-        self.cursor = mouse::Cursor::Available(position);
-        self.send(vec![Event::Mouse(mouse::Event::CursorMoved { position })]);
-    }
-
-    fn hover(&mut self, label: &str) {
-        let bounds = self.bounds(label).unwrap_or_else(|| panic!("no {label}"));
-        self.move_to(bounds.center());
-    }
-
-    fn click(&mut self, label: &str) {
-        self.hover(label);
-        self.send(iced_test::simulator::click().collect());
-    }
-
-    fn key(&mut self, key: Named) {
-        self.send(iced_test::simulator::tap_key(key, None).collect());
-    }
-
+impl NewConnection for Window {
     /// Whether the menu entry with this label, in a menu that starts at `x`,
     /// has the focus ring: looks for its colour at the right edge.
     fn has_ring(&mut self, label: &str, x: f32) -> bool {
         let y = self.bounds(label).expect("the entry").center_y() as usize;
-        let mut ui = UserInterface::build(
-            self.app.view(),
-            self.size,
-            std::mem::take(&mut self.cache),
-            &mut self.renderer,
-        );
         let theme = iced::Theme::Light;
-        let text_color = theme.palette().text;
-        let style = iced::advanced::renderer::Style { text_color };
-        ui.draw(
-            &mut self.renderer,
-            &theme,
-            &style,
-            mouse::Cursor::Unavailable,
-        );
-        self.cache = ui.into_cache();
-        let size = Size::new(self.size.width as u32, self.size.height as u32);
-        let pixels = self.renderer.screenshot(size, 1.0, iced::Color::WHITE);
+        let pixels = self.pixels(&theme, 1.0);
         let ring = theme.palette().primary.into_rgba8();
         (0..6).any(|dx| {
-            let at = (y * size.width as usize + x as usize + 255 + dx) * 4;
-            (0..3).all(|i| pixels[at + i].abs_diff(ring[i]) < 40)
+            let pixel = pixels.at(x as usize + 255 + dx, y);
+            (0..3).all(|i| pixel[i].abs_diff(ring[i]) < 40)
         })
     }
 
@@ -186,7 +96,7 @@ impl Window {
 #[test]
 fn the_file_menu_offers_every_type_in_a_submenu() {
     for kind in DriverKind::ALL {
-        let mut window = Window::file();
+        let mut window = file();
         assert!(!window.submenu_is_open());
         window.hover("New connection");
         assert!(window.submenu_is_open());
@@ -210,7 +120,7 @@ fn the_plus_opens_the_list_of_types() {
 
 #[test]
 fn a_click_opens_the_submenu_too() {
-    let mut window = Window::file();
+    let mut window = file();
     window.click("New connection");
     assert!(window.submenu_is_open());
     // Closed with the keyboard, while the mouse is still on it.
@@ -222,7 +132,7 @@ fn a_click_opens_the_submenu_too() {
 
 #[test]
 fn passing_over_quit_keeps_the_submenu_open() {
-    let mut window = Window::file();
+    let mut window = file();
     window.hover("New connection");
     window.hover("Quit");
     assert!(window.submenu_is_open());
@@ -232,7 +142,7 @@ fn passing_over_quit_keeps_the_submenu_open() {
 
 #[test]
 fn a_click_next_to_the_submenu_closes_everything() {
-    let mut window = Window::file();
+    let mut window = file();
     window.hover("New connection");
     window.move_to(Point::new(1000.0, 700.0));
     assert!(window.submenu_is_open());
@@ -245,7 +155,7 @@ fn a_click_next_to_the_submenu_closes_everything() {
 fn the_keyboard_opens_the_submenu_and_chooses() {
     for open in [Named::Enter, Named::ArrowRight] {
         for (downs, kind) in DriverKind::ALL.into_iter().enumerate() {
-            let mut window = Window::file();
+            let mut window = file();
             window.key(Named::ArrowDown);
             window.key(open);
             assert!(window.submenu_is_open(), "{open:?}");
@@ -261,7 +171,7 @@ fn the_keyboard_opens_the_submenu_and_chooses() {
 
 #[test]
 fn left_closes_only_the_submenu_and_goes_back_to_its_entry() {
-    let mut window = Window::file();
+    let mut window = file();
     window.key(Named::ArrowDown);
     window.key(Named::ArrowRight);
     window.key(Named::ArrowDown);
@@ -279,7 +189,7 @@ fn left_closes_only_the_submenu_and_goes_back_to_its_entry() {
 #[test]
 fn the_keyboard_goes_on_in_a_submenu_the_mouse_opened() {
     for enter in [Named::ArrowRight, Named::Enter, Named::ArrowDown] {
-        let mut window = Window::file();
+        let mut window = file();
         window.hover("New connection");
         window.key(enter);
         assert_eq!(window.new_connection(), None, "{enter:?}");
@@ -294,7 +204,7 @@ fn the_keyboard_goes_on_in_a_submenu_the_mouse_opened() {
 
 #[test]
 fn escape_closes_the_whole_menu() {
-    let mut window = Window::file();
+    let mut window = file();
     window.hover("New connection");
     let _ = window.app.update(Message::Escape);
     assert!(window.app.menu.is_none());
@@ -388,9 +298,74 @@ fn a_long_name_stays_on_its_row_and_keeps_the_mark_visible() {
     }
 }
 
+/// The part of the window where a menu is that opened at `at`, without its
+/// round corner.
+fn menu_at(at: Point) -> Rectangle {
+    Rectangle::new(at + iced::Vector::new(6.0, 6.0), Size::new(200.0, 80.0))
+}
+
+/// Whether the menu under the mouse looks the same once the mouse has left the
+/// window, which closes every tooltip.
+fn nothing_covers_the_menu(window: &mut Window) -> bool {
+    let theme = iced::Theme::Light;
+    let menu = menu_at(window.cursor.position().expect("the mouse"));
+    let with_mouse = window.pixels(&theme, 1.0).part(menu);
+    window.cursor = mouse::Cursor::Unavailable;
+    window.send(vec![Event::Mouse(mouse::Event::CursorLeft)]);
+    window.pixels(&theme, 1.0).part(menu) == with_mouse
+}
+
+/// A window with one connection, with every mark that has a tooltip.
+fn with_connection(mode: ConnectionMode) -> Window {
+    let mut app = app();
+    let mut connection = ConnectionConfig::new(DriverKind::Postgres);
+    connection.name = "Shop".into();
+    connection.mode = mode;
+    app.config.upsert(connection);
+    Window::new(app, WINDOW)
+}
+
+#[test]
+fn no_tooltip_covers_an_open_menu() {
+    let marks = [
+        ("+", ConnectionMode::Normal),
+        ("Pg", ConnectionMode::Normal),
+        ("⚠", ConnectionMode::Cautious),
+        ("🔒", ConnectionMode::ReadOnly),
+    ];
+    for (mark, mode) in marks {
+        let mut window = with_connection(mode);
+        window.hover(mark);
+        assert!(!nothing_covers_the_menu(&mut window), "{mark}: no tooltip");
+
+        // By mouse, and then on with the keyboard.
+        for keys in [0, 1] {
+            window.hover(mark);
+            let button = match mark {
+                "+" => mouse::Button::Left,
+                _ => mouse::Button::Right,
+            };
+            window.send(vec![
+                Event::Mouse(mouse::Event::ButtonPressed(button)),
+                Event::Mouse(mouse::Event::ButtonReleased(button)),
+            ]);
+            assert!(window.app.menu.is_some(), "{mark}");
+            for _ in 0..keys {
+                window.key(Named::ArrowDown);
+            }
+            assert!(nothing_covers_the_menu(&mut window), "{mark}, {keys} keys");
+            let _ = window.app.update(Message::Escape);
+        }
+
+        // Without the menu it is back.
+        window.hover(mark);
+        assert!(!nothing_covers_the_menu(&mut window), "{mark}: not back");
+    }
+}
+
 #[test]
 fn only_the_submenu_shows_the_focus_while_it_is_open() {
-    let mut window = Window::file();
+    let mut window = file();
     window.key(Named::ArrowDown);
     window.key(Named::ArrowDown);
     assert!(window.has_ring("Quit", 4.0));
