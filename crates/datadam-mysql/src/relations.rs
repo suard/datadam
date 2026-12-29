@@ -99,9 +99,9 @@ impl MySqlConnection {
         let mut conn = self.pool.get_conn().await?;
         if let Some(limit) = time_limit {
             // Preparing a statement waits for a table that is being altered,
-            // and the limit in the statement does not count yet. The pool
-            // resets a connection before it is used again, so this does not
-            // stay behind.
+            // and the limit in the statement does not count yet. This does
+            // not stay behind: the pool closes a connection after use, and
+            // would reset it first if it kept some.
             let seconds = limit.as_millis().div_ceil(1000).clamp(1, 31_536_000);
             conn.query_drop(format!("SET SESSION lock_wait_timeout = {seconds}"))
                 .await?;

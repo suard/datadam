@@ -860,8 +860,9 @@ async fn referring_rows_are_limited() {
         .unwrap();
 }
 
-/// The connections the pool still has are used first, so of five queries at
-/// the same time one gets the connection of the lookup before it.
+/// The pool closes a connection after use, so these five get new ones. Should
+/// it ever keep some, those are used first, and one of the five gets the
+/// connection of the lookup before it.
 async fn no_limit_is_left(conn: &Arc<dyn Database>) {
     let calls: Vec<_> = (0..5)
         .map(|_| {
