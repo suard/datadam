@@ -5,6 +5,7 @@ use crate::domain::{ForeignKey, IncomingKey};
 
 mod growing;
 mod loading;
+mod placing;
 mod showing;
 
 /// Declared as `(table, columns, referred table, referred columns)`.

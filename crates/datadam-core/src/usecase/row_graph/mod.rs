@@ -1,6 +1,6 @@
 //! A drawing of one row and the rows it is related to by foreign keys, in both
 //! directions. [`RowGraph`] decides what is in it, hands out the [`Lookup`]s it
-//! wants and takes the answers.
+//! wants and takes the answers; [`layout`] says where everything goes.
 //!
 //! Everything that was loaded stays in a tree of nodes, whether it is shown or
 //! not. After each change [`RowGraph::rebuild`] derives the blocks and links
@@ -8,6 +8,7 @@
 //! and another one that leads to it yields.
 
 mod block;
+mod layout;
 mod nodes;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ pub use block::{
     Block, BlockId, COLUMNS, Content, End, Failure, Field, FieldKind, LineState, Link, ListContent,
     Part, RowContent, Side, Status,
 };
+pub use layout::{Curve, Layout, Point, Rect, Sizes, layout};
 
 use block::RowData;
 use nodes::{Body, Identity, Load, Node, RowNode, Slot, TableKeys, identity, text_key};
