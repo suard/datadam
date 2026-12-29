@@ -4,6 +4,13 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.2.1
+
+Deleting a connection is safer, and Datadam finds new versions sooner.
+
+- Deleting a connection with an open transaction asks first, as disconnecting already did.
+- Datadam looks for a new version every time it starts, and once a day while it stays open.
+
 ## 0.2.0
 
 New connections have their own menu, and icons show the type of database.
