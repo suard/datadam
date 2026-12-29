@@ -19,6 +19,9 @@ pub enum DbError {
     /// The server refused or failed a statement.
     #[error("{0}")]
     Query(String),
+    /// The server stopped a statement at its time limit.
+    #[error("{0}")]
+    TimedOut(String),
     /// What a statement expected is not there (e.g. a row that was deleted).
     #[error("{0}")]
     NotFound(String),

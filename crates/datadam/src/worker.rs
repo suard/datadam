@@ -730,7 +730,7 @@ async fn handle(req: Request, env: Env) -> Response {
         } => {
             let result = match get(&conns, conn) {
                 Ok(c) => c
-                    .fetch_referenced(&database, &table, &key)
+                    .fetch_referenced(&database, &table, &key, None)
                     .await
                     .map_err(err),
                 Err(e) => Err(e),

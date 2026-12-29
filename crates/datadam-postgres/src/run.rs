@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::pin::pin;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use datadam_core::domain::sql::{self, TokenKind, TxEffect};
 use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, Dialect, ResultSet};
@@ -79,6 +79,34 @@ pub async fn commit(client: &PgClient) -> Result<(), DbError> {
     client.batch("COMMIT").await
 }
 
+/// Runs reads of our own that the server stops when a statement takes longer
+/// than `limit`, waiting for a lock included. The limit holds for one
+/// transaction; should its end not arrive, the pool rolls back before the
+/// connection is used again.
+pub async fn with_time_limit<T>(
+    client: &PgClient,
+    limit: Duration,
+    reads: impl AsyncFnOnce() -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    // 0 would mean no limit at all.
+    let millis = limit.as_millis().clamp(1, i32::MAX as u128);
+    client.begin().await?;
+    client
+        .batch(&format!("SET LOCAL statement_timeout = {millis}"))
+        .await?;
+    let start = Instant::now();
+    let result = reads().await;
+    let took = start.elapsed();
+    // There is nothing to keep, and what was read stays good without it.
+    let _ = client.batch("ROLLBACK").await;
+    match result {
+        // The server has one code for every cancelled statement, and its text
+        // depends on its language.
+        Err(DbError::TimedOut(m)) if took < limit => Err(DbError::Query(m)),
+        result => result,
+    }
+}
+
 async fn roll_back_failed(client: &PgClient) -> DbError {
     match client.batch("ROLLBACK").await {
         Ok(()) => DbError::Query(ROLLED_BACK.into()),
@@ -92,6 +120,9 @@ async fn with_failed_hint(client: &PgClient, e: DbError) -> DbError {
     match e {
         DbError::Query(m) if client.status().await == Ok(TxStatus::Failed) => {
             DbError::Query(format!("{m}\n{FAILED_HINT}"))
+        }
+        DbError::TimedOut(m) if client.status().await == Ok(TxStatus::Failed) => {
+            DbError::TimedOut(format!("{m}\n{FAILED_HINT}"))
         }
         e => e,
     }

@@ -43,6 +43,9 @@ pub fn connect_error(e: Error) -> DbError {
     }
 }
 
+/// The server stopped a statement: a time limit, or someone cancelled it.
+const QUERY_CANCELED: &str = "57014";
+
 pub const NUL: &str = "PostgreSQL text cannot hold a NUL character (code 0)";
 
 fn server_error(code: &str, message: String) -> DbError {
@@ -50,6 +53,8 @@ fn server_error(code: &str, message: String) -> DbError {
         DbError::AccessDenied(message)
     } else if code.starts_with(CONNECTION_EXCEPTION) || SHUTDOWN.contains(&code) {
         DbError::Unreachable(message)
+    } else if code == QUERY_CANCELED {
+        DbError::TimedOut(message)
     } else {
         DbError::Query(message)
     }
@@ -103,8 +108,9 @@ mod tests {
         for code in ["08006", "57P01", "57P02", "57P03"] {
             assert!(matches!(kind(code), DbError::Unreachable(_)), "{code}");
         }
-        for code in ["42601", "42501", "57014", "25006"] {
+        for code in ["42601", "42501", "25006"] {
             assert!(matches!(kind(code), DbError::Query(_)), "{code}");
         }
+        assert!(matches!(kind("57014"), DbError::TimedOut(_)));
     }
 }

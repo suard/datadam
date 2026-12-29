@@ -3,6 +3,8 @@
 //! Both servers speak the same wire protocol, so one implementation is enough.
 //! After connecting we use `VERSION()` to detect which flavor it really is.
 
+mod relations;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,8 +18,8 @@ use mysql_async::{
 
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect,
-    DriverKind, EditValue, ForeignKey, IndexInfo, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo,
-    TableInfo, TableKind, TableProps, TableStructure,
+    DriverKind, EditValue, ForeignKey, IndexInfo, PeekRow, ReferringRows, ResultSet, RowEdit,
+    RowKey, ServerInfo, TableInfo, TableKind, TableProps, TableRelations, TableStructure,
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::{Connector, Database, Session};
@@ -387,26 +389,6 @@ impl MySqlConnection {
         Ok(keys)
     }
 
-    async fn fetch_referenced_raw(
-        &self,
-        database: &str,
-        table: &str,
-        key: &RowKey,
-    ) -> Result<Option<PeekRow>> {
-        let (cond, params) = key_condition(key);
-        let sql = format!(
-            "SELECT * FROM {} WHERE {cond} LIMIT 1",
-            SQL.table_ref(database, table)
-        );
-        let mut conn = self.pool.get_conn().await?;
-        let row: Option<Row> = conn.exec_first(sql, params).await?;
-        Ok(row.map(|row| {
-            let columns = row.columns();
-            let meta = columns.iter().map(column_meta).collect();
-            (meta, convert_row(row, &columns, true))
-        }))
-    }
-
     async fn apply_edit_raw(&self, edit: &RowEdit) -> Result<u64> {
         if let RowEdit::Update { set, .. } = edit
             && set.is_empty()
@@ -541,10 +523,32 @@ impl Database for MySqlConnection {
         database: &str,
         table: &str,
         key: &RowKey,
+        time_limit: Option<Duration>,
     ) -> Result<Option<PeekRow>, DbError> {
-        self.fetch_referenced_raw(database, table, key)
+        self.fetch_referenced_limited(database, table, key, time_limit)
             .await
-            .map_err(db_error)
+    }
+
+    async fn table_relations(
+        &self,
+        database: &str,
+        table: &str,
+        time_limit: Duration,
+    ) -> Result<TableRelations, DbError> {
+        self.table_relations_limited(database, table, time_limit)
+            .await
+    }
+
+    async fn fetch_referring(
+        &self,
+        database: &str,
+        table: &str,
+        key: &RowKey,
+        limit: usize,
+        time_limit: Duration,
+    ) -> Result<ReferringRows, DbError> {
+        self.fetch_referring_limited(database, table, key, limit, time_limit)
+            .await
     }
 
     async fn close(&self) -> Result<(), DbError> {
