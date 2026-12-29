@@ -1,0 +1,235 @@
+//! Where blocks and lines go.
+
+use super::growing::{bush, gifts};
+use super::*;
+
+const SIZES: Sizes = Sizes {
+    width: 260.0,
+    header: 30.0,
+    line: 20.0,
+    message: 44.0,
+    padding: 6.0,
+    column_gap: 90.0,
+    row_gap: 16.0,
+    margin: 40.0,
+};
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.05
+}
+
+/// What holds for every drawing.
+fn check(graph: &RowGraph) -> Layout {
+    let layout = layout(graph, &SIZES);
+    let blocks = graph.blocks();
+    assert_eq!(layout.blocks.len(), blocks.len());
+    assert_eq!(layout.links.len(), graph.links().len());
+    let rect = |id| layout.blocks[blocks.iter().position(|b| b.id == id).unwrap()];
+
+    for (i, (a, block)) in layout.blocks.iter().zip(blocks).enumerate() {
+        assert_eq!((a.width, a.height), (SIZES.width, SIZES.block(block)));
+        assert!(a.x >= SIZES.margin - 0.05 && a.y >= SIZES.margin - 0.05);
+        assert!(a.right() <= layout.width - SIZES.margin + 0.05);
+        assert!(a.bottom() <= layout.height - SIZES.margin + 0.05);
+        for b in &layout.blocks[i + 1..] {
+            let beside = a.right() <= b.x || b.right() <= a.x;
+            let above = a.bottom() <= b.y + 0.05 || b.bottom() <= a.y + 0.05;
+            assert!(beside || above, "{a:?} overlaps {b:?}");
+        }
+        if let Some(parent) = block.parent.map(rect) {
+            match block.side {
+                Side::Left => assert!(near(parent.x - a.right(), SIZES.column_gap)),
+                Side::Right => assert!(near(a.x - parent.right(), SIZES.column_gap)),
+                Side::Start => panic!("the start has no parent"),
+            }
+        }
+        for side in [Side::Left, Side::Right] {
+            let children = blocks
+                .iter()
+                .filter(|b| b.parent == Some(block.id) && b.side == side);
+            let rects: Vec<Rect> = children.map(|b| rect(b.id)).collect();
+            if let (Some(first), Some(last)) = (rects.first(), rects.last()) {
+                assert!(near((first.y + last.bottom()) / 2.0, a.center().y));
+            }
+        }
+    }
+    for (link, curve) in graph.links().iter().zip(&layout.links) {
+        for (end, point) in [(link.from, curve.from), (link.to, curve.to)] {
+            let rect = rect(end.block);
+            assert!(near(point.x, rect.x) || near(point.x, rect.right()));
+            assert!(point.y > rect.y && point.y < rect.bottom());
+            if let Some(line) = end.line {
+                let top = rect.y + SIZES.header + line as f32 * SIZES.line;
+                assert!(near(point.y, top + SIZES.line / 2.0));
+            }
+        }
+    }
+    layout
+}
+
+#[test]
+fn start_is_between_its_relations() {
+    let layout = check(&Shop::usual().open("orders", "1044 222 paid"));
+    let [start, customer, lines, empty] = layout.blocks[..] else {
+        panic!("four blocks");
+    };
+    assert!(customer.right() < start.x && start.right() < lines.x);
+    assert_eq!(lines.x, empty.x);
+    assert!(near(customer.center().y, start.center().y));
+    // From the sides that face each other.
+    let curve = layout.links[0];
+    assert_eq!((curve.from.x, curve.to.x), (start.x, customer.right()));
+    assert!(curve.middle.x > customer.right() && curve.middle.x < start.x);
+}
+
+#[test]
+fn a_lone_block_has_only_the_margin_around_it() {
+    let shop = Shop::default().table("setting", "name", "name value", &["a 1"]);
+    let layout = check(&shop.open("setting", "a 1"));
+    assert_eq!(layout.width, SIZES.width + 2.0 * SIZES.margin);
+    assert_eq!(layout.height, layout.blocks[0].height + 2.0 * SIZES.margin);
+}
+
+#[test]
+fn what_is_opened_goes_further_out_on_its_own_side() {
+    let shop = Shop::usual();
+    let mut graph = shop.open("orders", "1044 222 paid");
+    let customer = id(&graph, "customer 222");
+    graph.toggle(customer);
+    shop.settle(&mut graph);
+    let orders = id(&graph, "[orders]");
+    graph.toggle_line(orders, 1);
+    shop.settle(&mut graph);
+    check(&graph);
+    let grown = graph.blocks().iter().filter(|b| b.side == Side::Left);
+    assert_eq!(grown.count(), 5);
+}
+
+#[test]
+fn line_of_a_row_to_itself_is_a_loop() {
+    let shop = Shop::default()
+        .table("person", "id", "id boss", &["1 1"])
+        .key("person", "boss", "person", "id");
+    let graph = shop.open("person", "1 1");
+    assert_eq!(names(&graph), ["person 1", "[person]"]);
+    let own = graph.links().iter().position(|l| l.from == l.to).unwrap();
+    let curve = check(&graph).links[own];
+    assert!(curve.from.y < curve.to.y);
+    assert!(curve.middle.x > curve.from.x);
+}
+
+#[test]
+fn two_hundred_blocks_of_mixed_heights_do_not_overlap() {
+    let shop = bush();
+    let first = shop.tables[0].3[0].clone();
+    let mut graph = shop.open("t", &first);
+    for n in 1..20 {
+        if graph.is_full() {
+            break;
+        }
+        let block = id(&graph, &format!("t {n}"));
+        graph.toggle(block);
+        shop.settle(&mut graph);
+        check(&graph);
+    }
+    assert_eq!(graph.blocks().len(), MAX_BLOCKS);
+    let ids: Vec<BlockId> = graph.blocks().iter().map(|b| b.id).collect();
+    for id in ids.into_iter().step_by(3) {
+        graph.show_columns(id, true);
+    }
+    let layout = check(&graph);
+    let mut heights: Vec<u32> = layout.blocks.iter().map(|r| r.height as u32).collect();
+    heights.sort_unstable();
+    heights.dedup();
+    assert!(heights.len() > 2, "{heights:?}");
+}
+
+#[test]
+fn positions_do_not_depend_on_the_order_of_the_answers() {
+    let shop = Shop::usual()
+        .table("review", "id", "id order_id", &["1 1044", "2 1044"])
+        .key("review", "order_id", "orders", "id");
+    let open = |last_first: bool| {
+        let mut graph = shop.open_only("orders", "1044 222 paid");
+        let mut out = graph.next_lookups();
+        while !out.is_empty() {
+            let next = if last_first { out.len() - 1 } else { 0 };
+            let lookup = out.remove(next);
+            graph.answer(lookup.id, shop.answer(&lookup.wanted));
+            out.extend(graph.next_lookups());
+            check(&graph);
+        }
+        (names(&graph), check(&graph))
+    };
+    assert_eq!(open(true), open(false));
+}
+
+/// Clicks everywhere while answers come in any order, some of them failures.
+#[test]
+fn any_clicks_and_answers_keep_the_rules() {
+    let shop = gifts()
+        .table(
+            "person",
+            "id",
+            "id boss order_id",
+            &["1 1 1044", "5 1 1045", "6 5 1044"],
+        )
+        .key("person", "boss", "person", "id")
+        .key("person", "order_id", "orders", "id");
+    for seed in 1..60_u64 {
+        let mut state = seed;
+        let mut pick = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % below
+        };
+        let mut graph = shop.open_only("orders", "1044 222 paid");
+        let mut out = Vec::new();
+        for _ in 0..80 {
+            out.extend(graph.next_lookups());
+            assert!(out.len() <= 4);
+            let block = graph.blocks()[pick(graph.blocks().len())].id;
+            match pick(8) {
+                0 | 1 => graph.toggle(block),
+                2 | 3 => {
+                    let to = graph.toggle_line(block, pick(3));
+                    assert!(to.is_none_or(|to| graph.block(to).is_some()));
+                }
+                4 => graph.retry(block),
+                _ if out.is_empty() => {}
+                n => {
+                    let lookup: Lookup = out.swap_remove(pick(out.len()));
+                    let timed_out = Err(LookupError::TimedOut);
+                    let answer = match shop.answer(&lookup.wanted) {
+                        Answer::Referring(_) if n == 5 => Answer::Referring(timed_out),
+                        answer => answer,
+                    };
+                    graph.answer(lookup.id, answer);
+                }
+            }
+            check(&graph);
+            let mut rows: Vec<String> = names(&graph);
+            rows.retain(|n| !n.starts_with(['[', '(']) && !n.ends_with(' '));
+            let shown = rows.len();
+            rows.sort();
+            rows.dedup();
+            assert_eq!(rows.len(), shown, "a row is there twice, seed {seed}");
+            for (i, link) in graph.links().iter().enumerate() {
+                assert!(
+                    !graph.links()[..i].contains(link),
+                    "{link:?} twice, seed {seed}"
+                );
+            }
+        }
+        for lookup in out {
+            graph.answer(lookup.id, shop.answer(&lookup.wanted));
+        }
+        shop.settle(&mut graph);
+        let waiting = graph
+            .blocks()
+            .iter()
+            .filter(|b| b.status == Status::Loading);
+        assert_eq!(waiting.count(), 0, "seed {seed}");
+    }
+}
