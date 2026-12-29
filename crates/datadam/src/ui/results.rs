@@ -168,6 +168,43 @@ fn grid_cell(content: Element<'_, Message>, width: f32) -> Element<'_, Message> 
         .into()
 }
 
+/// A value on one line, and whether there is more to it. `shorten` gives the
+/// part of the first line that is shown.
+pub(crate) fn cell_text<'a>(
+    cell: &Cell,
+    size: f32,
+    shorten: impl FnOnce(&str) -> String,
+) -> (Element<'a, Message>, bool) {
+    match cell {
+        Cell::Null => {
+            let null = text("NULL").size(size).font(style::ITALIC);
+            (null.style(style::weak_text).into(), false)
+        }
+        Cell::Text(s) => {
+            let mut shown = shorten(s.lines().next().unwrap_or(""));
+            let cut = shown.len() < s.len();
+            if cut {
+                shown.push('…');
+            }
+            (text(shown).size(size).wrapping(Wrapping::None).into(), cut)
+        }
+        Cell::Binary { len, .. } => {
+            let blob = text(format!("[BLOB {len} bytes]")).size(size);
+            let blob = blob.style(style::weak_text).wrapping(Wrapping::None);
+            (blob.into(), true)
+        }
+    }
+}
+
+/// All of a value (or a good part of a very long one), for its tooltip.
+pub(crate) fn hover_text(cell: &Cell) -> String {
+    match cell {
+        Cell::Null => String::new(),
+        Cell::Text(s) => s.chars().take(2000).collect(),
+        Cell::Binary { preview, .. } => preview.clone(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cell_view(
     tab: TabId,
@@ -179,36 +216,13 @@ fn cell_view(
     selected: bool,
     linked: bool,
 ) -> Element<'_, Message> {
-    let (content, hover): (Element<'_, Message>, Option<String>) = match cell {
-        Cell::Null => (
-            text("NULL")
-                .size(TEXT_SIZE)
-                .font(style::ITALIC)
-                .style(style::weak_text)
-                .into(),
-            None,
-        ),
-        Cell::Text(s) => {
-            let first_line = s.lines().next().unwrap_or("");
-            let mut shown: String = first_line.chars().take(MAX_INLINE_CHARS).collect();
-            if shown.len() < s.len() {
-                shown.push('…');
-            }
-            let long = s.len() > first_line.len() || s.chars().count() > 40;
-            (
-                text(shown).size(TEXT_SIZE).wrapping(Wrapping::None).into(),
-                long.then(|| s.chars().take(2000).collect()),
-            )
-        }
-        Cell::Binary { len, preview } => (
-            text(format!("[BLOB {len} bytes]"))
-                .size(TEXT_SIZE)
-                .style(style::weak_text)
-                .wrapping(Wrapping::None)
-                .into(),
-            Some(preview.clone()),
-        ),
+    let shorten = |line: &str| line.chars().take(MAX_INLINE_CHARS).collect();
+    let (content, cut) = cell_text(cell, TEXT_SIZE, shorten);
+    let long = match cell {
+        Cell::Text(s) => cut || s.chars().count() > 40,
+        Cell::Null | Cell::Binary { .. } => cut,
     };
+    let hover = long.then(|| hover_text(cell));
     // A foreign key value gets a ↗ that shows the row it refers to.
     let content = if linked && matches!(cell, Cell::Text(_)) {
         row![
