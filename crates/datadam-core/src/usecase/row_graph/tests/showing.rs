@@ -410,3 +410,50 @@ fn knows_the_row_it_was_opened_from() {
     assert!(same(&graph, "log", "at text", "1 hi"));
     assert!(!same(&graph, "log", "at text", "1 ho"));
 }
+
+#[test]
+fn relations_are_in_the_order_of_the_table_names() {
+    let shop = Shop::default()
+        .table("orders", "id", "id zone_id area_id", &["7 1 2"])
+        .table("zone", "id", "id", &["1"])
+        .table("area", "id", "id", &["2"])
+        .key("orders", "zone_id", "zone", "id")
+        .key("orders", "area_id", "area", "id");
+    let graph = shop.open("orders", "7 1 2");
+    assert_eq!(names(&graph), ["orders 7", "area 2", "zone 1"]);
+}
+
+/// Nothing refers to NULL, so those lists are known to be empty before they
+/// are shown.
+#[test]
+fn only_relations_that_are_shown_are_named_as_empty() {
+    let mut shop = Shop::default().table("hub", "id", "id code", &["1 ~"]);
+    for i in 0..25 {
+        let table: &'static str = format!("t{i:02}").leak();
+        shop = shop
+            .table(table, "id", "id hub_code", &[])
+            .key(table, "hub_code", "hub", "code");
+    }
+    let mut graph = shop.open("hub", "1 ~");
+    let named = |graph: &RowGraph| match &graph.blocks()[1].content {
+        Content::Empty(tables) => tables.clone(),
+        other => panic!("{other:?}"),
+    };
+    let tables = named(&graph);
+    assert_eq!((tables.len(), tables[19].as_str()), (20, "t19"));
+    graph.more_relations(graph.blocks()[0].id);
+    shop.settle(&mut graph);
+    assert_eq!(named(&graph).len(), 25);
+}
+
+#[test]
+fn a_foreign_key_may_write_a_column_in_another_case() {
+    let shop = Shop::default()
+        .table("customer", "id", "id", &["222"])
+        .table("orders", "id", "id customer_id", &["7 222"])
+        .key("orders", "Customer_ID", "customer", "id");
+    let graph = shop.open("orders", "7 222");
+    assert_eq!(names(&graph), ["orders 7", "customer 222"]);
+    let start = row(&graph, graph.blocks()[0].id);
+    assert_eq!(start.field(1).unwrap().kind, FieldKind::ForeignKey);
+}

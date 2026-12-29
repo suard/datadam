@@ -356,7 +356,8 @@ impl RowGraph {
     }
 
     pub fn show_more(&mut self, block: BlockId) {
-        if self.block(block).is_some()
+        let shown = self.block(block);
+        if shown.is_some_and(|b| b.parts().contains(&Part::ShowMore))
             && let Body::List(list) = &mut self.nodes[block.0].body
         {
             list.shown += LINES;
