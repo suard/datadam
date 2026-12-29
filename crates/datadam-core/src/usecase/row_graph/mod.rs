@@ -1,9 +1,9 @@
 //! A drawing of one row and the rows it is related to by foreign keys, in both
 //! directions. [`RowGraph`] decides what is in it, hands out the [`Lookup`]s it
-//! wants and takes the answers; [`layout`] says where everything goes.
+//! wants and takes the answers; [`layout()`] says where everything goes.
 //!
 //! Everything that was loaded stays in a tree of nodes, whether it is shown or
-//! not. After each change [`RowGraph::rebuild`] derives the blocks and links
+//! not. After each change `RowGraph::rebuild` derives the blocks and links
 //! from it. A row is shown once: the first node with its primary key owns it,
 //! and another one that leads to it yields.
 
@@ -12,6 +12,7 @@ mod layout;
 mod nodes;
 #[cfg(test)]
 mod tests;
+mod view;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
