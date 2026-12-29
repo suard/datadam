@@ -11,7 +11,9 @@ impl App {
             .iter()
             .filter(|t| match what {
                 PendingDiscard::CloseTab(id) => t.id == id,
-                PendingDiscard::Disconnect(conn) | PendingDiscard::Delete(conn) => t.conn == conn,
+                PendingDiscard::Disconnect(conn)
+                | PendingDiscard::Delete(conn)
+                | PendingDiscard::Save(conn) => t.conn == conn,
                 PendingDiscard::Quit | PendingDiscard::Restart => true,
             })
             // A first write still running will open one too.
@@ -38,6 +40,7 @@ impl App {
             Some(PendingDiscard::CloseTab(id)) => self.close_tab(id),
             Some(PendingDiscard::Disconnect(id)) => self.send(Request::Disconnect(id)),
             Some(PendingDiscard::Delete(id)) => self.delete_connection(id),
+            Some(PendingDiscard::Save(_)) => self.save_agreed(),
             Some(PendingDiscard::Quit) => return self.quit(),
             Some(PendingDiscard::Restart) => self.restart(),
             None => {}

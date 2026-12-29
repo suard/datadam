@@ -59,13 +59,17 @@ pub enum DialogAction {
         cfg: ConnectionConfig,
         from_keychain: bool,
     },
-    /// Save the config. `typed` is the new password if the field was edited.
-    Save {
-        cfg: ConnectionConfig,
-        typed: Option<String>,
-        was_saving: bool,
-    },
+    Save(Box<SavedDialog>),
     Cancel,
+}
+
+/// What to save.
+pub struct SavedDialog {
+    pub cfg: ConnectionConfig,
+    /// The new password, if the field was edited.
+    pub typed: Option<String>,
+    /// Whether the password was kept in the keychain when the dialog opened.
+    pub was_saving: bool,
 }
 
 const LABEL_WIDTH: f32 = 90.0;
@@ -157,11 +161,11 @@ impl ConnectionDialog {
             },
             DialogMessage::Save => match self.build() {
                 Ok(cfg) => {
-                    return DialogAction::Save {
+                    return DialogAction::Save(Box::new(SavedDialog {
                         cfg,
                         typed: self.password_touched.then(|| self.password_text.clone()),
                         was_saving: self.was_saving,
-                    };
+                    }));
                 }
                 Err(e) => self.test = TestState::Failed(e),
             },
@@ -472,7 +476,7 @@ mod tests {
                 match self.dialog.update(message) {
                     DialogAction::None => {}
                     DialogAction::Test { .. } => self.actions.push("test"),
-                    DialogAction::Save { .. } => self.actions.push("save"),
+                    DialogAction::Save(_) => self.actions.push("save"),
                     DialogAction::Cancel => self.actions.push("cancel"),
                 }
             }

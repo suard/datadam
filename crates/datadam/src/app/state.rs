@@ -474,6 +474,8 @@ pub enum PendingDiscard {
     Disconnect(ConnId),
     /// Deleting the connection, which closes its tabs.
     Delete(ConnId),
+    /// Saving the connection dialog, when the changes need a new session.
+    Save(ConnId),
     Quit,
     /// Restarting into a new version.
     Restart,

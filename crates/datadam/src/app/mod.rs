@@ -33,7 +33,7 @@ use crate::platform::Logout;
 use crate::ui;
 use crate::ui::anim::Motion;
 use crate::ui::connection_dialog::{
-    ConnectionDialog, DialogAction, DialogMessage, TestState, name_input_id,
+    ConnectionDialog, DialogAction, DialogMessage, SavedDialog, TestState, name_input_id,
 };
 use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
 use crate::ui::fk_peek::{FkPeek, PeekState};

@@ -1,10 +1,12 @@
-//! Deleting a connection: it asks first when that would roll back an open
-//! transaction. The worker does what the app asks, on a fake server.
+//! Deleting a connection and saving an edited one: both ask first when that
+//! would roll back an open transaction. The worker does what the app asks, on
+//! a fake server.
 
 use std::sync::Arc;
 
 use datadam::app::{Action, App, Message, PendingDiscard, TabKind};
-use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
+use datadam::ui::connection_dialog::DialogMessage;
+use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryConfig, MemorySecrets};
 use iced::Task;
@@ -255,6 +257,164 @@ async fn the_question_to_quit_replaces_this_one() {
     assert!(s.shows("Quit Datadam?") && !s.shows("Delete the connection?"));
     s.click("Cancel").await;
     assert!(s.app.confirm_discard.is_none());
+    s.assert_kept();
+    assert!(s.in_transaction(tab));
+}
+
+impl Setup {
+    /// Opens the form of Shop and makes these changes in it.
+    async fn edit(&mut self, changes: &[DialogMessage]) {
+        let edit = Action::EditConnection(self.shop);
+        self.send(Message::Do(edit)).await;
+        for change in changes {
+            self.send(Message::Dialog(change.clone())).await;
+        }
+    }
+
+    async fn save(&mut self) {
+        self.send(Message::Dialog(DialogMessage::Save)).await;
+    }
+
+    fn saved(&self) -> ConnectionConfig {
+        let saved = self.config.saved.lock().unwrap();
+        saved.get(self.shop).expect("the connection").clone()
+    }
+
+    fn password(&self) -> String {
+        self.secrets.passwords.lock().unwrap()[&self.shop].clone()
+    }
+
+    fn is_connected(&self) -> bool {
+        self.app.conns[&self.shop].is_connected()
+    }
+}
+
+/// Changes that need a new session.
+fn another_server() -> [DialogMessage; 3] {
+    [
+        DialogMessage::Name("Shop 2".into()),
+        DialogMessage::Host("db2.example".into()),
+        DialogMessage::Password("changed".into()),
+    ]
+}
+
+#[tokio::test]
+async fn saving_with_an_open_transaction_asks_first() {
+    let mut s = setup();
+    let tab = s.run(s.shop, UPDATE).await;
+    s.edit(&another_server()).await;
+    s.save().await;
+    assert!(s.shows("Save the changes?"));
+    assert!(s.shows("Saving disconnects from Shop: the changes need a new connection."));
+    assert!(
+        s.shows("⚠ A transaction is still open. Its changes are lost unless you commit first.")
+    );
+    assert!(s.shows("SQL: Shop · 1 statement"));
+    s.assert_kept();
+    assert_eq!(s.saved().name, "Shop");
+    assert_eq!(s.password(), "secret");
+    assert!(s.in_transaction(tab) && s.is_connected());
+}
+
+#[tokio::test]
+async fn cancel_and_escape_go_back_to_the_form_as_it_was() {
+    let mut s = setup();
+    let tab = s.run(s.shop, UPDATE).await;
+    s.edit(&another_server()).await;
+    for escape in [false, true] {
+        s.save().await;
+        assert!(s.app.confirm_discard.is_some());
+        let back = if escape {
+            Message::Escape
+        } else {
+            Message::CancelDiscard
+        };
+        s.send(back).await;
+        assert!(s.app.confirm_discard.is_none());
+        let form = &s.app.dialog.as_ref().expect("the form").cfg;
+        assert_eq!(
+            (form.name.as_str(), form.host.as_str()),
+            ("Shop 2", "db2.example")
+        );
+        s.assert_kept();
+        assert_eq!(s.saved().name, "Shop");
+        assert_eq!(s.password(), "secret");
+        assert!(s.in_transaction(tab) && s.is_connected());
+    }
+    s.send(Message::Escape).await;
+    assert!(s.app.dialog.is_none());
+    s.click("Commit").await;
+    assert!(s.sent("COMMIT") && !s.in_transaction(tab));
+}
+
+#[tokio::test]
+async fn agreeing_saves_what_was_typed_and_disconnects() {
+    let mut s = setup();
+    let tab = s.run(s.shop, UPDATE).await;
+    s.edit(&another_server()).await;
+    s.save().await;
+    s.send(Message::CancelDiscard).await;
+    // The password is not in the form's config: it has to survive the question.
+    s.save().await;
+    s.click("Roll back and save").await;
+    assert!(s.app.confirm_discard.is_none() && s.app.dialog.is_none());
+    let saved = s.saved();
+    assert_eq!(
+        (saved.name.as_str(), saved.host.as_str()),
+        ("Shop 2", "db2.example")
+    );
+    assert_eq!(s.password(), "changed");
+    assert!(s.sent("CLOSE") && !s.sent("COMMIT"));
+    assert!(!s.in_transaction(tab) && !s.is_connected());
+}
+
+#[tokio::test]
+async fn saving_what_needs_no_new_session_keeps_the_transaction() {
+    for change in [
+        None,
+        Some(DialogMessage::Name("Shop 2".into())),
+        Some(DialogMessage::Mode(ConnectionMode::Cautious)),
+    ] {
+        let mut s = setup();
+        let tab = s.run(s.shop, UPDATE).await;
+        s.edit(change.as_slice()).await;
+        s.save().await;
+        assert!(s.app.confirm_discard.is_none(), "{change:?}");
+        assert!(s.app.dialog.is_none(), "{change:?}");
+        s.assert_kept();
+        assert!(s.in_transaction(tab) && s.is_connected(), "{change:?}");
+        match change {
+            Some(DialogMessage::Name(name)) => assert_eq!(s.saved().name, name),
+            Some(DialogMessage::Mode(mode)) => assert_eq!(s.saved().mode, mode),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn saving_without_an_open_transaction_disconnects_at_once() {
+    let mut s = setup();
+    s.run(s.shop, "SELECT 1").await;
+    let elsewhere = s.run(s.blog(), UPDATE).await;
+    s.edit(&another_server()).await;
+    s.save().await;
+    assert!(s.app.confirm_discard.is_none() && s.app.dialog.is_none());
+    assert_eq!(s.saved().host, "db2.example");
+    assert!(!s.is_connected());
+    assert!(s.in_transaction(elsewhere));
+}
+
+#[tokio::test]
+async fn cancelling_a_quit_during_the_question_leaves_the_form() {
+    let mut s = setup();
+    let tab = s.run(s.shop, UPDATE).await;
+    s.edit(&another_server()).await;
+    s.save().await;
+    s.send(Message::QuitRequested(None)).await;
+    assert_eq!(s.app.confirm_discard, Some(PendingDiscard::Quit));
+    s.send(Message::CancelDiscard).await;
+    let form = &s.app.dialog.as_ref().expect("the form").cfg;
+    assert_eq!(form.host, "db2.example");
     s.assert_kept();
     assert!(s.in_transaction(tab));
 }

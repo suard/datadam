@@ -9,6 +9,8 @@ shows it as plain text, so Markdown such as `**bold**` or a link appears as you 
 Deleting a connection is safer, and Datadam finds new versions sooner.
 
 - Deleting a connection with an open transaction asks first, as disconnecting already did.
+- So does saving changes to a connection, when they need a new connection to the server.
+- Saving a connection with only a new name, or without changes, no longer disconnects.
 - Datadam looks for a new version every time it starts, and once a day while it stays open.
 
 ## 0.2.0

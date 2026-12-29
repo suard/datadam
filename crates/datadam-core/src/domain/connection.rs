@@ -155,6 +155,37 @@ impl ConnectionConfig {
         }
     }
 
+    /// Whether a session made with `old` has to be replaced for these settings
+    /// to apply: all that the server gets to see. A new field has to be put
+    /// on one of the two sides here.
+    pub fn needs_new_session(&self, old: &Self) -> bool {
+        let Self {
+            driver,
+            host,
+            port,
+            user,
+            password,
+            database,
+            use_tls,
+            tls_accept_invalid_certs,
+            mode,
+            // Only Datadam uses these.
+            id: _,
+            name: _,
+            save_password: _,
+        } = self;
+        *driver != old.driver
+            || *host != old.host
+            || *port != old.port
+            || *user != old.user
+            || *password != old.password
+            || *database != old.database
+            || *use_tls != old.use_tls
+            || *tls_accept_invalid_certs != old.tls_accept_invalid_certs
+            // Read only is set on the server too; asking first is not.
+            || mode.allows_writes() != old.mode.allows_writes()
+    }
+
     /// The schema a new SQL tab starts in. A PostgreSQL connection names a
     /// database, which holds schemas and is not one: the server's own search
     /// path applies.
@@ -256,5 +287,42 @@ mod tests {
         assert_eq!(schema(DriverKind::MySql).as_deref(), Some("shop"));
         assert_eq!(schema(DriverKind::MariaDb).as_deref(), Some("shop"));
         assert_eq!(schema(DriverKind::Postgres), None);
+    }
+
+    #[test]
+    fn what_the_server_sees_needs_a_new_session() {
+        let old = ConnectionConfig::new(DriverKind::MySql);
+        let changed = |change: fn(&mut ConnectionConfig)| {
+            let mut new = old.clone();
+            change(&mut new);
+            new.needs_new_session(&old)
+        };
+        assert!(!changed(|_| {}));
+        assert!(!changed(|c| c.name = "Shop".into()));
+        assert!(!changed(|c| c.save_password = false));
+        assert!(!changed(|c| c.mode = ConnectionMode::Cautious));
+
+        assert!(changed(|c| c.driver = DriverKind::MariaDb));
+        assert!(changed(|c| c.host = "db.example".into()));
+        assert!(changed(|c| c.port = 3307));
+        assert!(changed(|c| c.user = "app".into()));
+        assert!(changed(|c| c.password = "secret".into()));
+        assert!(changed(|c| c.database = Some("shop".into())));
+        assert!(changed(|c| c.use_tls = !c.use_tls));
+        assert!(changed(|c| c.tls_accept_invalid_certs = true));
+        assert!(changed(|c| c.mode = ConnectionMode::ReadOnly));
+    }
+
+    #[test]
+    fn leaving_read_only_needs_a_new_session() {
+        let mut old = ConnectionConfig::new(DriverKind::Postgres);
+        old.mode = ConnectionMode::ReadOnly;
+        for mode in [ConnectionMode::Normal, ConnectionMode::Cautious] {
+            let new = ConnectionConfig {
+                mode,
+                ..old.clone()
+            };
+            assert!(new.needs_new_session(&old));
+        }
     }
 }

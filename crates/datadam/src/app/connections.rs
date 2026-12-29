@@ -221,30 +221,49 @@ impl App {
             DialogAction::Test { cfg, from_keychain } => {
                 self.send(Request::TestConnection { cfg, from_keychain })
             }
-            DialogAction::Save {
-                mut cfg,
-                typed,
-                was_saving,
-            } => {
-                let id = cfg.id;
-                let name = cfg.display_name();
-                let was_connected = self.conns.get(&id).is_some_and(ConnState::is_connected);
-                let session = self.config.get(id).map(|c| c.password.clone());
-                match passwords::on_dialog_saved(&mut cfg, typed, was_saving, session) {
-                    KeychainChange::Keep => {}
-                    KeychainChange::Store(p) => self.send(Request::SavePassword(id, Some(p))),
-                    KeychainChange::Remove => self.send(Request::SavePassword(id, None)),
-                }
-                self.config.upsert(cfg);
-                self.save_config();
-                self.dialog = None;
-                self.log(format!("Connection {name} saved"));
-                self.toast(ToastKind::Success, "Connection saved", name);
-                if was_connected {
-                    // New settings only apply after reconnecting.
-                    self.send(Request::Disconnect(id));
-                }
-            }
+            DialogAction::Save(saved) => self.save_connection(*saved, false),
+        }
+    }
+
+    /// Saves the connection dialog after the question about transactions.
+    pub(super) fn save_agreed(&mut self) {
+        let dialog = self.dialog.as_mut();
+        if let Some(DialogAction::Save(saved)) = dialog.map(|d| d.update(DialogMessage::Save)) {
+            self.save_connection(*saved, true);
+        }
+    }
+
+    /// Asks first when that would roll back an open transaction, unless the
+    /// user `agreed`. Until then nothing changes, and the dialog stays.
+    fn save_connection(&mut self, saved: SavedDialog, agreed: bool) {
+        let SavedDialog {
+            mut cfg,
+            typed,
+            was_saving,
+        } = saved;
+        let id = cfg.id;
+        let old = self.config.get(id);
+        let session = old.map(|c| c.password.clone());
+        let keychain = passwords::on_dialog_saved(&mut cfg, typed, was_saving, session);
+        // New settings only apply after reconnecting.
+        let disconnects = self.conns.get(&id).is_some_and(ConnState::is_connected)
+            && old.is_none_or(|old| cfg.needs_new_session(old));
+        if disconnects && !agreed && self.ask_before_discard(PendingDiscard::Save(id)) {
+            return;
+        }
+        match keychain {
+            KeychainChange::Keep => {}
+            KeychainChange::Store(p) => self.send(Request::SavePassword(id, Some(p))),
+            KeychainChange::Remove => self.send(Request::SavePassword(id, None)),
+        }
+        let name = cfg.display_name();
+        self.config.upsert(cfg);
+        self.save_config();
+        self.dialog = None;
+        self.log(format!("Connection {name} saved"));
+        self.toast(ToastKind::Success, "Connection saved", name);
+        if disconnects {
+            self.send(Request::Disconnect(id));
         }
     }
 }
