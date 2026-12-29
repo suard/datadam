@@ -488,7 +488,8 @@ pub fn caution_text(_theme: &Theme) -> text::Style {
     }
 }
 
-/// Box around a "you are about to change data" warning.
+/// Box around a "you are about to change data" warning. Its text has the normal
+/// colour: orange on orange is hard to read.
 pub fn caution_box(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();
     container::Style {
@@ -497,6 +498,7 @@ pub fn caution_box(theme: &Theme) -> container::Style {
             caution_color(),
             0.15,
         ))),
+        text_color: Some(palette.background.base.text),
         border: Border {
             color: caution_color(),
             width: 1.0,

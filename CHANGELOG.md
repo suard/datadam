@@ -12,6 +12,7 @@ Deleting a connection is safer, and Datadam finds new versions sooner.
 - So does saving changes to a connection, when they need a new connection to the server.
 - Saving a connection with only a new name, or without changes, no longer disconnects.
 - A tooltip in the navigator no longer covers an open menu.
+- Orange warnings are easier to read.
 - Datadam looks for a new version every time it starts, and once a day while it stays open.
 
 ## 0.2.0

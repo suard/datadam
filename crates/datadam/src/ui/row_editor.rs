@@ -523,15 +523,9 @@ impl RowEditor {
         };
         let buttons: Element<'_, RowEditorMessage> = match (&self.cautious, self.confirming) {
             (Some(name), true) => column![
-                container(
-                    text(format!(
-                        "⚠ You are about to change data on {name}. Check the SQL above."
-                    ))
-                    .style(style::caution_text),
-                )
-                .padding(8)
-                .width(Fill)
-                .style(style::caution_box),
+                super::caution_note(format!(
+                    "You are about to change data on {name}. Check the SQL above."
+                )),
                 row![
                     space().width(Fill),
                     button(text(format!("{save_label} anyway")))

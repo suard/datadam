@@ -319,8 +319,8 @@ fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> El
 }
 
 /// An orange "you are about to change data" note.
-fn caution_note<'a>(message: String) -> Element<'a, Message> {
-    container(text(format!("⚠ {message}")).style(style::caution_text))
+fn caution_note<'a, M: 'a>(message: String) -> Element<'a, M> {
+    container(text(format!("⚠ {message}")))
         .padding(8)
         .width(Fill)
         .style(style::caution_box)
