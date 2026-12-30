@@ -38,6 +38,8 @@ pub struct FkPeek {
     pub at: Point,
     /// The rows followed so far; the last one is shown.
     pub stack: Vec<PeekEntry>,
+    /// The rows gone back from; the last one is the next one forward.
+    ahead: Vec<PeekEntry>,
 }
 
 /// Request ids are unique for the whole run, so a late answer meant for an
@@ -57,6 +59,7 @@ impl FkPeek {
             conn,
             at,
             stack: Vec::new(),
+            ahead: Vec::new(),
         };
         let id = peek.follow(database, table, key);
         (peek, id)
@@ -65,6 +68,7 @@ impl FkPeek {
     /// Follows a key from the shown row; returns the request id.
     pub fn follow(&mut self, database: String, table: String, key: RowKey) -> u64 {
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.ahead.clear();
         self.stack.push(PeekEntry {
             id,
             database,
@@ -75,16 +79,24 @@ impl FkPeek {
         id
     }
 
-    /// Back to the previous row (the first one stays).
-    pub fn back(&mut self) {
-        if self.stack.len() > 1 {
-            self.stack.pop();
+    /// Back to the previous row. The first one stays: then this is `false`.
+    pub fn back(&mut self) -> bool {
+        if self.stack.len() < 2 {
+            return false;
         }
+        self.ahead.extend(self.stack.pop());
+        true
     }
 
-    /// The worker's answer; ignored when its row is no longer on the stack.
+    /// To the row that [`Self::back`] left, if any.
+    pub fn forward(&mut self) {
+        self.stack.extend(self.ahead.pop());
+    }
+
+    /// The worker's answer; ignored when its row can no longer be shown.
     pub fn loaded(&mut self, id: u64, result: Result<Option<PeekRow>, String>) {
-        let Some(entry) = self.stack.iter_mut().find(|e| e.id == id) else {
+        let mut entries = self.stack.iter_mut().chain(&mut self.ahead);
+        let Some(entry) = entries.find(|e| e.id == id) else {
             return;
         };
         entry.state = match result {
@@ -96,7 +108,7 @@ impl FkPeek {
 
     /// Rows still loading will never get an answer (the connection failed).
     pub fn fail_loading(&mut self, reason: &str) {
-        for entry in &mut self.stack {
+        for entry in self.stack.iter_mut().chain(&mut self.ahead) {
             if matches!(entry.state, PeekState::Loading) {
                 entry.state = PeekState::Failed(reason.to_string());
             }
@@ -313,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn late_response_for_popped_entry_is_ignored() {
+    fn late_response_for_popped_entry_waits_for_forward() {
         let (mut p, a) = FkPeek::open(1, Point::ORIGIN, "shop".into(), "customer".into(), key("7"));
         p.loaded(a, row("7"));
         let b = p.follow("shop".into(), "country".into(), key("NL"));
@@ -321,6 +333,21 @@ mod tests {
         p.loaded(b, row("NL"));
         assert_eq!(shown(&p), "customer:7");
         assert_eq!(p.stack.len(), 1);
+        p.forward();
+        assert_eq!(shown(&p), "country:NL");
+        p.forward();
+        assert_eq!(shown(&p), "country:NL", "nothing further");
+    }
+
+    #[test]
+    fn following_another_key_drops_the_way_forward() {
+        let (mut p, _) = FkPeek::open(1, Point::ORIGIN, "shop".into(), "customer".into(), key("7"));
+        p.follow("shop".into(), "country".into(), key("NL"));
+        p.back();
+        p.follow("shop".into(), "city".into(), key("3"));
+        p.forward();
+        assert_eq!(p.current().table, "city");
+        assert_eq!(p.stack.len(), 2);
     }
 
     #[test]

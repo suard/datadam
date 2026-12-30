@@ -148,7 +148,9 @@ page, put it in Applications, and do step 3 as well.
 - **Follow foreign keys**: values of a foreign key column get a `↗`. Click it (or
   Cmd/Ctrl+click the cell, or use the cell menu) to see the row it refers to in a small
   window; follow keys in that row further, go back with `←`, or open the table filtered
-  on that row. Foreign keys are read per database (PostgreSQL: per schema) the first
+  on that row. The back and forward buttons on the side of a mouse work here too, and
+  outside the small window they go through the tabs and table filters you looked at
+  before. Foreign keys are read per database (PostgreSQL: per schema) the first
   time they are needed; Refresh reloads them.
 - **Show relations** in the menu of a row in the data viewer draws that row with the rows
   it refers to on its left and the rows that refer to it on its right, in a tab of its own.

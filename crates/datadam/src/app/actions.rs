@@ -155,6 +155,7 @@ impl App {
                     return;
                 }
                 d.query.start();
+                d.loaded_filter = d.filter.clone();
                 let req = Request::SelectTable {
                     conn,
                     tab,
