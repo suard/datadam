@@ -79,11 +79,6 @@ pub enum Message {
         asked_with: u64,
         response: Response,
     },
-    /// The answer to asking for the row with this key, for the row editor.
-    RowAnswered {
-        key: RowKey,
-        response: Response,
-    },
     /// The answer to a change of a row.
     EditAnswered {
         /// The table and the connection, as they were called when it was sent.

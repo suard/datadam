@@ -140,13 +140,6 @@ impl App {
                     }
                 })
             }
-            Request::FetchRow { key, .. } => {
-                let key = key.clone();
-                Task::perform(self.worker.run(req), move |response| Message::RowAnswered {
-                    key: key.clone(),
-                    response,
-                })
-            }
             Request::ApplyEdit { conn, edit, .. } => {
                 let label = self.edit_label(*conn, edit);
                 Task::perform(self.worker.run(req), move |response| {

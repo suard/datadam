@@ -274,6 +274,7 @@ impl App {
         let Some(columns) = d.columns() else {
             return;
         };
+        let number = self.row_editors + 1;
         let editor = RowEditor::new(
             tab,
             d.database.clone(),
@@ -282,11 +283,12 @@ impl App {
             columns,
             mode,
         )
-        .with_caution(self.mode(conn).confirms_writes());
+        .with_caution(self.mode(conn).confirms_writes())
+        .with_number(number);
         if let Some(key) = editor.fetch_key() {
             let req = Request::FetchRow {
                 conn,
-                tab,
+                number,
                 database: d.database.clone(),
                 table: d.table.clone(),
                 key: key.clone(),
@@ -294,6 +296,7 @@ impl App {
             self.dispatch(conn, req);
         }
         self.close_row_editor();
+        self.row_editors = number;
         self.row_editor = Some(editor);
         self.row_editor_opened = Some(self.motion.now);
         self.menu = None;

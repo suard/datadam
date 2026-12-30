@@ -81,8 +81,8 @@ first, and an update to this file.
    The fields of the row editor share those limits (`Room`), and Save waits until all are
    complete. What it writes comes from the whole fields (`RowEditor::edit`). The SQL that it
    shows has long values cut short, so the `RowEdit` for that never leaves `make_preview`.
-   The answer with a row comes with its key (`Message::RowAnswered`): the dialog can be open
-   for another row by then.
+   An editor whose text still goes in has to be on screen, so a field that can't be written has none.
+   The answer with a row has the number of the dialog that asked: by then another one can be open.
    Nor does `update` split or judge the SQL that the user runs: a script can be
    megabytes long. Run sends the text to the worker (`Request::Analyse`), which
    picks what runs and gives back a `Script`: the text, and per statement what the

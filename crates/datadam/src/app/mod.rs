@@ -124,6 +124,8 @@ pub struct App {
     pub dialog: Option<ConnectionDialog>,
     pub row_editor: Option<RowEditor>,
     pub row_editor_opened: Option<Instant>,
+    /// How many row editors were opened: the number of the last one.
+    row_editors: u64,
     pub export_dialog: Option<ExportDialog>,
     pub fk_peek: Option<FkPeek>,
     pub peek_opened: Option<Instant>,
@@ -252,6 +254,7 @@ impl App {
             dialog: None,
             row_editor: None,
             row_editor_opened: None,
+            row_editors: 0,
             export_dialog: None,
             fk_peek: None,
             peek_opened: None,
@@ -418,7 +421,6 @@ impl App {
                 asked_with,
                 response,
             } => self.structure_answered(conn, asked_with, response),
-            Message::RowAnswered { key, response } => self.row_answered(&key, response),
             Message::EditAnswered { label, response } => self.edit_answered(label, response),
             Message::PasswordAnswered {
                 number,

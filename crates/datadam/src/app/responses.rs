@@ -34,16 +34,6 @@ impl App {
         }
     }
 
-    pub(super) fn row_answered(&mut self, key: &RowKey, response: Response) -> Task<Message> {
-        // By now the dialog can be closed, or open for another row of the same tab.
-        let editor = self.row_editor.as_ref();
-        if editor.is_some_and(|e| e.fetch_key() == Some(key)) {
-            return self.on_response(response);
-        }
-        self.worker.free(response);
-        Task::none()
-    }
-
     fn edit_done(&mut self, label: &str, tab: TabId, edit: &RowEdit, result: Result<u64, String>) {
         let now = self.motion.now;
         let was_delete = matches!(edit, RowEdit::Delete { .. });
@@ -495,13 +485,15 @@ impl App {
                 }
                 self.animate(600);
             }
-            Response::RowFetched(tab, result) => {
+            Response::RowFetched { number, result } => {
                 let now = self.motion.now;
-                if let Some(editor) = &mut self.row_editor
-                    && editor.tab == tab
-                {
-                    editor.loaded(result, now);
-                    self.animate(900);
+                // By now the dialog can be closed, or another one can be open.
+                match &mut self.row_editor {
+                    Some(editor) if editor.number == number => {
+                        editor.loaded(result, now);
+                        self.animate(900);
+                    }
+                    _ => self.worker.free(result),
                 }
             }
             Response::EditDone {

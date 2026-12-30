@@ -497,8 +497,10 @@ fn every_window_names_the_connection() {
                 (Action::EditRow(tab, 0), "Edit row"),
             ] {
                 let _ = app.update(Message::Do(action));
-                let row = Ok(vec![Cell::Text("12".into()); 2]);
-                let _ = app.update(Message::Worker(Response::RowFetched(tab, row)));
+                let number = app.row_editor.as_ref().expect("the row editor").number;
+                let result = Ok(vec![Cell::Text("12".into()); 2]);
+                let answer = Response::RowFetched { number, result };
+                let _ = app.update(Message::Worker(answer));
                 (app, all) = check(app, title);
                 assert!(all.contains(&table), "{all}");
                 let value = RowEditorMessage::Line(1, "13".into());

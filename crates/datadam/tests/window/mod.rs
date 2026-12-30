@@ -83,6 +83,20 @@ pub struct Window {
     /// the last operation, such as moving the focus. Everything else here lays
     /// out the window again; the real one waits with that for the next message.
     pub focus_in_view: Option<f32>,
+    /// What Ctrl+V pastes.
+    pub clipboard: Option<String>,
+}
+
+struct Clipboard(Option<String>);
+
+impl iced_test::core::Clipboard for Clipboard {
+    fn read(&self, _: clipboard::Kind) -> Option<String> {
+        self.0.clone()
+    }
+
+    fn write(&mut self, _: clipboard::Kind, contents: String) {
+        self.0 = Some(contents);
+    }
 }
 
 impl Window {
@@ -96,6 +110,7 @@ impl Window {
             sent: Vec::new(),
             tasks: Vec::new(),
             focus_in_view: None,
+            clipboard: None,
         };
         // The app knows the size of its window from the first frame on.
         window.move_to(Point::ORIGIN);
@@ -111,13 +126,15 @@ impl Window {
                 &mut self.renderer,
             );
             let mut messages = Vec::new();
+            let mut clipboard = Clipboard(self.clipboard.take());
             let _ = ui.update(
                 &[event],
                 self.cursor,
                 &mut self.renderer,
-                &mut clipboard::Null,
+                &mut clipboard,
                 &mut messages,
             );
+            self.clipboard = clipboard.0;
             self.cache = ui.into_cache();
             for message in messages {
                 self.sent.push(message.clone());

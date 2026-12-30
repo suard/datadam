@@ -12,9 +12,10 @@ use datadam_core::domain::{
 };
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase, script};
-use iced::Task;
 use iced::keyboard::key::Named;
+use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::text_editor;
+use iced::{Event, Task};
 
 mod window;
 use window::{Window, answers, app_with};
@@ -62,12 +63,14 @@ fn window_with(columns: usize, body: &str) -> Window {
     let mut window = Window::new(app, (1280.0, 800.0));
     let mut cells = vec![text("a"); columns];
     cells.push(text(body));
-    window.tell(row(1, cells));
+    window.tell(fetched(0, cells));
     window
 }
 
-fn row(tab: u64, cells: Vec<Cell>) -> Message {
-    Message::Worker(Response::RowFetched(tab, Ok(cells)))
+/// The answer for the dialog with this number.
+fn fetched(number: u64, cells: Vec<Cell>) -> Message {
+    let result = Ok(cells);
+    Message::Worker(Response::RowFetched { number, result })
 }
 
 fn loads(window: &Window) -> bool {
@@ -221,7 +224,7 @@ fn the_dialog_can_close_and_open_while_a_value_loads() {
         ],
         mode,
     ));
-    window.tell(row(1, vec![text("1"), text("2"), text(&newer)]));
+    window.tell(fetched(0, vec![text("1"), text("2"), text(&newer)]));
     let done = |window: &Window| {
         let (_, fill) = editor(&window.app).next_fill().expect("it loads");
         fill.done().len()
@@ -252,9 +255,8 @@ fn typing_does_not_have_more_go_in_per_frame() {
     assert_eq!(next.iter().filter(fills).count(), 1);
 }
 
-/// With a late answer the values of one row would be saved in another.
-#[test]
-fn the_answer_for_another_row_is_not_used() {
+/// A window with a tab that shows these rows of `id` and `name`, on a connection.
+fn window_on_a_server(rows: &[[&str; 2]]) -> (Window, u64) {
     let server = Arc::new(FakeDatabase::with_flavor(DriverKind::MySql));
     let mut app = app_with(Ports {
         connector: Arc::new(FakeConnector::to(server)),
@@ -264,20 +266,16 @@ fn the_answer_for_another_row_is_not_used() {
     config.password = "secret".into();
     let conn = config.id;
     app.config.upsert(config);
-    let settle = |app: &mut App, task: Task<Message>| {
-        let mut tasks = vec![task];
-        while let Some(task) = tasks.pop() {
-            for message in answers(task) {
-                tasks.push(app.update(message));
-            }
-        }
-    };
-    let task = app.update(Message::Do(Action::OpenData {
+    let mut tasks = vec![app.update(Message::Do(Action::OpenData {
         conn,
         database: "shop".into(),
         table: "orders".into(),
-    }));
-    settle(&mut app, task);
+    }))];
+    while let Some(task) = tasks.pop() {
+        for message in answers(task) {
+            tasks.push(app.update(message));
+        }
+    }
     let tab = app.active_tab.expect("a tab");
     let structure = TableStructure {
         columns: vec![column("id", "int"), column("name", "varchar(9)")],
@@ -296,9 +294,10 @@ fn the_answer_for_another_row_is_not_used() {
         type_name: "INT".into(),
         origin: None,
     };
+    let rows: Vec<_> = rows.iter().map(|r| r.map(text).to_vec()).collect();
     let rows = ResultSet {
         columns: vec![meta("id"), meta("name")],
-        rows: vec![vec![text("7"), text("Ada")], vec![text("8"), text("Bob")]].into(),
+        rows: rows.into(),
         ..ResultSet::default()
     };
     let _ = app.update(Message::Worker(Response::QueryDone {
@@ -309,27 +308,247 @@ fn the_answer_for_another_row_is_not_used() {
         in_transaction: None,
         session_database: None,
     }));
+    (Window::new(app, (1280.0, 800.0)), tab)
+}
 
-    let edit = |app: &mut App, row| {
-        let task = app.update(Message::Do(Action::EditRow(tab, row)));
-        let answers = answers(task);
-        let [Message::RowAnswered { key, .. }] = &answers[..] else {
-            panic!("not one answer: {answers:?}")
+/// Opens the dialog for a row. Gives the answer of the server, but with these values.
+fn fetch(window: &mut Window, tab: u64, row: usize, values: [&str; 2]) -> Message {
+    let task = window.app.update(Message::Do(Action::EditRow(tab, row)));
+    let answers = answers(task);
+    let cells = values.map(text).to_vec();
+    match &answers[..] {
+        [Message::Worker(Response::RowFetched { number, .. })] => fetched(*number, cells),
+        _ => panic!("not one answer: {answers:?}"),
+    }
+}
+
+/// With a late answer the values of one row would be saved in another.
+#[test]
+fn the_answer_for_another_row_is_not_used() {
+    let (mut window, tab) = window_on_a_server(&[["7", "Ada"], ["8", "Bob"]]);
+    let ada = fetch(&mut window, tab, 0, ["7", "Ada"]);
+    window.tell(Message::Escape);
+    let bob = fetch(&mut window, tab, 1, ["8", "Bob"]);
+    window.tell(ada);
+    assert!(loads(&window));
+    window.tell(bob);
+    assert!(!loads(&window));
+    window.tell(Message::RowEditor(RowEditorMessage::Line(1, "Ada".into())));
+    let ada = ("name".into(), EditValue::Text("Ada".into()));
+    assert_eq!(set(&window.app), [ada]);
+}
+
+/// The row can be another one by the time that it is opened again.
+#[test]
+fn the_answer_for_a_closed_dialog_of_the_same_row_is_not_used() {
+    let (mut window, tab) = window_on_a_server(&[["7", "Ada"]]);
+    let old = fetch(&mut window, tab, 0, ["7", "Ada"]);
+    window.tell(Message::Escape);
+    let new = fetch(&mut window, tab, 0, ["7", "Grace"]);
+    window.tell(old.clone());
+    assert!(loads(&window), "it waits for its own answer");
+    window.tell(new);
+    window.tell(old);
+    // Compared with what the server has now.
+    window.tell(Message::RowEditor(RowEditorMessage::Line(
+        1,
+        "Grace".into(),
+    )));
+    assert_eq!(editor(&window.app).edit(), None);
+    assert!(matches!(editor(&window.app).status, Status::Ready));
+}
+
+/// A window with the dialog for the row 7 of a table with these columns.
+fn window_of(dialect: Dialect, columns: &[ColumnInfo], cells: Vec<Cell>) -> Window {
+    let mut app = app_with(datadam_core::testing::ports());
+    let (database, table) = ("shop".into(), "orders".into());
+    let mode = Mode::Edit(key("7"));
+    let editor = RowEditor::new(1, database, table, dialect, columns, mode);
+    app.row_editor = Some(editor);
+    let mut window = Window::new(app, (1280.0, 800.0));
+    window.tell(fetched(0, cells));
+    window
+}
+
+/// PostgreSQL sends `bytea` as text with `bytea_output = 'escape'`. Such a field has
+/// no editor on screen, so nothing would ever tell that it was laid out.
+#[test]
+fn a_long_binary_value_does_not_keep_the_dialog_loading() {
+    let long = "\\001a".repeat(300_000);
+    let blob = Cell::Binary {
+        len: 9_000,
+        preview: "0xDEAD".into(),
+    };
+    let start = format!("{}… (1,500,000 characters)", &long[..200]);
+    for (cell, label) in [
+        (text(&long), start.as_str()),
+        (Cell::Null, "NULL"),
+        (blob, "[BLOB 9000 bytes]"),
+    ] {
+        let columns = [column("name", "text"), column("photo", "bytea")];
+        let cells = vec![text("Ada"), cell];
+        let mut window = window_of(Dialect::Postgres, &columns, cells);
+        window.fill_up();
+        assert!(!loads(&window));
+        assert!(window.shows(label), "{label}");
+        let longest = window.texts().iter().map(String::len).max();
+        assert!(longest < Some(1_000), "{longest:?}");
+        window.tell(Message::RowEditor(RowEditorMessage::Editor(
+            0,
+            text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+        )));
+        let name = ("name".into(), EditValue::Text("xAda".into()));
+        assert_eq!(set(&window.app), [name]);
+    }
+}
+
+/// Whatever a column is, its editor is on screen when text has to go into it.
+#[test]
+fn a_large_value_loads_in_every_kind_of_column() {
+    let long = LINE.repeat(1_000);
+    let types = [
+        (Dialect::MySql, "longtext", ""),
+        (Dialect::MySql, "longtext", "STORED GENERATED"),
+        (Dialect::MySql, "varchar(20000)", "auto_increment"),
+        (Dialect::MySql, "json", ""),
+        (Dialect::MySql, "longblob", ""),
+        (Dialect::MySql, "tinyint(1)", ""),
+        (Dialect::MySql, "datetime", ""),
+        (Dialect::Postgres, "text", ""),
+        (Dialect::Postgres, "boolean", ""),
+        (Dialect::Postgres, "date", ""),
+        (Dialect::Postgres, "bytea", ""),
+        (Dialect::Postgres, "my_domain", ""),
+    ];
+    for (dialect, column_type, extra) in types {
+        for value in [long.clone(), "x".repeat(20_000)] {
+            let mut info = column("c", column_type);
+            info.extra = extra.into();
+            let columns = [info, column("last", "text")];
+            let cells = vec![text(&value), text(&long)];
+            let mut window = window_of(dialect, &columns, cells);
+            window.tell(Message::RowEditor(RowEditorMessage::Null(0, true)));
+            window.fill_up();
+            assert!(!loads(&window), "{column_type} {extra}");
+        }
+    }
+}
+
+/// A window with one column of a single line, which has the focus with the cursor at the
+/// start.
+fn one_line(value: &str) -> Window {
+    let columns = [column("name", "varchar(20000)")];
+    let mut window = window_of(Dialect::MySql, &columns, vec![text(value)]);
+    window.fill_up();
+    let label = window.visible("name").expect("the field");
+    window.click_at(label.center() + iced::Vector::new(200.0, 8.0));
+    window.key(Named::Home);
+    window
+}
+
+const LONG: usize = 5_000;
+
+fn press(window: &mut Window, key: Key, text: Option<&str>, modifiers: Modifiers) {
+    let physical_key =
+        keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+    window.send(vec![
+        Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key,
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: text.map(Into::into),
+            repeat: false,
+        }),
+        Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::empty())),
+    ]);
+}
+
+/// It shows only the start of the value, so a line break could be saved unseen.
+#[test]
+fn enter_saves_in_a_long_value_of_one_line() {
+    let ways = [
+        Modifiers::empty(),
+        Modifiers::SHIFT,
+        Modifiers::CTRL,
+        Modifiers::ALT,
+    ];
+    for long in [false, true] {
+        for modifiers in ways {
+            let value = "v".repeat(if long { LONG } else { 5 });
+            let mut window = one_line(&value);
+            window.send(iced_test::simulator::typewrite("x").collect());
+            press(&mut window, Key::Named(Named::Enter), Some("\r"), modifiers);
+            let what = format!("{long} {modifiers:?}");
+            assert!(
+                matches!(editor(&window.app).status, Status::Saving),
+                "{what}"
+            );
+            assert!(set(&window.app) == [("name".into(), EditValue::Text(format!("x{value}")))]);
+        }
+    }
+    // None of these gives a line break either.
+    for (key, text) in [("j", "\n"), ("m", "\r")] {
+        let mut window = one_line(&"v".repeat(LONG));
+        press(
+            &mut window,
+            Key::Character(key.into()),
+            Some(text),
+            Modifiers::CTRL,
+        );
+        assert_eq!(editor(&window.app).edit(), None);
+    }
+}
+
+/// The multi-line editor takes out what the field for one line does.
+#[test]
+fn a_paste_in_a_long_value_of_one_line_has_no_line_breaks() {
+    for pasted in [
+        "a\nb",
+        "a\r\nb\n",
+        "a\rb",
+        "\ta\u{7}b\u{85}é",
+        "\n",
+        "a\u{2028}b",
+    ] {
+        let start = |value: &str| {
+            let mut window = one_line(value);
+            window.clipboard = Some(pasted.into());
+            press(
+                &mut window,
+                Key::Character("v".into()),
+                None,
+                Modifiers::COMMAND,
+            );
+            window.fill_up();
+            match editor(&window.app).edit() {
+                Some(RowEdit::Update { set, .. }) => match &set[..] {
+                    [(_, EditValue::Text(now))] => now.strip_suffix(value).map(String::from),
+                    _ => None,
+                },
+                _ => Some(String::new()),
+            }
         };
-        key.clone()
-    };
-    let answer = |key: &RowKey, name: &str| Message::RowAnswered {
-        key: key.clone(),
-        response: Response::RowFetched(tab, Ok(vec![text(&key.0[0].1), text(name)])),
-    };
-    let ada = edit(&mut app, 0);
-    let _ = app.update(Message::Escape);
-    let bob = edit(&mut app, 1);
-    assert_eq!((&ada, &bob), (&key("7"), &key("8")));
-    let _ = app.update(answer(&ada, "Ada"));
-    assert!(matches!(editor(&app).status, Status::Loading));
-    let _ = app.update(answer(&bob, "Bob"));
-    assert!(matches!(editor(&app).status, Status::Ready));
-    let _ = app.update(Message::RowEditor(RowEditorMessage::Line(1, "Ada".into())));
-    assert_eq!(set(&app), [("name".into(), EditValue::Text("Ada".into()))]);
+        let short = start("v");
+        assert!(short.is_some(), "{pasted:?}");
+        assert_eq!(start(&"v".repeat(LONG)), short, "{pasted:?}");
+    }
+}
+
+#[test]
+fn enter_is_a_new_line_where_there_were_some() {
+    for ending in ["\n", "\r"] {
+        let value = format!("{}{ending}v", "v".repeat(LONG));
+        let mut window = one_line(&value);
+        press(
+            &mut window,
+            Key::Named(Named::Enter),
+            Some("\r"),
+            Modifiers::empty(),
+        );
+        assert!(matches!(editor(&window.app).status, Status::Ready));
+        assert!(set(&window.app) == [("name".into(), EditValue::Text(format!("\n{value}")))]);
+    }
 }

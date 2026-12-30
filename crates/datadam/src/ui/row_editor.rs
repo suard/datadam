@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use iced::advanced::text::editor::{LineEnding, Position};
 use iced::advanced::widget::Id;
-use iced::widget::text_editor::{Action, Content, Edit};
+use iced::widget::text_editor::{Action, Binding, Content, Edit};
 use iced::widget::{
     button, checkbox, column, container, row, rule, scrollable, space, text, text_editor,
     text_input, tooltip,
@@ -33,12 +33,20 @@ pub use datadam_core::usecase::rows::{FieldSpec, InputKind, Mode};
 /// The most characters of a value that the preview shows.
 const SHOWN: usize = 200;
 
+/// From more bytes on, a value of one line gets the large editor. The field for one line
+/// lays out all of its text after each key and copies it in every frame: at 4 kB
+/// that takes 3 ms, at 8 kB 5 to 6.
+const ONE_LINE: usize = 4 * 1024;
+
 struct Field {
     /// Single-line value, or `None` when the multi-line editor holds it.
     line: Option<String>,
     editor: Option<Content>,
     /// What is not in the editor yet. Until it is, the field keeps its value.
     fill: Option<Filling>,
+    /// The editor holds a value of one line, only because it is long. No line break
+    /// goes in, and Enter saves.
+    one_line: bool,
     null: bool,
     /// The loaded value (edit mode): `None` = NULL. Binary cells show this label.
     original: Option<Arc<String>>,
@@ -58,12 +66,50 @@ impl Field {
             line: (!long_text).then(String::new),
             editor: long_text.then(Content::new),
             fill: None,
+            one_line: false,
             null: false,
             original: None,
             edited: false,
             chars: 0,
             shown: String::new(),
             changed: false,
+        }
+    }
+
+    /// Fills a field of a new dialog with the loaded value. What does not fit in the
+    /// `room` follows later.
+    fn load(&mut self, spec: &FieldSpec, value: Arc<String>, room: &mut Room) {
+        let breaks = value.contains('\n');
+        if !spec.writable() {
+            // Only shown, and never with an editor.
+            (self.line, self.editor) = (Some(String::new()), None);
+            self.shown = shortened(value.chars().take(SHOWN).collect(), value.chars().count());
+        } else if spec.long_text || breaks || value.len() > ONE_LINE {
+            let (content, fill) = fill::filled_within(value.clone(), room);
+            let there = fill.as_ref().map_or(&**value, Filling::done);
+            self.chars = there.chars().count();
+            self.one_line = !spec.long_text && !value.contains(['\n', '\r']);
+            (self.line, self.editor) = (None, Some(content));
+            self.fill = fill;
+        } else {
+            (self.line, self.editor) = (Some(value.to_string()), None);
+        }
+    }
+
+    /// What an action does here. `None`: nothing.
+    fn allowed(&self, action: Action) -> Option<Action> {
+        if !self.one_line {
+            return Some(action);
+        }
+        // As the field for one line does it.
+        match action {
+            Action::Edit(Edit::Enter) => None,
+            Action::Edit(Edit::Insert(c)) if c.is_control() => None,
+            Action::Edit(Edit::Paste(text)) if text.contains(char::is_control) => {
+                let text = text.chars().filter(|c| !c.is_control()).collect::<String>();
+                Some(Action::Edit(Edit::Paste(text.into())))
+            }
+            action => Some(action),
         }
     }
 
@@ -166,11 +212,7 @@ impl Field {
             (None, Some(content)) => first_chars(content, SHOWN),
             (None, None) => String::new(),
         };
-        self.shown = if self.chars > SHOWN {
-            format!("{start}… ({} characters)", thousands(self.chars as u64))
-        } else {
-            start
-        };
+        self.shown = shortened(start, self.chars);
     }
 
     fn is_changed(&self) -> bool {
@@ -191,6 +233,15 @@ impl Field {
             }
             (None, None) => !original.is_empty(),
         }
+    }
+}
+
+/// A value of so many characters, of which this is the start.
+fn shortened(start: String, chars: usize) -> String {
+    if chars > SHOWN {
+        format!("{start}… ({} characters)", thousands(chars as u64))
+    } else {
+        start
     }
 }
 
@@ -265,6 +316,8 @@ pub enum Status {
 }
 
 pub struct RowEditor {
+    /// Of all that were opened. The answer with the row has it too.
+    pub number: u64,
     pub tab: TabId,
     pub database: String,
     pub table: String,
@@ -363,6 +416,7 @@ impl RowEditor {
         let loading = matches!(mode, Mode::Edit(_) | Mode::Insert { from: Some(_) });
         let fields = specs.iter().map(|s| Field::blank(s.long_text)).collect();
         let mut editor = Self {
+            number: 0,
             tab,
             database,
             table,
@@ -391,6 +445,11 @@ impl RowEditor {
     /// Asks for confirmation before saving.
     pub fn with_caution(mut self, cautious: bool) -> Self {
         self.cautious = cautious;
+        self
+    }
+
+    pub fn with_number(mut self, number: u64) -> Self {
+        self.number = number;
         self
     }
 
@@ -431,27 +490,16 @@ impl RowEditor {
                 Cell::Text(s) => Some(Arc::new(s)),
                 Cell::Binary { len, .. } => Some(Arc::new(format!("[BLOB {len} bytes]"))),
             };
+            if !spec.writable() {
+                // It can have an editor, which it was given for its type.
+                *field = Field::blank(false);
+            }
             // A copy gets a fresh auto-increment value and leaves binary data out.
             if duplicate && spec.skipped_in_copy() {
                 continue;
             }
-            let value = original.clone().unwrap_or_default();
             field.null = original.is_none();
-            // A single-line field lays out all of its text, and copies it per frame.
-            if spec.long_text || value.len() > AT_ONCE || value.contains('\n') {
-                let (content, fill) = fill::filled_within(value.clone(), &mut room);
-                field.chars = fill
-                    .as_ref()
-                    .map_or(&**value, Filling::done)
-                    .chars()
-                    .count();
-                field.line = None;
-                field.editor = Some(content);
-                field.fill = fill;
-            } else {
-                field.line = Some(value.to_string());
-                field.editor = None;
-            }
+            field.load(spec, original.clone().unwrap_or_default(), &mut room);
             if !duplicate {
                 field.original = original;
             }
@@ -511,7 +559,7 @@ impl RowEditor {
     /// After a change of field `i`.
     fn work_out(&mut self, i: usize) {
         let field = &mut self.fields[i];
-        if field.fill.is_none() {
+        if field.fill.is_none() && self.specs[i].writable() {
             field.show();
             field.changed = field.is_changed();
         }
@@ -719,6 +767,7 @@ impl RowEditor {
             }
             RowEditorMessage::Editor(i, action) => {
                 if let Some(f) = self.fields.get_mut(i)
+                    && let Some(action) = f.allowed(action)
                     && let Some(e) = &mut f.editor
                 {
                     if action.is_edit() {
@@ -986,12 +1035,29 @@ impl RowEditor {
             String::new()
         };
 
-        let input: Element<'_, RowEditorMessage> = if spec.binary {
-            let shown = f
-                .original
-                .as_ref()
-                .map(|label| label.to_string())
-                .unwrap_or_else(|| if insert { String::new() } else { "NULL".into() });
+        // First of all: an editor that is not on screen never fills.
+        let input: Element<'_, RowEditorMessage> = if let Some(e) = &f.editor {
+            let one_line = f.one_line;
+            let editor = text_editor(e)
+                .placeholder(placeholder)
+                .on_action(move |a| RowEditorMessage::Editor(i, a))
+                .key_binding(move |press| match Binding::from_key_press(press) {
+                    Some(Binding::Enter) if one_line => {
+                        Some(Binding::Custom(RowEditorMessage::Save))
+                    }
+                    binding => binding,
+                })
+                .height(Length::Fixed(110.0))
+                .font(style::MONO);
+            filling(editor, f.fill.as_ref().filter(|_| fills), move |id| {
+                RowEditorMessage::GoOnFilling(i, id)
+            })
+        } else if spec.binary {
+            let shown = match f.original {
+                Some(_) => f.shown.clone(),
+                None if insert => String::new(),
+                None => "NULL".into(),
+            };
             tooltip(
                 container(
                     text(if shown.is_empty() {
@@ -1007,15 +1073,6 @@ impl RowEditor {
                 tooltip::Position::Top,
             )
             .into()
-        } else if let Some(e) = &f.editor {
-            let editor = text_editor(e)
-                .placeholder(placeholder)
-                .on_action(move |a| RowEditorMessage::Editor(i, a))
-                .height(Length::Fixed(110.0))
-                .font(style::MONO);
-            filling(editor, f.fill.as_ref().filter(|_| fills), move |id| {
-                RowEditorMessage::GoOnFilling(i, id)
-            })
         } else if let Some(on) = self.checkbox(i) {
             // Unset (NULL, or the default when adding) shows as a note.
             let unset = f.null || f.line.as_deref() == Some("");
@@ -1756,7 +1813,7 @@ mod tests {
 
     #[test]
     fn a_long_value_of_one_line_gets_the_large_editor() {
-        for (len, large) in [(AT_ONCE, false), (AT_ONCE + 1, true)] {
+        for (len, large) in [(ONE_LINE, false), (ONE_LINE + 1, true)] {
             let mut e = postgres_editor(column("character varying", None), Mode::Edit(key()));
             e.loaded(Ok(vec![Cell::Text("x".repeat(len))]), Instant::now());
             fill_up(&mut e);

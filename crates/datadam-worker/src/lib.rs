@@ -176,10 +176,11 @@ pub enum Request {
         /// A read-only connection refuses a filter or order that writes.
         mode: ConnectionMode,
     },
-    /// Loads one row, untruncated, for the row editor.
+    /// Loads one row, untruncated, for the row editor. `number` comes back in the
+    /// answer, which says which dialog it is for.
     FetchRow {
         conn: ConnId,
-        tab: TabId,
+        number: u64,
         database: String,
         table: String,
         key: RowKey,
@@ -343,7 +344,10 @@ pub enum Response {
         lost_session: bool,
     },
     SessionClosed(TabId),
-    RowFetched(TabId, Result<Vec<Cell>, String>),
+    RowFetched {
+        number: u64,
+        result: Result<Vec<Cell>, String>,
+    },
     ForeignKeys {
         conn: ConnId,
         round: u64,
@@ -1196,7 +1200,7 @@ async fn handle(req: Request, env: Env) -> Response {
         }
         Request::FetchRow {
             conn,
-            tab,
+            number,
             database,
             table,
             key,
@@ -1205,7 +1209,7 @@ async fn handle(req: Request, env: Env) -> Response {
                 Ok(c) => c.fetch_row(&database, &table, &key).await.map_err(err),
                 Err(e) => Err(e),
             };
-            Response::RowFetched(tab, result)
+            Response::RowFetched { number, result }
         }
         Request::ForeignKeys {
             conn,
