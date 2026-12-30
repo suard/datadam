@@ -1170,6 +1170,50 @@ mod tests {
         assert!(h.part_in_view("Type") < 0.5);
     }
 
+    /// Tab to Host at the smallest size, and scroll it out of view.
+    fn scrolled_away_from_the_host() -> Harness {
+        let cfg = ConnectionConfig::new(DriverKind::Postgres);
+        let mut h = Harness::new();
+        h.dialog = ConnectionDialog::new(cfg, true, false);
+        h.size = SMALLEST;
+        h.dialog.update(DialogMessage::UseTls(true));
+        h.dialog.update(DialogMessage::AcceptInvalidCerts(true));
+        h.dialog.test = TestState::Failed("No route to host. ".repeat(20));
+        h.focus_initial();
+        h.tab(1);
+        assert!(whole(h.focus_in_view()));
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -500.0 },
+        });
+        h.send_at(
+            wheel,
+            mouse::Cursor::Available(iced::Point::new(200.0, 200.0)),
+        );
+        assert!(h.focus_in_view() < 0.5);
+        h
+    }
+
+    #[test]
+    fn typing_brings_the_field_back_in_view() {
+        let mut h = scrolled_away_from_the_host();
+        h.type_text("abc");
+        assert_eq!(h.dialog.cfg.host, "abc");
+        assert!(whole(h.focus_in_view()));
+
+        // So does a key that changes it without typing a character.
+        let mut h = scrolled_away_from_the_host();
+        h.press(Named::Backspace);
+        assert!(whole(h.focus_in_view()));
+    }
+
+    #[test]
+    fn a_key_that_does_nothing_here_does_not_scroll() {
+        let mut h = scrolled_away_from_the_host();
+        h.press(Named::F5);
+        h.press(Named::Shift);
+        assert!(h.focus_in_view() < 0.5);
+    }
+
     #[test]
     fn a_click_does_not_scroll_what_is_clicked_away() {
         let mut h = Harness::new();
