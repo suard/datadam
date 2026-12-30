@@ -65,6 +65,7 @@ fn file() -> Window {
 /// What only a menu for new connections has.
 trait NewConnection {
     fn has_ring(&mut self, label: &str, x: f32) -> bool;
+    fn is_lit(&mut self, label: &str) -> bool;
     fn submenu_is_open(&self) -> bool;
     fn new_connection(&self) -> Option<DriverKind>;
 }
@@ -81,6 +82,17 @@ impl NewConnection for Window {
             let pixel = pixels.at(x as usize + 255 + dx, y);
             (0..3).all(|i| pixel[i].abs_diff(ring[i]) < 40)
         })
+    }
+
+    /// Whether the menu entry with this label is lit: looks just left of the
+    /// label for another colour than that of the menu.
+    fn is_lit(&mut self, label: &str) -> bool {
+        let label = self.bounds(label).expect("the entry");
+        let theme = iced::Theme::Light;
+        let pixels = self.pixels(&theme, 1.0);
+        let menu = theme.extended_palette().background.base.color.into_rgba8();
+        let pixel = pixels.at(label.x as usize - 5, label.center_y() as usize);
+        (0..3).any(|i| pixel[i].abs_diff(menu[i]) > 4)
     }
 
     fn submenu_is_open(&self) -> bool {
@@ -139,6 +151,23 @@ fn passing_over_quit_keeps_the_submenu_open() {
     assert!(window.submenu_is_open());
     window.click("PostgreSQL");
     assert_eq!(window.new_connection(), Some(DriverKind::Postgres));
+}
+
+#[test]
+fn only_the_entry_under_the_mouse_is_lit() {
+    let mut window = file();
+    let lit = |window: &mut Window| ["New connection", "Quit"].map(|label| window.is_lit(label));
+    assert_eq!(lit(&mut window), [false, false]);
+    for _ in 0..2 {
+        window.hover("New connection");
+        assert_eq!(lit(&mut window), [true, false]);
+        window.hover("Quit");
+        assert_eq!(lit(&mut window), [false, true]);
+        // In the submenu, the entry that leads to it is lit.
+        window.hover("PostgreSQL");
+        assert_eq!(lit(&mut window), [true, false]);
+        window.hover("Quit");
+    }
 }
 
 #[test]

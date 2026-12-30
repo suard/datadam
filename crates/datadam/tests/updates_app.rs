@@ -535,6 +535,8 @@ fn help(app: &mut App) {
         opened: std::time::Instant::now(),
         focus: false,
         submenu: None,
+        over: None,
+        resting: None,
     });
 }
 
