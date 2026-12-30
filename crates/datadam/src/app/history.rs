@@ -42,7 +42,7 @@ impl App {
     pub(super) fn whereabouts(&self) -> Option<Place> {
         let tab = self.tab(self.active_tab?)?;
         let filter = match &tab.kind {
-            TabKind::Data(d) => Some(d.loaded_filter.clone()),
+            TabKind::Data(d) => Some(d.loads.asked.filter.clone()),
             _ => None,
         };
         Some(Place {
@@ -86,7 +86,7 @@ impl App {
                 continue;
             };
             let refilter = match (&tab.kind, &place.filter) {
-                (TabKind::Data(d), Some(filter)) if d.loaded_filter != *filter => {
+                (TabKind::Data(d), Some(filter)) if d.loads.asked.filter != *filter => {
                     if d.query.running {
                         // It can't load other rows now: stay, and keep the way.
                         self.history.side(forward).push(place);
@@ -98,15 +98,8 @@ impl App {
             };
             self.history.side(!forward).push(here);
             self.handle_action(Action::ActivateTab(place.tab));
-            if refilter
-                && let Some(filter) = place.filter
-                && let Some(Tab {
-                    kind: TabKind::Data(d),
-                    ..
-                }) = self.tab_mut(place.tab)
-            {
-                d.filter.set(&filter);
-                self.handle_action(Action::ReloadData(place.tab));
+            if refilter && let Some(filter) = place.filter {
+                self.load_with(place.tab, |d| d.filter.set(&filter));
             }
             break;
         }

@@ -195,6 +195,10 @@ impl App {
             Some(why) => format!("Only the {rows} loaded row(s) as TSV, with header. {why}"),
             None => format!("{rows} row(s) as TSV, with header"),
         };
+        let what = match self.rows_from_before(tab) {
+            Some(why) => format!("{what}. {why}"),
+            None => what,
+        };
         self.copy_export(export, false, what, Some(CopyTarget::Result(tab)))
     }
 
@@ -231,7 +235,8 @@ impl App {
                     column: if *n == name { column } else { usize::MAX },
                     descending: *desc,
                 });
-                match next_sort(current, column) {
+                let sort = next_sort(current, column);
+                self.load_with(tab, |d| match sort {
                     Some(s) => {
                         d.order_by.set(&format!(
                             "{} {}",
@@ -244,8 +249,7 @@ impl App {
                         d.order_by.set("");
                         d.sort = None;
                     }
-                }
-                self.handle_action(Action::ReloadData(tab));
+                });
             }
             TabKind::Sql(s) => {
                 let q = &mut s.query;

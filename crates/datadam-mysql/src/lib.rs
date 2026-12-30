@@ -328,29 +328,6 @@ impl MySqlConnection {
         run_sql(&mut conn, server, sql, database, max_rows, &first).await
     }
 
-    fn select_sql(
-        &self,
-        database: &str,
-        table: &str,
-        filter: &str,
-        order_by: &str,
-        limit: usize,
-    ) -> String {
-        let mut sql = format!(
-            "SELECT * FROM {}.{}",
-            SQL.quote_ident(database),
-            SQL.quote_ident(table)
-        );
-        if !filter.trim().is_empty() {
-            sql.push_str(&format!(" WHERE {}", filter.trim()));
-        }
-        if !order_by.trim().is_empty() {
-            sql.push_str(&format!(" ORDER BY {}", order_by.trim()));
-        }
-        sql.push_str(&format!(" LIMIT {limit}"));
-        sql
-    }
-
     async fn fetch_row_raw(&self, database: &str, table: &str, key: &RowKey) -> Result<Vec<Cell>> {
         let (cond, params) = key_condition(key);
         let sql = format!(
@@ -527,7 +504,7 @@ impl Database for MySqlConnection {
         order_by: &str,
         limit: usize,
     ) -> String {
-        self.select_sql(database, table, filter, order_by, limit)
+        SQL.select_table(database, table, filter, order_by, limit)
     }
 
     async fn fetch_row(

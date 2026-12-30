@@ -5,6 +5,7 @@
 use super::DriverKind;
 use super::edit::{EditValue, RowEdit, RowKey};
 use super::escape::{contains, push_escaped};
+use super::sql;
 
 /// The SQL a server speaks. There is deliberately no default: whoever writes
 /// or reads SQL has to know whose it is.
@@ -37,8 +38,35 @@ impl Dialect {
         format!("{}.{}", self.quote_ident(database), self.quote_ident(table))
     }
 
-    /// A string literal, or `NULL`. For MySQL it only shows SQL to the user;
-    /// the PostgreSQL adapter executes it, as part of [`Self::key_filter`].
+    /// The query for the rows of a table. `filter` and `order_by` are what the
+    /// user wrote behind `WHERE` and `ORDER BY`, and can be empty.
+    pub fn select_table(
+        self,
+        database: &str,
+        table: &str,
+        filter: &str,
+        order_by: &str,
+        limit: usize,
+    ) -> String {
+        let mut sql = format!("SELECT * FROM {}", self.table_ref(database, table));
+        // What ends a clause: a comment up to the end of the line would else
+        // swallow the next one.
+        let mut end = " ";
+        for (keyword, text) in [("WHERE", filter.trim()), ("ORDER BY", order_by.trim())] {
+            if !text.is_empty() {
+                sql += &format!("{end}{keyword} {text}");
+                end = if sql::ends_in_line_comment(self, text) {
+                    "\n"
+                } else {
+                    " "
+                };
+            }
+        }
+        sql + &format!("{end}LIMIT {limit}")
+    }
+
+    /// A string literal, or `NULL`. It only shows SQL to the user, or goes into
+    /// a file.
     pub fn literal(self, v: &EditValue) -> String {
         match v {
             EditValue::Null => "NULL".into(),
@@ -54,7 +82,7 @@ impl Dialect {
     pub fn push_string(self, out: &mut String, s: &str) {
         match self {
             Dialect::MySql => push_mysql_string(out, s),
-            Dialect::Postgres => push_postgres_string(out, s),
+            Dialect::Postgres => push_postgres_string(out, s, false),
         }
     }
 
@@ -77,9 +105,18 @@ impl Dialect {
         self.with_params(|value| self.key_condition(key, value))
     }
 
-    /// A WHERE condition matching exactly this key, values included.
+    /// A WHERE condition matching exactly this key, values included. It is one
+    /// line, also with a value of more: it can go in a field that has only one.
+    /// The PostgreSQL adapter executes it.
     pub fn key_filter(self, key: &RowKey) -> String {
-        self.key_condition(key, &mut |v| self.literal(v))
+        self.key_condition(key, &mut |v| match (self, v) {
+            (Dialect::Postgres, EditValue::Text(s)) => {
+                let mut out = String::with_capacity(s.len() + 2);
+                push_postgres_string(&mut out, s, true);
+                out
+            }
+            _ => self.literal(v),
+        })
     }
 
     /// The SQL for a row edit, with placeholders, and the values that go
@@ -205,17 +242,25 @@ fn push_mysql_string(out: &mut String, s: &str) {
 /// A plain string reads backslashes as they are only while the server's
 /// `standard_conforming_strings` is on; an `E` string always escapes them.
 /// So a value with a backslash gets an `E` string, and either is safe with
-/// any setting.
-fn push_postgres_string(out: &mut String, s: &str) {
-    if contains(s, |b| b == b'\\') {
+/// any setting. With `one_line` a line break is escaped too.
+fn push_postgres_string(out: &mut String, s: &str, one_line: bool) {
+    let is_break = move |b: u8| one_line & ((b == b'\n') | (b == b'\r'));
+    if contains(s, |b| (b == b'\\') | is_break(b)) {
         out.push('E');
     }
     out.push('\'');
     push_escaped(
         out,
         s,
-        |b| (b == b'\\') | (b == b'\''),
-        |out, byte, _| out.push_str(if byte == b'\\' { "\\\\" } else { "''" }),
+        |b| (b == b'\\') | (b == b'\'') | is_break(b),
+        |out, byte, _| {
+            out.push_str(match byte {
+                b'\\' => "\\\\",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                _ => "''",
+            })
+        },
     );
     out.push('\'');
 }
@@ -372,6 +417,46 @@ mod tests {
             r#""a""b`c" = E'x''\\' AND "n" = '1'"#
         );
         assert_eq!(MySql.key_filter(&k), r#"`a"b``c` = 'x\'\\' AND `n` = '1'"#);
+    }
+
+    #[test]
+    fn a_key_filter_is_one_line() {
+        let k = key(&[("a", "one\r\ntwo's"), ("b", "x")]);
+        assert_eq!(
+            Postgres.key_filter(&k),
+            r#""a" = E'one\r\ntwo''s' AND "b" = 'x'"#
+        );
+        assert_eq!(MySql.key_filter(&k), r"`a` = 'one\r\ntwo\'s' AND `b` = 'x'");
+    }
+
+    #[test]
+    fn a_comment_ends_with_its_clause() {
+        let sql = |dialect: Dialect, filter, order| {
+            let sql = dialect.select_table("s", "t", filter, order, 5);
+            let start = format!("SELECT * FROM {}", dialect.table_ref("s", "t"));
+            sql.strip_prefix(&start).unwrap().to_string()
+        };
+        for dialect in [MySql, Postgres] {
+            for (filter, order, expect) in [
+                ("", " ", " LIMIT 5"),
+                (" a = 1 ", "b", " WHERE a = 1 ORDER BY b LIMIT 5"),
+                ("a -- x", "b", " WHERE a -- x\nORDER BY b LIMIT 5"),
+                ("a -- x", "", " WHERE a -- x\nLIMIT 5"),
+                ("a --", "b --", " WHERE a --\nORDER BY b --\nLIMIT 5"),
+                ("", "b -- /* x */", " ORDER BY b -- /* x */\nLIMIT 5"),
+                // These are no comments, or end by themselves.
+                ("a = '-- x'", "", " WHERE a = '-- x' LIMIT 5"),
+                (
+                    "a /* -- x */",
+                    "b",
+                    " WHERE a /* -- x */ ORDER BY b LIMIT 5",
+                ),
+            ] {
+                assert_eq!(sql(dialect, filter, order), expect);
+            }
+        }
+        assert_eq!(sql(MySql, "a # x", ""), " WHERE a # x\nLIMIT 5");
+        assert_eq!(sql(Postgres, "a # 1", ""), " WHERE a # 1 LIMIT 5");
     }
 
     #[test]

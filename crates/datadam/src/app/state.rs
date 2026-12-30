@@ -408,17 +408,86 @@ pub struct SqlTab {
     pub(super) tables_changed: bool,
 }
 
+/// What the rows of a table are asked for with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Asked {
+    pub filter: String,
+    pub order_by: String,
+    pub limit: usize,
+}
+
+impl Asked {
+    /// Whether it is about the same rows: the server gets the text of a field
+    /// without the spaces around it.
+    fn is_same(&self, other: &Asked) -> bool {
+        self.differs(other) == Unapplied::default()
+    }
+
+    fn differs(&self, other: &Asked) -> Unapplied {
+        Unapplied {
+            filter: self.filter.trim() != other.filter.trim(),
+            order_by: self.order_by.trim() != other.order_by.trim(),
+            limit: self.limit != other.limit,
+        }
+    }
+}
+
+/// The fields of a data tab with something else in them than was asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unapplied {
+    pub filter: bool,
+    pub order_by: bool,
+    pub limit: bool,
+}
+
+/// What there is to say about the rows of a data tab that do not belong to
+/// what the fields above them say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FromBefore {
+    /// The rows for the other filter, order or limit are on their way.
+    Loading,
+    /// Something was typed, and nobody asked for its rows.
+    NotApplied,
+}
+
+impl FromBefore {
+    /// At the rows.
+    pub fn note(self) -> &'static str {
+        match self {
+            FromBefore::Loading => "Rows from before, loading…",
+            FromBefore::NotApplied => "Rows from before, press Enter",
+        }
+    }
+
+    /// About a copy or an export of them.
+    pub(super) fn sentence(self) -> &'static str {
+        match self {
+            FromBefore::Loading => "These rows are from before, the new ones are still loading.",
+            FromBefore::NotApplied => "From before what you typed, which is not applied yet.",
+        }
+    }
+}
+
+/// What the loads of a data tab are for. The fields can have another text by
+/// the time their rows come.
+#[derive(Default)]
+pub(super) struct Loads {
+    /// The last one that was sent.
+    pub asked: Asked,
+    /// The one that the rows are from.
+    pub shown: Asked,
+    /// One that was asked for while another was running: it comes after that.
+    pub again: Option<Asked>,
+    /// The last one began while the tab said already that its rows are from
+    /// before, so that is no news.
+    pub said_before: bool,
+}
+
 pub struct DataTab {
     pub database: String,
     pub table: String,
     pub filter: ClauseText,
-    /// The filter of the last load; `filter` may have been typed in since.
-    pub(super) loaded_filter: String,
-    /// The same for `order_by` and `limit`.
-    pub(super) loaded_order_by: String,
-    pub(super) loaded_limit: String,
-    /// A load was asked for while another one was running: it comes after that.
-    pub(super) load_again: bool,
+    pub(super) loads: Box<Loads>,
     pub order_by: ClauseText,
     /// Column (by name) and direction picked by clicking a header; `None` when
     /// ORDER BY was typed by hand or is empty.
@@ -497,10 +566,57 @@ impl DataTab {
             return Doing::Load;
         }
         Doing::Reload {
-            same: self.order_by.text() == self.loaded_order_by
-                && self.filter.text() == self.loaded_filter
-                && self.limit == self.loaded_limit,
+            same: self.loads.asked.is_same(&self.loads.shown),
         }
+    }
+
+    /// What is in the fields.
+    pub(super) fn typed(&self) -> Asked {
+        Asked {
+            filter: self.filter.text(),
+            order_by: self.order_by.text(),
+            limit: parse_limit(&self.limit, DEFAULT_DATA_LIMIT),
+        }
+    }
+
+    /// What the rows will be from when all that was asked for is there.
+    pub(super) fn wanted(&self) -> &Asked {
+        let again = self.loads.again.as_ref().filter(|_| self.query.running);
+        again.unwrap_or(&self.loads.asked)
+    }
+
+    fn has_rows_in_view(&self) -> bool {
+        let q = &self.query;
+        q.shows_rows() && q.error.is_none() && q.selected_result().is_some()
+    }
+
+    /// Which fields were not run yet. None without rows: then there is nothing
+    /// to take for the answer.
+    pub fn unapplied(&self) -> Unapplied {
+        if !self.has_rows_in_view() {
+            return Unapplied::default();
+        }
+        self.typed().differs(self.wanted())
+    }
+
+    /// Whether the rows in view are not those of the fields.
+    pub fn from_before(&self) -> Option<FromBefore> {
+        if self.query.running
+            && self.has_rows_in_view()
+            && !self.wanted().is_same(&self.loads.shown)
+        {
+            return Some(FromBefore::Loading);
+        }
+        (self.unapplied() != Unapplied::default()).then_some(FromBefore::NotApplied)
+    }
+
+    /// How much of that note is to be seen. When it is news it comes slowly:
+    /// most rows are there before it is, and then it would only flicker.
+    pub fn note_shown(&self, motion: Motion) -> f32 {
+        if self.loads.said_before || !self.query.running {
+            return 1.0;
+        }
+        motion.linear(self.query.started, 400)
     }
 
     /// The primary key of a shown row.

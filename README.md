@@ -151,6 +151,8 @@ page, put it in Applications, and do step 3 as well.
   it has the colours of the SQL editor and the same keys for undo. `Enter` loads the rows, and `Tab`
   goes to the next field. Suggestions work as in the SQL editor, with the columns of the table:
   `Tab` inserts one, and `Enter` does once you chose it with the arrow keys.
+  What you typed but did not run yet says so below its field and at the rows, which are still those
+  from before.
 - **Edit, add, duplicate and delete rows** in the data viewer: double-click a row (or
   right-click → Edit row…) to open it in a form, with a NULL checkbox per nullable column and
   the SQL shown before you save. The row is fetched again in full, so long values are never
