@@ -251,15 +251,31 @@ impl Window {
     /// The window as it looks now, with `scale` pixels to a point. What only
     /// looks at the mouse while it is drawn does not see it.
     pub fn pixels(&mut self, theme: &iced::Theme, scale: f32) -> Pixels {
-        self.draw(theme, scale, mouse::Cursor::Unavailable)
+        self.pixels_at(theme, scale, std::time::Instant::now())
     }
 
-    /// The same, with the mouse where it is.
+    /// The window as it looks in the frame at `now`.
+    pub fn pixels_at(
+        &mut self,
+        theme: &iced::Theme,
+        scale: f32,
+        now: std::time::Instant,
+    ) -> Pixels {
+        self.draw(theme, scale, now, mouse::Cursor::Unavailable)
+    }
+
+    /// The same as `pixels`, with the mouse where it is.
     pub fn pixels_with_mouse(&mut self, theme: &iced::Theme) -> Pixels {
-        self.draw(theme, 1.0, self.cursor)
+        self.draw(theme, 1.0, std::time::Instant::now(), self.cursor)
     }
 
-    fn draw(&mut self, theme: &iced::Theme, scale: f32, cursor: mouse::Cursor) -> Pixels {
+    fn draw(
+        &mut self,
+        theme: &iced::Theme,
+        scale: f32,
+        now: std::time::Instant,
+        cursor: mouse::Cursor,
+    ) -> Pixels {
         let mut ui = UserInterface::build(
             self.app.view(),
             self.size,
@@ -267,7 +283,7 @@ impl Window {
             &mut self.renderer,
         );
         // Lays out what floats on top, such as a tooltip.
-        let redraw = window::Event::RedrawRequested(std::time::Instant::now());
+        let redraw = window::Event::RedrawRequested(now);
         let _ = ui.update(
             &[Event::Window(redraw)],
             self.cursor,

@@ -22,6 +22,7 @@ pub mod row_graph;
 pub mod scroll_at;
 pub mod sort_icon;
 pub mod style;
+pub mod tab_strip;
 pub mod tabs;
 pub mod text_width;
 pub mod updates;
@@ -57,7 +58,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
             MainPane::Log => log_pane(app),
         };
         let active = kind == &MainPane::Navigator && app.active_pane() == ActivePane::Navigator;
-        pane_grid::Content::new(container(body).padding(6).width(Fill).height(Fill)).style(
+        let mut padding = iced::Padding::new(6.0);
+        if kind == &MainPane::Center && !app.tabs.is_empty() {
+            // The scrollbar of the tabs is right below the border.
+            padding.top = 1.0;
+        }
+        pane_grid::Content::new(container(body).padding(padding).width(Fill).height(Fill)).style(
             if active {
                 style::pane_active
             } else {
@@ -194,19 +200,19 @@ fn center_pane(app: &App) -> Element<'_, Message> {
     if app.tabs.is_empty() {
         return tabs::welcome(app.config.connections.is_empty());
     }
-    let tab_bar = scrollable(
-        row(app.tabs.iter().map(|tab| {
-            // New tabs grow into place.
-            let grow = app.motion.progress(Some(tab.opened), 250);
-            let label = float(place::tab_button(app, tab)).scale(anim::lerp(0.7, 1.0, grow));
-            mouse_area(label)
-                .on_middle_press(Message::Do(Action::CloseTab(tab.id)))
-                .into()
-        }))
-        .spacing(8)
-        .padding(iced::Padding::ZERO.bottom(8)),
-    )
-    .horizontal();
+    let tabs = app.tabs.iter().map(|tab| {
+        // New tabs grow into place.
+        let grow = app.motion.progress(Some(tab.opened), 250);
+        let label = float(place::tab_button(app, tab)).scale(anim::lerp(0.7, 1.0, grow));
+        mouse_area(label)
+            .on_middle_press(Message::Do(Action::CloseTab(tab.id)))
+            .into()
+    });
+    let active = app.active_tab.and_then(|id| {
+        let at = app.tabs.iter().position(|t| t.id == id)?;
+        Some((at, id))
+    });
+    let tab_bar = tab_strip::tab_strip(tabs.collect(), active, app.motion.enabled);
 
     let (bar, content) = match app.active_tab.and_then(|id| app.tab(id)) {
         Some(tab) => (
