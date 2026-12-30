@@ -147,8 +147,12 @@ pub enum Message {
         script: bool,
     },
     SetDatabase(TabId, DbChoice),
-    Filter(TabId, String),
-    OrderBy(TabId, String),
+    /// Typing, moving the caret or undoing in a field of the data viewer.
+    Clause {
+        tab: TabId,
+        clause: Clause,
+        edit: ClauseEdit,
+    },
     Limit(TabId, String),
     SelectResult(TabId, usize),
     /// Click on a result column header: sort ascending, descending, then off.

@@ -205,15 +205,15 @@ impl App {
                 });
                 match next_sort(current, column) {
                     Some(s) => {
-                        d.order_by = format!(
+                        d.order_by.set(&format!(
                             "{} {}",
                             dialect.quote_ident(&name),
                             if s.descending { "DESC" } else { "ASC" }
-                        );
+                        ));
                         d.sort = Some((name, s.descending));
                     }
                     None => {
-                        d.order_by.clear();
+                        d.order_by.set("");
                         d.sort = None;
                     }
                 }

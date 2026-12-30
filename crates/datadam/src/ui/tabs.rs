@@ -9,12 +9,13 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{
-    Action, ActivePane, App, CompletionMessage, ConnState, ConnStatus, CopyTarget, CountState,
-    DataTab, DbChoice, Doing, Load, Message, OpenCompletion, QueryState, Sort, SqlPane, SqlTab,
-    StructureTab, StructureView, Tab, TabKind, loaded_before, outdated_reason,
+    Action, ActivePane, App, Clause, CompletionMessage, ConnState, ConnStatus, CopyTarget,
+    CountState, DataTab, DbChoice, Doing, Load, Message, OpenCompletion, QueryState, Sort, SqlPane,
+    SqlTab, StructureTab, StructureView, Tab, TabKind, loaded_before, outdated_reason,
 };
 use crate::ui::anim::{self, Motion};
 use crate::ui::caret_popup::{Popup, caret_popup};
+use crate::ui::clause_input::clause_input;
 use crate::ui::driver_icon::driver_icon;
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
@@ -347,16 +348,8 @@ fn editor_binding(
         // The app closes the list; the editor would lose its focus.
         return None;
     }
-    if focused && press.modifiers.command() && !press.modifiers.alt() {
-        let shift = press.modifiers.shift();
-        let redo = match press.key.to_latin(press.physical_key) {
-            Some('z') => Some(shift),
-            Some('y') if !shift => Some(true),
-            _ => None,
-        };
-        if let Some(redo) = redo {
-            return Some(Binding::Custom(Message::UndoEdit { tab: id, redo }));
-        }
+    if let Some(redo) = undo_key(&press) {
+        return Some(Binding::Custom(Message::UndoEdit { tab: id, redo }));
     }
     if press.key == Key::Named(key::Named::Tab) {
         // Tab indents; Shift+Tab, and Tab while the editor has no focus, are
@@ -365,6 +358,20 @@ fn editor_binding(
             .then(|| Binding::Sequence(vec![Binding::Insert(' '); 4]));
     }
     Binding::from_key_press(press)
+}
+
+/// Whether a key press in a text editor asks to undo (`false`) or redo (`true`).
+pub(super) fn undo_key(press: &KeyPress) -> Option<bool> {
+    let focused = matches!(press.status, text_editor::Status::Focused { .. });
+    if !focused || !press.modifiers.command() || press.modifiers.alt() {
+        return None;
+    }
+    let shift = press.modifiers.shift();
+    match press.key.to_latin(press.physical_key) {
+        Some('z') => Some(shift),
+        Some('y') if !shift => Some(true),
+        _ => None,
+    }
 }
 
 /// The SQL editor of a tab, so Tab can give it the focus.
@@ -485,19 +492,12 @@ fn outdated_rows<'a>(app: &App, id: TabId, busy: bool) -> Option<Element<'a, Mes
 fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
     let reload = Message::Do(Action::ReloadData(id));
     let busy = t.query.running;
+    let dialect = app
+        .tab(id)
+        .map_or(Dialect::MySql, |tab| app.dialect(tab.conn));
     let filters = row![
-        text("WHERE"),
-        text_input("e.g. id > 10 AND name LIKE 'a%'", &t.filter)
-            .font(style::MONO)
-            .on_input(move |v| Message::Filter(id, v))
-            .on_submit(reload.clone())
-            .width(300),
-        text("ORDER BY"),
-        text_input("e.g. id DESC", &t.order_by)
-            .font(style::MONO)
-            .on_input(move |v| Message::OrderBy(id, v))
-            .on_submit(reload.clone())
-            .width(160),
+        clause_input(id, Clause::Where, &t.filter, dialect, reload.clone()),
+        clause_input(id, Clause::OrderBy, &t.order_by, dialect, reload.clone()),
         text("Limit"),
         text_input("", &t.limit)
             .on_input(move |v| Message::Limit(id, v))
@@ -505,7 +505,6 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
             .width(90),
         button(busy_label(busy, "⟳ Refresh", "Loading…", app.motion))
             .on_press_maybe((!busy).then_some(reload)),
-        space().width(Fill),
     ]
     .spacing(8)
     .align_y(Alignment::Center);

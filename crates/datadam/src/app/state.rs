@@ -394,10 +394,10 @@ pub struct SqlTab {
 pub struct DataTab {
     pub database: String,
     pub table: String,
-    pub filter: String,
+    pub filter: ClauseText,
     /// The filter of the last load; `filter` may have been typed in since.
     pub(super) loaded_filter: String,
-    pub order_by: String,
+    pub order_by: ClauseText,
     /// Column (by name) and direction picked by clicking a header; `None` when
     /// ORDER BY was typed by hand or is empty.
     pub sort: Option<(String, bool)>,

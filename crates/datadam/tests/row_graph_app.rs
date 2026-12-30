@@ -607,7 +607,10 @@ async fn open_table_filters_on_the_row_or_the_key() {
         desk.settle().await;
         let tab = desk.app().active_tab.unwrap();
         let data = desk.app().data_tab(tab).expect("a data tab");
-        assert_eq!((data.table.as_str(), data.filter.as_str()), (table, filter));
+        assert_eq!(
+            (data.table.as_str(), data.filter.text().as_str()),
+            (table, filter)
+        );
     }
     let executed = desk.db.executed.lock().unwrap();
     let last = executed.last().unwrap();

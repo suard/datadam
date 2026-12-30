@@ -189,7 +189,7 @@ impl Window {
     }
 
     /// Unlike a [`iced_test::Simulator`], this keeps what was scrolled.
-    fn select(
+    pub fn select(
         &mut self,
         pick: impl FnMut(Candidate<'_>) -> Option<Rectangle> + Send,
     ) -> Vec<Rectangle> {

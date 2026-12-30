@@ -276,6 +276,42 @@ pub fn tokenize_line(dialect: Dialect, line: &str, state: LexState) -> (Vec<Toke
     (tokens, end)
 }
 
+/// `text` with its line breaks as spaces, to put it behind `before` in a text
+/// of one line. `None` when a break means something there: it ends a comment,
+/// or it is a part of a string or a quoted name.
+pub fn on_one_line(dialect: Dialect, before: &str, text: &str) -> Option<String> {
+    const BREAKS: [char; 2] = ['\r', '\n'];
+    let text = text.trim_matches(BREAKS);
+    if !text.contains(BREAKS) {
+        return Some(text.to_string());
+    }
+    let full = format!("{before}{text}");
+    let mut line = String::with_capacity(text.len());
+    let mut after_line_comment = false;
+    for token in tokenize(dialect, &full) {
+        let whole = &full[token.range.clone()];
+        let part = &full[token.range.start.max(before.len())..token.range.end.max(before.len())];
+        let breaks = part.contains(BREAKS);
+        if after_line_comment && !part.is_empty() {
+            return None;
+        }
+        match token.kind {
+            TokenKind::Whitespace if breaks => line.push(' '),
+            TokenKind::Comment if !whole.starts_with("/*") => {
+                // It ends at a `\n`, and a `\r` before that is still in it.
+                line.push_str(part.trim_end_matches('\r'));
+                after_line_comment = token.range.end < full.len();
+            }
+            TokenKind::Comment if breaks => {
+                line.push_str(&part.replace("\r\n", " ").replace(BREAKS, " "));
+            }
+            _ if breaks => return None,
+            _ => line.push_str(part),
+        }
+    }
+    Some(line)
+}
+
 fn tokenize_with_state(dialect: Dialect, text: &str) -> (Vec<Token>, LexState) {
     match dialect {
         Dialect::MySql => tokenize_mysql(text),
@@ -1366,6 +1402,39 @@ fn transaction_effect_mysql(statement: &str) -> TxEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_breaks_become_spaces_where_that_changes_nothing() {
+        for dialect in [Dialect::MySql, Dialect::Postgres] {
+            let line = |text| on_one_line(dialect, "a = 1 ", text);
+            assert_eq!(line("AND b = 2").as_deref(), Some("AND b = 2"));
+            assert_eq!(line("\r\n").as_deref(), Some(""));
+            assert_eq!(
+                line("\nAND b = 'é'\r\n    AND c  = 3\n").as_deref(),
+                Some("AND b = 'é' AND c  = 3")
+            );
+            assert_eq!(
+                line("/* one\ntwo */\nAND b").as_deref(),
+                Some("/* one two */ AND b")
+            );
+            // Nothing comes after this comment.
+            assert_eq!(line("AND b\n-- c\n").as_deref(), Some("AND b -- c"));
+        }
+    }
+
+    #[test]
+    fn a_line_break_that_means_something_is_not_replaced() {
+        for dialect in [Dialect::MySql, Dialect::Postgres] {
+            assert_eq!(on_one_line(dialect, "", "a = 1 -- one\nAND b = 2"), None);
+            assert_eq!(on_one_line(dialect, "", "a = 'x\ny'"), None);
+            // What was there already opened the comment or the string.
+            assert_eq!(on_one_line(dialect, "a = 1 -- ", "x\ny"), None);
+            assert_eq!(on_one_line(dialect, "a = '", "x\ny"), None);
+        }
+        assert_eq!(on_one_line(Dialect::MySql, "", "a # one\nAND b"), None);
+        assert!(on_one_line(Dialect::Postgres, "", "a # 1\nAND b").is_some());
+        assert_eq!(on_one_line(Dialect::Postgres, "", "$$x\ny$$"), None);
+    }
 
     #[test]
     fn rows_are_limited_only_where_that_changes_nothing_else() {

@@ -15,25 +15,40 @@ pub fn outdated_reason(name: &str) -> String {
 }
 
 impl App {
-    pub(super) fn set_filter(&mut self, tab: TabId, v: String) -> Task<Message> {
-        if let Some(Tab {
+    pub(super) fn edit_clause(
+        &mut self,
+        tab: TabId,
+        clause: Clause,
+        edit: ClauseEdit,
+    ) -> Task<Message> {
+        let Some(dialect) = self.tab(tab).map(|t| self.dialect(t.conn)) else {
+            return Task::none();
+        };
+        let Some(Tab {
             kind: TabKind::Data(d),
             ..
         }) = self.tab_mut(tab)
-        {
-            d.filter = v;
-        }
-        Task::none()
-    }
-
-    pub(super) fn set_order_by(&mut self, tab: TabId, v: String) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
-        {
-            d.order_by = v;
-            d.sort = None;
+        else {
+            return Task::none();
+        };
+        let done = match clause {
+            Clause::Where => d.filter.edit(dialect, edit),
+            Clause::OrderBy => {
+                let before = d.order_by.text();
+                let done = d.order_by.edit(dialect, edit);
+                if d.order_by.text() != before {
+                    d.sort = None;
+                }
+                done
+            }
+        };
+        if !done {
+            self.toast(
+                ToastKind::Error,
+                "Nothing was pasted",
+                "This field has one line, and there a comment or a text of more lines would mean \
+                 something else.",
+            );
         }
         Task::none()
     }
@@ -144,7 +159,7 @@ impl App {
         if let Some(t) = existing {
             let id = t.id;
             if let (Some(filter), TabKind::Data(d)) = (filter, &mut t.kind) {
-                d.filter = filter;
+                d.filter.set(&filter);
                 self.active_tab = Some(id);
                 self.handle_action(Action::ReloadData(id));
             } else {
@@ -158,9 +173,9 @@ impl App {
             TabKind::Data(DataTab {
                 database,
                 table,
-                filter: filter.unwrap_or_default(),
+                filter: ClauseText::new(&filter.unwrap_or_default()),
                 loaded_filter: String::new(),
-                order_by: String::new(),
+                order_by: ClauseText::new(""),
                 sort: None,
                 limit: DEFAULT_DATA_LIMIT.to_string(),
                 query: QueryState::default(),
@@ -203,14 +218,14 @@ impl App {
         });
         d.query.asked_with = settings;
         d.query.start();
-        d.loaded_filter = d.filter.clone();
+        d.loaded_filter = d.filter.text();
         let rows = Request::SelectTable {
             conn,
             tab,
             database,
             table,
-            filter: d.filter.clone(),
-            order_by: d.order_by.clone(),
+            filter: d.loaded_filter.clone(),
+            order_by: d.order_by.text(),
             limit: parse_limit(&d.limit, DEFAULT_DATA_LIMIT),
             mode,
         };

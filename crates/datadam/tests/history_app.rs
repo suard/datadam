@@ -1,9 +1,10 @@
 //! The back and forward buttons of the mouse, driven through `App::update`.
 
-use datadam::app::{Action, App, Message, TabKind};
+use datadam::app::{Action, App, Clause, ClauseEdit, Message, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet, ServerInfo};
 use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
+use iced::widget::text_editor;
 
 fn app() -> (App, ConnId) {
     let mut app = App::new(datadam_core::testing::ports());
@@ -61,7 +62,19 @@ fn load(app: &mut App, tab: u64) {
 }
 
 fn filter_on(app: &mut App, tab: u64, filter: &str) {
-    let _ = app.update(Message::Filter(tab, filter.into()));
+    for action in [
+        text_editor::Action::SelectAll,
+        text_editor::Action::Edit(match filter {
+            "" => text_editor::Edit::Delete,
+            _ => text_editor::Edit::Paste(std::sync::Arc::new(filter.into())),
+        }),
+    ] {
+        let _ = app.update(Message::Clause {
+            tab,
+            clause: Clause::Where,
+            edit: ClauseEdit::Do(action),
+        });
+    }
     let _ = app.update(Message::Do(Action::ReloadData(tab)));
     load(app, tab);
 }
@@ -98,9 +111,9 @@ fn forward(app: &mut App) {
 }
 
 /// The filter of a data tab, and whether it is loading.
-fn state(app: &App, tab: u64) -> (&str, bool) {
+fn state(app: &App, tab: u64) -> (String, bool) {
     match &app.tab(tab).unwrap().kind {
-        TabKind::Data(d) => (&d.filter, d.query.running),
+        TabKind::Data(d) => (d.filter.text(), d.query.running),
         _ => panic!("not a data tab"),
     }
 }
@@ -123,7 +136,7 @@ fn back_and_forth_after_opening_a_reference_in_an_open_table() {
     assert!(!state(&app, orders).1, "its rows are still there");
     back(&mut app);
     assert_eq!(app.active_tab, Some(customer));
-    assert_eq!(state(&app, customer), ("", true));
+    assert_eq!(state(&app, customer), ("".into(), true));
     load(&mut app, customer);
     back(&mut app);
     assert_eq!(app.active_tab, Some(customer), "nothing before it");
@@ -132,7 +145,7 @@ fn back_and_forth_after_opening_a_reference_in_an_open_table() {
     assert_eq!(app.active_tab, Some(orders));
     forward(&mut app);
     assert_eq!(app.active_tab, Some(customer));
-    assert_eq!(state(&app, customer), (followed.as_str(), true));
+    assert_eq!(state(&app, customer), (followed.clone(), true));
 }
 
 #[test]
@@ -155,19 +168,19 @@ fn filters_of_one_table_are_places_and_a_new_one_drops_the_way_forward() {
     filter_on(&mut app, tab, "id = 1");
     filter_on(&mut app, tab, "id = 2");
     back(&mut app);
-    assert_eq!(state(&app, tab), ("id = 1", true));
+    assert_eq!(state(&app, tab), ("id = 1".into(), true));
 
     // Still loading: this waits, and does not lose the way.
     back(&mut app);
-    assert_eq!(state(&app, tab), ("id = 1", true));
+    assert_eq!(state(&app, tab), ("id = 1".into(), true));
     load(&mut app, tab);
     back(&mut app);
-    assert_eq!(state(&app, tab), ("", true));
+    assert_eq!(state(&app, tab), ("".into(), true));
     load(&mut app, tab);
 
     filter_on(&mut app, tab, "id = 3");
     forward(&mut app);
-    assert_eq!(state(&app, tab), ("id = 3", false));
+    assert_eq!(state(&app, tab), ("id = 3".into(), false));
 }
 
 #[test]
