@@ -30,7 +30,8 @@ pub(crate) fn read_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
 }
 
 /// Writes a JSON file atomically: a temporary file that is readable by the
-/// owner only from the start, renamed over the old one.
+/// owner only from the start, renamed over the old one. After an `Ok` it is on
+/// the disk.
 pub(crate) fn write(path: &Path, text: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         create_private_dir(dir)?;
@@ -50,11 +51,18 @@ pub(crate) fn write(path: &Path, text: &str) -> Result<()> {
     file.sync_all()?;
     drop(file);
     std::fs::rename(&tmp, path).with_context(|| format!("Writing to {} failed", path.display()))?;
+    // Only then does the new name survive a power cut.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .with_context(|| format!("Writing to {} failed", dir.display()))?;
+    }
     Ok(())
 }
 
 /// Creates the config directory, readable by the owner only (on Unix).
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     if dir.exists() {
         return Ok(());
     }

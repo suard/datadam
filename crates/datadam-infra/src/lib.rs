@@ -12,6 +12,7 @@ pub mod envelope;
 pub mod keychain;
 #[cfg(target_os = "macos")]
 pub mod mac_app;
+mod password_file;
 mod private_file;
 pub mod releases;
 pub mod settings_file;
