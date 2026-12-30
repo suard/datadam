@@ -1,6 +1,7 @@
 //! Worker responses: what the app does when a request comes back.
 
 use super::*;
+use datadam_core::domain::RowEdit;
 
 impl App {
     /// Whether the app would read SQL in another dialect than the server that
@@ -9,6 +10,65 @@ impl App {
         self.config
             .get(id)
             .is_some_and(|cfg| cfg.driver.dialect() != info.flavor.dialect())
+    }
+
+    /// The table and the connection of a change of a row. Its tab can be closed
+    /// by the time of the answer, or another one in front.
+    pub(super) fn edit_label(&self, conn: ConnId, edit: &RowEdit) -> String {
+        let (database, table) = edit.table();
+        self.label(&format!("{database}.{table}"), conn)
+    }
+
+    /// Tells about a change of a row with the name that its connection had when
+    /// it was sent: that can be another server by now.
+    pub(super) fn edit_answered(&mut self, label: String, response: Response) -> Task<Message> {
+        match response {
+            Response::EditDone {
+                tab, edit, result, ..
+            } => {
+                self.edit_done(&label, tab, &edit, result);
+                Task::none()
+            }
+            other => self.on_response(other),
+        }
+    }
+
+    fn edit_done(&mut self, label: &str, tab: TabId, edit: &RowEdit, result: Result<u64, String>) {
+        let now = self.motion.now;
+        let was_delete = matches!(edit, RowEdit::Delete { .. });
+        match result {
+            Ok(_) => {
+                let summary = edit.describe();
+                self.log(format!("[{label}] {summary}"));
+                if was_delete {
+                    self.confirm_delete = None;
+                    self.deleting = false;
+                } else if self.row_editor.as_ref().is_some_and(|e| e.tab == tab) {
+                    self.row_editor = None;
+                }
+                self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
+                self.handle_action(Action::ReloadData(tab));
+            }
+            Err(e) => {
+                let what = if was_delete {
+                    "Delete failed"
+                } else {
+                    "Saving failed"
+                };
+                self.log(format!("[{label}] {what}: {e}"));
+                if was_delete {
+                    self.confirm_delete = None;
+                    self.deleting = false;
+                }
+                match &mut self.row_editor {
+                    Some(editor) if !was_delete && editor.tab == tab => {
+                        editor.save_failed(e, now);
+                    }
+                    _ => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
+                }
+            }
+        }
+        self.animate(900);
     }
 
     /// Uses a new connection only when it was made with the settings that are
@@ -406,44 +466,8 @@ impl App {
                 edit,
                 result,
             } => {
-                let now = self.motion.now;
-                let was_delete = matches!(edit, datadam_core::domain::RowEdit::Delete { .. });
-                // Its tab can be closed by now, or another one in front.
-                let (database, table) = edit.table();
-                let label = self.label(&format!("{database}.{table}"), conn);
-                match result {
-                    Ok(_) => {
-                        let summary = edit.describe();
-                        self.log(format!("[{label}] {summary}"));
-                        if was_delete {
-                            self.confirm_delete = None;
-                            self.deleting = false;
-                        } else if self.row_editor.as_ref().is_some_and(|e| e.tab == tab) {
-                            self.row_editor = None;
-                        }
-                        self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
-                        self.handle_action(Action::ReloadData(tab));
-                    }
-                    Err(e) => {
-                        let what = if was_delete {
-                            "Delete failed"
-                        } else {
-                            "Saving failed"
-                        };
-                        self.log(format!("[{label}] {what}: {e}"));
-                        if was_delete {
-                            self.confirm_delete = None;
-                            self.deleting = false;
-                        }
-                        match &mut self.row_editor {
-                            Some(editor) if !was_delete && editor.tab == tab => {
-                                editor.save_failed(e, now);
-                            }
-                            _ => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
-                        }
-                    }
-                }
-                self.animate(900);
+                let label = self.edit_label(conn, &edit);
+                self.edit_done(&label, tab, &edit, result);
             }
             Response::QueryDone {
                 tab,

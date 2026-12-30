@@ -11,7 +11,7 @@ use iced::{Alignment, Element, Fill};
 use crate::app::{
     Action, ActivePane, App, ConnState, ConnStatus, CopyTarget, CountState, DataTab, DbChoice,
     Load, Message, QueryState, Sort, SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind,
-    outdated_reason,
+    loaded_before, outdated_reason,
 };
 use crate::ui::anim::{self, Motion};
 use crate::ui::driver_icon::driver_icon;
@@ -20,7 +20,7 @@ use crate::ui::navigator::tip;
 use crate::ui::pane_click::pane_click;
 use crate::ui::place::one_line;
 use crate::ui::results::result_grid;
-use crate::ui::text_width::shorten;
+use crate::ui::text_width::shorten_middle;
 use crate::ui::{format, row_graph, style};
 use crate::worker::TabId;
 use datadam_core::domain::{ColumnInfo, IndexInfo, TableKind};
@@ -64,7 +64,11 @@ pub fn view<'a>(app: &'a App, tab: &'a Tab, conn: Option<&'a ConnState>) -> Elem
     match &tab.kind {
         TabKind::Sql(t) => sql_tab(app, tab.id, app.dialect(tab.conn), t, conn),
         TabKind::Data(t) => data_tab(app, tab.id, t),
-        TabKind::Relations(t) => row_graph::view(app, tab.id, tab.conn, t),
+        TabKind::Relations(t) => column![
+            above(outdated_line(app, tab.id, loaded_before)),
+            row_graph::view(app, tab.id, tab.conn, t)
+        ]
+        .into(),
         TabKind::Structure(t) => structure_tab(app, tab.id, tab.conn, t),
     }
 }
@@ -265,17 +269,13 @@ fn sql_tab<'a>(
     let split = pane_grid(&t.split, move |_pane, kind, _maximized| {
         let body: Element<'a, Message> = match kind {
             SqlPane::Editor => editor(id, dialect, t),
-            SqlPane::Results => container(query_results(
-                app,
-                id,
-                &t.query,
-                t.database.as_deref(),
-                t.query.sort,
-                false,
-                None,
-            ))
-            .padding(iced::Padding::ZERO.top(6))
-            .into(),
+            SqlPane::Results => {
+                let database = t.database.as_deref();
+                let results = query_results(app, id, &t.query, database, t.query.sort, false, None);
+                column![above(outdated_line(app, id, loaded_before)), results]
+                    .padding(iced::Padding::ZERO.top(6))
+                    .into()
+            }
         };
         let active = match kind {
             SqlPane::Editor => app.active_pane() == ActivePane::Editor,
@@ -376,21 +376,56 @@ fn edit_controls<'a>(app: &App, id: TabId, t: &'a DataTab) -> Element<'a, Messag
     }
 }
 
+/// The most room for the connection's name in the line about old rows.
+const OLD_NAME: f32 = 120.0;
+
 /// Says that the rows are from before other settings, on a line of its own:
-/// next to the filters there is no room to read it.
-fn outdated_line<'a>(app: &App, id: TabId) -> Option<Element<'a, Message>> {
-    /// The most room for the connection's name.
-    const NAME: f32 = 160.0;
-    let conn = app.tab(id)?.conn;
-    if !app.rows_outdated(id) || !app.mode(conn).allows_writes() {
-        return None;
-    }
+/// next to the filters or the toolbar there is no room to read it. `say` makes
+/// the text from the name of the connection.
+fn outdated_line<'a>(
+    app: &App,
+    id: TabId,
+    say: fn(&str) -> String,
+) -> Option<Element<'a, Message>> {
+    let conn = app.tab(id).filter(|_| app.rows_outdated(id))?.conn;
+    let size = style::size::SMALL;
     let name = one_line(&app.conn_name(conn));
-    let (name, _) = shorten(&name, NAME, style::size::SMALL, style::SANS);
-    let reason = text(outdated_reason(&name))
-        .size(style::size::SMALL)
-        .style(style::caution_text);
-    Some(reason.into())
+    let (name, _) = shorten_middle(&name, 1, OLD_NAME, size, style::SANS);
+    Some(
+        text(say(&name))
+            .size(size)
+            .style(style::caution_text)
+            .into(),
+    )
+}
+
+/// The place of that line. It is there without one too: what is below it would
+/// lose its scrolling when the line comes.
+fn above(line: Option<Element<'_, Message>>) -> Element<'_, Message> {
+    match line {
+        Some(line) => container(line)
+            .padding(iced::Padding::ZERO.bottom(4))
+            .into(),
+        None => space().into(),
+    }
+}
+
+/// The same for a data tab, with a button: the one next to the filters can be
+/// outside a small window.
+fn outdated_rows<'a>(app: &App, id: TabId, busy: bool) -> Option<Element<'a, Message>> {
+    let writes = app.mode(app.tab(id)?.conn).allows_writes();
+    let say = if writes {
+        outdated_reason
+    } else {
+        loaded_before
+    };
+    let line = outdated_line(app, id, say)?;
+    let refresh = button(text("⟳ Refresh").size(style::size::SMALL))
+        .style(style::secondary)
+        .padding([2, 8])
+        .on_press_maybe((!busy).then_some(Message::Do(Action::ReloadData(id))));
+    let line = row![refresh, line].spacing(8).align_y(Alignment::Center);
+    Some(line.into())
 }
 
 fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
@@ -420,10 +455,16 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    let outdated = outdated_line(app, id);
-    let filters = match outdated {
-        Some(_) => filters,
-        None => filters.push(edit_controls(app, id, t)),
+    let outdated = outdated_rows(app, id, busy);
+    // That line says why there is nothing to add then.
+    let editable = app.rows_editable(id).is_ok();
+    let writes = app
+        .tab(id)
+        .is_some_and(|tab| app.mode(tab.conn).allows_writes());
+    let filters = if outdated.is_some() && writes {
+        filters
+    } else {
+        filters.push(edit_controls(app, id, t))
     };
 
     let mut content = column![filters]
@@ -444,7 +485,7 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
         &t.query,
         Some(&t.database),
         data_sort(t),
-        app.rows_editable(id).is_ok(),
+        editable,
         app.tab(id)
             .and_then(|tab| app.table_estimate(tab.conn, &t.database, &t.table)),
     );

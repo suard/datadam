@@ -100,22 +100,31 @@ impl App {
 
     /// Queues a request for the worker; it runs when `update` returns.
     pub(super) fn send(&mut self, req: Request) {
-        let structure_of = match &req {
-            Request::LoadStructure { conn, .. } => Some(*conn),
-            _ => None,
-        };
-        let answer = self.worker.run(req);
-        self.tasks.push(match structure_of {
-            Some(conn) => {
+        // What is only known now goes with the answer.
+        let task = match &req {
+            Request::LoadStructure { conn, .. } => {
+                let conn = *conn;
                 let asked_with = self.settings_number(conn);
-                Task::perform(answer, move |response| Message::StructureAnswered {
-                    conn,
-                    asked_with,
-                    response,
+                Task::perform(self.worker.run(req), move |response| {
+                    Message::StructureAnswered {
+                        conn,
+                        asked_with,
+                        response,
+                    }
                 })
             }
-            None => Task::perform(answer, Message::Worker),
-        });
+            Request::ApplyEdit { conn, edit, .. } => {
+                let label = self.edit_label(*conn, edit);
+                Task::perform(self.worker.run(req), move |response| {
+                    Message::EditAnswered {
+                        label: label.clone(),
+                        response,
+                    }
+                })
+            }
+            _ => Task::perform(self.worker.run(req), Message::Worker),
+        };
+        self.tasks.push(task);
     }
 
     /// Sends a request for a connection; connects first if needed.

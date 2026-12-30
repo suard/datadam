@@ -898,7 +898,7 @@ fn long_names_keep_the_connection_and_the_buttons() {
                 .unwrap();
             let bar = &shown[icon + 1..mode];
             assert_eq!(bar.len(), 3, "{bar:?}");
-            assert!(bar[0].starts_with(&start) && bar[0].ends_with('…'));
+            assert!(bar[0].starts_with(&start) && bar[0].contains('…'));
             assert!(bar[1].starts_with("› ") && bar[1].ends_with('…'));
             for text in ["⚠ Cautious", &bar[0].clone()] {
                 inside(&mut window, text, all);
@@ -909,7 +909,7 @@ fn long_names_keep_the_connection_and_the_buttons() {
             let close = window.visible("✕").expect("the button to close the tab");
             let title = shown.iter().position(|t| t.starts_with("sss")).unwrap();
             assert!(shown[title + 1].starts_with(&format!("· {start}")));
-            assert!(shown[title + 1].ends_with('…') && shown[title].ends_with('…'));
+            assert!(shown[title + 1].contains('…') && shown[title].ends_with('…'));
             let left = window.bounds(&shown[title]).unwrap().x;
             assert!(close.x + close.width - left < 400.0);
 
@@ -980,7 +980,7 @@ fn the_name_is_the_last_to_be_shortened() {
         let icon = shown[..mode].iter().rposition(|t| t == "Pg").unwrap();
         let cut: Vec<bool> = shown[icon + 1..mode]
             .iter()
-            .map(|t| t.ends_with('…'))
+            .map(|t| t.contains('…'))
             .collect();
         if steps.last() != Some(&cut) {
             steps.push(cut);
@@ -1400,4 +1400,322 @@ async fn a_refused_run_changes_nothing() {
     live.run("DROP TABLE t", Ok(Some("crm"))).await;
     assert_eq!(live.path(), "› archive");
     assert_eq!(live.questions(), 1);
+}
+
+/// Changes the settings of a connection in its window, and saves them.
+fn change(app: &mut App, conn: ConnId, changes: Vec<DialogMessage>) {
+    let _ = app.update(Message::Do(Action::EditConnection(conn)));
+    for change in changes.into_iter().chain([DialogMessage::Save]) {
+        let _ = app.update(Message::Dialog(change));
+    }
+    assert!(app.dialog.is_none());
+    // Without the message that it was saved.
+    app.toasts.clear();
+}
+
+/// The width of the navigator as a part of that of the window.
+fn navigator(app: &mut App, ratio: f32) {
+    use iced::widget::pane_grid::{Node, ResizeEvent};
+    let Node::Split { id: split, .. } = app.panes.layout() else {
+        panic!("no panes");
+    };
+    let split = *split;
+    let _ = app.update(Message::PaneResized(ResizeEvent { split, ratio }));
+}
+
+/// Two connections with this name and an "A" or a "B" behind it, on two ports
+/// of one computer, each with an SQL tab. The one with "B" is in front.
+fn two_alike(name: &str, mode: ConnectionMode) -> (App, [ConnId; 2]) {
+    let mut app = app();
+    let conns = [("A", 32841), ("B", 32845)].map(|(end, port)| {
+        let mut connection = config(Postgres, &format!("{name} {end}"), mode);
+        connection.host = "127.0.0.1".into();
+        connection.port = port;
+        let conn = add(&mut app, connection);
+        let sql = "update klant set bedrag = 5 where id = 1";
+        open_sql(&mut app, conn, None, sql);
+        conn
+    });
+    (app, conns)
+}
+
+const LONG: &str = "Productiedatabase van de klantenservice in Hilversum en omgeving";
+
+/// The texts of the bar: those after the button that closes the last tab.
+fn bar_of(texts: &[String]) -> Vec<String> {
+    let close = texts.iter().rposition(|t| t == "✕").expect("a tab");
+    let bar = texts[close + 1..].iter().filter(|t| *t != "Pg");
+    let end = |t: &&String| !t.contains("Run") && !t.contains("Database:");
+    bar.take_while(end).cloned().collect()
+}
+
+#[test]
+fn long_names_that_differ_at_the_end_differ_everywhere() {
+    let (mut app, conns) = two_alike(LONG, Normal);
+    let tabs: Vec<u64> = app.tabs.iter().map(|t| t.id).collect();
+    for (i, (end, port)) in [("A", ":32841"), ("B", ":32845")].into_iter().enumerate() {
+        let _ = app.update(Message::Do(Action::ActivateTab(tabs[i])));
+        let mut window = Window::new(app, SMALLEST);
+        let shown = window.texts();
+        let is_name = |t: &&String| t.starts_with("Pr") && t.contains('…');
+        let ends = |t: &String| t.ends_with(&format!(" {end}"));
+        // The navigator, which comes first, has them both.
+        let first_tab = shown.iter().position(|t| t.starts_with("· ")).unwrap();
+        let names: Vec<_> = shown[..first_tab].iter().filter(is_name).collect();
+        assert_eq!(names.len(), 2, "{shown:?}");
+        assert!(ends(names[i]) && !ends(names[1 - i]), "{names:?}");
+        let mut in_view = names.into_iter().cloned().collect::<Vec<_>>();
+        // The tabs too.
+        let labels: Vec<_> = shown.iter().filter(|t| t.starts_with("· Prod")).collect();
+        assert_eq!(labels.len(), 2, "{shown:?}");
+        assert!(ends(labels[i]) && !ends(labels[1 - i]), "{labels:?}");
+        in_view.push(labels[i].clone());
+        // And the bar has the port as well.
+        let bar = bar_of(&shown);
+        assert!(is_name(&&bar[0]) && ends(&bar[0]), "{bar:?}");
+        assert!(bar[1..].iter().any(|t| t.ends_with(port)), "{bar:?}");
+        in_view.extend(bar.into_iter().filter(|t| ends(t) || t.ends_with(port)));
+        for text in in_view {
+            inside(&mut window, &text, Rectangle::with_size(SMALLEST.into()));
+        }
+        app = window.app;
+    }
+    assert_ne!(conns[0], conns[1]);
+}
+
+/// With the navigator as wide as it gets there is little room for the bar.
+#[test]
+fn a_narrow_bar_keeps_the_end_of_the_name_and_the_port() {
+    for ratio in [0.3, 0.5, 0.6, 0.7, 0.75] {
+        let (mut app, _) = two_alike(LONG, Normal);
+        navigator(&mut app, ratio);
+        let mut window = Window::new(app, SMALLEST);
+        let bar = bar_of(&window.texts());
+        assert!(bar[0].starts_with('P') && bar[0].ends_with('B'), "{bar:?}");
+        let port = bar.iter().find(|t| t.ends_with(":32845"));
+        let port = port.unwrap_or_else(|| panic!("{ratio}: {bar:?}"));
+        for text in [&bar[0], port] {
+            inside(&mut window, text, Rectangle::with_size(SMALLEST.into()));
+        }
+    }
+}
+
+/// Also in the windows that change data, with a name of any length.
+#[test]
+fn windows_keep_the_end_of_the_name_and_the_port() {
+    for name in long_names() {
+        let (mut app, [_, conn]) = two_alike(name.trim(), Cautious);
+        let mut connection = app.config.get(conn).unwrap().clone();
+        connection.host = format!("{}.example.com", "h".repeat(200));
+        app.config.upsert(connection);
+        let tab = app.active_tab.unwrap();
+        run(&mut app, tab);
+        assert!(app.confirm_run.is_some());
+        let (_, shown) = texts(app, SMALLEST);
+        let ends = |end: &str| shown.iter().any(|t| t.contains('…') && t.ends_with(end));
+        assert!(ends(" B") && ends(":32845)"), "{shown:?}");
+
+        let (mut app, conn) = with(Postgres, &format!("{} B", name.trim()), Normal);
+        let tab = open_rows(&mut app, conn, "public", "klant", 2);
+        delete_row(&mut app, tab);
+        let (_, shown) = texts(app, SMALLEST);
+        let question = below(&shown, "Delete row?");
+        assert!(
+            question
+                .iter()
+                .any(|t| t.contains('…') && t.ends_with(" B"))
+        );
+    }
+}
+
+/// The filters push the other button out of a small window.
+#[test]
+fn old_rows_have_a_refresh_button_in_reach() {
+    for (size, ratio) in [(SIZE, 0.2), (SMALLEST, 0.3), (SMALLEST, 0.75)] {
+        for name in ["Shop", LONG] {
+            let (mut app, conn) = with(MySql, name, Normal);
+            let tab = open_rows(&mut app, conn, "shop", "klant", 2);
+            navigator(&mut app, ratio);
+            change(&mut app, conn, vec![DialogMessage::Port("32845".into())]);
+            let mut window = Window::new(app, size);
+            let all = Rectangle::with_size(size.into());
+            inside(&mut window, "⟳ Refresh", all);
+            let button = window.visible_all("⟳ Refresh").pop().unwrap();
+            let start = "Loaded before the settings of ";
+            let texts = window.texts();
+            let reason = texts.iter().find(|t| t.starts_with(start)).unwrap();
+            let reason = window.visible(reason).unwrap();
+            assert!(button.y < reason.y + reason.height && reason.y < button.y + button.height);
+
+            window.click_at(button.center());
+            assert!(window.app.data_tab(tab).unwrap().query.running);
+            // Not twice.
+            let asked = window.sent.len();
+            window.click_at(button.center());
+            let again = window.sent[asked..].iter();
+            let reloads = |m: &&Message| matches!(m, Message::Do(Action::ReloadData(_)));
+            assert_eq!(again.filter(reloads).count(), 0);
+        }
+    }
+}
+
+fn one_row() -> ResultSet {
+    ResultSet {
+        columns: vec![ColumnMeta {
+            name: "id".into(),
+            type_name: "INT".into(),
+            origin: None,
+        }],
+        rows: vec![vec![Cell::Text("12".into())]],
+        ..ResultSet::default()
+    }
+}
+
+const OLD: &str = "Loaded before the settings of Shop changed";
+
+/// Whether the tab in front says that what it has is old, in view.
+fn says_old(app: App) -> (App, bool) {
+    let mut window = Window::new(app, SMALLEST);
+    let old = window.shows(OLD);
+    if old {
+        inside(&mut window, OLD, Rectangle::with_size(SMALLEST.into()));
+    }
+    (window.app, old)
+}
+
+#[test]
+fn sql_results_from_before_other_settings_say_so() {
+    for mode in MODES {
+        let (mut app, conn) = with(Postgres, "Shop", mode);
+        let tab = open_sql(&mut app, conn, None, "select * from klant");
+        let run = Message::Run { tab, script: false };
+        let port = |port: &str| vec![DialogMessage::Port(port.into())];
+        // Nothing there yet.
+        change(&mut app, conn, port("32841"));
+        let (mut app, old) = says_old(app);
+        assert!(!old);
+        let _ = app.update(run.clone());
+        answer(&mut app, tab, Ok(vec![one_row()]));
+        // A new name is no other server.
+        change(&mut app, conn, vec![DialogMessage::Name("Shop".into())]);
+        let (mut app, old) = says_old(app);
+        assert!(!old);
+
+        change(&mut app, conn, port("32845"));
+        let (mut app, old) = says_old(app);
+        assert!(old);
+        // It is only said: the rows stay, and another run goes on.
+        let _ = app.update(run.clone());
+        assert!(app.tab(tab).unwrap().kind.is_busy());
+        answer(&mut app, tab, Ok(vec![one_row()]));
+        let (mut app, old) = says_old(app);
+        assert!(!old);
+
+        // The answer to what was asked before the change.
+        let _ = app.update(run);
+        change(&mut app, conn, port("32841"));
+        answer(&mut app, tab, Ok(vec![one_row()]));
+        assert!(says_old(app).1);
+    }
+}
+
+#[test]
+fn relations_from_before_other_settings_say_so() {
+    for mode in MODES {
+        let (mut app, conn) = with(Postgres, "Shop", mode);
+        let rows = open_rows(&mut app, conn, "public", "klant", 2);
+        let relations = open(&mut app, Action::ShowRelations(rows, 0));
+        assert_ne!(rows, relations);
+        let (mut app, old) = says_old(app);
+        assert!(!old);
+
+        change(&mut app, conn, vec![DialogMessage::Port("32845".into())]);
+        let (mut app, old) = says_old(app);
+        assert!(old);
+        // The same row of the rows that are old too.
+        let _ = app.update(Message::Do(Action::ActivateTab(rows)));
+        assert_eq!(open(&mut app, Action::ShowRelations(rows, 0)), relations);
+        assert!(app.tab(relations).is_some());
+
+        // The row as it is on the new server is another one.
+        let _ = app.update(Message::Do(Action::ActivateTab(rows)));
+        let _ = app.update(Message::Do(Action::ReloadData(rows)));
+        let mut row = one_row();
+        row.columns.push(ColumnMeta {
+            name: "column_1".into(),
+            ..row.columns[0].clone()
+        });
+        row.rows[0].push(Cell::Text("12".into()));
+        answer(&mut app, rows, Ok(vec![row]));
+        let new = open(&mut app, Action::ShowRelations(rows, 0));
+        assert_ne!(new, relations);
+        assert!(!says_old(app).1);
+    }
+}
+
+/// Rows of a connection that is read only cannot be changed anyway, but are
+/// just as much from another server.
+#[test]
+fn old_rows_that_are_read_only_say_so_too() {
+    let (mut app, conn) = with(MySql, "Shop", ReadOnly);
+    open_rows(&mut app, conn, "shop", "klant", 2);
+    change(&mut app, conn, vec![DialogMessage::Port("32845".into())]);
+    let (app, old) = says_old(app);
+    assert!(old);
+    let mut window = Window::new(app, SMALLEST);
+    inside(
+        &mut window,
+        "⟳ Refresh",
+        Rectangle::with_size(SMALLEST.into()),
+    );
+}
+
+/// What was sent to one server is not told with the name of another.
+#[tokio::test]
+async fn a_changed_row_is_told_with_the_name_it_was_sent_with() {
+    for delete in [false, true] {
+        let server = Arc::new(FakeDatabase::with_flavor(Postgres));
+        let mut app = App::new(Ports {
+            connector: Arc::new(FakeConnector::to(server)),
+            ..datadam_core::testing::ports()
+        });
+        app.motion.enabled = false;
+        let mut connection = config(Postgres, "Test", Normal);
+        connection.save_password = false;
+        let conn = add(&mut app, connection);
+        let mut window = Window::new(app, SIZE);
+        window.update(Message::Do(Action::Connect(conn))).await;
+        let app = &mut window.app;
+        let tab = open_rows(app, conn, "public", "klant", 2);
+        let sent = if delete {
+            delete_row(app, tab);
+            app.update(Message::ConfirmDelete)
+        } else {
+            let _ = app.update(Message::Do(Action::AddRow(tab)));
+            let value = RowEditorMessage::Line(0, "13".into());
+            let _ = app.update(Message::RowEditor(value));
+            let sent = app.update(Message::RowEditor(RowEditorMessage::Save));
+            let _ = app.update(Message::RowEditor(RowEditorMessage::Cancel));
+            sent
+        };
+        assert!(app.row_editor.is_none());
+        let changes = vec![
+            DialogMessage::Name("Production".into()),
+            DialogMessage::Host("production.example.com".into()),
+        ];
+        change(app, conn, changes);
+        window.finish(sent).await;
+
+        let what = if delete {
+            "Deleted row id = 12"
+        } else {
+            "Added a row"
+        };
+        let app = &window.app;
+        let said = format!("public.klant · Test: {what}");
+        let toasts: Vec<_> = app.toasts.iter().map(|t| &t.body).collect();
+        assert!(toasts.contains(&&said), "{toasts:?}");
+        let logged = format!("[public.klant · Test] {what}");
+        assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
+    }
 }

@@ -282,9 +282,23 @@ fn a_long_name_stays_on_its_row_and_keeps_the_mark_visible() {
                 connection.name = name.into();
                 connection.mode = mode;
                 app.config.upsert(connection);
+                // Where it does not fit, both ends stay.
+                let window = Window::new(app, size);
+                let texts = window.texts();
+                let app = window.app;
+                let (start, end) = (&name[..2], &name[name.len() - 2..]);
+                let shown = |t: &&String| t.starts_with(start) && t.ends_with(end);
+                let shown = texts.iter().find(shown).expect("the name").clone();
+                assert!(shown == name || shown.contains('…'), "{shown}");
                 let settings = datadam::ui::style::settings();
                 let mut ui = iced_test::Simulator::with_size(settings, size, app.view());
-                let shown = ui.find(name).expect("the name").bounds();
+                let shown = ui.find(shown.as_str()).expect("the name");
+                let seen = shown.visible_bounds().expect("the name is on screen");
+                let shown = shown.bounds();
+                assert!(
+                    (shown.width - seen.width).abs() < 0.1,
+                    "{shown:?}, {seen:?}"
+                );
                 // A row is 24 high; two lines do not fit.
                 assert!(shown.height < 24.0, "{name} at {size:?}: {shown:?}");
                 let Some(mark) = mark else { continue };

@@ -56,6 +56,12 @@ pub enum Message {
         asked_with: u64,
         response: Response,
     },
+    /// The answer to a change of a row.
+    EditAnswered {
+        /// The table and the connection, as they were called when it was sent.
+        label: String,
+        response: Response,
+    },
     /// The answer to saving or removing a password.
     PasswordAnswered {
         /// Which request this was for the connection.

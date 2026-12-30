@@ -79,7 +79,13 @@ impl Window {
     /// it, such as moving the focus.
     pub async fn update(&mut self, message: Message) {
         self.tasks.clear();
-        let mut tasks = vec![self.app.update(message)];
+        let task = self.app.update(message);
+        self.finish(task).await;
+    }
+
+    /// Does what the app wants to have done after an earlier message.
+    pub async fn finish(&mut self, task: Task<Message>) {
+        let mut tasks = vec![task];
         while let Some(task) = tasks.pop() {
             let Some(mut actions) = task::into_stream(task) else {
                 continue;

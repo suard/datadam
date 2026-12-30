@@ -84,7 +84,7 @@ use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
 
 pub use connections::password_prompt_id;
-pub use data::outdated_reason;
+pub use data::{loaded_before, outdated_reason};
 pub use grid::{grid_body_id, grid_header_id};
 pub use message::*;
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
@@ -367,6 +367,7 @@ impl App {
                 asked_with,
                 response,
             } => self.structure_answered(conn, asked_with, response),
+            Message::EditAnswered { label, response } => self.edit_answered(label, response),
             Message::PasswordAnswered {
                 number,
                 name,

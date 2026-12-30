@@ -175,6 +175,7 @@ impl App {
             Some(_) => None,
             None => self.elsewhere_on_new_session(tab),
         };
+        let settings = self.settings_number(conn);
         let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
             return;
         };
@@ -182,6 +183,7 @@ impl App {
             return;
         }
         s.query.start();
+        s.query.asked_with = settings;
         let begin = s.tx.begins_before(dialect, s.commit_mode, mode, &sql);
         s.began = begin;
         // It may end the transaction the user agreed to lose and open another.

@@ -10,7 +10,7 @@ use crate::ui::anim;
 use crate::ui::driver_icon::{self, driver_icon};
 use crate::ui::navigator::explained;
 use crate::ui::style;
-use crate::ui::text_width::{shorten, shorten_lines, text_width};
+use crate::ui::text_width::{SHAPED, port, shorten, shorten_lines, shorten_middle, text_width};
 use crate::worker::SessionDatabase;
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind};
 
@@ -21,8 +21,10 @@ const GAP: f32 = 8.0;
 const MIDDLE: f32 = 16.0;
 /// The name is not shorter than this while something else can give way.
 const NAME_LEAST: f32 = 70.0;
-/// With less room than this a text would be little more than dots.
+/// With less room than this the path would be little more than dots.
 const SEEN: f32 = 36.0;
+/// And the name, of which both ends have to be seen.
+const NAME_SEEN: f32 = 48.0;
 
 /// A tab is not wider than this for its title and the connection's name.
 const TITLE_WIDTH: f32 = 200.0;
@@ -197,8 +199,14 @@ fn bar_content<'a>(app: &App, place: &Place, width: f32) -> Element<'a, Message>
     let mode_width = mode.map(|m| text_width(m, SIZE, style::BOLD) + SIZE / 2.0);
     let name_width = text_width(&name, SIZE, style::BOLD);
 
+    // Of the server at least the port stays: two of them can be on one
+    // computer.
+    let port = text_width(&format!("…{}", port(&server)), SMALL, style::MONO);
+    let server_least = port * SHAPED + 0.1;
+
     // What has only room for some dots is left out, so that the name and the
-    // mode get it: first the path, then the server, then the icon.
+    // mode get it: first the path, then the icon, and the server only when the
+    // name could not be told from another one anymore.
     let mut icon = true;
     let mut left_out = false;
     let rooms = loop {
@@ -209,22 +217,22 @@ fn bar_content<'a>(app: &App, place: &Place, width: f32) -> Element<'a, Message>
         room -= mode_width.map_or(0.0, |width| width + gap(!server.is_empty()));
         let path_width = text_width(&path, SIZE, style::SANS);
         let server_width = text_width(&server, SMALL, style::MONO);
-        let rooms = share(room, [name_width, path_width, server_width]);
+        let rooms = share(room, [name_width, path_width, server_width], server_least);
         if rooms[1] < path_width.min(SEEN) {
             path.clear();
             left_out = true;
-        } else if rooms[2] < server_width.min(SEEN) {
-            server.clear();
-            left_out = true;
         } else if icon && rooms[0] < name_width.min(NAME_LEAST) {
             icon = false;
+        } else if !server.is_empty() && rooms[0] < name_width.min(NAME_SEEN) {
+            server.clear();
+            left_out = true;
         } else {
             break rooms;
         }
     };
-    let (name, name_cut) = shorten(&name, rooms[0], SIZE, style::BOLD);
+    let (name, name_cut) = shorten_middle(&name, 1, rooms[0], SIZE, style::BOLD);
     let (path, path_cut) = shorten(&path, rooms[1], SIZE, style::SANS);
-    let (server, server_cut) = shorten(&server, rooms[2], SMALL, style::MONO);
+    let (server, server_cut) = shorten_middle(&server, 1, rooms[2], SMALL, style::MONO);
 
     let icon = icon.then(|| driver_icon(place.driver));
     let mut content = row![]
@@ -273,9 +281,9 @@ fn mode_text(mode: ConnectionMode) -> Option<&'static str> {
 }
 
 /// Divides the room between the name, the path and the server. The path gives
-/// way first, then the server, and the name last. A beginning of each stays
-/// for as long as there is room for that.
-fn share(room: f32, wanted: [f32; 3]) -> [f32; 3] {
+/// way first, then the server, and the name last. A part of each stays for as
+/// long as there is room for that, and of the server always `server_least`.
+fn share(room: f32, wanted: [f32; 3], server_least: f32) -> [f32; 3] {
     const NAME: usize = 0;
     const PATH: usize = 1;
     const SERVER: usize = 2;
@@ -283,10 +291,10 @@ fn share(room: f32, wanted: [f32; 3]) -> [f32; 3] {
     let mut over = wanted.iter().sum::<f32>() - room;
     for (part, least) in [
         (PATH, 100.0),
-        (SERVER, 70.0),
+        (SERVER, server_least.max(70.0)),
         (NAME, NAME_LEAST),
         (PATH, 0.0),
-        (SERVER, 0.0),
+        (SERVER, server_least),
         (NAME, 0.0),
     ] {
         let gives = over.min(rooms[part] - least).max(0.0);
@@ -330,7 +338,7 @@ pub fn tab_button<'a>(app: &'a App, tab: &'a Tab) -> Element<'a, Message> {
     let title = one_line(&tab.title);
     let name = one_line(&format!("· {}", app.conn_name(tab.conn)));
     let (title, _) = shorten(&title, TITLE_WIDTH, size, style::SANS);
-    let (name, _) = shorten(&name, NAME_WIDTH, size, style::SANS);
+    let (name, _) = shorten_middle(&name, 1, NAME_WIDTH, size, style::SANS);
     label = label
         .push(line(title, size, style::SANS))
         .push(line(name, size, style::SANS).style(style::tab_name(active)));
@@ -386,7 +394,10 @@ pub(super) fn on_connection<'a, M: 'a>(
     room: f32,
 ) -> Element<'a, M> {
     let size = style::size::BODY;
-    let short = |s: &str, font| shorten_lines(&one_line(s), LINES, room, size, font).0;
+    let short = |s: &str, font| {
+        let room = room - text_width("().", size, font);
+        shorten_middle(&one_line(s), LINES, room, size, font).0
+    };
     let mut name = short(&named.name, style::BOLD);
     let server = named.server.map(|server| {
         let server = short(&server, style::SANS);
@@ -428,15 +439,18 @@ mod tests {
     #[test]
     fn the_path_gives_way_first_and_the_name_last() {
         let wanted = [200.0, 300.0, 150.0];
+        let share = |room, wanted| share(room, wanted, 50.0);
         assert_eq!(share(900.0, wanted), wanted);
         assert_eq!(share(650.0, wanted), wanted);
         assert_eq!(share(500.0, wanted), [200.0, 150.0, 150.0]);
         assert_eq!(share(400.0, wanted), [200.0, 100.0, 100.0]);
         assert_eq!(share(300.0, wanted), [130.0, 100.0, 70.0]);
-        assert_eq!(share(100.0, wanted), [70.0, 0.0, 30.0]);
-        assert_eq!(share(10.0, wanted), [10.0, 0.0, 0.0]);
+        // The port stays, also when the name has to give way for it.
+        assert_eq!(share(130.0, wanted), [70.0, 0.0, 60.0]);
+        assert_eq!(share(100.0, wanted), [50.0, 0.0, 50.0]);
         // A short one never gets more than it needs.
         assert_eq!(share(100.0, [40.0, 30.0, 90.0]), [40.0, 0.0, 60.0]);
+        assert_eq!(share(60.0, [40.0, 30.0, 45.0]), [15.0, 0.0, 45.0]);
     }
 
     #[test]
