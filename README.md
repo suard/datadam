@@ -203,6 +203,17 @@ cargo run --release
 On Linux you need the usual runtime libraries for a GUI (X11 or Wayland, plus
 `libxkbcommon` and a GPU driver or Mesa).
 
+To install it on Linux and add it to your application menu (GNOME, KDE, and launchers such as fuzzel
+or rofi in `drun` mode):
+
+```bash
+cargo install --locked --path crates/datadam
+./install-linux.sh
+```
+
+The script only writes a desktop entry and an icon in `~/.local/share`. Give it a path if the program
+is somewhere else, and `--uninstall` to remove both files again.
+
 ## Testing
 
 ```bash

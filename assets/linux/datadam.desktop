@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Datadam
+GenericName=Database Tool
+Comment=Browse, query and edit MySQL, MariaDB and PostgreSQL databases
+TryExec=datadam
+Exec=datadam
+Icon=datadam
+Terminal=false
+StartupWMClass=datadam
+Categories=Development;Database;
+Keywords=sql;database;mysql;mariadb;postgresql;postgres;
