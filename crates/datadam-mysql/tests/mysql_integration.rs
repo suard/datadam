@@ -6,6 +6,10 @@
 //! docker run -d -e MARIADB_ROOT_PASSWORD=secret -p 3307:3306 mariadb:11
 //! DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
 //! ```
+//!
+//! `DATADAM_TEST_OTHER_PORT` is a second server with the same user and password,
+//! for the test that must not end up there. The first one then needs a socket
+//! path that is free on this computer, such as `--socket=/tmp/dd-test-a.sock`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1153,4 +1157,77 @@ async fn time_limit_covers_waiting_for_a_lock() {
     conn.execute("DROP DATABASE datadam_lock", None, 10)
         .await
         .unwrap();
+}
+
+/// The first server says where its socket is, and on this computer another one
+/// answers there. Rows of that one would be shown, and deleted, as if they were
+/// of the server in the settings.
+#[cfg(unix)]
+#[tokio::test]
+async fn never_goes_to_another_server_through_a_socket() {
+    use tokio::net::{TcpStream, UnixListener};
+
+    let other_port = std::env::var("DATADAM_TEST_OTHER_PORT").ok();
+    let (Some(cfg), Some(other_port)) = (config(), other_port) else {
+        eprintln!("DATADAM_TEST_OTHER_PORT not set — test skipped");
+        return;
+    };
+    let mut other_cfg = cfg.clone();
+    other_cfg.port = other_port.parse().expect("a port");
+    let other = MySqlConnector.connect(&other_cfg).await.expect("connect");
+    let first = MySqlConnector.connect(&cfg).await.expect("connect");
+    let name = async |conn: &Arc<dyn Database>| {
+        let sets = conn.execute("SELECT name FROM datadam_where.t", None, 9);
+        sets.await.unwrap()[0].rows[0][0].to_clipboard()
+    };
+    let socket = first.execute("SELECT @@socket", None, 1).await.unwrap();
+    let socket = socket[0].rows[0][0].to_clipboard();
+    for (conn, name) in [(&first, "first"), (&other, "other")] {
+        let setup = format!(
+            "DROP DATABASE IF EXISTS datadam_where; CREATE DATABASE datadam_where;
+             CREATE TABLE datadam_where.t (id INT PRIMARY KEY, name TEXT);
+             INSERT INTO datadam_where.t VALUES (12, '{name}')"
+        );
+        conn.execute(&setup, None, 1).await.expect("setup");
+    }
+
+    let listener = UnixListener::bind(&socket).expect("a socket path that is free here");
+    let to_other = tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut to = TcpStream::connect(("127.0.0.1", other_cfg.port)).await?;
+                tokio::io::copy_bidirectional(&mut from, &mut to).await
+            });
+        }
+    });
+    let mut seen = Vec::new();
+    for host in ["127.0.0.1", "localhost"] {
+        let mut cfg = cfg.clone();
+        cfg.host = host.into();
+        let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+        seen.push(name(&conn).await);
+        let session = conn.open_session().await.unwrap();
+        let sets = session.execute("SELECT name FROM datadam_where.t", None, 1);
+        seen.push(sets.await.unwrap()[0].rows[0][0].to_clipboard());
+        session.close().await.unwrap();
+    }
+    // The reviewer's case: a row deleted on the wrong server.
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let delete = RowEdit::Delete {
+        database: "datadam_where".into(),
+        table: "t".into(),
+        key: RowKey(vec![("id".into(), "12".into())]),
+    };
+    let deleted = conn.apply_edit(&delete).await;
+    to_other.abort();
+    std::fs::remove_file(&socket).unwrap();
+
+    assert_eq!(seen, ["first"; 4]);
+    assert_eq!(deleted.unwrap(), 1);
+    assert_eq!(name(&other).await, "other", "still there");
+    for conn in [&other, &first] {
+        conn.execute("DROP DATABASE datadam_where", None, 1)
+            .await
+            .unwrap();
+    }
 }
