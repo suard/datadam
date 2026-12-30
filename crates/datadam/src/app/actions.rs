@@ -137,29 +137,7 @@ impl App {
                     },
                 );
             }
-            Action::ReloadData(tab) => {
-                let mode = self.tab(tab).map(|t| self.mode(t.conn)).unwrap_or_default();
-                let Some(t) = self.tab_mut(tab) else { return };
-                let conn = t.conn;
-                let TabKind::Data(d) = &mut t.kind else {
-                    return;
-                };
-                if d.query.running {
-                    return;
-                }
-                d.query.start();
-                let req = Request::SelectTable {
-                    conn,
-                    tab,
-                    database: d.database.clone(),
-                    table: d.table.clone(),
-                    filter: d.filter.clone(),
-                    order_by: d.order_by.clone(),
-                    limit: parse_limit(&d.limit, DEFAULT_DATA_LIMIT),
-                    mode,
-                };
-                self.dispatch(conn, req);
-            }
+            Action::ReloadData(tab) => self.reload_data(tab),
             Action::ShowRelations(tab, row) => self.show_relations(tab, row),
             Action::EditRow(tab, row) | Action::DuplicateRow(tab, row) => {
                 let duplicate = matches!(action, Action::DuplicateRow(..));

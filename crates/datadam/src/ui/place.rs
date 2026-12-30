@@ -230,7 +230,7 @@ fn line<'a>(content: String, size: f32, font: Font) -> text::Text<'a> {
 }
 
 /// A name with a line break in it would be cut in the height.
-fn one_line(s: &str) -> String {
+pub(super) fn one_line(s: &str) -> String {
     s.replace(|c: char| c.is_control(), " ")
 }
 

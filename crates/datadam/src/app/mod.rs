@@ -84,6 +84,7 @@ use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
 
 pub use connections::password_prompt_id;
+pub use data::outdated_reason;
 pub use grid::{grid_body_id, grid_header_id};
 pub use message::*;
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
@@ -136,6 +137,8 @@ pub struct App {
     /// How many times a connection's password was saved or removed: only the
     /// answer to the last time counts.
     password_changes: HashMap<ConnId, u64>,
+    /// How many times a connection got settings that need a new session.
+    settings_changes: HashMap<ConnId, u64>,
     pub confirm_run: Option<PendingRun>,
     /// Closing a tab, disconnecting or quiting would roll back open
     /// transactions: waiting for the user's go-ahead.
@@ -232,6 +235,7 @@ impl App {
             refused_prompts: Vec::new(),
             lost_passwords: HashSet::new(),
             password_changes: HashMap::new(),
+            settings_changes: HashMap::new(),
             confirm_run: None,
             confirm_discard: None,
             discards_asked: 0,
@@ -358,6 +362,11 @@ impl App {
                 no_password,
                 response,
             } => self.connect_answered(&sent, no_password, response),
+            Message::StructureAnswered {
+                conn,
+                asked_with,
+                response,
+            } => self.structure_answered(conn, asked_with, response),
             Message::PasswordAnswered {
                 number,
                 name,

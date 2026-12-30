@@ -49,6 +49,13 @@ pub enum Message {
         no_password: bool,
         response: Response,
     },
+    /// The answer to asking for the structure of a table.
+    StructureAnswered {
+        conn: ConnId,
+        /// [`App::settings_number`] when it was asked.
+        asked_with: u64,
+        response: Response,
+    },
     /// The answer to saving or removing a password.
     PasswordAnswered {
         /// Which request this was for the connection.

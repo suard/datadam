@@ -3,6 +3,12 @@
 
 use super::*;
 
+/// Why rows can't be changed after other settings, with the name of the
+/// connection.
+pub fn outdated_reason(name: &str) -> String {
+    format!("Loaded before the settings of {name} changed; refresh first")
+}
+
 impl App {
     pub(super) fn set_filter(&mut self, tab: TabId, v: String) -> Task<Message> {
         if let Some(Tab {
@@ -90,6 +96,15 @@ impl App {
         Task::none()
     }
 
+    /// Whether the rows of a data tab are from before settings that need a new
+    /// session: a change could then end up on another server.
+    pub fn rows_outdated(&self, tab: TabId) -> bool {
+        self.tab(tab).is_some_and(|t| match &t.kind {
+            TabKind::Data(d) => d.is_outdated(self.settings_number(t.conn)),
+            _ => false,
+        })
+    }
+
     /// Whether rows of a data tab can be edited, or why not.
     pub fn rows_editable(&self, tab: TabId) -> Result<(), String> {
         let t = self.tab(tab).ok_or_else(String::new)?;
@@ -97,6 +112,9 @@ impl App {
             return Err(String::new());
         };
         rows::check_mode(self.mode(t.conn))?;
+        if self.rows_outdated(tab) {
+            return Err(outdated_reason(&self.conn_name(t.conn)));
+        }
         d.key_columns().map(|_| ())
     }
 
@@ -123,7 +141,6 @@ impl App {
             }
             return;
         }
-        let (database_name, table_name) = (database.clone(), table.clone());
         let id = self.open_tab(
             conn,
             format!("{database}.{table}"),
@@ -135,19 +152,74 @@ impl App {
                 sort: None,
                 limit: DEFAULT_DATA_LIMIT.to_string(),
                 query: QueryState::default(),
-                structure: Load::Loading,
+                structure: Load::Idle,
             }),
         );
-        self.dispatch(
-            conn,
+        self.handle_action(Action::ReloadData(id));
+    }
+
+    /// Asks for the rows of a data tab again, and for the structure when that
+    /// is not there or can be from another server: rows are changed by the key
+    /// that it gives.
+    pub(super) fn reload_data(&mut self, tab: TabId) {
+        let Some(conn) = self.tab(tab).map(|t| t.conn) else {
+            return;
+        };
+        let mode = self.mode(conn);
+        let settings = self.settings_number(conn);
+        let Some(Tab {
+            kind: TabKind::Data(d),
+            ..
+        }) = self.tab_mut(tab)
+        else {
+            return;
+        };
+        if d.query.running {
+            return;
+        }
+        let (database, table) = (d.database.clone(), d.table.clone());
+        let structure = (d.is_outdated(settings)
+            || matches!(d.structure, Load::Idle | Load::Failed(_)))
+        .then(|| {
+            d.structure = Load::Loading;
             Request::LoadStructure {
                 conn,
-                tab: id,
-                database: database_name,
-                table: table_name,
-            },
-        );
-        self.handle_action(Action::ReloadData(id));
+                tab,
+                database: database.clone(),
+                table: table.clone(),
+            }
+        });
+        d.query.asked_with = settings;
+        d.query.start();
+        let rows = Request::SelectTable {
+            conn,
+            tab,
+            database,
+            table,
+            filter: d.filter.clone(),
+            order_by: d.order_by.clone(),
+            limit: parse_limit(&d.limit, DEFAULT_DATA_LIMIT),
+            mode,
+        };
+        for request in structure.into_iter().chain([rows]) {
+            self.dispatch(conn, request);
+        }
+    }
+
+    /// Uses the structure of a table, unless it was asked for with older
+    /// settings: a data tab needs that of the server its rows are from.
+    pub(super) fn structure_answered(
+        &mut self,
+        conn: ConnId,
+        asked_with: u64,
+        response: Response,
+    ) -> Task<Message> {
+        let for_rows =
+            matches!(&response, Response::Structure(tab, _) if self.data_tab(*tab).is_some());
+        if for_rows && asked_with != self.settings_number(conn) {
+            return Task::none();
+        }
+        self.on_response(response)
     }
 
     /// Text for the context menu of a result cell: (value, row as TSV).
