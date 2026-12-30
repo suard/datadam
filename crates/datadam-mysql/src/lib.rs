@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use mysql_async::consts::ColumnType;
+use mysql_async::consts::{ColumnType, StatusFlags};
 use mysql_async::prelude::*;
 use mysql_async::{
     Column, Conn, Opts, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value,
 };
 
-use datadam_core::domain::sql;
+use datadam_core::domain::limit::limit_rows;
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect,
     DriverKind, EditValue, FirstRows, ForeignKey, IndexInfo, PeekRow, ReferringRows, ResultSet,
@@ -24,7 +24,9 @@ use datadam_core::domain::{
     TableRelations, TableStructure,
 };
 use datadam_core::error::DbError;
-use datadam_core::ports::{Connector, Database, PART, RowSink, Session};
+use datadam_core::ports::{
+    CHANGES_SOMETHING, Connector, Database, IN_TRANSACTION, PART, RowSink, Session,
+};
 
 /// A row of `information_schema.TABLES`: name, type, engine, rows, comment.
 type TableRow = (String, String, Option<String>, Option<u64>, Option<String>);
@@ -321,9 +323,11 @@ impl MySqlConnection {
         sql: &str,
         database: Option<&str>,
         max_rows: usize,
-    ) -> Result<Vec<ResultSet>> {
-        let mut conn = self.pool.get_conn().await?;
-        run_sql(&mut conn, sql, database, max_rows, &FirstRows::default()).await
+    ) -> Result<Vec<ResultSet>, DbError> {
+        let conn = self.pool.get_conn().await;
+        let mut conn = conn.map_err(|e| db_error(e.into()))?;
+        let (server, first) = (self.info.flavor, FirstRows::default());
+        run_sql(&mut conn, server, sql, database, max_rows, &first).await
     }
 
     fn select_sql(
@@ -514,9 +518,7 @@ impl Database for MySqlConnection {
         database: Option<&str>,
         max_rows: usize,
     ) -> Result<Vec<ResultSet>, DbError> {
-        self.execute_raw(sql, database, max_rows)
-            .await
-            .map_err(db_error)
+        self.execute_raw(sql, database, max_rows).await
     }
 
     fn select_table_sql(
@@ -634,6 +636,7 @@ impl Database for MySqlConnection {
             conn: tokio::sync::Mutex::new(Some(conn)),
             pool: self.pool.clone(),
             on_server,
+            server: self.info.flavor,
         }))
     }
 }
@@ -828,32 +831,53 @@ fn binary_cell(bytes: &[u8]) -> Cell {
     }
 }
 
-/// Runs `sql` on `conn`, after `USE database` if one is given.
+/// Goes to `database`, if one is given.
+async fn use_database(conn: &mut Conn, database: Option<&str>) -> Result<()> {
+    if let Some(db) = database.filter(|d| !d.is_empty()) {
+        let sql = format!("USE {}", SQL.quote_ident(db));
+        conn.query_drop(sql).await?;
+    }
+    Ok(())
+}
+
+fn has_status(conn: &Conn, flag: StatusFlags) -> bool {
+    conn.last_ok_packet()
+        .is_some_and(|ok| ok.status_flags().contains(flag))
+}
+
+/// Runs `script` on `conn`, after `USE database` if one is given.
 ///
 /// The server is told how many rows are of use: it would send all the others
 /// too, and they have to be read before the connection can do anything else.
-/// A `LIMIT` in a statement goes before this setting, so a higher one is
-/// lowered. It is set for every run, as it stays behind in the session.
 async fn run_sql(
     conn: &mut Conn,
-    sql: &str,
+    server: DriverKind,
+    script: &str,
     database: Option<&str>,
     max_rows: usize,
     first: &FirstRows,
-) -> Result<Vec<ResultSet>> {
+) -> Result<Vec<ResultSet>, DbError> {
+    use_database(conn, database).await.map_err(db_error)?;
     // One more, to know that there are more.
     let most = max_rows.saturating_add(1);
-    let (limit, sql) = if sql::can_limit_rows(SQL, sql) {
-        (most.to_string(), sql::lower_limits(sql, most))
-    } else {
-        ("DEFAULT".into(), sql.to_string())
-    };
-    let mut setup = format!("SET SESSION sql_select_limit = {limit}");
-    if let Some(db) = database.filter(|d| !d.is_empty()) {
-        setup = format!("USE {}; {setup}", SQL.quote_ident(db));
-    }
-    conn.query_drop(setup).await?;
+    let backslash_escapes = !has_status(conn, StatusFlags::SERVER_STATUS_NO_BACKSLASH_ESCAPES);
+    let limited = limit_rows(server, script, most, backslash_escapes);
+    let result = read_sets(conn, &limited.sql, max_rows, first).await;
+    result.map_err(|e| match db_error(e) {
+        DbError::Query(mut e) => {
+            e.message = limited.said_of(script, &e.message);
+            DbError::Query(e)
+        }
+        e => e,
+    })
+}
 
+async fn read_sets(
+    conn: &mut Conn,
+    sql: &str,
+    max_rows: usize,
+    first: &FirstRows,
+) -> Result<Vec<ResultSet>> {
     let start = Instant::now();
     let mut mark = start;
     let mut first = Some(first);
@@ -908,18 +932,52 @@ async fn run_sql(
     Ok(sets)
 }
 
-/// All rows of one query, in parts.
-async fn read_all(
+/// A statement changes something in a read-only transaction.
+const READ_ONLY_TRANSACTION: u16 = 1792;
+/// `SET TRANSACTION` in a transaction.
+const TRANSACTION_IS_OPEN: u16 = 1568;
+
+/// Runs a query for the second time, in a read-only transaction of its own.
+///
+/// `SET TRANSACTION` is about the next transaction only: the query itself. With
+/// a `START TRANSACTION` the session would lose its `LOCK TABLES`. The
+/// `ROLLBACK` ends what is open with `autocommit = 0`, and else it takes back
+/// the `SET`, which stays when the query did not get to a transaction.
+async fn again<T>(
     conn: &mut Conn,
-    sql: &str,
     database: Option<&str>,
-    sink: &mut dyn RowSink,
-) -> Result<()> {
-    let mut setup = "SET SESSION sql_select_limit = DEFAULT".to_string();
-    if let Some(db) = database.filter(|d| !d.is_empty()) {
-        setup = format!("USE {}; {setup}", SQL.quote_ident(db));
+    read: impl AsyncFnOnce(&mut Conn) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let ask = |e: mysql_async::Error| db_error(e.into());
+    conn.query_drop("DO 0").await.map_err(ask)?;
+    if has_status(conn, StatusFlags::SERVER_STATUS_IN_TRANS) {
+        return Err(DbError::Other(IN_TRANSACTION.into()));
     }
-    conn.query_drop(setup).await?;
+    use_database(conn, database).await.map_err(db_error)?;
+    conn.query_drop("SET TRANSACTION READ ONLY")
+        .await
+        .map_err(|e| match e {
+            mysql_async::Error::Server(e) if e.code == TRANSACTION_IS_OPEN => {
+                DbError::Other(IN_TRANSACTION.into())
+            }
+            e => ask(e),
+        })?;
+    let result = read(conn).await;
+    // Whatever `completion_type` is.
+    let ended = conn.query_drop("ROLLBACK AND NO CHAIN NO RELEASE").await;
+    match result {
+        Err(DbError::Query(e)) if e.code == Some(READ_ONLY_TRANSACTION.to_string()) => {
+            Err(DbError::Other(CHANGES_SOMETHING.into()))
+        }
+        result => {
+            ended.map_err(ask)?;
+            result
+        }
+    }
+}
+
+/// All rows of one query, in parts.
+async fn read_all(conn: &mut Conn, sql: &str, sink: &mut dyn RowSink) -> Result<()> {
     let mut result = conn.query_iter(sql).await?;
     let raw_columns = result.columns().unwrap_or_default();
     let mut part = ResultSet {
@@ -944,18 +1002,25 @@ pub struct MySqlSession {
     pool: Pool,
     /// The id of this connection, and the [`SERVER`] it is on.
     on_server: Option<(u64, String)>,
+    server: DriverKind,
 }
 
 impl MySqlSession {
     async fn with_conn<T>(
         &self,
-        f: impl AsyncFnOnce(&mut Conn) -> Result<T>,
+        f: impl AsyncFnOnce(&mut Conn) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
         let mut guard = self.conn.lock().await;
         let conn = guard
             .as_mut()
             .ok_or_else(|| DbError::Unreachable("The session is closed".into()))?;
-        f(conn).await.map_err(db_error)
+        f(conn).await
+    }
+
+    /// Runs one statement that gives nothing.
+    async fn send(&self, sql: &str) -> Result<(), DbError> {
+        self.with_conn(async |c| c.query_drop(sql).await.map_err(|e| db_error(e.into())))
+            .await
     }
 }
 
@@ -968,8 +1033,24 @@ impl Session for MySqlSession {
         max_rows: usize,
         first: &FirstRows,
     ) -> Result<Vec<ResultSet>, DbError> {
-        self.with_conn(async |c| run_sql(c, sql, database, max_rows, first).await)
+        self.with_conn(async |c| run_sql(c, self.server, sql, database, max_rows, first).await)
             .await
+    }
+
+    async fn run_again(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        max_rows: usize,
+    ) -> Result<Vec<ResultSet>, DbError> {
+        let first = FirstRows::default();
+        self.with_conn(async |c| {
+            again(c, database, async |c| {
+                run_sql(c, self.server, sql, None, max_rows, &first).await
+            })
+            .await
+        })
+        .await
     }
 
     async fn read_all(
@@ -978,34 +1059,34 @@ impl Session for MySqlSession {
         database: Option<&str>,
         sink: &mut dyn RowSink,
     ) -> Result<(), DbError> {
-        self.with_conn(async |c| read_all(c, sql, database, sink).await)
+        self.with_conn(async |c| {
+            again(c, database, async |c| {
+                read_all(c, sql, sink).await.map_err(db_error)
+            })
             .await
+        })
+        .await
     }
 
     async fn begin(&self) -> Result<(), DbError> {
-        self.with_conn(async |c| Ok(c.query_drop("START TRANSACTION").await?))
-            .await
+        self.send("START TRANSACTION").await
     }
 
     async fn commit(&self) -> Result<(), DbError> {
-        self.with_conn(async |c| Ok(c.query_drop("COMMIT").await?))
-            .await
+        self.send("COMMIT").await
     }
 
     async fn rollback(&self) -> Result<(), DbError> {
-        self.with_conn(async |c| Ok(c.query_drop("ROLLBACK").await?))
-            .await
+        self.send("ROLLBACK").await
     }
 
     async fn in_transaction(&self) -> Result<bool, DbError> {
         // The server sends its transaction state with every OK packet; a
         // statement that does nothing fetches a fresh one.
         self.with_conn(async |c| {
-            c.query_drop("DO 0").await?;
-            Ok(c.last_ok_packet().is_some_and(|ok| {
-                ok.status_flags()
-                    .contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS)
-            }))
+            let asked = c.query_drop("DO 0").await;
+            asked.map_err(|e| db_error(e.into()))?;
+            Ok(has_status(c, StatusFlags::SERVER_STATUS_IN_TRANS))
         })
         .await
     }

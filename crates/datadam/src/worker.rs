@@ -66,8 +66,6 @@ pub enum Request {
         database: String,
         table: String,
     },
-    /// Runs SQL from a SQL tab on that tab's own session (opened on first
-    /// use); with `begin` a transaction is started first.
     /// Runs one query again and writes all its rows.
     ExportAll {
         conn: ConnId,
@@ -75,6 +73,8 @@ pub enum Request {
         job: ExportJob,
         not_on_new: Option<String>,
     },
+    /// Runs SQL from a SQL tab on that tab's own session (opened on first
+    /// use); with `begin` a transaction is started first.
     Execute {
         conn: ConnId,
         tab: TabId,
@@ -82,6 +82,9 @@ pub enum Request {
         sql: String,
         max_rows: usize,
         begin: bool,
+        /// It ran before, and now more of its rows are wanted: see
+        /// [`Session::run_again`].
+        again: bool,
         /// Why this may not run on a new session: that starts in another
         /// database than the user was shown.
         not_on_new: Option<String>,
@@ -670,6 +673,15 @@ async fn after_run<T>(
     (false, in_transaction)
 }
 
+/// A session that is lost while its query runs again gives the same reason as
+/// one that was gone before.
+fn say_closed(e: DbError, reason: Option<String>) -> DbError {
+    match (e, reason) {
+        (DbError::Unreachable(_), Some(reason)) => DbError::Other(reason),
+        (e, _) => e,
+    }
+}
+
 async fn handle(req: Request, env: Env) -> Response {
     let Env {
         conns,
@@ -836,11 +848,15 @@ async fn handle(req: Request, env: Env) -> Response {
             sql,
             max_rows,
             begin,
+            again,
             not_on_new,
             first,
         } => {
             let result = async {
-                let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
+                let s = session(&conns, &sessions, conn, tab, not_on_new.clone()).await?;
+                if again {
+                    return s.run_again(&sql, database.as_deref(), max_rows).await;
+                }
                 if begin {
                     s.begin().await?;
                 }
@@ -848,6 +864,7 @@ async fn handle(req: Request, env: Env) -> Response {
             }
             .await;
             let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
+            let result = result.map_err(|e| say_closed(e, not_on_new.filter(|_| again)));
             let session_database = session_database(
                 &conns,
                 &sessions,
@@ -873,11 +890,12 @@ async fn handle(req: Request, env: Env) -> Response {
             not_on_new,
         } => {
             let result = async {
-                let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
+                let s = session(&conns, &sessions, conn, tab, not_on_new.clone()).await?;
                 export_all(&*s, &*exports, &job).await
             }
             .await;
             let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
+            let result = result.map_err(|e| say_closed(e, not_on_new));
             Response::Exported {
                 tab,
                 sql: job.sql,
@@ -1048,6 +1066,7 @@ mod tests {
     use super::*;
     use datadam_core::domain::export::{Format, Options};
     use datadam_core::domain::{Blocked, DriverKind, TableColumn, TableKind};
+    use datadam_core::ports::IN_TRANSACTION;
     use datadam_core::testing::{
         FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, MemoryExports, MemorySecrets,
     };
@@ -1287,6 +1306,7 @@ mod tests {
                 sql: "SELECT 1".into(),
                 max_rows: 10,
                 begin: false,
+                again: false,
                 not_on_new: None,
                 first: Arc::default(),
             };
@@ -1466,6 +1486,7 @@ mod tests {
             sql: sql.into(),
             max_rows: 10,
             begin,
+            again: false,
             not_on_new: None,
             first: Arc::default(),
         }
@@ -1679,6 +1700,96 @@ mod tests {
         assert_eq!(*db.sessions.lock().unwrap(), 2);
     }
 
+    /// Asks for more rows of a query and for all of them, on the session that
+    /// it ran on or not at all.
+    fn again(conn: ConnId, not_on_new: Option<&str>) -> [Request; 2] {
+        let mut more = execute(conn, 1, "SELECT 1", false);
+        if let Request::Execute {
+            again,
+            not_on_new: reason,
+            ..
+        } = &mut more
+        {
+            *again = true;
+            *reason = not_on_new.map(Into::into);
+        }
+        let all = Request::ExportAll {
+            conn,
+            tab: 1,
+            job: json("t.json"),
+            not_on_new: not_on_new.map(Into::into),
+        };
+        [more, all]
+    }
+
+    /// The error of a run, and whether the session was lost.
+    fn outcome(response: Response) -> (Option<String>, bool) {
+        match response {
+            Response::QueryDone {
+                result,
+                lost_session,
+                ..
+            } => (result.err().map(|e| e.message), lost_session),
+            Response::Exported {
+                result,
+                lost_session,
+                ..
+            } => (result.err(), lost_session),
+            other => panic!("another answer: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_runs_again_as_a_second_time_and_not_in_a_transaction() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
+        for request in again(cfg.id, Some("closed")) {
+            assert_eq!(outcome(worker.run(request).await), (None, false));
+        }
+        let ran = ["SELECT 1", "again: SELECT 1", "again: SELECT 1"];
+        assert_eq!(*db.executed.lock().unwrap(), ran);
+
+        // The app does not know of it, but the server does.
+        *db.in_transaction.lock().unwrap() = true;
+        for request in again(cfg.id, Some("closed")) {
+            let (error, _) = outcome(worker.run(request).await);
+            assert_eq!(error.as_deref(), Some(IN_TRANSACTION));
+        }
+        assert_eq!(*db.executed.lock().unwrap(), ran);
+    }
+
+    #[tokio::test]
+    async fn a_query_does_not_run_again_on_another_session() {
+        let gone = || Some(DbError::Unreachable("broken pipe".into()));
+        for i in 0..2 {
+            for lost_while_running in [false, true] {
+                let db = Arc::new(FakeDatabase::default());
+                let (worker, _, _) = worker(&db);
+                let cfg = ConnectionConfig::new(DriverKind::Postgres);
+                connect(&worker, &cfg).await;
+                worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
+                if lost_while_running {
+                    *db.session_error.lock().unwrap() = gone();
+                } else {
+                    *db.probe_error.lock().unwrap() = gone();
+                }
+                // The second time there is no session at all.
+                for lost in [lost_while_running, false] {
+                    let request = again(cfg.id, Some("closed")).into_iter().nth(i).unwrap();
+                    let (error, lost_session) = outcome(worker.run(request).await);
+                    assert_eq!(error.as_deref(), Some("closed"));
+                    assert_eq!(lost_session, lost);
+                }
+                assert_eq!(*db.sessions.lock().unwrap(), 1);
+                let ran = db.executed.lock().unwrap();
+                assert!(!ran.iter().any(|sql| sql.starts_with("again")), "{ran:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn disconnecting_closes_the_sessions_of_that_connection() {
         let db = Arc::new(FakeDatabase::default());
@@ -1711,6 +1822,22 @@ mod tests {
         assert_eq!(*db.sessions.lock().unwrap(), 2);
     }
 
+    fn json(path: &str) -> ExportJob {
+        ExportJob {
+            sql: "SELECT 1".into(),
+            database: None,
+            format: Format::Json,
+            options: Options {
+                header: true,
+                null: "",
+                table: String::new(),
+                dialect: Dialect::MySql,
+            },
+            path: Some(path.into()),
+            written: Arc::default(),
+        }
+    }
+
     #[tokio::test]
     async fn an_export_goes_where_the_ports_say() {
         let db = Arc::new(FakeDatabase::default());
@@ -1725,19 +1852,7 @@ mod tests {
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
         connect(&worker, &cfg).await;
         let path = std::path::PathBuf::from("t.json");
-        let job = ExportJob {
-            sql: "SELECT 1".into(),
-            database: None,
-            format: Format::Json,
-            options: Options {
-                header: true,
-                null: "",
-                table: String::new(),
-                dialect: Dialect::MySql,
-            },
-            path: Some(path.clone()),
-            written: Arc::default(),
-        };
+        let job = json("t.json");
         let request = Request::ExportAll {
             conn: cfg.id,
             tab: 1,

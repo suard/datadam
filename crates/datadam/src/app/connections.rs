@@ -92,6 +92,16 @@ impl App {
             .map_or(Dialect::MySql, |c| c.driver.dialect())
     }
 
+    /// Which server a connection is to: what it says itself, or until then what
+    /// the saved config says.
+    pub(super) fn server(&self, id: ConnId) -> DriverKind {
+        if let Some(ConnStatus::Connected(info)) = self.conns.get(&id).map(|c| &c.status) {
+            return info.flavor;
+        }
+        let saved = self.config.get(id);
+        saved.map_or(DriverKind::MySql, |c| c.driver)
+    }
+
     pub(super) fn save_config(&mut self) {
         if let Err(e) = self.config_store.save(&self.config) {
             self.log(format!("Saving failed: {e:#}"));

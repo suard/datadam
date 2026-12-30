@@ -506,10 +506,15 @@ impl App {
                 let dialect = self
                     .tab(tab)
                     .map_or(Dialect::MySql, |t| self.dialect(t.conn));
+                let server = self.tab(tab).map(|t| self.server(t.conn));
                 let Some(t) = self.tab_mut(tab) else {
                     return;
                 };
                 t.unseen = !active;
+                let ran = t.kind.query_mut().and_then(|q| q.ran.as_mut());
+                if let (Some(ran), Some(server)) = (ran, server) {
+                    ran.confirm(server);
+                }
                 if let (TabKind::Sql(s), Some(now)) = (&mut t.kind, session_database) {
                     s.session_database = now;
                     self.load_names(tab);

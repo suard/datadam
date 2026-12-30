@@ -442,6 +442,16 @@ impl Session for PgSession {
             .await
     }
 
+    async fn run_again(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        max_rows: usize,
+    ) -> Result<Vec<ResultSet>, DbError> {
+        self.with_client(async |c| run::run_again(c, sql, database, max_rows).await)
+            .await
+    }
+
     async fn read_all(
         &self,
         sql: &str,

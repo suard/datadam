@@ -219,7 +219,7 @@ impl App {
         let same = query
             .and_then(QueryState::unread)
             .is_some_and(|ran| ran.sql == job.sql && ran.database == job.database);
-        let Some((conn, not_on_new)) = self.can_ask_again(tab).filter(|_| same) else {
+        let Some(Again { conn, not_on_new }) = self.can_ask_again(tab).ok().filter(|_| same) else {
             let why = "The tab is busy, not connected or shows another result now.";
             self.toast(ToastKind::Error, "Nothing was exported", why);
             return Task::none();

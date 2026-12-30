@@ -14,6 +14,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use datadam_core::domain::calls::known_functions;
 use datadam_core::domain::failure::explain;
 use datadam_core::domain::{
     Cell, ColumnOrigin, Dialect, EditValue, FirstRows, ForeignKey, ResultSet, RowEdit, RowKey,
@@ -21,7 +22,9 @@ use datadam_core::domain::{
 };
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::error::{DbError, ExportError};
-use datadam_core::ports::{Connector, Database, RowSink};
+use datadam_core::ports::{
+    CHANGES_SOMETHING, Connector, Database, IN_TRANSACTION, RowSink, Session,
+};
 use datadam_mysql::MySqlConnector;
 
 fn config() -> Option<ConnectionConfig> {
@@ -1558,4 +1561,285 @@ async fn the_server_limits_the_rows() {
     run("DROP DATABASE datadam_limit").await;
     other.close().await.unwrap();
     session.close().await.unwrap();
+}
+
+/// Two sessions and a database with 30 rows in `groot`, and functions that a
+/// limit or a second run would harm. `None` without a server.
+async fn with_functions(name: &str) -> Option<[Arc<dyn Session>; 2]> {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return None;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let session = conn.open_session().await.unwrap();
+    let values: Vec<String> = (1..=30).map(|n| format!("({n})")).collect();
+    let values = values.join(", ");
+    for sql in [
+        &format!("DROP DATABASE IF EXISTS {name}; CREATE DATABASE {name}; USE {name}"),
+        "CREATE TABLE groot (id INT PRIMARY KEY); CREATE TABLE log (id INT)",
+        &format!("INSERT INTO groot VALUES {values}"),
+        "CREATE FUNCTION telcur() RETURNS INT READS SQL DATA BEGIN \
+           DECLARE n, x INT DEFAULT 0; DECLARE klaar INT DEFAULT 0; \
+           DECLARE c CURSOR FOR SELECT id FROM groot; \
+           DECLARE CONTINUE HANDLER FOR NOT FOUND SET klaar = 1; \
+           OPEN c; \
+           lus: LOOP FETCH c INTO x; IF klaar THEN LEAVE lus; END IF; SET n = n + 1; END LOOP; \
+           CLOSE c; RETURN n; END",
+        "CREATE FUNCTION schrijf(x INT) RETURNS INT DETERMINISTIC MODIFIES SQL DATA BEGIN \
+           INSERT INTO log VALUES (x); RETURN x; END",
+        "CREATE VIEW telt AS SELECT id, telcur() AS n FROM groot; \
+         CREATE VIEW schrijft AS SELECT schrijf(id) AS id FROM groot",
+    ] {
+        let done = session.execute(sql, None, 1).await;
+        done.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let other = conn.open_session().await.unwrap();
+    other
+        .execute(&format!("USE {name}"), None, 1)
+        .await
+        .unwrap();
+    Some([session, other])
+}
+
+/// The first value of the last result.
+async fn value(session: &Arc<dyn Session>, sql: &str) -> String {
+    let sets = session.execute(sql, None, 3).await;
+    let sets = sets.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    sets.last().unwrap().rows[0][0].to_clipboard()
+}
+
+async fn drop_with_functions(name: &str, [session, other]: [Arc<dyn Session>; 2]) {
+    let drop = format!("DROP DATABASE {name}");
+    session.execute(&drop, None, 1).await.unwrap();
+    session.close().await.unwrap();
+    other.close().await.unwrap();
+}
+
+struct All(usize);
+
+impl RowSink for All {
+    fn rows(&mut self, part: &ResultSet) -> Result<(), ExportError> {
+        self.0 += part.rows.len();
+        Ok(())
+    }
+}
+
+/// What core takes for built in has to be so on this server, or a function of
+/// the user goes by that name.
+#[tokio::test]
+async fn the_known_functions_are_built_in() {
+    let name = "datadam_known";
+    let Some([session, other]) = with_functions(name).await else {
+        return;
+    };
+    let version = value(&session, "SELECT VERSION()").await.to_lowercase();
+    let server = match version.contains("mariadb") {
+        true => DriverKind::MariaDb,
+        false => DriverKind::MySql,
+    };
+    let missing = async |function: &str| {
+        // Without the right arguments MariaDB does not know these.
+        let sql = match function {
+            "point" => "SELECT POINT(1, 2)",
+            "linestring" => "SELECT LINESTRING(POINT(1, 2), POINT(3, 4))",
+            "polygon" => "SELECT POLYGON(NULL)",
+            "json_table" => "SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$')) x",
+            function => &format!("SELECT {function}()"),
+        };
+        let code = match session.execute(sql, None, 1).await {
+            Err(DbError::Query(e)) => e.code,
+            Err(e) => panic!("{function}: {e}"),
+            Ok(_) => None,
+        };
+        // "FUNCTION x does not exist", in two ways.
+        matches!(code.as_deref(), Some("1305" | "1630"))
+    };
+    assert!(missing("mine").await && missing("nvl3").await);
+    let mut own = Vec::new();
+    for function in known_functions(server) {
+        if missing(function).await {
+            own.push(function);
+        }
+    }
+    assert!(own.is_empty(), "{own:?}");
+    drop_with_functions(name, [session, other]).await;
+}
+
+#[tokio::test]
+async fn a_stored_function_never_sees_the_limit() {
+    let name = "datadam_no_limit";
+    let Some([session, other]) = with_functions(name).await else {
+        return;
+    };
+    for sql in [
+        "SELECT telcur()",
+        "SELECT telcur() AS geteld, (SELECT COUNT(*) FROM groot) AS echt",
+        "SELECT n FROM telt",
+        "SELECT n FROM telt ORDER BY id LIMIT 20",
+        "SELECT 1; SELECT n FROM telt",
+        "SELECT * FROM groot; SELECT MAX(n) FROM telt; SELECT telcur() FROM groot",
+    ] {
+        assert_eq!(value(&session, sql).await, "30", "{sql}");
+    }
+    let sets = session
+        .execute("SELECT n FROM telt", None, 3)
+        .await
+        .unwrap();
+    assert_eq!((sets[0].rows.len(), sets[0].truncated), (3, true));
+    let sets = session.run_again("SELECT n FROM telt", None, 5).await;
+    let set = sets.unwrap().remove(0);
+    assert_eq!((set.rows.len(), set.truncated), (5, true));
+    assert_eq!(set.rows[0][0].to_clipboard(), "30");
+
+    // Neither does the user's own setting go away.
+    value(&session, "SET sql_select_limit = 2; SELECT 1").await;
+    let sets = session.execute("SELECT id FROM groot", None, 9).await;
+    assert_eq!(sets.unwrap()[0].rows.len(), 9, "a LIMIT goes first");
+    let kept = value(&session, "SELECT @@sql_select_limit").await;
+    assert_eq!(kept, "2");
+    drop_with_functions(name, [session, other]).await;
+}
+
+#[tokio::test]
+async fn an_unknown_function_runs_for_all_rows_once() {
+    let name = "datadam_unknown";
+    let Some([session, other]) = with_functions(name).await else {
+        return;
+    };
+    let sql = "SELECT schrijf(id) FROM groot ORDER BY id";
+    let sets = session.execute(sql, None, 3).await.unwrap();
+    assert_eq!((sets[0].rows.len(), sets[0].truncated), (3, true));
+    let logged = "SELECT CONCAT(COUNT(*), ' ', COUNT(DISTINCT id)) FROM log";
+    assert_eq!(value(&other, logged).await, "30 30");
+
+    // A variable that is assigned, and a sequence.
+    let sql = "SET @n = 0; SELECT @n := @n + 1 FROM groot; SELECT @n";
+    assert_eq!(value(&session, sql).await, "30");
+    let version = value(&session, "SELECT VERSION()").await;
+    if version.to_lowercase().contains("mariadb") {
+        value(&session, "CREATE SEQUENCE s; SELECT 1").await;
+        for sql in ["SELECT NEXTVAL(s)", "SELECT NEXT VALUE FOR s"] {
+            let before: u32 = value(&session, "SELECT NEXTVAL(s)").await.parse().unwrap();
+            let sql = format!("{sql} FROM groot");
+            session.execute(&sql, None, 3).await.unwrap();
+            let after: u32 = value(&session, "SELECT NEXTVAL(s)").await.parse().unwrap();
+            assert_eq!(after - before, 31, "{sql}");
+        }
+    }
+    drop_with_functions(name, [session, other]).await;
+}
+
+/// A view hides the function, so only the server can refuse it.
+#[tokio::test]
+async fn a_second_run_can_not_change_anything() {
+    let name = "datadam_again";
+    let Some([session, other]) = with_functions(name).await else {
+        return;
+    };
+    let refused = async |sql: &str| {
+        let more = session.run_again(sql, None, 3).await.unwrap_err();
+        let all = session.read_all(sql, None, &mut All(0)).await.unwrap_err();
+        assert_eq!(more, all, "{sql}");
+        more.to_string()
+    };
+    let logged = async || value(&other, "SELECT COUNT(*) FROM log").await;
+    let hidden = "SELECT id FROM schrijft";
+    for (before, after) in [
+        ("DO 1", "DO 1"),
+        ("SET completion_type = 2", "SET completion_type = 0"),
+        ("SET autocommit = 0", "SET autocommit = 1"),
+    ] {
+        session.execute(before, None, 1).await.unwrap();
+        assert_eq!(refused(hidden).await, CHANGES_SOMETHING, "{before}");
+        assert_eq!(logged().await, "0", "{before}");
+        assert!(!session.in_transaction().await.unwrap(), "{before}");
+        // Also one without a table, which never starts a transaction, and one
+        // that is wrong.
+        session.run_again("SELECT 1", None, 3).await.unwrap();
+        session.run_again("SELECT x", None, 3).await.unwrap_err();
+        let mut all = All(0);
+        let sql = "SELECT id FROM groot";
+        session.read_all(sql, None, &mut all).await.unwrap();
+        assert_eq!(all.0, 30);
+        assert!(!session.in_transaction().await.unwrap(), "{before}");
+        // The session can write as before.
+        let write = "INSERT INTO log VALUES (0); DELETE FROM log";
+        session.execute(write, None, 1).await.unwrap();
+        let commit = "COMMIT AND NO CHAIN NO RELEASE";
+        session.execute(commit, None, 1).await.unwrap();
+        session.execute(after, None, 1).await.unwrap();
+    }
+
+    // Tables that are locked stay so.
+    session
+        .execute("LOCK TABLES groot READ", None, 1)
+        .await
+        .unwrap();
+    let sql = "SELECT id FROM groot";
+    session.run_again(sql, None, 3).await.unwrap();
+    let wrote = session
+        .execute("INSERT INTO groot VALUES (99)", None, 1)
+        .await;
+    let Err(DbError::Query(e)) = wrote else {
+        panic!("the lock is gone: {wrote:?}");
+    };
+    assert_eq!(e.code.as_deref(), Some("1099"));
+    session.execute("UNLOCK TABLES", None, 1).await.unwrap();
+
+    // In a transaction it does not run, and that stays as it is.
+    session.begin().await.unwrap();
+    let write = "INSERT INTO log VALUES (7)";
+    session.execute(write, None, 1).await.unwrap();
+    assert_eq!(refused(sql).await, IN_TRANSACTION);
+    assert!(session.in_transaction().await.unwrap());
+    session.commit().await.unwrap();
+    assert_eq!(logged().await, "1");
+    drop_with_functions(name, [session, other]).await;
+}
+
+/// The user sees the error of what they wrote, with no `LIMIT` of ours.
+#[tokio::test]
+async fn an_error_does_not_show_the_limit() {
+    let name = "datadam_error";
+    let Some([session, other]) = with_functions(name).await else {
+        return;
+    };
+    let long = "id + ".repeat(30);
+    for sql in [
+        "SELECT id FROM groot WHERE id == 'x' ORDER BY id LIMIT 5000",
+        "SELECT id FROM groot WHERE id == 'x' ORDER BY id LIMIT 1000",
+        "SELECT id FROM groot WHERE id == 'x' ORDER BY id",
+        "SELECT id FROM groot WHERE",
+        "SELECT id FROM groot WHERE -- waar",
+        "SELECT id\nFROM groot\nORDER",
+        "SELECT id FROM groot x y",
+        "SELECT id FROM groot WHERE (id = 1",
+        "SELECT id == 1 FROM groot; SELECT 2",
+        "SELECT 1; SELECT id FROM groot WHERE LIMIT 5000",
+        &format!("SELECT id == {long} 1 FROM groot"),
+        &format!("SELECT id == {} 1 LIMIT 5000", &long[..60]),
+        "SELECT x FROM groot",
+        "SELECT id FROM groot WHERE id = 'é' == 1",
+        "TABLE x y",
+    ] {
+        let Err(DbError::Query(found)) = session.execute(sql, None, 1000).await else {
+            panic!("no error: {sql}");
+        };
+        // This one sends it as it is.
+        let raw = session.read_all(sql, None, &mut All(0)).await;
+        let expect = match raw {
+            Err(DbError::Query(raw)) => raw,
+            // The first statement went well there.
+            other => panic!("{sql}: {other:?}"),
+        };
+        assert_eq!(found, expect, "{sql}");
+        let explained = explain(Dialect::MySql, sql, &found);
+        assert_eq!(explained, explain(Dialect::MySql, sql, &expect));
+        if sql.contains("==") {
+            let place = explained.place.expect(sql);
+            assert_eq!(&sql[place], "==", "{sql}");
+            assert!(explained.tip.is_some(), "{sql}");
+        }
+    }
+    drop_with_functions(name, [session, other]).await;
 }

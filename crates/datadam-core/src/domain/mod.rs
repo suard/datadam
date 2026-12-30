@@ -9,6 +9,7 @@ mod escape;
 pub mod export;
 pub mod failure;
 pub mod fk;
+pub mod limit;
 pub mod model;
 pub mod relations;
 mod reserved;

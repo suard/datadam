@@ -95,6 +95,7 @@ pub use connections::password_prompt_id;
 pub use data::{loaded_before, outdated_reason};
 pub use grid::{grid_body_id, grid_header_id};
 pub use message::*;
+pub use query::{Again, NotAgain};
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
 pub use state::*;
 

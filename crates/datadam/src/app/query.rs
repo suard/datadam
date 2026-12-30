@@ -32,6 +32,32 @@ pub(super) fn cursor_offset(editor: &text_editor::Content) -> usize {
     edit_history::offset_of(editor, editor.cursor().position)
 }
 
+/// Where a query can run again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Again {
+    pub conn: ConnId,
+    /// Why it may not run on a new session, when the old one is gone.
+    pub not_on_new: Option<String>,
+}
+
+/// Why the query of a tab can't run again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotAgain {
+    /// No query of this tab gave its rows.
+    NothingRan,
+    Busy,
+    NotConnected,
+    /// The rows are from before the settings of the connection changed.
+    OtherSettings,
+    /// It could do something a second time.
+    OnlyOnce,
+    /// The transaction of the tab is open: a mistake would undo what is in it.
+    InTransaction,
+}
+
+const SESSION_CLOSED: &str = "The session that these rows came from was closed, so nothing was \
+                              loaded. Run the query again.";
+
 impl App {
     pub(super) fn editor_action(
         &mut self,
@@ -165,6 +191,7 @@ impl App {
         sql: String,
     ) {
         let (dialect, mode) = (self.dialect(conn), self.mode(conn));
+        let server = self.server(conn);
         let not_on_new = match database {
             Some(_) => None,
             None => self.elsewhere_on_new_session(tab),
@@ -180,7 +207,7 @@ impl App {
         s.query.asked_with = settings;
         let first = Arc::new(FirstRows::default());
         s.query.first = Some(first.clone());
-        let ran = Ran::new(dialect, &sql, database.clone());
+        let ran = Ran::new(server, &sql, database.clone());
         let max_rows = ran.rows;
         s.query.ran = Some(ran);
         let begin = s.tx.begins_before(dialect, s.commit_mode, mode, &sql);
@@ -194,6 +221,7 @@ impl App {
             sql,
             max_rows,
             begin,
+            again: false,
             not_on_new,
             first,
         };
@@ -235,7 +263,7 @@ impl App {
         else {
             return;
         };
-        let Some((conn, not_on_new)) = self.can_ask_again(tab) else {
+        let Ok(Again { conn, not_on_new }) = self.can_ask_again(tab) else {
             return;
         };
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
@@ -249,30 +277,66 @@ impl App {
             sql: ran.sql,
             max_rows: ran.rows,
             begin: false,
+            again: true,
             not_on_new,
             first: Arc::default(),
         });
     }
 
-    /// Whether the query of a tab can run again where it ran. Never connects
-    /// for it. Gives the connection, and what `elsewhere_on_new_session` says.
-    pub(super) fn can_ask_again(&self, tab: TabId) -> Option<(ConnId, Option<String>)> {
-        let t = self.tab(tab)?;
+    /// Whether the query of a tab can run again where it ran, or why not. The
+    /// one place that decides this. Never connects for it.
+    pub fn can_ask_again(&self, tab: TabId) -> Result<Again, NotAgain> {
+        let t = self.tab(tab).ok_or(NotAgain::NothingRan)?;
         let TabKind::Sql(s) = &t.kind else {
-            return None;
+            return Err(NotAgain::NothingRan);
         };
-        let same = !s.query.running
-            && s.ending.is_none()
-            && self.conns.get(&t.conn).is_some_and(ConnState::is_connected)
-            && !s.query.shows_other_than(self.settings_number(t.conn));
-        let database = s.query.ran.as_ref()?.database.as_ref();
-        same.then(|| {
-            let not_on_new = match database {
-                Some(_) => None,
-                None => self.elsewhere_on_new_session(tab),
-            };
-            (t.conn, not_on_new)
+        let ran = s.query.ran.as_ref().ok_or(NotAgain::NothingRan)?;
+        if s.query.running || s.ending.is_some() {
+            return Err(NotAgain::Busy);
+        }
+        if !self.conns.get(&t.conn).is_some_and(ConnState::is_connected) {
+            return Err(NotAgain::NotConnected);
+        }
+        if s.query.shows_other_than(self.settings_number(t.conn)) {
+            return Err(NotAgain::OtherSettings);
+        }
+        if !ran.can_repeat() {
+            return Err(NotAgain::OnlyOnce);
+        }
+        // An error would end the user's transaction, or its changes with it.
+        if s.tx.open {
+            return Err(NotAgain::InTransaction);
+        }
+        let not_on_new = match ran.database.as_deref().filter(|d| !d.is_empty()) {
+            Some(_) => None,
+            // Where names are looked up went with the session.
+            None => Some(
+                self.elsewhere_on_new_session(tab)
+                    .unwrap_or_else(|| SESSION_CLOSED.into()),
+            ),
+        };
+        Ok(Again {
+            conn: t.conn,
+            not_on_new,
         })
+    }
+
+    /// What the bar says after the number of rows, when not all are loaded.
+    pub fn about_more(&self, tab: TabId) -> &'static str {
+        let Some(q) = self.tab(tab).and_then(|t| t.kind.query()) else {
+            return "";
+        };
+        if q.sort.is_some() {
+            return " · only these are sorted, ORDER BY sorts all";
+        }
+        if q.results.len() > 1 {
+            return " · run this statement alone for more";
+        }
+        match self.can_ask_again(tab) {
+            Ok(_) if q.grows() => " · scroll for more",
+            Err(NotAgain::InTransaction) if q.grows() => " · commit or roll back to load more",
+            _ => "",
+        }
     }
 
     /// The answer to [`Self::load_more_rows`].
@@ -355,27 +419,136 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_function_that_changes_something_is_not_asked_again() {
-        for (driver, grows) in [(DriverKind::MariaDb, true), (DriverKind::Postgres, false)] {
-            let mut app = App::new(datadam_core::testing::ports());
-            let cfg = ConnectionConfig::new(driver);
-            let conn = cfg.id;
-            app.config.upsert(cfg);
-            let _ = app.update(Message::Do(Action::OpenSql {
-                conn,
-                database: None,
-                sql: String::new(),
-            }));
-            let tab = app.active_tab.unwrap();
-            app.start_run(tab, conn, None, "SELECT nextval('s')".into());
-            let page = ResultSet {
-                truncated: true,
-                ..set(FIRST_ROWS)
-            };
-            let _ = app.update(done(tab, Ok(vec![page])));
-            assert_eq!(query(&app).grows(), grows, "{driver:?}");
+    /// An app with the first rows of `sql` in its tab.
+    fn first_rows_of(driver: DriverKind, database: Option<&str>, sql: &str) -> (App, TabId) {
+        let mut app = App::new(datadam_core::testing::ports());
+        let cfg = ConnectionConfig::new(driver);
+        let conn = cfg.id;
+        app.config.upsert(cfg);
+        connected(&mut app, conn, driver);
+        let database: Option<String> = database.map(Into::into);
+        let _ = app.update(Message::Do(Action::OpenSql {
+            conn,
+            database: database.clone(),
+            sql: String::new(),
+        }));
+        let tab = app.active_tab.unwrap();
+        app.start_run(tab, conn, database, sql.into());
+        let _ = app.update(done(tab, Ok(vec![first_of_more()])));
+        (app, tab)
+    }
+
+    fn connected(app: &mut App, conn: ConnId, flavor: DriverKind) {
+        let info = ServerInfo {
+            version: "1".into(),
+            flavor,
+        };
+        let _ = app.update(Message::Worker(Response::Connected(conn, Ok(info))));
+    }
+
+    fn first_of_more() -> ResultSet {
+        ResultSet {
+            truncated: true,
+            ..set(FIRST_ROWS)
         }
+    }
+
+    #[test]
+    fn a_function_that_can_do_anything_is_not_asked_again() {
+        for driver in DriverKind::ALL {
+            for (sql, again) in [
+                ("SELECT nextval('s')", false),
+                ("SELECT NEXTVAL(s) FROM t", false),
+                ("SELECT schrijf(id) FROM groot", false),
+                ("SELECT upper(naam) FROM groot", true),
+            ] {
+                let (mut app, tab) = first_rows_of(driver, None, sql);
+                let what = format!("{driver:?}: {sql}");
+                let more = [" · scroll for more", ""][usize::from(!again)];
+                assert_eq!(app.about_more(tab), more, "{what}");
+                let why = app.can_ask_again(tab).err();
+                assert_eq!(why, (!again).then_some(NotAgain::OnlyOnce), "{what}");
+                scroll_to_row(&mut app, 900);
+                assert_eq!(query(&app).running, again, "{what}");
+            }
+        }
+    }
+
+    /// The saved connection can say MySQL while it is a MariaDB server, and
+    /// that has other functions.
+    #[test]
+    fn the_server_that_answers_decides_what_is_known() {
+        let mut app = App::new(datadam_core::testing::ports());
+        let cfg = ConnectionConfig::new(DriverKind::MySql);
+        let conn = cfg.id;
+        app.config.upsert(cfg);
+        let _ = app.update(Message::Do(Action::OpenSql {
+            conn,
+            database: None,
+            sql: String::new(),
+        }));
+        let tab = app.active_tab.unwrap();
+        app.start_run(tab, conn, None, "SELECT any_value(a) FROM t".into());
+        connected(&mut app, conn, DriverKind::MariaDb);
+        let _ = app.update(done(tab, Ok(vec![first_of_more()])));
+        assert_eq!(app.can_ask_again(tab), Err(NotAgain::OnlyOnce));
+    }
+
+    #[test]
+    fn nothing_runs_again_in_an_open_transaction() {
+        for driver in DriverKind::ALL {
+            let (mut app, tab) = first_rows_of(driver, None, "SELECT id FROM groot");
+            let open = |app: &mut App, open| {
+                let Some(TabKind::Sql(s)) = app.tab_mut(tab).map(|t| &mut t.kind) else {
+                    panic!("no SQL tab");
+                };
+                s.tx.open = open;
+            };
+            open(&mut app, true);
+            scroll_to_row(&mut app, 900);
+            assert!(!query(&app).running, "{driver:?}");
+            assert_eq!(app.can_ask_again(tab), Err(NotAgain::InTransaction));
+            assert_eq!(app.about_more(tab), " · commit or roll back to load more");
+            let _ = app.update(Message::OpenExport(tab));
+            let _ = app.update(Message::Export(ExportMessage::Copy));
+            assert!(!query(&app).running, "{driver:?}");
+            app.export_dialog = None;
+
+            open(&mut app, false);
+            assert_eq!(app.about_more(tab), " · scroll for more");
+            scroll_to_row(&mut app, 901);
+            assert!(query(&app).running, "{driver:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_chosen_database_only_the_same_session_will_do() {
+        for driver in DriverKind::ALL {
+            let sql = "SELECT id FROM groot";
+            let (app, tab) = first_rows_of(driver, None, sql);
+            let why = app.can_ask_again(tab).unwrap().not_on_new;
+            assert_eq!(why.as_deref(), Some(SESSION_CLOSED), "{driver:?}");
+            let (app, tab) = first_rows_of(driver, Some("shop"), sql);
+            assert_eq!(app.can_ask_again(tab).unwrap().not_on_new, None);
+        }
+    }
+
+    #[test]
+    fn it_says_why_a_query_can_not_run_again() {
+        let new = || first_rows_of(DriverKind::MySql, None, "SELECT id FROM groot");
+        let (mut app, tab) = new();
+        assert_eq!(app.can_ask_again(tab + 1), Err(NotAgain::NothingRan));
+        let conn = app.tab(tab).unwrap().conn;
+        app.tabs[0].kind.query_mut().unwrap().running = true;
+        assert_eq!(app.can_ask_again(tab), Err(NotAgain::Busy));
+        app.tabs[0].kind.query_mut().unwrap().running = false;
+        assert!(app.can_ask_again(tab).is_ok());
+        app.tabs[0].kind.query_mut().unwrap().loaded_with += 1;
+        assert_eq!(app.can_ask_again(tab), Err(NotAgain::OtherSettings));
+        app.conns.remove(&conn);
+        assert_eq!(app.can_ask_again(tab), Err(NotAgain::NotConnected));
+        app.tabs[0].kind.query_mut().unwrap().ran = None;
+        assert_eq!(app.can_ask_again(tab), Err(NotAgain::NothingRan));
     }
 
     /// An app with a run going on in its tab.

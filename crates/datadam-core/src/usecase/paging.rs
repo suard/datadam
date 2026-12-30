@@ -3,7 +3,7 @@
 
 use std::borrow::Borrow;
 
-use crate::domain::{Dialect, ResultSet, sql};
+use crate::domain::{DriverKind, ResultSet, sql};
 
 /// The rows of a query to begin with. Scrolling gets more.
 pub const FIRST_ROWS: usize = 1_000;
@@ -21,14 +21,14 @@ pub struct Ran {
     pub database: Option<String>,
     /// How many rows were asked for.
     pub rows: usize,
-    /// It can be asked again without doing anything else.
+    /// Asking again does nothing else.
     again: bool,
 }
 
 impl Ran {
-    pub fn new(dialect: Dialect, sql: &str, database: Option<String>) -> Self {
-        let again = sql::can_read_again(dialect, sql);
-        let single = sql::split_statements(dialect, sql).len() == 1;
+    pub fn new(server: DriverKind, sql: &str, database: Option<String>) -> Self {
+        let again = sql::can_read_again(server, sql);
+        let single = sql::split_statements(server.dialect(), sql).len() == 1;
         Self {
             sql: sql.into(),
             database,
@@ -39,6 +39,16 @@ impl Ran {
             },
             again,
         }
+    }
+
+    /// Whether asking it again would do nothing else than give rows.
+    pub fn can_repeat(&self) -> bool {
+        self.again
+    }
+
+    /// Which server it was is only sure once there was an answer.
+    pub fn confirm(&mut self, server: DriverKind) {
+        self.again &= sql::can_read_again(server, &self.sql);
     }
 
     /// With more rows, unless that would be too many to show.
@@ -75,7 +85,7 @@ mod tests {
     use crate::domain::Cell;
 
     fn ran(sql: &str) -> Ran {
-        Ran::new(Dialect::MySql, sql, None)
+        Ran::new(DriverKind::MySql, sql, None)
     }
 
     fn set(rows: &[&str], truncated: bool) -> ResultSet {
@@ -103,10 +113,25 @@ mod tests {
     }
 
     #[test]
-    fn the_dialect_decides_what_only_reads() {
-        let sql = "SELECT nextval('s')";
-        assert!(Ran::new(Dialect::MySql, sql, None).more().is_some());
-        assert!(Ran::new(Dialect::Postgres, sql, None).more().is_none());
+    fn a_function_that_can_do_anything_runs_once() {
+        for server in DriverKind::ALL {
+            for sql in [
+                "SELECT nextval('s')",
+                "SELECT NEXTVAL(s) FROM t",
+                "SELECT schrijf(id) FROM t",
+            ] {
+                let ran = Ran::new(server, sql, None);
+                assert!(!ran.can_repeat() && ran.more().is_none(), "{sql}");
+                assert_eq!(ran.rows, ONLY_ONCE_ROWS, "{sql}");
+            }
+            let mut ran = Ran::new(server, "SELECT nvl(a, 1) FROM t", None);
+            // The saved settings can name the wrong server.
+            ran.confirm(DriverKind::MySql);
+            assert!(!ran.can_repeat(), "{server:?}");
+            let mut ran = Ran::new(server, "SELECT upper(a), count(*) FROM t", None);
+            ran.confirm(DriverKind::MariaDb);
+            assert!(ran.can_repeat() && ran.more().is_some(), "{server:?}");
+        }
     }
 
     #[test]

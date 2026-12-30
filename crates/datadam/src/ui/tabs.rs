@@ -688,15 +688,7 @@ fn query_results<'a>(
         let mut status = format!("{} row(s)", format::thousands(shown));
         if rs.truncated {
             status = format!("First {status}");
-            status.push_str(if q.grows() {
-                " · scroll for more"
-            } else if q.sort.is_some() {
-                " · only these are sorted, ORDER BY sorts all"
-            } else if q.results.len() > 1 {
-                " · run this statement alone for more"
-            } else {
-                ""
-            });
+            status.push_str(app.about_more(id));
         }
         if let Some(n) = in_table {
             status.push_str(&format!(" · ≈ {} in table", format::thousands(n)));

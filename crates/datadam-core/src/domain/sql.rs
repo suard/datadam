@@ -3,7 +3,8 @@
 
 use std::ops::Range;
 
-use super::Dialect;
+use super::calls::calls_only_known;
+use super::{Dialect, DriverKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -1049,59 +1050,12 @@ const POSTGRES_CHANGES: &[&str] = &[
     "REFRESH", "REINDEX", "IMPORT", "REASSIGN", "SECURITY",
 ];
 
-/// Whether the server may stop after the rows that are shown, for all the
-/// statements in `sql`. Not when that would lock fewer rows, or write a file
-/// that is not whole.
-///
-/// MySQL limits a whole script with one setting. It leaves alone what an
-/// `INSERT … SELECT`, a subquery or a procedure reads, but not `INTO OUTFILE`,
-/// which a prepared statement can hide. `FOUND_ROWS()` would count only what
-/// was sent. PostgreSQL has no such setting, so there it takes a single
-/// `SELECT` that can be a subquery.
-pub fn can_limit_rows(dialect: Dialect, sql: &str) -> bool {
-    match dialect {
-        Dialect::MySql => can_limit_rows_mysql(sql),
-        Dialect::Postgres => can_limit_rows_postgres(sql),
-    }
-}
-
-fn can_limit_rows_mysql(sql: &str) -> bool {
-    const NOT_WITH: &[&str] = &[
-        "OUTFILE",
-        "DUMPFILE",
-        "EXECUTE",
-        "FOUND_ROWS",
-        "SQL_CALC_FOUND_ROWS",
-    ];
-    let mut words: Vec<String> = Vec::new();
-    for tok in tokenize(Dialect::MySql, sql) {
-        let text = &sql[tok.range];
-        match tok.kind {
-            // An executable comment can hold any of them.
-            TokenKind::Comment if text.starts_with("/*!") || text.starts_with("/*M!") => {
-                return false;
-            }
-            TokenKind::Keyword | TokenKind::Word => words.push(text.to_ascii_uppercase()),
-            _ => {}
-        }
-    }
-    !words.iter().any(|w| NOT_WITH.contains(&w.as_str()))
-        && !words.windows(2).any(|w| {
-            matches!(
-                (w[0].as_str(), w[1].as_str()),
-                ("FOR", "UPDATE" | "SHARE") | ("LOCK", "IN")
-            )
-        })
-}
-
-/// Whether `sql` is one query that can simply be asked again, for more of its
-/// rows: it reads, and does nothing else that counts.
-pub fn can_read_again(dialect: Dialect, sql: &str) -> bool {
-    let [range] = &split_statements(dialect, sql)[..] else {
-        return false;
-    };
-    let statement = &sql[range.clone()];
-    let first = tokenize(dialect, statement)
+/// Whether the server may stop after the rows that are shown: `statement` is a
+/// query that does nothing else that counts. Not when that would lock fewer
+/// rows, write a file that is not whole, or have a function called less often
+/// that could do anything.
+pub fn can_limit_rows(server: DriverKind, statement: &str) -> bool {
+    let first = tokenize(server.dialect(), statement)
         .into_iter()
         .find(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
     let selects = first.is_some_and(|t| {
@@ -1109,61 +1063,38 @@ pub fn can_read_again(dialect: Dialect, sql: &str) -> bool {
             .iter()
             .any(|w| statement[t.range.clone()].eq_ignore_ascii_case(w))
     });
-    selects && !is_write(dialect, statement) && can_limit_rows(dialect, statement)
+    selects
+        && !is_write(server.dialect(), statement)
+        && !locks_or_keeps(server.dialect(), statement)
+        && calls_only_known(server, statement)
 }
 
-/// `sql` with every `LIMIT` of a MySQL `SELECT` above `most` lowered to it: such
-/// a limit goes before the setting. Only at the end of a statement that reads
-/// and where it is a plain number; all else stays as it is.
-pub fn lower_limits(sql: &str, most: usize) -> String {
-    let mut out = sql.to_string();
-    // From the end, so that the places before it stay right.
-    for range in split_statements(Dialect::MySql, sql).into_iter().rev() {
-        if let Some(number) = high_limit(&sql[range.clone()], most) {
-            let number = range.start + number.start..range.start + number.end;
-            out.replace_range(number, &most.to_string());
-        }
-    }
-    out
-}
-
-/// Where the number of a `LIMIT` above `most` is in a statement.
-fn high_limit(statement: &str, most: usize) -> Option<Range<usize>> {
-    // With `NO_BACKSLASH_ESCAPES` the server can see other strings than we do.
-    if statement.contains('\\') || is_write_mysql(statement) {
-        return None;
-    }
-    let tokens: Vec<Token> = tokenize(Dialect::MySql, statement)
+/// Whether a query locks its rows or puts them somewhere: `FOR UPDATE`, `FOR NO
+/// KEY UPDATE`, `LOCK IN SHARE MODE`, `INTO @a`. `SQL_CALC_FOUND_ROWS` counts
+/// them for the next one.
+fn locks_or_keeps(dialect: Dialect, statement: &str) -> bool {
+    let words: Vec<String> = tokenize(dialect, statement)
         .into_iter()
-        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .filter(|t| matches!(t.kind, TokenKind::Keyword | TokenKind::Word))
+        .map(|t| statement[t.range].to_ascii_uppercase())
         .collect();
-    let is = |t: &Token, word: &str| statement[t.range.clone()].eq_ignore_ascii_case(word);
-    let selects = ["SELECT", "WITH", "TABLE", "VALUES", "("];
-    let first = tokens.first()?;
-    if !selects.iter().any(|w| is(first, w)) {
-        return None;
-    }
-    // It has to be the end: behind the `)` of a subquery there is more.
-    let at = tokens.iter().rposition(|t| is(t, "LIMIT"))?;
-    let count = match &tokens[at + 1..] {
-        [count] => count,
-        [_, comma, count] if is(comma, ",") => count,
-        [count, offset, _] if is(offset, "OFFSET") => count,
-        _ => return None,
-    };
-    let number: u64 = statement[count.range.clone()].parse().ok()?;
-    (number > most as u64).then(|| count.range.clone())
+    let locks = words.windows(2).any(|w| {
+        matches!(
+            (w[0].as_str(), w[1].as_str()),
+            ("FOR", "UPDATE" | "SHARE" | "NO" | "KEY") | ("LOCK", "IN")
+        )
+    });
+    let keeps = |w: &String| w == "INTO" || w == "SQL_CALC_FOUND_ROWS";
+    locks || words.iter().any(keeps)
 }
 
-fn can_limit_rows_postgres(statement: &str) -> bool {
-    let parts = parts(statement);
-    parts
-        .first()
-        .is_some_and(|p| p.is("(") || p.is_any(&["SELECT", "WITH", "VALUES", "TABLE"]))
-        && !is_write_postgres(statement)
-        && !parts
-            .windows(2)
-            .any(|w| w[0].is("FOR") && w[1].is_any(&["UPDATE", "SHARE", "NO", "KEY"]))
+/// Whether `sql` is one query that can simply be asked again, for more of its
+/// rows: it reads, and does nothing else that counts.
+pub fn can_read_again(server: DriverKind, sql: &str) -> bool {
+    matches!(
+        &split_statements(server.dialect(), sql)[..],
+        [range] if can_limit_rows(server, &sql[range.clone()])
+    )
 }
 
 /// Whether a statement sets how transactions work: `SET [SESSION]
@@ -1369,8 +1300,8 @@ mod tests {
 
     #[test]
     fn rows_are_limited_only_where_that_changes_nothing_else() {
-        for dialect in [Dialect::MySql, Dialect::Postgres] {
-            let can = |sql| super::can_limit_rows(dialect, sql);
+        for server in DriverKind::ALL {
+            let can = |sql| super::can_limit_rows(server, sql);
             assert!(can("SELECT * FROM t"));
             assert!(can("-- all\n(SELECT 1) UNION (SELECT 2)"));
             assert!(can("WITH q AS (SELECT 1) SELECT * FROM q -- FOR UPDATE"));
@@ -1379,45 +1310,28 @@ mod tests {
             ));
             assert!(!can("SELECT * FROM t FOR UPDATE"));
             assert!(!can("select * from (select * from t for share) x"));
-        }
-        let mysql = |sql| super::can_limit_rows(Dialect::MySql, sql);
-        assert!(mysql("INSERT INTO t SELECT * FROM u; SELECT * FROM t"));
-        assert!(!mysql("SELECT 1; SELECT * FROM t LOCK IN SHARE MODE"));
-        assert!(!mysql("SELECT * FROM t INTO OUTFILE '/tmp/t'"));
-        assert!(!mysql("SELECT * FROM t /*!50000 FOR UPDATE */"));
-        assert!(!mysql("SELECT * FROM t; SELECT FOUND_ROWS()"));
-        assert!(!mysql("EXECUTE s"));
-        for dialect in [Dialect::MySql, Dialect::Postgres] {
-            let again = |sql| super::can_read_again(dialect, sql);
+            assert!(!can("SELECT mine(a) FROM t"));
+            assert!(!can("EXPLAIN SELECT 1") && !can("SHOW x") && !can(""));
+            assert!(!can("DELETE FROM t RETURNING *") && !can("CALL p()"));
+
+            let again = |sql| super::can_read_again(server, sql);
             assert!(again("-- all\nselect * from t limit 9;"));
             assert!(again("WITH q AS (SELECT 1) SELECT * FROM q"));
             assert!(!again("SELECT 1; SELECT 2") && !again(""));
             assert!(!again("DELETE FROM t RETURNING *") && !again("SHOW x"));
             assert!(!again("SELECT * FROM t FOR UPDATE") && !again("CALL p()"));
+            assert!(!again("SELECT mine(a) FROM t"));
         }
-        let lower = |sql| super::lower_limits(sql, 501);
-        for (sql, expect) in [
-            ("SELECT * FROM t LIMIT 100000", "SELECT * FROM t LIMIT 501"),
-            (
-                "SELECT 1 LIMIT 9999; select 2 limit 5, 9999 -- all\n; SELECT 3 LIMIT 9999 OFFSET 7777;",
-                "SELECT 1 LIMIT 501; select 2 limit 5, 501 -- all\n; SELECT 3 LIMIT 501 OFFSET 7777;",
-            ),
-        ] {
-            assert_eq!(lower(sql), expect);
+        for server in [DriverKind::MySql, DriverKind::MariaDb] {
+            let can = |sql| super::can_limit_rows(server, sql);
+            assert!(!can("SELECT * FROM t LOCK IN SHARE MODE"));
+            assert!(!can("SELECT * FROM t INTO OUTFILE '/tmp/t'"));
+            assert!(!can("SELECT a FROM t INTO @a"));
+            assert!(!can("SELECT * FROM t /*!50000 FOR UPDATE */"));
+            assert!(!can("SELECT SQL_CALC_FOUND_ROWS * FROM t"));
+            assert!(!can("SELECT FOUND_ROWS()") && !can("EXECUTE s"));
         }
-        for sql in [
-            "SELECT * FROM t LIMIT 501",
-            "SELECT * FROM t LIMIT 9999, 5",
-            "SELECT COUNT(*) FROM (SELECT * FROM t LIMIT 9999) x",
-            "INSERT INTO t SELECT * FROM u LIMIT 9999",
-            "DELETE FROM t LIMIT 9999",
-            "EXPLAIN SELECT * FROM t LIMIT 9999",
-            "SELECT 'LIMIT 9999'",
-            "SELECT '\\'; LIMIT 9999",
-        ] {
-            assert_eq!(lower(sql), sql);
-        }
-        let postgres = |sql| super::can_limit_rows(Dialect::Postgres, sql);
+        let postgres = |sql| super::can_limit_rows(DriverKind::Postgres, sql);
         assert!(postgres("TABLE t") && postgres("VALUES (1), (2)"));
         assert!(!postgres("SELECT * FROM t FOR NO KEY UPDATE"));
         assert!(!postgres("SELECT * INTO u FROM t"));
@@ -1425,8 +1339,7 @@ mod tests {
         assert!(!postgres(
             "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"
         ));
-        assert!(!postgres("EXPLAIN SELECT 1") && !postgres("SHOW ALL"));
-        assert!(!postgres("DELETE FROM t RETURNING *") && !postgres(""));
+        assert!(!postgres("SHOW ALL"));
     }
 
     // The MySQL tests from before there were dialects call these.

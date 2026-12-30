@@ -17,8 +17,8 @@ use crate::domain::{
 };
 use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
 use crate::ports::{
-    ConfigStore, Connector, Database, ExportFile, ExportFiles, Installer, Ports, ReleaseSource,
-    RowSink, SecretStore, Session, SettingsStore,
+    ConfigStore, Connector, Database, ExportFile, ExportFiles, IN_TRANSACTION, Installer, Ports,
+    ReleaseSource, RowSink, SecretStore, Session, SettingsStore,
 };
 
 /// Fakes for every port: no saved connections, no saved passwords, no server
@@ -452,6 +452,13 @@ impl FakeSession {
         Ok(())
     }
 
+    fn log_again(&self, sql: &str) -> Result<(), DbError> {
+        if *self.in_transaction.lock().unwrap() {
+            return Err(DbError::Other(IN_TRANSACTION.into()));
+        }
+        self.log(&format!("again: {sql}"))
+    }
+
     fn set_in_transaction(&self, open: bool) {
         *self.in_transaction.lock().unwrap() = open;
     }
@@ -482,13 +489,23 @@ impl Session for FakeSession {
         Ok(vec![self.result.clone()])
     }
 
+    async fn run_again(
+        &self,
+        sql: &str,
+        _database: Option<&str>,
+        _max_rows: usize,
+    ) -> Result<Vec<ResultSet>, DbError> {
+        self.log_again(sql)?;
+        Ok(vec![self.result.clone()])
+    }
+
     async fn read_all(
         &self,
         sql: &str,
         _database: Option<&str>,
         sink: &mut dyn RowSink,
     ) -> Result<(), DbError> {
-        self.log(sql)?;
+        self.log_again(sql)?;
         sink.rows(&self.result)
             .map_err(|e| DbError::Other(e.to_string()))
     }
