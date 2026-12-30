@@ -1,6 +1,9 @@
 //! The app's UI state: connections, tabs, query results, menus and toasts.
 
+use std::sync::atomic::AtomicU64;
+
 use super::*;
+use crate::ui::results::ROW_HEIGHT;
 
 #[derive(Default)]
 pub enum Load<T> {
@@ -83,10 +86,72 @@ pub struct GridScroll {
     pub width: f32,
 }
 
+/// What a run is for. All but the first keep the rows on the screen.
+#[derive(Debug, Default, Clone)]
+pub enum Doing {
+    #[default]
+    Run,
+    /// Its first rows are there already.
+    Rest,
+    /// The same query again, for more rows.
+    More,
+    /// The same query again, for a file or the clipboard. Counts its rows.
+    Export(Arc<AtomicU64>),
+}
+
+/// A run in an SQL tab.
+#[derive(Debug, Clone)]
+pub struct Ran {
+    pub sql: String,
+    pub database: Option<String>,
+    /// How many rows were asked for.
+    pub rows: usize,
+    /// It can be asked again without doing anything else.
+    pub again: bool,
+}
+
+/// The rows of a query to begin with. Scrolling gets more.
+pub const FIRST_ROWS: usize = 1_000;
+/// Each time this many times as many.
+const MORE_TIMES: usize = 10;
+/// What is kept of a result that can't be asked for again.
+pub(super) const ONLY_ONCE_ROWS: usize = 100_000;
+
+impl Ran {
+    pub(super) fn new(dialect: Dialect, sql: &str, database: Option<String>) -> Self {
+        let again = sql::can_read_again(dialect, sql);
+        let single = sql::split_statements(dialect, sql).len() == 1;
+        Self {
+            sql: sql.into(),
+            database,
+            rows: if again || !single {
+                FIRST_ROWS
+            } else {
+                ONLY_ONCE_ROWS
+            },
+            again,
+        }
+    }
+
+    /// With more rows, unless that would be too many to show.
+    pub(super) fn more(&self) -> Option<Self> {
+        (self.again && self.rows < MAX_ROW_LIMIT).then(|| Self {
+            rows: (self.rows * MORE_TIMES).min(MAX_ROW_LIMIT),
+            ..self.clone()
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct QueryState {
     pub running: bool,
     pub started: Option<Instant>,
+    /// Where the run puts its first rows.
+    pub(super) first: Option<Arc<FirstRows>>,
+    /// What the run that is going on does for the results.
+    pub doing: Doing,
+    /// What the results are from, to ask for more of them.
+    pub(super) ran: Option<Ran>,
     pub results: Vec<ResultSet>,
     pub selected: usize,
     pub error: Option<String>,
@@ -153,7 +218,70 @@ impl QueryState {
         self.running = true;
         self.started = Some(Instant::now());
         self.error = None;
+        self.first = None;
+        self.doing = Doing::Run;
         self.changed();
+    }
+
+    /// Whether there are rows to see, also while a run goes on.
+    pub fn shows_rows(&self) -> bool {
+        !self.running || !matches!(self.doing, Doing::Run)
+    }
+
+    /// The query of the results when there are rows that are not loaded, and it
+    /// can be asked for them.
+    pub fn unread(&self) -> Option<&Ran> {
+        let [set] = &self.results[..] else {
+            return None;
+        };
+        let ran = self.ran.as_ref().filter(|r| r.again)?;
+        (set.truncated && self.error.is_none()).then_some(ran)
+    }
+
+    /// What to ask when the end of the loaded rows comes near.
+    pub(super) fn wants_more(&self) -> Option<Ran> {
+        // Sorted here, new rows would come in between.
+        if self.running || self.sort.is_some() || self.scroll.y <= 0.0 {
+            return None;
+        }
+        let more = self.unread()?.more()?;
+        let seen = (self.scroll.y + self.scroll.height) / ROW_HEIGHT;
+        (seen * 2.0 > self.results[0].rows.len() as f32).then_some(more)
+    }
+
+    /// Whether scrolling will get more.
+    pub fn grows(&self) -> bool {
+        self.sort.is_none() && self.unread().is_some_and(|r| r.more().is_some())
+    }
+
+    /// Starts a run that keeps the results.
+    pub(super) fn start_beside(&mut self, doing: Doing) {
+        self.running = true;
+        self.started = Some(Instant::now());
+        self.first = None;
+        self.doing = doing;
+    }
+
+    /// Shows the first rows of the run, when there are new ones.
+    pub(super) fn show_first(&mut self, now: Instant) -> bool {
+        let set = self.first.as_ref().filter(|_| self.running);
+        let Some(set) = set.and_then(|first| first.take()) else {
+            return false;
+        };
+        if matches!(self.doing, Doing::Rest) {
+            // More of the same rows.
+            let selection = self.selection;
+            self.set_results(vec![set]);
+            self.selection = selection;
+        } else {
+            self.clear_sort();
+            self.selected = 0;
+            self.scroll = GridScroll::default();
+            self.finished = Some(now);
+            self.set_results(vec![set]);
+        }
+        self.doing = Doing::Rest;
+        true
     }
 
     /// The shown rows changed: positions held elsewhere are no longer valid.
@@ -235,7 +363,6 @@ pub enum SqlPane {
 pub struct SqlTab {
     pub editor: text_editor::Content,
     pub database: Option<String>,
-    pub max_rows: String,
     /// Split between the editor (top) and the results (bottom).
     pub split: pane_grid::State<SqlPane>,
     pub query: QueryState,
@@ -537,7 +664,6 @@ pub struct PendingRun {
     pub conn: ConnId,
     pub database: Option<String>,
     pub sql: String,
-    pub max_rows: usize,
     /// The statements that write, for the confirmation.
     pub writes: Vec<String>,
     /// The `UPDATE` and `DELETE` statements without a `WHERE`.

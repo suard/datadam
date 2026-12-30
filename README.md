@@ -112,10 +112,13 @@ page, put it in Applications, and do step 3 as well.
   The + makes a new connection, as File > New connection does.
   For PostgreSQL the middle level lists the schemas of the one database you connect to.
   Right-click for context menus, double-click a table to open its data.
-- **SQL editor** with syntax highlighting, a choice of default database (PostgreSQL: schema) and a
-  row limit. The server stops after that many rows, so a query on a big table is quick; a
-  function in the `SELECT` then only runs for those rows. Locking reads (`FOR UPDATE`) and
-  `INTO OUTFILE` always do all rows. In MySQL and MariaDB a `LIMIT` of your own goes first.
+- **SQL editor** with syntax highlighting and a choice of default database (PostgreSQL: schema).
+  - **Results show at once, and grow as you scroll**: the first rows are there while the rest comes
+    in. Datadam asks for 1,000 rows, and for more when you scroll towards the end, so a query on a
+    big table is quick; your own `LIMIT` is the only one to think of. For more rows it runs the query
+    again, so without an `ORDER BY` they can change place, and a function that changes something runs
+    again too. It only does this for a single query that reads. Others run once: a script shows the
+    first 1,000 rows of each result, another statement up to 100,000.
   - `Ctrl+Enter`: the selection, or else the statement under the cursor (like DBeaver)
   - `Ctrl+Shift+Enter`: the whole script; each statement gets its own result tab
   - **Transactions per tab**: every SQL tab has its own database session. In *Manual commit*
@@ -149,10 +152,11 @@ page, put it in Applications, and do step 3 as well.
 - **Select cells like a spreadsheet**: click, drag or Shift+click a block; click a row number
   for the whole row; Cmd/Ctrl+A selects everything, Esc clears it. Cmd/Ctrl+C copies the
   selection as TSV (pastes into Excel or Numbers).
-- **Export** the selection or all loaded rows as CSV, TSV, Markdown, JSON, SQL `INSERT`
-  statements or an HTML table, with a preview: copy it, or save it via the system save
-  dialog. Exports use the rows as loaded (up to the row limit; long values are cut at
-  10,000 characters).
+- **Export** the selection or all rows as CSV, TSV, Markdown, JSON, SQL `INSERT` statements or an
+  HTML table, with a preview: copy it, or save it via the system save dialog. When not all rows of a
+  query are loaded, the export runs it again and writes every row, up to your own `LIMIT`. A table
+  tab, a selection and a result that is loaded whole are exported as loaded, with long values cut at
+  10,000 characters.
 - **Follow foreign keys**: values of a foreign key column get a `↗`. Click it (or
   Cmd/Ctrl+click the cell, or use the cell menu) to see the row it refers to in a small
   window; follow keys in that row further, go back with `←`, or open the table filtered

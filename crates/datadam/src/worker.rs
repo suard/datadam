@@ -4,17 +4,24 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use datadam_core::domain::export::{Exporter, Format, Options};
 use datadam_core::domain::{
-    Cell, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableProps,
-    TableStructure,
+    Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo,
+    TableProps, TableStructure,
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sql};
 use datadam_core::domain::{Progress, Release, Version};
 use datadam_core::error::{DbError, SecretError, UpdateError};
-use datadam_core::ports::{Connector, Database, Installer, ReleaseSource, SecretStore, Session};
+use datadam_core::ports::{
+    Connector, Database, Installer, ReleaseSource, RowSink, SecretStore, Session,
+};
 use datadam_core::usecase::row_graph::{Answer, Lookup, LookupError, Wanted};
 use datadam_core::usecase::run::check_table_select;
 use datadam_core::usecase::update;
@@ -65,6 +72,13 @@ pub enum Request {
     },
     /// Runs SQL from a SQL tab on that tab's own session (opened on first
     /// use); with `begin` a transaction is started first.
+    /// Runs one query again and writes all its rows.
+    ExportAll {
+        conn: ConnId,
+        tab: TabId,
+        job: ExportJob,
+        not_on_new: Option<String>,
+    },
     Execute {
         conn: ConnId,
         tab: TabId,
@@ -75,6 +89,8 @@ pub enum Request {
         /// Why this may not run on a new session: that starts in another
         /// database than the user was shown.
         not_on_new: Option<String>,
+        /// Gets the first rows while the others come in.
+        first: Arc<FirstRows>,
     },
     /// Commits (`commit`) or rolls back the transaction of a tab's session.
     EndTransaction {
@@ -174,6 +190,27 @@ impl From<SecretError> for NoPassword {
     }
 }
 
+/// Exporting a whole result, and not only the rows that are loaded.
+#[derive(Debug, Clone)]
+pub struct ExportJob {
+    pub sql: String,
+    pub database: Option<String>,
+    pub format: Format,
+    pub options: Options,
+    /// `None` for the clipboard.
+    pub path: Option<PathBuf>,
+    /// Counts the rows, to show how far it is.
+    pub written: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Exported {
+    pub rows: u64,
+    pub path: Option<PathBuf>,
+    /// For the clipboard.
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum Response {
     Connected(ConnId, Result<ServerInfo, String>),
@@ -201,6 +238,14 @@ pub enum Response {
         /// Where the tab's session is now. `None` when nothing was run on one,
         /// and for PostgreSQL.
         session_database: Option<SessionDatabase>,
+    },
+    Exported {
+        tab: TabId,
+        sql: String,
+        result: Result<Exported, String>,
+        /// These two are as in `QueryDone`.
+        lost_session: bool,
+        in_transaction: Option<bool>,
     },
     TransactionEnded {
         tab: TabId,
@@ -597,6 +642,94 @@ async fn row_lookup(db: Result<Arc<dyn Database>, String>, lookup: &Lookup) -> A
     }
 }
 
+/// Whether the session was lost in a run, which closes it, and whether a
+/// transaction is open on it now.
+async fn after_run<T>(
+    sessions: &SessionMap,
+    tab: TabId,
+    result: &Result<T, DbError>,
+) -> (bool, Option<bool>) {
+    let is_open = || sessions.lock().unwrap().open.contains_key(&tab);
+    if matches!(result, Err(DbError::Unreachable(_))) && is_open() {
+        close_sessions(sessions, |t, _| t == tab).await;
+        return (true, Some(false));
+    }
+    let in_transaction = match transaction_state(sessions, tab).await {
+        None if !is_open() => Some(false),
+        state => state,
+    };
+    (false, in_transaction)
+}
+
+/// Writes an export part by part.
+struct ExportSink<'a> {
+    exporter: Exporter,
+    to: Box<dyn Write + Send + 'a>,
+    written: &'a AtomicU64,
+}
+
+impl RowSink for ExportSink<'_> {
+    fn rows(&mut self, part: &ResultSet) -> Result<(), String> {
+        let text = self.exporter.part(part);
+        self.to
+            .write_all(text.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let rows = part.rows.len() as u64;
+        self.written.fetch_add(rows, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// The file only gets its name when it is whole, so an export that fails does
+/// not leave half of one, or take the old one away.
+async fn export_all(session: &dyn Session, job: &ExportJob) -> Result<Exported, DbError> {
+    let failed = |e: std::io::Error| {
+        let file = job.path.as_ref().map(|p| format!("{}: ", p.display()));
+        DbError::Other(format!("{}{e}", file.unwrap_or_default()))
+    };
+    let mut text = Vec::new();
+    let part_file = job.path.as_ref().map(|path| {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".part");
+        path.with_file_name(name)
+    });
+    let written = async {
+        let to: Box<dyn Write + Send> = match &part_file {
+            Some(file) => Box::new(BufWriter::new(File::create(file).map_err(failed)?)),
+            None => Box::new(&mut text),
+        };
+        let mut sink = ExportSink {
+            exporter: Exporter::new(job.format, job.options.clone()),
+            to,
+            written: &job.written,
+        };
+        session
+            .read_all(&job.sql, job.database.as_deref(), &mut sink)
+            .await?;
+        let ExportSink {
+            exporter, mut to, ..
+        } = sink;
+        to.write_all(exporter.end().as_bytes()).map_err(failed)?;
+        to.flush().map_err(failed)?;
+        drop(to);
+        if let (Some(file), Some(path)) = (&part_file, &job.path) {
+            std::fs::rename(file, path).map_err(failed)?;
+        }
+        Ok::<(), DbError>(())
+    }
+    .await;
+    if let (Err(e), Some(file)) = (&written, &part_file) {
+        let _ = std::fs::remove_file(file);
+        return Err(e.clone());
+    }
+    written?;
+    Ok(Exported {
+        rows: job.written.load(Ordering::Relaxed),
+        path: job.path.clone(),
+        text: String::from_utf8(text).unwrap_or_default(),
+    })
+}
+
 async fn handle(req: Request, env: Env) -> Response {
     let Env {
         conns,
@@ -763,28 +896,17 @@ async fn handle(req: Request, env: Env) -> Response {
             max_rows,
             begin,
             not_on_new,
+            first,
         } => {
             let result = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
                 if begin {
                     s.begin().await?;
                 }
-                s.execute(&sql, database.as_deref(), max_rows).await
+                s.run(&sql, database.as_deref(), max_rows, &first).await
             }
             .await;
-            let lost_session = matches!(result, Err(DbError::Unreachable(_)))
-                && sessions.lock().unwrap().open.contains_key(&tab);
-            if lost_session {
-                close_sessions(&sessions, |t, _| t == tab).await;
-            }
-            let in_transaction = if lost_session {
-                Some(false)
-            } else {
-                match transaction_state(&sessions, tab).await {
-                    None if !sessions.lock().unwrap().open.contains_key(&tab) => Some(false),
-                    state => state,
-                }
-            };
+            let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
             let session_database = session_database(
                 &conns,
                 &sessions,
@@ -801,6 +923,26 @@ async fn handle(req: Request, env: Env) -> Response {
                 lost_session,
                 in_transaction,
                 session_database,
+            }
+        }
+        Request::ExportAll {
+            conn,
+            tab,
+            job,
+            not_on_new,
+        } => {
+            let result = async {
+                let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
+                export_all(&*s, &job).await
+            }
+            .await;
+            let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
+            Response::Exported {
+                tab,
+                sql: job.sql,
+                result: result.map_err(err),
+                lost_session,
+                in_transaction,
             }
         }
         Request::EndTransaction { tab, commit } => {
@@ -1185,6 +1327,7 @@ mod tests {
                 max_rows: 10,
                 begin: false,
                 not_on_new: None,
+                first: Arc::default(),
             };
             worker.run(run).await;
         }
@@ -1312,6 +1455,7 @@ mod tests {
             max_rows: 10,
             begin,
             not_on_new: None,
+            first: Arc::default(),
         }
     }
 
@@ -1553,5 +1697,50 @@ mod tests {
         ));
         worker.run(execute(cfg.id, 1, "SELECT 3", false)).await;
         assert_eq!(*db.sessions.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_export_that_fails_leaves_the_old_file() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        let folder = std::env::temp_dir().join(format!("datadam-export-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("t.csv");
+        std::fs::write(&path, "old").unwrap();
+        let export = async |path: PathBuf| {
+            let job = ExportJob {
+                sql: "SELECT 1".into(),
+                database: None,
+                format: Format::Json,
+                options: Options {
+                    header: true,
+                    table: String::new(),
+                    dialect: Dialect::MySql,
+                },
+                path: Some(path),
+                written: Arc::default(),
+            };
+            let request = Request::ExportAll {
+                conn: cfg.id,
+                tab: 1,
+                job,
+                not_on_new: None,
+            };
+            match worker.run(request).await {
+                Response::Exported { result, .. } => result,
+                other => panic!("{other:?}"),
+            }
+        };
+        // The session is there from here on, so the error is that of the query.
+        export(path.clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]\n");
+        assert!(export(folder.join("no/t.csv")).await.is_err());
+        *db.session_error.lock().unwrap() = Some(DbError::Query("no".into()));
+        assert!(export(path.clone()).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]\n");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

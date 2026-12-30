@@ -5,20 +5,20 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
-    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, ForeignKey, PeekRow,
-    Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableInfo,
-    TableProps, TableRelations, TableStructure, Version,
+    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, FirstRows, ForeignKey,
+    PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings,
+    TableInfo, TableProps, TableRelations, TableStructure, Version,
 };
 use crate::error::{ConfigError, DbError, SecretError, UpdateError};
 use crate::ports::{
-    ConfigStore, Connector, Database, Installer, Ports, ReleaseSource, SecretStore, Session,
-    SettingsStore,
+    ConfigStore, Connector, Database, Installer, Ports, ReleaseSource, RowSink, SecretStore,
+    Session, SettingsStore,
 };
 
 /// Fakes for every port: no saved connections, no saved passwords, no server
@@ -404,11 +404,12 @@ impl FakeSession {
 
 #[async_trait]
 impl Session for FakeSession {
-    async fn execute(
+    async fn run(
         &self,
         sql: &str,
         _database: Option<&str>,
         _max_rows: usize,
+        first: &FirstRows,
     ) -> Result<Vec<ResultSet>, DbError> {
         self.log(sql)?;
         for range in sql::split_statements(self.dialect, sql) {
@@ -420,7 +421,20 @@ impl Session for FakeSession {
                 TxEffect::None | TxEffect::Standalone => {}
             }
         }
+        for n in 1..=self.result.rows.len() {
+            first.offer(Instant::now(), &self.result.columns, &self.result.rows[..n]);
+        }
         Ok(vec![self.result.clone()])
+    }
+
+    async fn read_all(
+        &self,
+        sql: &str,
+        _database: Option<&str>,
+        sink: &mut dyn RowSink,
+    ) -> Result<(), DbError> {
+        self.log(sql)?;
+        sink.rows(&self.result).map_err(DbError::Other)
     }
 
     async fn begin(&self) -> Result<(), DbError> {

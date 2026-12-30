@@ -42,12 +42,12 @@ use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::results::{result_to_tsv, row_to_tsv};
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
-use crate::worker::{Request, Response, SessionDatabase, TabId, Worker};
+use crate::worker::{ExportJob, Exported, Request, Response, SessionDatabase, TabId, Worker};
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::sql;
 use datadam_core::domain::{
-    AppConfig, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind,
+    AppConfig, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, FirstRows,
 };
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
@@ -91,8 +91,6 @@ pub use grid::{grid_body_id, grid_header_id};
 pub use message::*;
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
 pub use state::*;
-
-pub const DEFAULT_MAX_ROWS: usize = 500;
 
 pub const DEFAULT_DATA_LIMIT: usize = 200;
 
@@ -355,6 +353,7 @@ impl App {
         if !navigating {
             self.remember(before);
         }
+        self.load_more_rows();
         self.release_logout();
         // An export dialog whose rows changed (new result, sort, closed tab)
         // would export the wrong cells: close it.
@@ -432,7 +431,7 @@ impl App {
                 _ => Task::none(),
             },
             Message::SetDatabase(tab, choice) => self.set_database(tab, choice),
-            Message::MaxRows(tab, v) => self.set_max_rows(tab, v),
+            Message::ExportTo { tab, job } => self.export_all(tab, job),
             Message::Filter(tab, v) => self.set_filter(tab, v),
             Message::OrderBy(tab, v) => self.set_order_by(tab, v),
             Message::Limit(tab, v) => self.set_limit(tab, v),

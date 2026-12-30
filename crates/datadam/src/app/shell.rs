@@ -10,7 +10,7 @@ const NAVIGATOR_MAX: f32 = 0.75;
 impl App {
     pub(super) fn on_frame(&mut self) -> Task<Message> {
         self.expire_toasts();
-        Task::none()
+        self.show_first_rows()
     }
 
     pub(super) fn dismiss_toast(&mut self, id: u64) -> Task<Message> {

@@ -73,7 +73,6 @@ impl App {
                     TabKind::Sql(SqlTab {
                         editor: text_editor::Content::with_text(&sql),
                         database,
-                        max_rows: DEFAULT_MAX_ROWS.to_string(),
                         split,
                         query: QueryState::default(),
                         commit_mode: CommitMode::default(),

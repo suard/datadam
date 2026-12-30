@@ -1,6 +1,7 @@
 //! Worker responses: what the app does when a request comes back.
 
 use super::*;
+use crate::ui::format::thousands;
 use datadam_core::domain::RowEdit;
 
 impl App {
@@ -469,6 +470,17 @@ impl App {
                 let label = self.edit_label(conn, &edit);
                 self.edit_done(&label, tab, &edit, result);
             }
+            Response::Exported {
+                tab,
+                sql,
+                result,
+                lost_session,
+                in_transaction,
+            } => {
+                self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
+                let task = self.exported(tab, result);
+                self.tasks.push(task);
+            }
             Response::QueryDone {
                 tab,
                 sql,
@@ -490,6 +502,11 @@ impl App {
                 if let (TabKind::Sql(s), Some(now)) = (&mut t.kind, session_database) {
                     s.session_database = now;
                 }
+                if matches!(t.kind.query(), Some(q) if matches!(q.doing, Doing::More)) {
+                    t.unseen = false;
+                    self.more_rows(tab, result);
+                    return;
+                }
                 // A data tab in view shows its new rows itself (e.g. after a
                 // sort click), so a success toast would only be noise.
                 let quiet = active && matches!(t.kind, TabKind::Data(_));
@@ -497,9 +514,17 @@ impl App {
                     return;
                 };
                 query.running = false;
-                query.finished = Some(now);
+                query.first = None;
                 query.last_sql = sql;
-                query.scroll = GridScroll::default();
+                // The user may be looking at the first rows already: they stay
+                // where they are, with the others below them.
+                let first = matches!(std::mem::take(&mut query.doing), Doing::Rest);
+                let seen = first && result.is_ok();
+                let selection = query.selection.filter(|_| seen);
+                if !seen {
+                    query.finished = Some(now);
+                    query.scroll = GridScroll::default();
+                }
                 let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
                 let ms = elapsed.as_millis();
                 let (log_line, toast) = match result {
@@ -512,7 +537,9 @@ impl App {
                         let rows: usize = sets.iter().map(|s| s.rows.len()).sum();
                         let affected: u64 = sets.iter().map(|s| s.affected_rows).sum();
                         let summary = if sets.iter().any(|s| s.has_rows()) {
-                            format!("{rows} row(s)")
+                            let part = sets.iter().any(|s| s.truncated);
+                            let first = if part { "first " } else { "" };
+                            format!("{first}{} row(s)", thousands(rows as u64))
                         } else {
                             format!("{affected} row(s) affected")
                         };
@@ -520,6 +547,7 @@ impl App {
                         query.sort = None;
                         query.natural = None;
                         query.set_results(sets);
+                        query.selection = selection;
                         query.error = None;
                         (
                             format!("[{label}] {n} statement(s) executed in {ms} ms"),
@@ -539,7 +567,9 @@ impl App {
                         )
                     }
                 };
-                self.tasks.push(reset_grid_scroll(tab));
+                if !seen {
+                    self.tasks.push(reset_grid_scroll(tab));
+                }
                 self.log(log_line);
                 if !(quiet && toast.0 == ToastKind::Success) {
                     self.toast(toast.0, toast.1, toast.2);

@@ -16,11 +16,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::BytesMut;
 use datadam_core::domain::{
-    Cell, ConnectionConfig, Dialect, DriverKind, EditValue, ForeignKey, PeekRow, ReferringRows,
-    ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableProps, TableRelations, TableStructure,
+    Cell, ConnectionConfig, Dialect, DriverKind, EditValue, FirstRows, ForeignKey, PeekRow,
+    ReferringRows, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableProps, TableRelations,
+    TableStructure,
 };
 use datadam_core::error::DbError;
-use datadam_core::ports::{Connector, Database, Session};
+use datadam_core::ports::{Connector, Database, RowSink, Session};
 use deadpool::managed::{Manager, Metrics, Object, Pool, PoolError, RecycleResult};
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 
@@ -121,7 +122,7 @@ impl PgDatabase {
             SQL.key_filter(key)
         );
         let client = self.client().await?;
-        let read = async || run_statement(&client, &sql, limit, text).await;
+        let read = async || run_statement(&client, &sql, limit, text, None).await;
         match time_limit {
             Some(time) => run::with_time_limit(&client, time, read).await,
             None => read().await,
@@ -157,7 +158,14 @@ impl Database for PgDatabase {
         database: Option<&str>,
         max_rows: usize,
     ) -> Result<Vec<ResultSet>, DbError> {
-        run_sql(&*self.client().await?, sql, database, max_rows).await
+        run_sql(
+            &*self.client().await?,
+            sql,
+            database,
+            max_rows,
+            &FirstRows::default(),
+        )
+        .await
     }
 
     fn select_table_sql(
@@ -421,13 +429,24 @@ impl PgSession {
 
 #[async_trait]
 impl Session for PgSession {
-    async fn execute(
+    async fn run(
         &self,
         sql: &str,
         database: Option<&str>,
         max_rows: usize,
+        first: &FirstRows,
     ) -> Result<Vec<ResultSet>, DbError> {
-        self.with_client(async |c| run_sql(c, sql, database, max_rows).await)
+        self.with_client(async |c| run_sql(c, sql, database, max_rows, first).await)
+            .await
+    }
+
+    async fn read_all(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        sink: &mut dyn RowSink,
+    ) -> Result<(), DbError> {
+        self.with_client(async |c| run::read_all(c, sql, database, sink).await)
             .await
     }
 

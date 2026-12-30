@@ -19,11 +19,11 @@ use mysql_async::{
 use datadam_core::domain::sql;
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect,
-    DriverKind, EditValue, ForeignKey, IndexInfo, PeekRow, ReferringRows, ResultSet, RowEdit,
-    RowKey, ServerInfo, TableInfo, TableKind, TableProps, TableRelations, TableStructure,
+    DriverKind, EditValue, FirstRows, ForeignKey, IndexInfo, PeekRow, ReferringRows, ResultSet,
+    RowEdit, RowKey, ServerInfo, TableInfo, TableKind, TableProps, TableRelations, TableStructure,
 };
 use datadam_core::error::DbError;
-use datadam_core::ports::{Connector, Database, Session};
+use datadam_core::ports::{Connector, Database, PART, RowSink, Session};
 
 /// A row of `information_schema.TABLES`: name, type, engine, rows, comment.
 type TableRow = (String, String, Option<String>, Option<u64>, Option<String>);
@@ -321,7 +321,7 @@ impl MySqlConnection {
         max_rows: usize,
     ) -> Result<Vec<ResultSet>> {
         let mut conn = self.pool.get_conn().await?;
-        run_sql(&mut conn, sql, database, max_rows).await
+        run_sql(&mut conn, sql, database, max_rows, &FirstRows::default()).await
     }
 
     fn select_sql(
@@ -775,19 +775,21 @@ fn binary_cell(bytes: &[u8]) -> Cell {
 ///
 /// The server is told how many rows are of use: it would send all the others
 /// too, and they have to be read before the connection can do anything else.
-/// A `LIMIT` in a statement goes before this setting. It is set for every run,
-/// as it stays behind in the session.
+/// A `LIMIT` in a statement goes before this setting, so a higher one is
+/// lowered. It is set for every run, as it stays behind in the session.
 async fn run_sql(
     conn: &mut Conn,
     sql: &str,
     database: Option<&str>,
     max_rows: usize,
+    first: &FirstRows,
 ) -> Result<Vec<ResultSet>> {
-    let limit = if sql::can_limit_rows(SQL, sql) {
-        // One more, to know that there are more.
-        max_rows.saturating_add(1).to_string()
+    // One more, to know that there are more.
+    let most = max_rows.saturating_add(1);
+    let (limit, sql) = if sql::can_limit_rows(SQL, sql) {
+        (most.to_string(), sql::lower_limits(sql, most))
     } else {
-        "DEFAULT".into()
+        ("DEFAULT".into(), sql.to_string())
     };
     let mut setup = format!("SET SESSION sql_select_limit = {limit}");
     if let Some(db) = database.filter(|d| !d.is_empty()) {
@@ -795,7 +797,9 @@ async fn run_sql(
     }
     conn.query_drop(setup).await?;
 
-    let mut mark = Instant::now();
+    let start = Instant::now();
+    let mut mark = start;
+    let mut first = Some(first);
     let mut result = conn.query_iter(sql).await?;
     let mut sets = Vec::new();
 
@@ -814,6 +818,9 @@ async fn run_sql(
                 |(mut rows, mut truncated), row: Row| {
                     if rows.len() < max_rows {
                         rows.push(convert_row(row, &raw_columns, true));
+                        if let Some(first) = first {
+                            first.offer(start, &columns, &rows);
+                        }
                     } else {
                         truncated = true;
                     }
@@ -822,6 +829,9 @@ async fn run_sql(
             )
             .await?;
 
+        if !rows.is_empty() {
+            first = None;
+        }
         let now = Instant::now();
         sets.push(ResultSet {
             columns,
@@ -839,6 +849,34 @@ async fn run_sql(
     drop(result);
     conn.query_drop("DO 0").await?;
     Ok(sets)
+}
+
+/// All rows of one query, in parts.
+async fn read_all(
+    conn: &mut Conn,
+    sql: &str,
+    database: Option<&str>,
+    sink: &mut dyn RowSink,
+) -> Result<()> {
+    let mut setup = "SET SESSION sql_select_limit = DEFAULT".to_string();
+    if let Some(db) = database.filter(|d| !d.is_empty()) {
+        setup = format!("USE {}; {setup}", SQL.quote_ident(db));
+    }
+    conn.query_drop(setup).await?;
+    let mut result = conn.query_iter(sql).await?;
+    let raw_columns = result.columns().unwrap_or_default();
+    let mut part = ResultSet {
+        columns: raw_columns.iter().map(column_meta).collect(),
+        ..ResultSet::default()
+    };
+    while let Some(row) = result.next().await? {
+        part.rows.push(convert_row(row, &raw_columns, false));
+        if part.rows.len() == PART {
+            sink.rows(&part).map_err(anyhow::Error::msg)?;
+            part.rows.clear();
+        }
+    }
+    sink.rows(&part).map_err(anyhow::Error::msg)
 }
 
 /// A connection of its own for one SQL tab, outside the pool, so nothing
@@ -866,13 +904,24 @@ impl MySqlSession {
 
 #[async_trait]
 impl Session for MySqlSession {
-    async fn execute(
+    async fn run(
         &self,
         sql: &str,
         database: Option<&str>,
         max_rows: usize,
+        first: &FirstRows,
     ) -> Result<Vec<ResultSet>, DbError> {
-        self.with_conn(async |c| run_sql(c, sql, database, max_rows).await)
+        self.with_conn(async |c| run_sql(c, sql, database, max_rows, first).await)
+            .await
+    }
+
+    async fn read_all(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        sink: &mut dyn RowSink,
+    ) -> Result<(), DbError> {
+        self.with_conn(async |c| read_all(c, sql, database, sink).await)
             .await
     }
 

@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 use datadam_core::domain::sql;
 use datadam_core::domain::{
     Cell, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect, DriverKind, EditValue,
-    ForeignKey, ResultSet, RowEdit, RowKey, TableKind,
+    FirstRows, ForeignKey, ResultSet, RowEdit, RowKey, TableKind,
 };
 use datadam_core::error::DbError;
-use datadam_core::ports::{Connector, Database, Session};
+use datadam_core::ports::{Connector, Database, RowSink, Session};
 use datadam_postgres::PgConnector;
 
 fn config() -> Option<ConnectionConfig> {
@@ -1932,6 +1932,26 @@ async fn the_server_limits_the_rows() {
         assert_eq!(found.join(" "), expect, "{sql}");
         assert_eq!(set.affected_rows, 0, "{sql}");
     }
+    // An export gets all of them, in parts, up to a LIMIT of its own.
+    struct Count(Vec<usize>);
+    impl RowSink for Count {
+        fn rows(&mut self, part: &ResultSet) -> Result<(), String> {
+            assert_eq!(part.columns.len(), 1);
+            self.0.push(part.rows.len());
+            Ok(())
+        }
+    }
+    let mut count = Count(Vec::new());
+    let sql = "SELECT a.id FROM t a, t b, t c, t d LIMIT 2500;";
+    session.read_all(sql, None, &mut count).await.unwrap();
+    assert_eq!(count.0, [1000, 1000, 500]);
+    // The first ones are there to look at before the rest is in.
+    let first = FirstRows::default();
+    let sql = "SELECT a.id FROM t a, t b, t c, t d ORDER BY a.id; SELECT 1";
+    let sets = session.run(sql, None, 1000, &first).await.unwrap();
+    let early = first.take().expect("rows");
+    assert_eq!((early.columns.len(), early.rows.len()), (1, 200));
+    assert_eq!((sets[0].rows.len(), sets[0].truncated), (1000, true));
     // Names that are there twice, and none at all.
     let set = run("SELECT 1 AS a, 2 AS a, 'x', NULL, ROW(1, 2)").await;
     let names: Vec<_> = set.columns.iter().map(|c| c.name.as_str()).collect();

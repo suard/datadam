@@ -120,7 +120,6 @@ fn escape_closes_what_is_drawn_on_top() {
         conn,
         database: None,
         sql: "UPDATE t SET a = 1 WHERE id = 1".into(),
-        max_rows: 10,
         writes: vec!["UPDATE t SET a = 1 WHERE id = 1".into()],
         unbounded: vec![],
         asked: Instant::now(),

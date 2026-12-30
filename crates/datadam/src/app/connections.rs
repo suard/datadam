@@ -295,6 +295,9 @@ impl App {
                     if query.running =>
                 {
                     query.running = false;
+                    if !matches!(std::mem::take(&mut query.doing), Doing::Run) {
+                        query.set_results(Vec::new());
+                    }
                     query.error = Some(err.to_string());
                 }
                 TabKind::Structure(s) => {

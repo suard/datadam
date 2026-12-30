@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::domain::{
-    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, ForeignKey, PeekRow, Progress,
+    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, FirstRows, ForeignKey, PeekRow, Progress,
     ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableInfo,
     TableProps, TableRelations, TableStructure, Version,
 };
@@ -108,19 +108,50 @@ pub trait Database: Send + Sync {
     async fn open_session(&self) -> Result<Arc<dyn Session>, DbError>;
 }
 
+/// Takes the rows of a query that is read in parts.
+pub trait RowSink: Send {
+    /// The next rows. It comes at least once, also when there are none.
+    fn rows(&mut self, part: &ResultSet) -> Result<(), String>;
+}
+
+/// Rows in one part for a [`RowSink`].
+pub const PART: usize = 1_000;
+
 /// One connection of its own that stays open between runs, so session
 /// settings and a transaction carry over from one run to the next. The other
 /// [`Database`] calls borrow any connection and keep nothing.
 #[async_trait]
 pub trait Session: Send + Sync {
     /// Executes one or more (`;`-separated) statements, as
-    /// [`Database::execute`] does.
+    /// [`Database::execute`] does. The first result with rows is offered to
+    /// `first` while it comes in.
+    async fn run(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        max_rows: usize,
+        first: &FirstRows,
+    ) -> Result<Vec<ResultSet>, DbError>;
+
+    /// [`Self::run`] for who only wants the whole result.
     async fn execute(
         &self,
         sql: &str,
         database: Option<&str>,
         max_rows: usize,
-    ) -> Result<Vec<ResultSet>, DbError>;
+    ) -> Result<Vec<ResultSet>, DbError> {
+        self.run(sql, database, max_rows, &FirstRows::default())
+            .await
+    }
+
+    /// Runs one query and gives all its rows to `sink`, with whole values. An
+    /// error of the sink ends it.
+    async fn read_all(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        sink: &mut dyn RowSink,
+    ) -> Result<(), DbError>;
 
     /// `START TRANSACTION`.
     async fn begin(&self) -> Result<(), DbError>;

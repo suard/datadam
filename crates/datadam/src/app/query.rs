@@ -72,20 +72,9 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn set_max_rows(&mut self, tab: TabId, v: String) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Sql(s),
-            ..
-        }) = self.tab_mut(tab)
-        {
-            s.max_rows = digits(v);
-        }
-        Task::none()
-    }
-
     pub(super) fn run_confirmed(&mut self) -> Task<Message> {
         if let Some(p) = self.confirm_run.take() {
-            self.start_run(p.tab, p.conn, p.database, p.sql, p.max_rows);
+            self.start_run(p.tab, p.conn, p.database, p.sql);
         }
         Task::none()
     }
@@ -124,7 +113,6 @@ impl App {
             return Task::none();
         };
         let database = s.database.clone();
-        let max_rows = parse_limit(&s.max_rows, DEFAULT_MAX_ROWS);
         match decide_run(dialect, self.mode(conn), &sql) {
             RunDecision::Refuse { statement } => {
                 // Refuse the whole run: nothing is sent to the server.
@@ -150,14 +138,13 @@ impl App {
                     conn,
                     database,
                     sql,
-                    max_rows,
                     writes,
                     unbounded,
                     asked: self.motion.now,
                 });
                 self.animate(300);
             }
-            RunDecision::Run => self.start_run(tab, conn, database, sql, max_rows),
+            RunDecision::Run => self.start_run(tab, conn, database, sql),
         }
         Task::none()
     }
@@ -168,7 +155,6 @@ impl App {
         conn: ConnId,
         database: Option<String>,
         sql: String,
-        max_rows: usize,
     ) {
         let (dialect, mode) = (self.dialect(conn), self.mode(conn));
         let not_on_new = match database {
@@ -184,6 +170,11 @@ impl App {
         }
         s.query.start();
         s.query.asked_with = settings;
+        let first = Arc::new(FirstRows::default());
+        s.query.first = Some(first.clone());
+        let ran = Ran::new(dialect, &sql, database.clone());
+        let max_rows = ran.rows;
+        s.query.ran = Some(ran);
         let begin = s.tx.begins_before(dialect, s.commit_mode, mode, &sql);
         s.began = begin;
         // It may end the transaction the user agreed to lose and open another.
@@ -196,8 +187,121 @@ impl App {
             max_rows,
             begin,
             not_on_new,
+            first,
         };
         self.dispatch(conn, req);
+    }
+
+    /// Shows what came in of the runs that are not done yet.
+    pub(super) fn show_first_rows(&mut self) -> Task<Message> {
+        let now = self.motion.now;
+        let mut scrolls = Vec::new();
+        let mut shown = Vec::new();
+        for tab in &mut self.tabs {
+            let Some(query) = tab.kind.query_mut() else {
+                continue;
+            };
+            let more = matches!(query.doing, Doing::Rest);
+            if query.show_first(now) {
+                shown.push(tab.id);
+                if !more {
+                    scrolls.push(reset_grid_scroll(tab.id));
+                }
+            }
+        }
+        for tab in shown {
+            self.load_fks_for_tab(tab);
+        }
+        Task::batch(scrolls)
+    }
+
+    /// Gets more rows when the user nears the end of those in view.
+    pub(super) fn load_more_rows(&mut self) {
+        let Some(tab) = self.active_tab.filter(|_| self.export_dialog.is_none()) else {
+            return;
+        };
+        let Some(ran) = self
+            .tab(tab)
+            .and_then(|t| t.kind.query())
+            .and_then(QueryState::wants_more)
+        else {
+            return;
+        };
+        let Some((conn, not_on_new)) = self.can_ask_again(tab) else {
+            return;
+        };
+        if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
+            q.start_beside(Doing::More);
+            q.ran = Some(ran.clone());
+        }
+        self.send(Request::Execute {
+            conn,
+            tab,
+            database: ran.database,
+            sql: ran.sql,
+            max_rows: ran.rows,
+            begin: false,
+            not_on_new,
+            first: Arc::default(),
+        });
+    }
+
+    /// Whether the query of a tab can run again where it ran. Never connects
+    /// for it. Gives the connection, and what `elsewhere_on_new_session` says.
+    pub(super) fn can_ask_again(&self, tab: TabId) -> Option<(ConnId, Option<String>)> {
+        let t = self.tab(tab)?;
+        let TabKind::Sql(s) = &t.kind else {
+            return None;
+        };
+        let same = !s.query.running
+            && s.ending.is_none()
+            && self.conns.get(&t.conn).is_some_and(ConnState::is_connected)
+            && !s.query.shows_other_than(self.settings_number(t.conn));
+        let database = s.query.ran.as_ref()?.database.as_ref();
+        same.then(|| {
+            let not_on_new = match database {
+                Some(_) => None,
+                None => self.elsewhere_on_new_session(tab),
+            };
+            (t.conn, not_on_new)
+        })
+    }
+
+    /// The answer to [`Self::load_more_rows`].
+    pub(super) fn more_rows(&mut self, tab: TabId, result: Result<Vec<ResultSet>, String>) {
+        let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) else {
+            return;
+        };
+        q.running = false;
+        q.doing = Doing::Run;
+        let same = match result {
+            Ok(sets) => {
+                let starts_same = match (&q.results[..], &sets[..]) {
+                    ([old], [new]) => new.rows.starts_with(&old.rows),
+                    _ => false,
+                };
+                let selection = q.selection.filter(|_| starts_same);
+                q.set_results(sets);
+                q.selection = selection;
+                starts_same
+            }
+            Err(e) => {
+                // What is there stays, and it is not asked again and again.
+                if let Some(ran) = &mut q.ran {
+                    ran.again = false;
+                }
+                self.log(format!("Could not load more rows: {e}"));
+                self.toast(ToastKind::Error, "Could not load more rows", e);
+                return;
+            }
+        };
+        if !same {
+            self.toast(
+                ToastKind::Info,
+                "The rows changed place",
+                "The server gave them in another order, or they were changed. ORDER BY a key keeps them in place.",
+            );
+        }
     }
 
     /// What to tell when the server closed the session of a tab without a
@@ -225,5 +329,221 @@ impl App {
         Some(format!(
             "The server closed this tab's session, so {now}. Nothing was run; run it again."
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(rows: usize) -> ResultSet {
+        let column = |name: &str| ColumnMeta {
+            name: name.into(),
+            type_name: "INT".into(),
+            origin: None,
+        };
+        ResultSet {
+            columns: vec![column("id")],
+            rows: (0..rows).map(|n| vec![Cell::Text(n.to_string())]).collect(),
+            ..ResultSet::default()
+        }
+    }
+
+    /// An app with a run going on in its tab.
+    fn running() -> (App, TabId, Arc<FirstRows>) {
+        let mut app = App::new(datadam_core::testing::ports());
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        let conn = cfg.id;
+        app.config.upsert(cfg);
+        let info = ServerInfo {
+            version: "11.4.5-MariaDB".into(),
+            flavor: DriverKind::MariaDb,
+        };
+        let _ = app.update(Message::Worker(Response::Connected(conn, Ok(info))));
+        let _ = app.update(Message::Do(Action::OpenSql {
+            conn,
+            database: None,
+            sql: "SELECT 1".into(),
+        }));
+        let tab = app.active_tab.unwrap();
+        app.start_run(tab, conn, None, "SELECT 1".into());
+        let first = query(&app).first.clone().expect("a run");
+        (app, tab, first)
+    }
+
+    fn query(app: &App) -> &QueryState {
+        app.tabs[0].kind.query().unwrap()
+    }
+
+    fn done(tab: TabId, result: Result<Vec<ResultSet>, String>) -> Message {
+        Message::Worker(Response::QueryDone {
+            tab,
+            sql: "SELECT 1".into(),
+            result,
+            lost_session: false,
+            in_transaction: None,
+            session_database: None,
+        })
+    }
+
+    fn offer(first: &FirstRows, rows: usize) {
+        let set = set(rows);
+        first.offer(Instant::now(), &set.columns, &set.rows);
+    }
+
+    #[test]
+    fn the_first_rows_are_there_before_the_run_is_done() {
+        let (mut app, tab, first) = running();
+        offer(&first, 5);
+        let _ = app.update(Message::Frame(Instant::now()));
+        assert!(!query(&app).shows_rows(), "more are about to come");
+        offer(&first, FirstRows::COUNT);
+        let _ = app.update(Message::Frame(Instant::now()));
+        let q = query(&app);
+        assert!(q.running && q.shows_rows());
+        assert_eq!(q.selected_result().unwrap().rows.len(), FirstRows::COUNT);
+        let _ = app.update(Message::OpenExport(tab));
+        assert!(app.export_dialog.is_none(), "it would lack rows");
+
+        // What the user does with them stays when the others arrive.
+        let _ = app.update(Message::CellPress {
+            tab,
+            row: 3,
+            col: 0,
+        });
+        let selection = query(&app).selection;
+        assert!(selection.is_some());
+        let _ = app.update(done(tab, Ok(vec![set(900)])));
+        let q = query(&app);
+        assert!(!q.running);
+        assert_eq!(q.selected_result().unwrap().rows.len(), 900);
+        assert_eq!(q.selection, selection);
+    }
+
+    #[test]
+    fn a_run_that_fails_halfway_leaves_no_rows() {
+        let (mut app, tab, first) = running();
+        offer(&first, FirstRows::COUNT);
+        let _ = app.update(Message::Frame(Instant::now()));
+        let _ = app.update(done(tab, Err("gone".into())));
+        let q = query(&app);
+        assert!(!q.running && q.results.is_empty() && q.error.is_some());
+        // Rows that come after the end are for nobody.
+        offer(&first, FirstRows::COUNT);
+        let _ = app.update(Message::Frame(Instant::now()));
+        assert!(query(&app).results.is_empty());
+    }
+
+    /// A result of which only the first rows are loaded.
+    fn first_page() -> (App, TabId) {
+        let (mut app, tab, _) = running();
+        let page = ResultSet {
+            truncated: true,
+            ..set(FIRST_ROWS)
+        };
+        let _ = app.update(done(tab, Ok(vec![page])));
+        (app, tab)
+    }
+
+    fn scroll_to_row(app: &mut App, row: usize) {
+        let q = app.tabs[0].kind.query_mut().unwrap();
+        q.scroll.y = row as f32 * crate::ui::results::ROW_HEIGHT;
+        q.scroll.height = 200.0;
+        let _ = app.update(Message::Frame(Instant::now()));
+    }
+
+    #[test]
+    fn scrolling_gets_more_rows() {
+        let (mut app, tab) = first_page();
+        assert!(!query(&app).running && query(&app).grows());
+        scroll_to_row(&mut app, 100);
+        assert!(!query(&app).running, "the end is far away");
+        scroll_to_row(&mut app, 600);
+        let q = query(&app);
+        assert!(q.running && q.shows_rows() && matches!(q.doing, Doing::More));
+        assert_eq!(q.ran.as_ref().unwrap().rows, 10 * FIRST_ROWS);
+
+        let (toasts, scroll) = (app.toasts.len(), q.scroll.y);
+        let _ = app.update(Message::CellPress {
+            tab,
+            row: 7,
+            col: 0,
+        });
+        let selection = query(&app).selection;
+        let _ = app.update(done(tab, Ok(vec![set(2500)])));
+        let q = query(&app);
+        assert_eq!(q.selected_result().unwrap().rows.len(), 2500);
+        assert_eq!((q.selection, q.scroll.y), (selection, scroll));
+        assert!(!q.running && !q.grows());
+        assert_eq!(app.toasts.len(), toasts, "it is not news");
+    }
+
+    #[test]
+    fn rows_that_changed_place_are_said_to() {
+        let (mut app, tab) = first_page();
+        scroll_to_row(&mut app, 900);
+        let mut other = set(2500);
+        other.rows.reverse();
+        let _ = app.update(done(tab, Ok(vec![other])));
+        assert_eq!(app.toasts.last().unwrap().title, "The rows changed place");
+    }
+
+    #[test]
+    fn a_failure_to_get_more_keeps_what_is_there() {
+        let (mut app, tab) = first_page();
+        scroll_to_row(&mut app, 900);
+        let _ = app.update(done(tab, Err("gone".into())));
+        scroll_to_row(&mut app, 901);
+        let q = query(&app);
+        assert!(!q.running && q.error.is_none(), "it does not go on trying");
+        assert_eq!(q.selected_result().unwrap().rows.len(), FIRST_ROWS);
+    }
+
+    #[test]
+    fn only_a_single_query_is_asked_again() {
+        let ran = |sql| Ran::new(Dialect::MySql, sql, None);
+        assert!(ran("SELECT * FROM t LIMIT 100000").more().is_some());
+        for sql in [
+            "SELECT 1; SELECT 2",
+            "DELETE FROM t RETURNING *",
+            "CALL p()",
+        ] {
+            assert!(ran(sql).more().is_none(), "{sql}");
+        }
+        assert_eq!(ran("CALL p()").rows, ONLY_ONCE_ROWS);
+        // Not past what the screen can take.
+        let last = std::iter::successors(Some(ran("SELECT 1")), Ran::more).last();
+        assert_eq!(last.unwrap().rows, MAX_ROW_LIMIT);
+    }
+
+    #[test]
+    fn an_export_is_of_all_rows_and_keeps_the_screen() {
+        let (mut app, tab) = first_page();
+        let _ = app.update(Message::OpenExport(tab));
+        assert!(app.export_dialog.as_ref().unwrap().whole);
+        let _ = app.update(Message::Export(ExportMessage::Copy));
+        let q = query(&app);
+        assert!(app.export_dialog.is_none());
+        assert!(q.running && q.shows_rows() && matches!(q.doing, Doing::Export(_)));
+        let _ = app.update(Message::Worker(Response::Exported {
+            tab,
+            sql: "SELECT 1".into(),
+            result: Ok(Exported {
+                rows: 5000,
+                path: None,
+                text: "id".into(),
+            }),
+            lost_session: false,
+            in_transaction: None,
+        }));
+        assert!(!query(&app).running);
+        assert_eq!(query(&app).results[0].rows.len(), FIRST_ROWS);
+        assert_eq!(app.toasts.last().unwrap().title, "Copied to clipboard");
+
+        // With all rows there, nothing has to run.
+        let _ = app.update(Message::Run { tab, script: false });
+        let _ = app.update(done(tab, Ok(vec![set(5)])));
+        let _ = app.update(Message::OpenExport(tab));
+        assert!(!app.export_dialog.as_ref().unwrap().whole);
     }
 }

@@ -14,10 +14,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use datadam_core::domain::{Cell, ColumnOrigin, EditValue, ForeignKey, RowEdit, RowKey, TableKind};
+use datadam_core::domain::{
+    Cell, ColumnOrigin, EditValue, FirstRows, ForeignKey, ResultSet, RowEdit, RowKey, TableKind,
+};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::error::DbError;
-use datadam_core::ports::{Connector, Database};
+use datadam_core::ports::{Connector, Database, RowSink};
 use datadam_mysql::MySqlConnector;
 
 fn config() -> Option<ConnectionConfig> {
@@ -1332,8 +1334,33 @@ async fn the_server_limits_the_rows() {
         .map(|(i, t)| format!("{t} t{i}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let set = run(&format!("SELECT t0.id FROM {many}")).await.remove(0);
-    assert_eq!((set.rows.len(), set.truncated), (3, true));
+    for limit in ["", "LIMIT 2000000000", "LIMIT 5, 2000000000"] {
+        let sql = format!("SELECT t0.id FROM {many} {limit}");
+        let set = run(&sql).await.remove(0);
+        assert_eq!((set.rows.len(), set.truncated), (3, true), "{limit}");
+    }
+    // An export gets all of them, in parts, up to a LIMIT of its own.
+    struct Count(Vec<usize>);
+    impl RowSink for Count {
+        fn rows(&mut self, part: &ResultSet) -> Result<(), String> {
+            assert_eq!(part.columns.len(), 1);
+            self.0.push(part.rows.len());
+            Ok(())
+        }
+    }
+    for (limit, expect) in [("LIMIT 2500", vec![1000, 1000, 500]), ("LIMIT 0", vec![0])] {
+        let mut count = Count(Vec::new());
+        let sql = format!("SELECT t0.id FROM {many} {limit}");
+        session.read_all(&sql, None, &mut count).await.unwrap();
+        assert_eq!(count.0, expect);
+    }
+    // The first ones are there to look at before the rest is in.
+    let first = FirstRows::default();
+    let sql = format!("DO 1; SELECT t0.id FROM {many}; SELECT 1");
+    let sets = session.run(&sql, None, 1000, &first).await.unwrap();
+    let early = first.take().expect("rows");
+    assert_eq!((early.columns.len(), early.rows.len()), (1, 200));
+    assert_eq!((sets[1].rows.len(), sets[1].truncated), (1000, true));
 
     let count = async |sql: &str| match &run(sql).await.last().unwrap().rows[0][0] {
         Cell::Text(n) => n.clone(),

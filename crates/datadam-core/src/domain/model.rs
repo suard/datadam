@@ -1,6 +1,8 @@
 //! Data the database port returns: result sets, cells, schema details.
 
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use super::DriverKind;
 
@@ -8,7 +10,7 @@ use super::DriverKind;
 pub type PeekRow = (Vec<ColumnMeta>, Vec<Cell>);
 
 /// One cell in a result set, already converted into something the UI can show.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Cell {
     Null,
     Text(String),
@@ -90,6 +92,43 @@ pub struct ResultSet {
 impl ResultSet {
     pub fn has_rows(&self) -> bool {
         !self.columns.is_empty()
+    }
+}
+
+/// The first rows of a run that is not done yet, to look at while the rest
+/// comes in. Shared between the run and the screen.
+#[derive(Debug, Default)]
+pub struct FirstRows {
+    set: Mutex<Option<ResultSet>>,
+    offered: AtomicBool,
+}
+
+impl FirstRows {
+    /// More than fit on a screen.
+    pub const COUNT: usize = 200;
+    /// A server that finds a row now and then: show what is there by now.
+    const LONG: Duration = Duration::from_millis(500);
+
+    /// For every row that came in, with all rows of its result so far. `since`
+    /// is when the run started.
+    pub fn offer(&self, since: Instant, columns: &[ColumnMeta], rows: &[Vec<Cell>]) {
+        if rows.len() > Self::COUNT {
+            return;
+        }
+        let long = || !self.offered.load(Ordering::Relaxed) && since.elapsed() >= Self::LONG;
+        if rows.len() == Self::COUNT || long() {
+            self.offered.store(true, Ordering::Relaxed);
+            *self.set.lock().unwrap() = Some(ResultSet {
+                columns: columns.to_vec(),
+                rows: rows.to_vec(),
+                ..ResultSet::default()
+            });
+        }
+    }
+
+    /// What is new to show.
+    pub fn take(&self) -> Option<ResultSet> {
+        self.set.lock().unwrap().take()
     }
 }
 

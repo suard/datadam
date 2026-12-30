@@ -1085,6 +1085,67 @@ fn can_limit_rows_mysql(sql: &str) -> bool {
         })
 }
 
+/// Whether `sql` is one query that can simply be asked again, for more of its
+/// rows: it reads, and does nothing else that counts.
+pub fn can_read_again(dialect: Dialect, sql: &str) -> bool {
+    let [range] = &split_statements(dialect, sql)[..] else {
+        return false;
+    };
+    let statement = &sql[range.clone()];
+    let first = tokenize(dialect, statement)
+        .into_iter()
+        .find(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
+    let selects = first.is_some_and(|t| {
+        ["SELECT", "WITH", "TABLE", "VALUES", "("]
+            .iter()
+            .any(|w| statement[t.range.clone()].eq_ignore_ascii_case(w))
+    });
+    selects && !is_write(dialect, statement) && can_limit_rows(dialect, statement)
+}
+
+/// `sql` with every `LIMIT` of a MySQL `SELECT` above `most` lowered to it: such
+/// a limit goes before the setting. Only at the end of a statement that reads
+/// and where it is a plain number; all else stays as it is.
+pub fn lower_limits(sql: &str, most: usize) -> String {
+    let mut out = sql.to_string();
+    // From the end, so that the places before it stay right.
+    for range in split_statements(Dialect::MySql, sql).into_iter().rev() {
+        if let Some(number) = high_limit(&sql[range.clone()], most) {
+            let number = range.start + number.start..range.start + number.end;
+            out.replace_range(number, &most.to_string());
+        }
+    }
+    out
+}
+
+/// Where the number of a `LIMIT` above `most` is in a statement.
+fn high_limit(statement: &str, most: usize) -> Option<Range<usize>> {
+    // With `NO_BACKSLASH_ESCAPES` the server can see other strings than we do.
+    if statement.contains('\\') || is_write_mysql(statement) {
+        return None;
+    }
+    let tokens: Vec<Token> = tokenize(Dialect::MySql, statement)
+        .into_iter()
+        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .collect();
+    let is = |t: &Token, word: &str| statement[t.range.clone()].eq_ignore_ascii_case(word);
+    let selects = ["SELECT", "WITH", "TABLE", "VALUES", "("];
+    let first = tokens.first()?;
+    if !selects.iter().any(|w| is(first, w)) {
+        return None;
+    }
+    // It has to be the end: behind the `)` of a subquery there is more.
+    let at = tokens.iter().rposition(|t| is(t, "LIMIT"))?;
+    let count = match &tokens[at + 1..] {
+        [count] => count,
+        [_, comma, count] if is(comma, ",") => count,
+        [count, offset, _] if is(offset, "OFFSET") => count,
+        _ => return None,
+    };
+    let number: u64 = statement[count.range.clone()].parse().ok()?;
+    (number > most as u64).then(|| count.range.clone())
+}
+
 fn can_limit_rows_postgres(statement: &str) -> bool {
     let parts = parts(statement);
     parts
@@ -1317,6 +1378,36 @@ mod tests {
         assert!(!mysql("SELECT * FROM t /*!50000 FOR UPDATE */"));
         assert!(!mysql("SELECT * FROM t; SELECT FOUND_ROWS()"));
         assert!(!mysql("EXECUTE s"));
+        for dialect in [Dialect::MySql, Dialect::Postgres] {
+            let again = |sql| super::can_read_again(dialect, sql);
+            assert!(again("-- all\nselect * from t limit 9;"));
+            assert!(again("WITH q AS (SELECT 1) SELECT * FROM q"));
+            assert!(!again("SELECT 1; SELECT 2") && !again(""));
+            assert!(!again("DELETE FROM t RETURNING *") && !again("SHOW x"));
+            assert!(!again("SELECT * FROM t FOR UPDATE") && !again("CALL p()"));
+        }
+        let lower = |sql| super::lower_limits(sql, 501);
+        for (sql, expect) in [
+            ("SELECT * FROM t LIMIT 100000", "SELECT * FROM t LIMIT 501"),
+            (
+                "SELECT 1 LIMIT 9999; select 2 limit 5, 9999 -- all\n; SELECT 3 LIMIT 9999 OFFSET 7777;",
+                "SELECT 1 LIMIT 501; select 2 limit 5, 501 -- all\n; SELECT 3 LIMIT 501 OFFSET 7777;",
+            ),
+        ] {
+            assert_eq!(lower(sql), expect);
+        }
+        for sql in [
+            "SELECT * FROM t LIMIT 501",
+            "SELECT * FROM t LIMIT 9999, 5",
+            "SELECT COUNT(*) FROM (SELECT * FROM t LIMIT 9999) x",
+            "INSERT INTO t SELECT * FROM u LIMIT 9999",
+            "DELETE FROM t LIMIT 9999",
+            "EXPLAIN SELECT * FROM t LIMIT 9999",
+            "SELECT 'LIMIT 9999'",
+            "SELECT '\\'; LIMIT 9999",
+        ] {
+            assert_eq!(lower(sql), sql);
+        }
         let postgres = |sql| super::can_limit_rows(Dialect::Postgres, sql);
         assert!(postgres("TABLE t") && postgres("VALUES (1), (2)"));
         assert!(!postgres("SELECT * FROM t FOR NO KEY UPDATE"));

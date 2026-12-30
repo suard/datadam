@@ -142,6 +142,21 @@ impl App {
         else {
             return Task::none();
         };
+        if self
+            .tab(tab)
+            .and_then(|t| t.kind.query()?.unread())
+            .is_some()
+        {
+            let dialect = self
+                .tab(tab)
+                .map_or(Dialect::MySql, |t| self.dialect(t.conn));
+            let options = export::Options {
+                header: true,
+                table: String::new(),
+                dialect,
+            };
+            return self.start_whole_export(tab, None, export::Format::Tsv, options);
+        }
         let (text, rows) = (result_to_tsv(rs), rs.rows.len());
         self.copied = Some((CopyTarget::Result(tab), self.motion.now));
         self.animate(1500);
