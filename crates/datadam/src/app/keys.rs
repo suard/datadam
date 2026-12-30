@@ -103,10 +103,14 @@ impl App {
     }
 
     /// Where the keyboard works: the navigator when the pane last chosen is
-    /// not there (anymore) in the active tab.
+    /// not there (anymore) in the active tab. The grid takes over from a
+    /// drawing: that was opened from one, and "Open table" leads to one.
     pub fn active_pane(&self) -> ActivePane {
-        if self.pane_order().contains(&self.pane) {
+        let order = self.pane_order();
+        if order.contains(&self.pane) {
             self.pane
+        } else if self.pane == ActivePane::Drawing && order.contains(&ActivePane::Grid) {
+            ActivePane::Grid
         } else {
             ActivePane::Navigator
         }

@@ -1061,3 +1061,26 @@ async fn late_keys_do_not_refill_a_cache_that_was_cleared() {
         assert!(desk.shows("No foreign keys to or from this table"));
     }
 }
+
+#[tokio::test]
+async fn the_grid_has_the_keyboard_after_a_drawing() {
+    let mut desk = Desk::new(mariadb()).await;
+    let grid = desk.grid;
+    desk.send(Message::PaneClicked(ActivePane::Grid)).await;
+    desk.show_relations(0).await;
+    assert_eq!(desk.app().active_pane(), ActivePane::Drawing);
+    let drawing = desk.app().active_tab.unwrap();
+    desk.send(Message::Do(Action::ActivateTab(grid))).await;
+    assert_eq!(desk.app().active_pane(), ActivePane::Grid);
+    desk.send(Message::Do(Action::ActivateTab(drawing))).await;
+    assert_eq!(desk.app().active_pane(), ActivePane::Drawing);
+
+    // "Open table" with Enter: the next Enter is for the new tab.
+    let list = desk.list_of("order_line");
+    desk.press(list, Spot::OpenTable).await;
+    assert_ne!(desk.app().active_tab, Some(drawing));
+    assert_eq!(desk.app().active_pane(), ActivePane::Grid);
+    // Tab goes on from there.
+    desk.key(Named::Tab).await;
+    assert_eq!(desk.app().active_pane(), ActivePane::Navigator);
+}
