@@ -8,11 +8,8 @@ use iced::{Alignment, Element, Fill, Length};
 
 use crate::ui::style;
 use crate::worker::TabId;
-use datadam_core::domain::export::{Block, Format, Options, export};
+use datadam_core::domain::export::{self, Block, Format, Options, PREVIEW_ROWS};
 use datadam_core::domain::{Dialect, ResultSet};
-
-/// Lines of the preview.
-const PREVIEW_ROWS: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -107,14 +104,10 @@ impl ExportDialog {
         self.refresh_preview(rs);
     }
 
-    /// The first rows only, so a big export stays fast.
+    /// The start only, so a big export stays fast.
     fn refresh_preview(&mut self, rs: &ResultSet) {
         let block = self.block();
-        let head = Block {
-            rows: block.rows.start..block.rows.end.min(block.rows.start + PREVIEW_ROWS),
-            cols: block.cols.clone(),
-        };
-        let mut preview = export(rs, &head, self.format, &self.options());
+        let mut preview = export::preview(rs, block, self.format, &self.options());
         if block.rows.len() > PREVIEW_ROWS {
             preview.push_str(&if self.runs_again() {
                 "… and all other rows".to_string()
@@ -291,6 +284,7 @@ impl ExportDialog {
 mod tests {
     use super::*;
     use datadam_core::domain::{Cell, ColumnMeta};
+    use datadam_core::testing::with_off_ui;
 
     fn rs() -> ResultSet {
         ResultSet {
@@ -331,7 +325,9 @@ mod tests {
 
     fn copied(d: &mut ExportDialog) -> String {
         match d.update(ExportMessage::Copy, &rs()) {
-            ExportAction::Copy(_) => export(&rs(), d.block(), d.format, &d.options()),
+            ExportAction::Copy(_) => {
+                with_off_ui(|off| export::export(&rs(), d.block(), d.format, &d.options(), off))
+            }
             _ => panic!("expected a copy"),
         }
     }
@@ -367,17 +363,14 @@ mod tests {
     fn copy_returns_full_text() {
         let mut d = dialog(None);
         let rs = rs();
-        let expected = export(
-            &rs,
-            &Block::all(&rs),
-            Format::Csv,
-            &Options {
-                header: true,
-                null: "",
-                table: "`d`.`t`".into(),
-                dialect: Dialect::MySql,
-            },
-        );
+        let options = Options {
+            header: true,
+            null: "",
+            table: "`d`.`t`".into(),
+            dialect: Dialect::MySql,
+        };
+        let expected =
+            with_off_ui(|off| export::export(&rs, &Block::all(&rs), Format::Csv, &options, off));
         assert_eq!(copied(&mut d), expected);
     }
 

@@ -7,8 +7,9 @@ use iced::widget::{Column, column, container, mouse_area, row, scrollable, space
 use iced::{Element, Fill, Font, Length, font, mouse};
 
 use crate::app::{Action, GridScroll, Menu, Message, grid_body_id, grid_header_id};
+use crate::ui::anim::Motion;
 use crate::ui::navigator::tip;
-use crate::ui::sort_icon::{self, sort_icon};
+use crate::ui::sort_icon::{self, busy_icon, sort_icon};
 use crate::ui::style;
 use crate::worker::TabId;
 use datadam_core::domain::export::Block;
@@ -37,6 +38,8 @@ pub fn result_grid<'a>(
     rs: &'a ResultSet,
     scroll: GridScroll,
     sort: Option<Sort>,
+    // Given when the rows have not followed `sort` for a while.
+    sorting: Option<Motion>,
     editable: bool,
     selection: Option<Block>,
     links: &[Option<ColumnLink>],
@@ -81,7 +84,10 @@ pub fn result_grid<'a>(
                     )
                     .width(Fill)
                     .clip(true),
-                    sort_icon(dir),
+                    match sorting.filter(|_| dir.is_some()) {
+                        Some(motion) => busy_icon(motion),
+                        None => sort_icon(dir),
+                    },
                 ]
                 .spacing(SORT_ICON_GAP);
                 tooltip(
@@ -292,15 +298,4 @@ pub(crate) fn column_widths(rs: &ResultSet, font: Font) -> Vec<f32> {
             (widest + 14.0 + SORT_ICON_GAP + sort_icon::WIDTH).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
         })
         .collect()
-}
-
-fn tsv_escape(s: &str) -> String {
-    s.replace(['\t', '\n', '\r'], " ")
-}
-
-pub fn row_to_tsv(row: &[Cell]) -> String {
-    row.iter()
-        .map(|c| tsv_escape(&c.to_clipboard()))
-        .collect::<Vec<_>>()
-        .join("\t")
 }

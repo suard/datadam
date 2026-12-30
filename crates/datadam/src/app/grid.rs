@@ -1,6 +1,5 @@
 //! The result grid: selecting cells, copying, sorting and scrolling.
 
-use super::exporting::Export;
 use super::*;
 
 pub fn grid_header_id(tab: TabId) -> Id {
@@ -121,8 +120,10 @@ impl App {
         else {
             return Task::none();
         };
-        let export = Export {
-            rs: rs.clone(),
+        let label = format!("{} as TSV", block.size_label());
+        let what = TextOf::Block {
+            result: rs.clone(),
+            block,
             format: export::Format::Tsv,
             options: export::Options {
                 header: false,
@@ -130,10 +131,33 @@ impl App {
                 table: String::new(),
                 dialect: self.dialect(conn),
             },
-            block,
+            line_break: true,
         };
-        let what = format!("{} as TSV", export.block.size_label());
-        self.copy_export(export, true, what, None)
+        self.copy_text_of(what, label, None)
+    }
+
+    pub(super) fn copy_cell(&mut self, tab: TabId, row: usize, col: usize) -> Task<Message> {
+        let Some(cell) = self.shown_rows(tab).and_then(|rows| rows.cell(row, col)) else {
+            return Task::none();
+        };
+        let what = TextOf::Cell(cell.clone());
+        self.copy_text_of(what, "Cell value".into(), None)
+    }
+
+    pub(super) fn copy_row(&mut self, tab: TabId, row: usize) -> Task<Message> {
+        let Some(rows) = self.shown_rows(tab).filter(|rows| row < rows.len()) else {
+            return Task::none();
+        };
+        let what = TextOf::Row {
+            rows: rows.clone(),
+            row,
+        };
+        self.copy_text_of(what, "Row as TSV".into(), None)
+    }
+
+    /// The rows of the result that a tab shows.
+    pub fn shown_rows(&self, tab: TabId) -> Option<&Rows> {
+        Some(&self.tab(tab)?.kind.query()?.selected_result()?.rows)
     }
 
     pub(super) fn copy_result(&mut self, tab: TabId) -> Task<Message> {
@@ -157,14 +181,15 @@ impl App {
         {
             return self.start_whole_export(tab, None, export::Format::Tsv, options);
         }
-        let export = Export {
+        let label = format!("{} row(s) as TSV, with header", rs.rows.len());
+        let what = TextOf::Block {
             block: Block::all(rs),
-            rs: rs.clone(),
+            result: rs.clone(),
             format: export::Format::Tsv,
             options,
+            line_break: false,
         };
-        let what = format!("{} row(s) as TSV, with header", export.rs.rows.len());
-        self.copy_export(export, false, what, Some(CopyTarget::Result(tab)))
+        self.copy_text_of(what, label, Some(CopyTarget::Result(tab)))
     }
 
     pub(super) fn select_result(&mut self, tab: TabId, i: usize) -> Task<Message> {
@@ -221,17 +246,83 @@ impl App {
             }
             TabKind::Sql(s) => {
                 let q = &mut s.query;
-                if q.running {
+                if q.running || q.results.is_empty() {
                     return Task::none();
                 }
-                let sort = next_sort(q.sort, column);
-                q.sort_by(sort);
-                q.scroll = GridScroll::default();
-                return reset_grid_scroll(tab);
+                q.sort = next_sort(q.sort, column);
+                if q.sort.is_none() {
+                    q.clear_sort();
+                    self.reordered(tab);
+                } else {
+                    self.sort_next(tab);
+                }
             }
             TabKind::Structure(_) | TabKind::Relations(_) => {}
         }
         Task::none()
+    }
+
+    /// Asks the worker for the order that the header shows, one at a time.
+    fn sort_next(&mut self, tab: TabId) {
+        let now = self.motion.now;
+        let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) else {
+            return;
+        };
+        let Some((rows, sort)) = q.next_job() else {
+            return;
+        };
+        q.sort_out = Some(now);
+        let generation = q.generation;
+        self.send(Request::Sort {
+            tab,
+            generation,
+            rows,
+            sort,
+        });
+    }
+
+    /// The worker is done with a sort. By now the tab can show other rows, or
+    /// want another order.
+    pub(super) fn sorted(
+        &mut self,
+        tab: TabId,
+        generation: u64,
+        sort: Sort,
+        rows: Result<Rows, String>,
+    ) {
+        let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) else {
+            return;
+        };
+        q.sort_out = None;
+        let wanted = q.generation == generation && q.sort == Some(sort);
+        match rows {
+            Ok(rows) if wanted => {
+                q.apply_sort(sort, rows);
+                self.reordered(tab);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if wanted {
+                    // The header says how the rows are, and it is not tried
+                    // again and again.
+                    q.sort = q.applied;
+                }
+                self.log(format!("Sorting failed: {e}"));
+                self.toast(ToastKind::Error, "Sorting failed", e);
+            }
+        }
+        self.sort_next(tab);
+    }
+
+    /// The rows of a tab are in another order: it shows the first ones, and a
+    /// menu for one of them would now be for another.
+    fn reordered(&mut self, tab: TabId) {
+        if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
+            q.scroll = GridScroll::default();
+        }
+        let of_tab = |menu: &Menu| matches!(menu, Menu::Cell { tab: of, .. } if *of == tab);
+        self.menu.take_if(|open| of_tab(&open.menu));
+        self.tasks.push(reset_grid_scroll(tab));
     }
 
     pub(super) fn grid_header_scrolled(&mut self, tab: TabId, x: f32) -> Task<Message> {
@@ -289,11 +380,5 @@ impl App {
     pub(super) fn active_query_mut(&mut self) -> Option<&mut QueryState> {
         let id = self.active_tab?;
         self.tab_mut(id)?.kind.query_mut()
-    }
-
-    pub fn cell_texts(&self, tab: TabId, row: usize, col: usize) -> Option<(String, String)> {
-        let rs = self.tab(tab)?.kind.query()?.selected_result()?;
-        let cells = rs.rows.row(row)?;
-        Some((cells.get(col)?.to_clipboard(), row_to_tsv(cells)))
     }
 }

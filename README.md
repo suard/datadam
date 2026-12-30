@@ -391,7 +391,7 @@ crates/
 │       │                ReleaseSource, Installer
 │       ├── error.rs     DbError, SecretError, ConfigError, UpdateError
 │       └── testing.rs   in-memory fakes of the ports (feature test-support)
-├── datadam-worker/      owns the ports and does the app's I/O off the UI thread; no UI
+├── datadam-worker/      owns the ports, does the app's I/O and long jobs on results off the UI thread; no UI
 ├── datadam-mysql/       Database + Connector for MySQL/MariaDB (mysql_async)
 ├── datadam-postgres/    Database + Connector for PostgreSQL (tokio-postgres)
 ├── datadam-infra/       SecretStore (OS keychain, and on macOS a file

@@ -1,6 +1,7 @@
 //! Background worker: it owns the ports, and all database I/O runs as async
-//! tasks on the tokio runtime, so the UI thread never blocks. The UI sends
-//! [`Request`]s and gets a [`Response`] back as a message.
+//! tasks on the tokio runtime, so the UI thread never blocks. Work on many rows
+//! is in `jobs`. The UI sends [`Request`]s and gets a [`Response`] back as a
+//! message.
 //!
 //! What has to happen before the window opens is in [`Start`] and
 //! [`before_start`].
@@ -11,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datadam_core::domain::{
-    AppConfig, Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Schema,
-    ServerError, ServerInfo, Settings, TableInfo, TableProps, TableStructure,
+    AppConfig, Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Rows, Schema,
+    ServerError, ServerInfo, Settings, Sort, TableInfo, TableProps, TableStructure,
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sql};
 use datadam_core::domain::{Progress, Release, Version};
@@ -21,6 +22,7 @@ use datadam_core::ports::{
     Connector, Database, ExportFiles, Installer, Ports, ReleaseSource, SecretStore, Session,
 };
 use datadam_core::usecase::export_all::{ExportJob, Exported, export_all};
+use datadam_core::usecase::paging::goes_on;
 use datadam_core::usecase::row_graph::{Answer, Lookup, LookupError, Wanted};
 use datadam_core::usecase::run::check_table_select;
 use datadam_core::usecase::update;
@@ -30,10 +32,12 @@ use futures_util::future::join_all;
 use saving::Saving;
 
 mod connector;
+mod jobs;
 mod saving;
 mod start;
 
 pub use connector::DriverConnector;
+pub use jobs::TextOf;
 pub use saving::Saved;
 pub use start::{First, Start, before_start};
 
@@ -105,6 +109,23 @@ pub enum Request {
         not_on_new: Option<String>,
         /// Gets the first rows while the others come in.
         first: Arc<FirstRows>,
+        /// The rows there are, when it is asked for more.
+        after: Option<Rows>,
+    },
+    /// Sorts the rows of a tab. `generation` comes back in the answer, which
+    /// says whether they are still shown.
+    Sort {
+        tab: TabId,
+        generation: u64,
+        rows: Rows,
+        sort: Sort,
+    },
+    /// Makes a text to copy. `number` and `label` come back in the answer.
+    MakeText {
+        number: u64,
+        what: TextOf,
+        /// What it is, for the notification.
+        label: String,
     },
     /// Commits (`commit`) or rolls back the transaction of a tab's session.
     EndTransaction {
@@ -249,6 +270,21 @@ pub enum Response {
         /// Where the tab's session is now. `None` when nothing was run on one,
         /// and for PostgreSQL.
         session_database: Option<SessionDatabase>,
+        /// Whether the rows it was asked for more `after` are still the first
+        /// ones.
+        goes_on: bool,
+    },
+    Sorted {
+        tab: TabId,
+        generation: u64,
+        sort: Sort,
+        rows: Result<Rows, String>,
+    },
+    TextMade {
+        number: u64,
+        label: String,
+        /// With its number of characters.
+        text: Result<(String, usize), String>,
     },
     Exported {
         tab: TabId,
@@ -887,6 +923,7 @@ async fn handle(req: Request, env: Env) -> Response {
             begin,
             not_on_new,
             first,
+            after,
         } => {
             let result = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
@@ -897,6 +934,15 @@ async fn handle(req: Request, env: Env) -> Response {
                 Ok(measured(sets))
             }
             .await;
+            let goes_on = match (after, &result) {
+                (Some(old), Ok(new)) => {
+                    let new = new.clone();
+                    // Without an answer they may have changed place.
+                    let same = jobs::run(move |off| goes_on(&old, &new, off)).await;
+                    same.unwrap_or(false)
+                }
+                _ => true,
+            };
             let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
             let session_database = session_database(
                 &conns,
@@ -914,8 +960,29 @@ async fn handle(req: Request, env: Env) -> Response {
                 lost_session,
                 in_transaction,
                 session_database,
+                goes_on,
             }
         }
+        Request::Sort {
+            tab,
+            generation,
+            rows,
+            sort,
+        } => Response::Sorted {
+            tab,
+            generation,
+            sort,
+            rows: jobs::sort(rows, sort).await,
+        },
+        Request::MakeText {
+            number,
+            what,
+            label,
+        } => Response::TextMade {
+            number,
+            label,
+            text: jobs::make_text(what).await,
+        },
         Request::ExportAll {
             conn,
             tab,
@@ -1003,6 +1070,7 @@ async fn handle(req: Request, env: Env) -> Response {
                 lost_session: false,
                 in_transaction: None,
                 session_database: None,
+                goes_on: true,
             }
         }
         Request::FetchRow {
@@ -1343,6 +1411,7 @@ mod tests {
                 begin: false,
                 not_on_new: None,
                 first: Arc::default(),
+                after: None,
             };
             worker.run(run).await;
         }
@@ -1522,6 +1591,7 @@ mod tests {
             begin,
             not_on_new: None,
             first: Arc::default(),
+            after: None,
         }
     }
 
@@ -1763,6 +1833,33 @@ mod tests {
         ));
         worker.run(execute(cfg.id, 1, "SELECT 3", false)).await;
         assert_eq!(*db.sessions.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn asking_for_more_says_whether_the_rows_go_on() {
+        let rows = |values: &[&str]| -> Rows {
+            let row = |v: &&str| vec![Cell::Text((*v).into())];
+            values.iter().map(row).collect::<Vec<_>>().into()
+        };
+        let mut db = FakeDatabase::default();
+        db.result.rows = rows(&["1", "2", "3"]);
+        let (worker, _, _) = worker(&Arc::new(db));
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        for (old, expect) in [
+            (None, true),
+            (Some(rows(&["1", "2"])), true),
+            (Some(rows(&["2", "1"])), false),
+        ] {
+            let mut request = execute(cfg.id, 1, "SELECT 1", false);
+            if let Request::Execute { after, .. } = &mut request {
+                *after = old;
+            }
+            let Response::QueryDone { goes_on, .. } = worker.run(request).await else {
+                panic!("another answer");
+            };
+            assert_eq!(goes_on, expect);
+        }
     }
 
     #[tokio::test]

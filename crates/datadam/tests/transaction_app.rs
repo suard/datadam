@@ -59,6 +59,7 @@ fn run_ok(app: &mut App, tab: u64, sql: &str) {
         lost_session: false,
         in_transaction: None,
         session_database: None,
+        goes_on: true,
     }));
 }
 
@@ -98,6 +99,7 @@ fn a_write_in_manual_mode_opens_a_transaction() {
         lost_session: false,
         in_transaction: None,
         session_database: None,
+        goes_on: true,
     }));
     let s = sql(&app, tab);
     assert!(s.tx.open);
@@ -196,6 +198,7 @@ fn a_lost_session_ends_the_transaction() {
         lost_session: true,
         in_transaction: None,
         session_database: None,
+        goes_on: true,
     }));
     assert!(!sql(&app, tab).tx.open);
     assert!(
@@ -277,6 +280,7 @@ fn run_done(app: &mut App, tab: u64, sql: &str, ok: bool, in_transaction: Option
         lost_session: false,
         in_transaction,
         session_database: None,
+        goes_on: true,
     }));
 }
 

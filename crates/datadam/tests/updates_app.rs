@@ -240,6 +240,7 @@ fn write_in(app: &mut App, tab: u64) {
             lost_session: false,
             in_transaction: Some(true),
             session_database: None,
+            goes_on: true,
         },
     );
     assert!(has_open_transaction(app, tab));

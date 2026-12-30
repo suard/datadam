@@ -158,8 +158,13 @@ pub struct QueryState {
     pub scroll: GridScroll,
     /// When the last run finished (flash, count-up, fade-in, shake).
     pub finished: Option<Instant>,
-    /// Client-side sort of the selected result (SQL tabs).
+    /// Client-side sort of the selected result (SQL tabs), as the header shows
+    /// it: the rows follow when the worker has sorted them.
     pub sort: Option<Sort>,
+    /// The order the rows are in.
+    pub(super) applied: Option<Sort>,
+    /// When the sort that the worker is busy with was asked for.
+    pub(super) sort_out: Option<Instant>,
     /// Selected block of cells in the shown result.
     pub selection: Option<GridSelection>,
     /// [`App::settings_number`] when the last run was asked for, and that of
@@ -187,6 +192,9 @@ impl GridSelection {
     }
 }
 
+/// Before this a sort is not shown to be busy: that would only flicker.
+const SORT_TAKES_LONG: Duration = Duration::from_millis(150);
+
 /// Next step when a column header is clicked: ascending → descending → off.
 pub(super) fn next_sort(current: Option<Sort>, column: usize) -> Option<Sort> {
     match current {
@@ -209,7 +217,7 @@ impl QueryState {
         self.error = None;
         self.first = None;
         self.doing = Doing::Run;
-        self.changed();
+        self.clear_sort();
     }
 
     /// What the last run failed with, as the server said it.
@@ -265,7 +273,6 @@ impl QueryState {
             self.set_results(vec![set]);
             self.selection = selection;
         } else {
-            self.clear_sort();
             self.selected = 0;
             self.scroll = GridScroll::default();
             self.finished = Some(now);
@@ -285,12 +292,13 @@ impl QueryState {
     pub(super) fn show_result(&mut self, i: usize) {
         self.clear_sort();
         self.selected = i;
-        self.changed();
     }
 
     /// Replaces the results with those of a finished run.
     pub(super) fn set_results(&mut self, sets: Vec<ResultSet>) {
         self.results = sets.into_iter().map(Arc::new).collect();
+        self.sort = None;
+        self.applied = None;
         self.loaded_with = self.asked_with;
         self.changed();
     }
@@ -307,28 +315,42 @@ impl QueryState {
         self.selected.min(self.results.len().saturating_sub(1))
     }
 
-    /// Sorts the shown result on the client, or restores the server order.
-    pub(super) fn sort_by(&mut self, sort: Option<Sort>) {
-        let i = self.selected_index();
-        let Some(rs) = self.results.get_mut(i) else {
-            return;
-        };
-        let rows = match sort {
-            Some(sort) => rs.rows.sorted(sort),
-            None => rs.rows.unsorted(),
-        };
-        // An export that is still reading the old order keeps it.
-        Arc::make_mut(rs).rows = rows;
-        self.sort = sort;
-        self.changed();
+    /// The rows to sort now, and how: those of the shown result, unless they are
+    /// in the order of the header or the worker is still busy with a sort.
+    pub(super) fn next_job(&self) -> Option<(Rows, Sort)> {
+        let sort = self.sort.filter(|_| self.sort != self.applied)?;
+        let rows = &self.selected_result()?.rows;
+        self.sort_out.is_none().then(|| (rows.clone(), sort))
+    }
+
+    /// Shows the rows as the worker sorted them.
+    pub(super) fn apply_sort(&mut self, sort: Sort, rows: Rows) {
+        self.reorder(|_| rows);
+        self.applied = Some(sort);
     }
 
     /// Forgets the client-side sort, putting the shown result back in server order.
     pub(super) fn clear_sort(&mut self) {
-        if self.sort.is_some() {
-            self.sort_by(None);
-        }
+        self.reorder(Rows::unsorted);
         self.sort = None;
+        self.applied = None;
+    }
+
+    fn reorder(&mut self, order: impl FnOnce(&Rows) -> Rows) {
+        let i = self.selected_index();
+        if let Some(rs) = self.results.get_mut(i) {
+            let rows = order(&rs.rows);
+            // An export that is still reading the old order keeps it.
+            Arc::make_mut(rs).rows = rows;
+        }
+        self.changed();
+    }
+
+    /// Whether the rows have not followed the header for so long that it has to
+    /// show that.
+    pub fn sort_takes_long(&self, now: Instant) -> bool {
+        let long = |out| now.saturating_duration_since(out) >= SORT_TAKES_LONG;
+        self.sort != self.applied && self.sort_out.is_some_and(long)
     }
 
     pub fn selected_result(&self) -> Option<&Arc<ResultSet>> {
@@ -493,8 +515,13 @@ impl TabKind {
         }
     }
 
-    /// Waiting for the worker: a query, the structure or related rows.
+    /// Waiting for the worker: also for a sort.
     pub fn is_busy(&self) -> bool {
+        self.is_loading() || self.query().is_some_and(|q| q.sort_out.is_some())
+    }
+
+    /// Waiting for the server: a query, the structure or related rows.
+    pub fn is_loading(&self) -> bool {
         match self {
             TabKind::Structure(s) => s.is_loading(),
             TabKind::Relations(r) => r.is_loading(),
@@ -664,6 +691,12 @@ pub struct PendingRun {
 mod tests {
     use super::*;
     use datadam_core::domain::Cell;
+    use datadam_core::testing::with_off_ui;
+
+    /// The shown rows as the worker sorts them.
+    fn sorted(q: &QueryState, sort: Sort) -> Rows {
+        with_off_ui(|off| q.results[0].rows.sorted(sort, off))
+    }
 
     #[test]
     pub(super) fn selection_block_any_direction() {
@@ -703,10 +736,11 @@ mod tests {
             }),
             ..QueryState::default()
         };
-        q.sort_by(Some(Sort {
+        let sort = Sort {
             column: 0,
             descending: false,
-        }));
+        };
+        q.apply_sort(sort, sorted(&q, sort));
         assert_eq!(q.selection, None);
         q.selection = Some(GridSelection {
             anchor: (0, 0),
@@ -735,10 +769,11 @@ mod tests {
             ..QueryState::default()
         };
         let mut seen = vec![q.generation];
-        q.sort_by(Some(Sort {
+        let sort = Sort {
             column: 0,
             descending: true,
-        }));
+        };
+        q.apply_sort(sort, sorted(&q, sort));
         seen.push(q.generation);
         q.clear_sort();
         seen.push(q.generation);

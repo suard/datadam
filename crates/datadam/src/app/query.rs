@@ -138,6 +138,7 @@ impl App {
                     lost_session: false,
                     in_transaction: None,
                     session_database: None,
+                    goes_on: true,
                 });
             }
             RunDecision::Confirm { writes, unbounded } => {
@@ -196,6 +197,7 @@ impl App {
             begin,
             not_on_new,
             first,
+            after: None,
         };
         self.dispatch(conn, req);
     }
@@ -238,9 +240,11 @@ impl App {
         let Some((conn, not_on_new)) = self.can_ask_again(tab) else {
             return;
         };
+        let mut after = None;
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
             q.start_beside(Doing::More);
             q.ran = Some(ran.clone());
+            after = q.selected_result().map(|rs| rs.rows.clone());
         }
         self.send(Request::Execute {
             conn,
@@ -251,6 +255,7 @@ impl App {
             begin: false,
             not_on_new,
             first: Arc::default(),
+            after,
         });
     }
 
@@ -275,20 +280,24 @@ impl App {
         })
     }
 
-    /// The answer to [`Self::load_more_rows`].
-    pub(super) fn more_rows(&mut self, tab: TabId, result: Result<Vec<ResultSet>, ServerError>) {
+    /// The answer to [`Self::load_more_rows`]. `goes_on`: the rows that were
+    /// there are still the first ones.
+    pub(super) fn more_rows(
+        &mut self,
+        tab: TabId,
+        result: Result<Vec<ResultSet>, ServerError>,
+        goes_on: bool,
+    ) {
         let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) else {
             return;
         };
         q.running = false;
         q.doing = Doing::Run;
-        let same = match result {
+        match result {
             Ok(sets) => {
-                let starts_same = goes_on(&q.results, &sets);
-                let selection = q.selection.filter(|_| starts_same);
+                let selection = q.selection.filter(|_| goes_on);
                 q.set_results(sets);
                 q.selection = selection;
-                starts_same
             }
             Err(e) => {
                 // What is there stays, and it is not asked again and again.
@@ -299,8 +308,8 @@ impl App {
                 self.toast(ToastKind::Error, "Could not load more rows", e.message);
                 return;
             }
-        };
-        if !same {
+        }
+        if !goes_on {
             self.toast(
                 ToastKind::Info,
                 "The rows changed place",
@@ -423,6 +432,7 @@ mod tests {
             lost_session: false,
             in_transaction: None,
             session_database: None,
+            goes_on: true,
         })
     }
 
@@ -527,7 +537,11 @@ mod tests {
             rows: other.into(),
             ..set(0)
         };
-        let _ = app.update(done(tab, Ok(vec![other])));
+        let mut answer = done(tab, Ok(vec![other]));
+        if let Message::Worker(Response::QueryDone { goes_on, .. }) = &mut answer {
+            *goes_on = false;
+        }
+        let _ = app.update(answer);
         assert_eq!(app.toasts.last().unwrap().title, "The rows changed place");
     }
 

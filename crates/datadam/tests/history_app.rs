@@ -48,6 +48,7 @@ fn load(app: &mut App, tab: u64) {
     };
     let _ = app.update(Message::Worker(Response::QueryDone {
         session_database: None,
+        goes_on: true,
         tab,
         sql: "SELECT".into(),
         result: Ok(vec![ResultSet {

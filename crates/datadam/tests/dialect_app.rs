@@ -58,6 +58,7 @@ fn orders_tab(app: &mut App, id: ConnId) -> u64 {
         lost_session: false,
         in_transaction: None,
         session_database: None,
+        goes_on: true,
     }));
     tab
 }

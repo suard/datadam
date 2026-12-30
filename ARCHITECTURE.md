@@ -15,8 +15,9 @@ add a crate, a dependency or a new kind of I/O.
   encrypted passwords), `ConfigStore` and `SettingsStore` (JSON files),
   `ReleaseSource` and `Installer` (updating Datadam itself), and `ExportFiles`
   (exports that are written while the query runs).
-- `datadam-worker`: the worker. It owns the ports, does the app's I/O off the UI
-  thread (`Request` in, `Response` out) and reads what the app starts with.
+- `datadam-worker`: the worker. It owns the ports, does the app's I/O and its
+  long jobs on results off the UI thread (`Request` in, `Response` out) and
+  reads what the app starts with.
   `DriverConnector` is here too. No UI.
 - `datadam-release`: the tool that builds and signs a release, for CI and
   developers. Never part of what users get.
@@ -53,6 +54,11 @@ first, and an update to this file.
    `before_start`, which installs a version that waits, and `Start::load`, which
    reads what the app starts with. Both may block. `crates/datadam/clippy.toml`
    refuses the usual blocking calls in the app; an `#[allow]` there says why.
+   Nor does `update` or `view` go through all rows of a result: there can be a
+   million. What does, such as `Rows::iter`, `Rows::sorted` and `export`, needs an
+   `&OffUi`, which only the jobs of the worker get (`jobs.rs`), so in the app it
+   does not compile. `clippy.toml` refuses `off_ui`, which makes one. Do not add
+   a way around it, nor a loop with `Rows::row` over all rows.
 6. **Only `main.rs` picks the adapters.** The worker receives them as
    `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
    holds no port. `DriverConnector` in the worker picks a database adapter by the
@@ -73,6 +79,7 @@ first, and an update to this file.
 | ask the database something new | a method on `Database` in `ports.rs`, implemented in `datadam-mysql` and `datadam-postgres`, faked in `testing.rs` |
 | talk to a new outside system | a new port in `ports.rs`, an adapter in `datadam-infra` (or a new crate), wired in `main.rs` |
 | do I/O or other blocking work for the app | a `Request` and its `Response` in `datadam-worker` |
+| sort, copy or compare rows, or anything else that takes longer with more rows | a job in `jobs.rs` of `datadam-worker`; what is needed in every frame is worked out when the `Rows` are made |
 | change what is on screen | `crates/datadam/src/ui/` |
 | react to a click or key | the topic module in `crates/datadam/src/app/` |
 | change when Datadam checks, downloads, installs or restarts for an update | `usecase/update.rs` in `datadam-core` |

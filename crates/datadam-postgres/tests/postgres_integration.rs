@@ -19,7 +19,7 @@ use datadam_core::domain::failure::explain;
 use datadam_core::domain::sql;
 use datadam_core::domain::{
     Cell, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect, DriverKind, EditValue,
-    FirstRows, ForeignKey, ResultSet, RowEdit, RowKey, TableKind,
+    FirstRows, ForeignKey, ResultSet, RowEdit, RowKey, TableKind, off_ui,
 };
 use datadam_core::error::{DbError, ExportError};
 use datadam_core::ports::{Connector, Database, RowSink, Session};
@@ -699,8 +699,9 @@ async fn names_are_quoted_when_the_server_needs_it() {
     let words = "SELECT word FROM pg_get_keywords()";
     let sets = conn.execute(words, Some(S), 5_000).await.unwrap();
     let mut wrong = Vec::new();
-    for row in sets[0].rows.iter() {
-        let word = shown(row).remove(0).to_string();
+    let rows = &sets[0].rows;
+    for row in 0..rows.len() {
+        let word = rows.cell(row, 0).unwrap().to_clipboard();
         let quoted = Dialect::Postgres.quote_ident(&word);
         let ident = Dialect::Postgres.ident(&word);
         let sql = format!("SELECT {ident} FROM (SELECT 42 AS {quoted}) t");
@@ -2069,7 +2070,8 @@ async fn the_server_limits_the_rows() {
         ("SELECT id FROM t ORDER BY id FOR UPDATE", "1 2 3 +"),
     ] {
         let set = run(sql).await;
-        let mut found: Vec<String> = set.rows.iter().map(|r| shown(r)[0].clone()).collect();
+        let first = |row: &[Cell]| shown(row)[0].clone();
+        let mut found: Vec<String> = off_ui(|off| set.rows.iter(off).map(first).collect());
         if set.truncated {
             found.push("+".into());
         }

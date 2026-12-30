@@ -30,6 +30,7 @@ fn failed(driver: DriverKind, sql: &str, e: ServerError) -> Window {
         lost_session: false,
         in_transaction: Some(false),
         session_database: None,
+        goes_on: true,
     }));
     Window::new(app, (1280.0, 800.0))
 }

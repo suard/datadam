@@ -19,7 +19,7 @@ use datadam_core::domain::{
     Cell, ColumnOrigin, Dialect, EditValue, FirstRows, ForeignKey, ResultSet, RowEdit, RowKey,
     TableKind,
 };
-use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
+use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind, Rows, off_ui};
 use datadam_core::error::{DbError, ExportError};
 use datadam_core::ports::{Connector, Database, RowSink};
 use datadam_mysql::MySqlConnector;
@@ -333,8 +333,11 @@ async fn names_are_quoted_when_the_server_needs_it() {
     let sets = conn.execute(words, None, 5_000).await.expect("keywords");
     let mut wrong = Vec::new();
     let mut tried = 0;
-    for row in sets[0].rows.iter() {
-        let Cell::Text(word) = &row[0] else { continue };
+    let rows = &sets[0].rows;
+    for row in 0..rows.len() {
+        let Some(Cell::Text(word)) = rows.cell(row, 0) else {
+            continue;
+        };
         // MariaDB lists its operators too.
         if !word.starts_with(|c: char| c.is_ascii_alphabetic()) {
             continue;
@@ -746,20 +749,20 @@ async fn asking_for_the_database_leaves_no_trace_in_the_session() {
     .await
     .expect("setup");
     let s = conn.open_session().await.expect("session");
+    let texts = |rows: &Rows| -> Vec<Vec<String>> {
+        let row = |row: &[Cell]| row.iter().map(Cell::to_clipboard).collect();
+        off_ui(|off| rows.iter(off).map(row).collect())
+    };
     let run = async |sql: &str| {
         let sets = s.execute(sql, Some("datadam_trace"), 100).await;
         let sets = sets.unwrap_or_else(|e| panic!("{sql}: {e}"));
         let last = sets.last().unwrap();
-        let rows = last.rows.iter();
-        rows.map(|r| r.iter().map(Cell::to_clipboard).collect::<Vec<_>>())
-            .collect::<Vec<_>>()
+        texts(&last.rows)
     };
     let read = async |sql: &str| {
         // Not through `run`: that chooses the database first.
         let sets = s.execute(sql, None, 100).await.unwrap();
-        let rows = sets[0].rows.iter();
-        rows.map(|r| r.iter().map(Cell::to_clipboard).collect::<Vec<_>>())
-            .collect::<Vec<_>>()
+        texts(&sets[0].rows)
     };
     for statement in [
         "SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 1",

@@ -115,17 +115,18 @@ pub enum Message {
     CopyDdl(TabId),
     /// Count the rows of a Structure tab's table exactly.
     CountRows(TabId),
-    CopyResult(TabId),
-    /// The text of [`App::copy_export`] number `number` is there.
-    CopyReady {
-        number: u64,
-        /// What it is, for the notification.
-        what: String,
-        /// The button that was used.
-        target: Option<CopyTarget>,
-        /// With its number of characters.
-        text: Result<(String, usize), String>,
+    /// Copies one cell of a result.
+    CopyCell {
+        tab: TabId,
+        row: usize,
+        col: usize,
     },
+    /// Copies one row of a result as TSV.
+    CopyRow {
+        tab: TabId,
+        row: usize,
+    },
+    CopyResult(TabId),
     PaneResized(pane_grid::ResizeEvent),
     Toggle(Node),
     Select(Node),

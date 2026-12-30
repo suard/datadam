@@ -1,7 +1,7 @@
 //! Copying rows: the text is written in the background, and must be the text
 //! of the rows and the moment the user chose.
 
-use datadam::app::{Action, App, Message};
+use datadam::app::{Action, App, Menu, Message};
 use datadam::ui::export_dialog::{ExportMessage, Scope};
 use datadam::worker::Response;
 use datadam_core::domain::export::Format;
@@ -9,11 +9,9 @@ use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, Resul
 use datadam_core::ports::Database;
 use datadam_core::testing::FakeDatabase;
 use iced::Task;
-use iced::futures::StreamExt;
-use iced_test::runtime::{Action as Effect, clipboard, task};
 
 mod window;
-use window::app_with;
+use window::{Window, app_with, run};
 
 /// An app with an SQL tab that shows two rows.
 fn app() -> (App, u64) {
@@ -49,36 +47,19 @@ fn app() -> (App, u64) {
         lost_session: false,
         in_transaction: None,
         session_database: None,
+        goes_on: true,
     }));
     app.toasts.clear();
     (app, tab)
 }
 
-/// Runs a task to its end: the messages it sends and what it puts on the
-/// clipboard.
-async fn run(task: Task<Message>) -> (Vec<Message>, Vec<String>) {
-    let (mut messages, mut copied) = (Vec::new(), Vec::new());
-    if let Some(mut effects) = task::into_stream(task) {
-        while let Some(effect) = effects.next().await {
-            match effect {
-                Effect::Output(message) => messages.push(message),
-                Effect::Clipboard(clipboard::Action::Write { contents, .. }) => {
-                    copied.push(contents);
-                }
-                _ => {}
-            }
-        }
-    }
-    (messages, copied)
-}
-
 /// What is on the clipboard after `task`.
 async fn copied(app: &mut App, task: Task<Message>) -> Vec<String> {
-    let (messages, mut copied) = run(task).await;
-    for message in messages {
-        copied.extend(run(app.update(message)).await.1);
+    let mut done = run(task).await;
+    for message in done.messages {
+        done.copied.extend(run(app.update(message)).await.copied);
     }
-    copied
+    done.copied
 }
 
 #[tokio::test]
@@ -137,10 +118,51 @@ async fn a_late_copy_does_not_replace_a_newer_one() {
 }
 
 #[tokio::test]
+async fn the_menu_of_a_cell_copies_its_value_or_its_row() {
+    let (app, tab) = app();
+    let mut window = Window::new(app, (1200.0, 700.0));
+    for (row, col, entry, expect) in [
+        (1, 1, "Copy value", "a\tb"),
+        (0, 1, "Copy value", "NULL"),
+        (1, 1, "Copy row (TSV)", "1\ta b"),
+    ] {
+        let menu = Menu::Cell { tab, row, col };
+        let _ = window.app.update(Message::ShowMenu(menu));
+        window.tasks.clear();
+        window.click(entry);
+        assert!(window.app.menu.is_none());
+        let mut done = Vec::new();
+        for task in std::mem::take(&mut window.tasks) {
+            done.extend(copied(&mut window.app, task).await);
+        }
+        assert_eq!(done, [expect], "{entry}");
+    }
+}
+
+/// The text of the first copy is there last.
+#[tokio::test]
+async fn a_newer_copy_wins() {
+    let (mut app, tab) = app();
+    let first = run(app.update(Message::CopyResult(tab))).await;
+    let _ = app.update(Message::SelectAll);
+    let second = run(app.update(Message::CopySelection)).await;
+    let mut copied = Vec::new();
+    for message in [second.messages, first.messages].concat() {
+        copied.extend(run(app.update(message)).await.copied);
+    }
+    assert_eq!(copied, ["2\t\n1\ta b\n"]);
+    assert_eq!(app.toasts.len(), 1);
+    assert!(app.copied.is_none(), "the button of the first says nothing");
+}
+
+#[tokio::test]
 async fn a_copy_has_the_rows_from_when_it_was_asked_for() {
     let (mut app, tab) = app();
     let task = app.update(Message::CopyResult(tab));
-    let _ = app.update(Message::SortColumn(tab, 0));
+    let sort = app.update(Message::SortColumn(tab, 0));
+    for message in run(sort).await.messages {
+        let _ = app.update(message);
+    }
     let shown = app.update(Message::OpenExport(tab));
     drop(shown);
     let preview = app.export_dialog.as_ref().unwrap().preview.text();

@@ -45,6 +45,7 @@ fn window() -> Window {
         lost_session: false,
         in_transaction: Some(false),
         session_database: None,
+        goes_on: true,
     }));
     Window::new(app, (1200.0, 700.0))
 }

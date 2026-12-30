@@ -490,6 +490,17 @@ impl App {
                 let task = self.exported(tab, result);
                 self.tasks.push(task);
             }
+            Response::Sorted {
+                tab,
+                generation,
+                sort,
+                rows,
+            } => self.sorted(tab, generation, sort, rows),
+            Response::TextMade {
+                number,
+                label,
+                text,
+            } => self.text_made(number, &label, text),
             Response::QueryDone {
                 tab,
                 sql,
@@ -497,6 +508,7 @@ impl App {
                 lost_session,
                 in_transaction,
                 session_database,
+                goes_on,
             } => {
                 self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
                 let now = self.motion.now;
@@ -520,7 +532,7 @@ impl App {
                 };
                 if matches!(t.kind.query(), Some(q) if matches!(q.doing, Doing::More)) {
                     t.unseen = false;
-                    self.more_rows(tab, result);
+                    self.more_rows(tab, result, goes_on);
                     return;
                 }
                 // A data tab in view shows its new rows itself (e.g. after a
@@ -560,7 +572,6 @@ impl App {
                             format!("{affected} row(s) affected")
                         };
                         let n = sets.len();
-                        query.sort = None;
                         query.set_results(sets);
                         query.selection = selection;
                         query.error = None;

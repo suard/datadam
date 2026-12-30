@@ -55,6 +55,7 @@ fn finish(app: &mut App, tab: u64, sql: &str, in_transaction: bool) {
         lost_session: false,
         in_transaction: Some(in_transaction),
         session_database: None,
+        goes_on: true,
     }));
 }
 

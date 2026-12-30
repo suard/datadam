@@ -3,8 +3,10 @@
 
 use iced::mouse;
 use iced::widget::canvas::{Canvas, Frame, Geometry, Path, Program};
+use iced::widget::container;
 use iced::{Element, Point, Rectangle, Renderer, Theme};
 
+use crate::ui::anim::{self, Motion};
 use crate::ui::style;
 
 pub const WIDTH: f32 = 10.0;
@@ -19,6 +21,13 @@ pub fn sort_icon<'a, M: 'a>(descending: Option<bool>) -> Element<'a, M> {
     Canvas::new(SortIcon { descending })
         .width(WIDTH)
         .height(HEIGHT)
+        .into()
+}
+
+/// What takes its place while the rows are being sorted.
+pub fn busy_icon<'a, M: 'a>(motion: Motion) -> Element<'a, M> {
+    container(anim::spinner(WIDTH, motion))
+        .center_y(HEIGHT)
         .into()
 }
 

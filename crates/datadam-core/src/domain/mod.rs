@@ -22,6 +22,6 @@ pub use edit::{EditValue, RowEdit, RowKey};
 pub use failure::ServerError;
 pub use model::*;
 pub use relations::*;
-pub use rows::{Rows, Sort};
+pub use rows::{OffUi, Rows, Sort, off_ui};
 pub use schema::{Schema, SchemaTable, TableColumn};
 pub use update::{Blocked, InvalidVersion, Progress, Release, Settings, Version};

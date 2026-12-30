@@ -268,6 +268,7 @@ fn loaded_data_tab(app: &mut App, conn: ConnId) -> u64 {
         lost_session: false,
         in_transaction: None,
         session_database: None,
+        goes_on: true,
     }));
     assert!(app.rows_editable(tab).is_ok());
     tab

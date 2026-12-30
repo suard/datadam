@@ -3,7 +3,7 @@
 
 use std::borrow::Borrow;
 
-use crate::domain::{Dialect, ResultSet, sql};
+use crate::domain::{Dialect, OffUi, ResultSet, Rows, sql};
 
 /// The rows of a query to begin with. Scrolling gets more.
 pub const FIRST_ROWS: usize = 1_000;
@@ -62,11 +62,11 @@ impl Ran {
 
 /// Whether the rows in `old` are still the first ones in `new`, which came when
 /// the query ran again. Without an `ORDER BY` they can change place.
-pub fn goes_on(old: &[impl Borrow<ResultSet>], new: &[ResultSet]) -> bool {
-    match (old, new) {
-        ([old], [new]) => {
-            let old = &old.borrow().rows;
-            old.len() <= new.rows.len() && old.iter().zip(new.rows.iter()).all(|(a, b)| a == b)
+pub fn goes_on(old: &Rows, new: &[ResultSet], off: &OffUi) -> bool {
+    match new {
+        [new] => {
+            let new = &new.rows;
+            old.len() <= new.len() && old.iter(off).zip(new.iter(off)).all(|(a, b)| a == b)
         }
         _ => false,
     }
@@ -76,6 +76,7 @@ pub fn goes_on(old: &[impl Borrow<ResultSet>], new: &[ResultSet]) -> bool {
 mod tests {
     use super::*;
     use crate::domain::Cell;
+    use crate::testing::with_off_ui;
 
     fn ran(sql: &str) -> Ran {
         Ran::new(Dialect::MySql, sql, None)
@@ -130,10 +131,11 @@ mod tests {
 
     #[test]
     fn notices_rows_that_changed_place() {
-        let old = [set(&["1", "2"], true)];
-        assert!(goes_on(&old, &[set(&["1", "2", "3"], false)]));
-        assert!(!goes_on(&old, &[set(&["2", "1", "3"], false)]));
-        assert!(!goes_on(&old, &[set(&["1"], false)]));
-        assert!(!goes_on(&old, &[]));
+        let same_start = |old: &Rows, new: &[ResultSet]| with_off_ui(|off| goes_on(old, new, off));
+        let old = set(&["1", "2"], true).rows;
+        assert!(same_start(&old, &[set(&["1", "2", "3"], false)]));
+        assert!(!same_start(&old, &[set(&["2", "1", "3"], false)]));
+        assert!(!same_start(&old, &[set(&["1"], false)]));
+        assert!(!same_start(&old, &[]));
     }
 }

@@ -39,10 +39,9 @@ use crate::ui::connection_dialog::{
 };
 use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
 use crate::ui::fk_peek::{FkPeek, PeekState};
-use crate::ui::results::row_to_tsv;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
-use crate::worker::{Request, Response, Saved, SessionDatabase, Start, TabId, Worker};
+use crate::worker::{Request, Response, Saved, SessionDatabase, Start, TabId, TextOf, Worker};
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::sql;
@@ -50,12 +49,12 @@ use datadam_core::domain::{
     AppConfig, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, FirstRows,
 };
 use datadam_core::domain::{
-    ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, Sort, TableInfo, TableProps,
+    ColumnInfo, ColumnMeta, ResultSet, RowKey, Rows, ServerInfo, Sort, TableInfo, TableProps,
     TableRelations, TableStructure,
 };
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::fk_cache::FkCache;
-use datadam_core::usecase::paging::{MAX_ROWS, Ran, goes_on};
+use datadam_core::usecase::paging::{MAX_ROWS, Ran};
 use datadam_core::usecase::passwords::{self, KeychainChange};
 use datadam_core::usecase::rows;
 use datadam_core::usecase::run::{RunDecision, decide_run};
@@ -191,6 +190,8 @@ pub struct App {
     /// Number of the last copy: one that is ready after a newer one was asked
     /// for must not replace it.
     copies: u64,
+    /// The button of that copy, which says so once the text is there.
+    copy_target: Option<CopyTarget>,
     /// When the newest log line arrived (highlight).
     pub log_at: Option<Instant>,
     /// Where the keyboard works; see [`App::active_pane`].
@@ -280,6 +281,7 @@ impl App {
             dismissed: None,
             inserted: HashMap::new(),
             copies: 0,
+            copy_target: None,
             log_at: None,
             pane: ActivePane::Navigator,
             history: history::History::default(),
@@ -351,6 +353,8 @@ impl App {
             Message::Do(_)
                 | Message::Copy(..)
                 | Message::CopyDdl(_)
+                | Message::CopyCell { .. }
+                | Message::CopyRow { .. }
                 | Message::CopyResult(_)
                 | Message::OpenExport(_)
                 | Message::CopySelection
@@ -437,12 +441,8 @@ impl App {
             Message::CountRows(tab) => self.count_rows(tab),
             Message::CopyDdl(tab) => self.copy_ddl(tab),
             Message::CopyResult(tab) => self.copy_result(tab),
-            Message::CopyReady {
-                number,
-                what,
-                target,
-                text,
-            } => self.copy_ready(number, &what, target, text),
+            Message::CopyCell { tab, row, col } => self.copy_cell(tab, row, col),
+            Message::CopyRow { tab, row } => self.copy_row(tab, row),
             Message::PeekCell { tab, row, col } => self.peek_cell(tab, row, col),
             Message::PeekFollow(col) => self.peek_follow(col),
             Message::Navigate { forward } => self.navigate(forward),

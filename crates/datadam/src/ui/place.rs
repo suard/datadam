@@ -324,7 +324,7 @@ pub fn tab_button<'a>(app: &'a App, tab: &'a Tab) -> Element<'a, Message> {
     let mut label = row![driver].spacing(6).align_y(Alignment::Center);
     // A spinner while the tab waits for the database, and a dot for results
     // that arrived while the tab was in the background.
-    if tab.kind.is_busy() {
+    if tab.kind.is_loading() {
         label = label.push(anim::spinner(12.0, app.motion));
     } else if tab.unseen {
         let pulse = app.motion.pulse(1200);

@@ -2,6 +2,8 @@
 
 mod window;
 
+use std::time::Duration;
+
 use datadam::app::{Action, Message, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
@@ -43,6 +45,7 @@ fn window() -> (Window, u64) {
         lost_session: false,
         in_transaction: Some(false),
         session_database: None,
+        goes_on: true,
     }));
     (Window::new(app, (1200.0, 700.0)), tab)
 }
@@ -77,8 +80,8 @@ fn sorted(window: &Window, tab: u64) -> Option<(usize, bool)> {
     }
 }
 
-#[test]
-fn the_icon_shows_how_a_column_is_sorted() {
+#[tokio::test]
+async fn the_icon_shows_how_a_column_is_sorted() {
     for theme in [Theme::Light, Theme::Dark] {
         let (mut window, tab) = window();
         let icon = icon_before(&mut window, LONG);
@@ -88,14 +91,35 @@ fn the_icon_shows_how_a_column_is_sorted() {
         assert!(!up.is_empty() && !down.is_empty(), "both: not sorted");
         assert!(!up.contains(&accent) && !down.contains(&accent), "muted");
 
-        let _ = window.app.update(Message::SortColumn(tab, 0));
+        window.update(Message::SortColumn(tab, 0)).await;
         let [up, down] = halves(&mut window, &theme, icon);
         assert!(up.contains(&accent) && down.is_empty(), "ascending");
 
-        let _ = window.app.update(Message::SortColumn(tab, 0));
+        window.update(Message::SortColumn(tab, 0)).await;
         let [up, down] = halves(&mut window, &theme, icon);
         assert!(up.is_empty() && down.contains(&accent), "descending");
     }
+}
+
+#[tokio::test]
+async fn a_sort_that_takes_long_shows_that_it_is_busy() {
+    let (mut window, tab) = window();
+    let theme = Theme::Light;
+    let icon = icon_before(&mut window, LONG);
+    let sort = window.app.update(Message::SortColumn(tab, 0));
+    let begun = window.app.motion.now;
+    let arrow = halves(&mut window, &theme, icon);
+    assert!(arrow[1].is_empty(), "the arrow is there at once");
+
+    let after = |ms| Message::Frame(begun + Duration::from_millis(ms));
+    let _ = window.app.update(after(149));
+    assert_eq!(halves(&mut window, &theme, icon), arrow);
+    let _ = window.app.update(after(150));
+    let [up, down] = halves(&mut window, &theme, icon);
+    assert!(!up.is_empty() && !down.is_empty(), "a spinner");
+
+    window.finish(sort).await;
+    assert_eq!(halves(&mut window, &theme, icon), arrow);
 }
 
 #[test]

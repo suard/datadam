@@ -15,13 +15,42 @@ use iced_test::core::clipboard;
 use iced_test::futures::futures::StreamExt;
 use iced_test::futures::futures::executor::block_on;
 use iced_test::runtime::user_interface::{Cache, UserInterface};
-use iced_test::runtime::{Action, task};
+use iced_test::runtime::{Action, clipboard as clipboard_task, task};
 use iced_test::selector::{Candidate, Selector};
 
 /// The app as `main.rs` makes it, with these adapters.
 pub fn app_with(ports: Ports) -> App {
     let start = Start::load(&ports);
     App::new(Worker::new(ports), start)
+}
+
+/// What a task did, besides what a [`Window`] does for it.
+#[derive(Default)]
+pub struct Done {
+    /// The answers to what the app asked, which it did not get yet.
+    pub messages: Vec<Message>,
+    /// What went to the clipboard.
+    pub copied: Vec<String>,
+    /// How many operations on widgets there were, such as scrolling.
+    pub operations: usize,
+}
+
+/// Runs a task to its end, without a window.
+pub async fn run(task: Task<Message>) -> Done {
+    let mut done = Done::default();
+    if let Some(mut actions) = task::into_stream(task) {
+        while let Some(action) = actions.next().await {
+            match action {
+                Action::Output(message) => done.messages.push(message),
+                Action::Clipboard(clipboard_task::Action::Write { contents, .. }) => {
+                    done.copied.push(contents);
+                }
+                Action::Widget(_) => done.operations += 1,
+                _ => {}
+            }
+        }
+    }
+    done
 }
 
 /// A window that keeps the widget state (hover, focus) between events, as the

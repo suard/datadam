@@ -625,12 +625,14 @@ fn query_results<'a>(
         let scroll = q.scroll;
         let selection = app.selection_block(id);
         let font = app.grid_font();
+        let sorting = q.sort_takes_long(motion.now).then_some(motion);
         let grid = container(responsive(move |size| {
             result_grid(
                 id,
                 rs,
                 scroll,
                 sort,
+                sorting,
                 editable,
                 selection.clone(),
                 &links,

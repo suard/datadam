@@ -511,6 +511,7 @@ fn ran(desk: &mut Desk, sql: &str, in_transaction: Option<bool>) {
         lost_session: false,
         in_transaction,
         session_database: None,
+        goes_on: true,
     });
 }
 
@@ -557,6 +558,7 @@ fn names_follow_the_database_of_the_session() {
         lost_session: false,
         in_transaction: None,
         session_database: Some(SessionDatabase::In(Some("stock".into()))),
+        goes_on: true,
     });
     assert!(
         desk.window.app.conns[&desk.conn]

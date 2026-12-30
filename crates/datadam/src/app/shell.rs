@@ -283,6 +283,7 @@ impl App {
 
     pub(super) fn copy(&mut self, text: String, what: &str) -> Task<Message> {
         self.copies += 1;
+        self.copy_target = None;
         self.copied_to_clipboard(what, text.chars().count());
         iced::clipboard::write(text)
     }

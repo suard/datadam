@@ -1,5 +1,6 @@
 # Nothing that blocks runs on the UI thread: files, the network and whatever
-# waits for them belong to `datadam-worker`.
+# waits for them belong to `datadam-worker`. So does what goes through all rows of
+# a result.
 disallowed-methods = [
     { path = "std::fs::read", reason = "Reading or writing a file blocks: ask the worker" },
     { path = "std::fs::read_to_string", reason = "Reading or writing a file blocks: ask the worker" },
@@ -26,6 +27,7 @@ disallowed-methods = [
     { path = "std::process::Command::spawn", reason = "Waiting for a program blocks: that is the worker's job" },
     { path = "std::net::TcpStream::connect", reason = "Connecting blocks: the worker owns everything that uses the network" },
     { path = "tokio::task::block_in_place", reason = "Waiting for a future freezes the window: send the worker a request" },
+    { path = "datadam_core::domain::off_ui", reason = "Going through all rows freezes the window: make it a job of the worker" },
     { path = "iced::futures::executor::block_on", reason = "Waiting for a future freezes the window: send the worker a request" },
 ]
 disallowed-types = [

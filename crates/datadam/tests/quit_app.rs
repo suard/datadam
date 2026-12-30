@@ -74,6 +74,7 @@ fn setup_with_transaction() -> Setup {
         lost_session: false,
         in_transaction: Some(true),
         session_database: None,
+        goes_on: true,
     }));
     assert!(s.in_transaction());
     s

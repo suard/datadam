@@ -12,14 +12,20 @@ use async_trait::async_trait;
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
     AppConfig, Blocked, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, FirstRows, ForeignKey,
-    PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, Schema, ServerInfo,
-    Settings, TableColumn, TableInfo, TableProps, TableRelations, TableStructure, Version,
+    OffUi, PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, Schema,
+    ServerInfo, Settings, TableColumn, TableInfo, TableProps, TableRelations, TableStructure,
+    Version, off_ui,
 };
 use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
 use crate::ports::{
     ConfigStore, Connector, Database, ExportFile, ExportFiles, Installer, Ports, ReleaseSource,
     RowSink, SecretStore, Session, SettingsStore,
 };
+
+/// Runs `job` with an [`OffUi`], for a test that looks at all rows.
+pub fn with_off_ui<T>(job: impl FnOnce(&OffUi) -> T) -> T {
+    off_ui(job)
+}
 
 /// Fakes for every port: no saved connections, no saved passwords, no server
 /// to connect to, and a copy of the app that cannot update itself.
@@ -476,7 +482,8 @@ impl Session for FakeSession {
                 TxEffect::None | TxEffect::Standalone => {}
             }
         }
-        let rows: Vec<Vec<Cell>> = self.result.rows.iter().map(<[Cell]>::to_vec).collect();
+        let rows: Vec<Vec<Cell>> =
+            with_off_ui(|off| self.result.rows.iter(off).map(<[Cell]>::to_vec).collect());
         for n in 1..=rows.len() {
             first.offer(Instant::now(), &self.result.columns, &rows[..n]);
         }

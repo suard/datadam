@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::domain::ResultSet;
 use crate::domain::export::{Exporter, Format, Options};
+use crate::domain::{ResultSet, off_ui};
 use crate::error::{DbError, ExportError};
 use crate::ports::{ExportFile, ExportFiles, RowSink, Session};
 
@@ -55,7 +55,8 @@ struct Sink<'a> {
 
 impl RowSink for Sink<'_> {
     fn rows(&mut self, part: &ResultSet) -> Result<(), ExportError> {
-        self.to.write(&self.exporter.part(part))?;
+        let text = off_ui(|off| self.exporter.part(part, off));
+        self.to.write(&text)?;
         let rows = part.rows.len() as u64;
         self.written.fetch_add(rows, Ordering::Relaxed);
         Ok(())

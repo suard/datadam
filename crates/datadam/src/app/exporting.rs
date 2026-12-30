@@ -1,14 +1,15 @@
 //! Exporting a result: the export dialog, saving the file, and copying rows.
-//! The text of a big result takes a while, so it is always written on a
-//! thread of its own while the app goes on.
+//! The text of a big result takes a while, so it is never made here: the
+//! worker makes what is copied, and a file is written on a thread of its own.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::ui::format::thousands;
+use datadam_core::domain::off_ui;
 
-/// What to export. Shares the rows, so they stay as they were when the user
+/// What to save. Shares the rows, so they stay as they were when the user
 /// asked for it, whatever the tab shows by the time it is written.
 pub(super) struct Export {
     pub rs: Arc<ResultSet>,
@@ -18,21 +19,6 @@ pub(super) struct Export {
 }
 
 impl Export {
-    /// What the dialog says, of the result it was opened for.
-    fn chosen(dialog: &ExportDialog, rs: &Arc<ResultSet>) -> Export {
-        Export {
-            rs: rs.clone(),
-            block: dialog.block().clone(),
-            format: dialog.format,
-            options: dialog.options(),
-        }
-    }
-
-    /// The whole text in memory, because the clipboard takes nothing else.
-    fn text(&self) -> String {
-        export::export(&self.rs, &self.block, self.format, &self.options)
-    }
-
     /// Writes piece by piece: the whole text never has to be in memory.
     #[allow(
         clippy::disallowed_methods,
@@ -41,8 +27,9 @@ impl Export {
     )]
     fn write(&self, path: &Path) -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
-        export::export_to(&self.rs, &self.block, self.format, &self.options, |piece| {
-            file.write_all(piece.as_bytes())
+        off_ui(|off| {
+            let sink = |piece: &str| file.write_all(piece.as_bytes());
+            export::export_to(&self.rs, &self.block, self.format, &self.options, sink, off)
         })
     }
 }
@@ -99,10 +86,16 @@ impl App {
                 self.export_dialog = None;
                 Task::none()
             }
-            ExportAction::Copy(what) => {
-                let export = Export::chosen(dialog, rs);
+            ExportAction::Copy(label) => {
+                let what = TextOf::Block {
+                    result: rs.clone(),
+                    block: dialog.block().clone(),
+                    format: dialog.format,
+                    options: dialog.options(),
+                    line_break: true,
+                };
                 self.export_dialog = None;
-                self.copy_export(export, true, what, None)
+                self.copy_text_of(what, label, None)
             }
             ExportAction::Whole {
                 file_name,
@@ -114,72 +107,58 @@ impl App {
                 self.start_whole_export(tab, file_name, format, options)
             }
             ExportAction::Save(file_name) => {
-                let export = Export::chosen(dialog, rs);
+                let export = Export {
+                    rs: rs.clone(),
+                    block: dialog.block().clone(),
+                    format: dialog.format,
+                    options: dialog.options(),
+                };
                 self.export_dialog = None;
                 Task::perform(save_export(export, file_name), Message::ExportSaved)
             }
         }
     }
 
-    /// Copies an export once its text is written, with or without the line
-    /// break at its end; `target` is the button that then says so.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the app still writes the text of a copy on a thread of its own, not the worker"
-    )]
-    pub(super) fn copy_export(
+    /// Copies a text once the worker has made it; `target` is the button that
+    /// then says so.
+    pub(super) fn copy_text_of(
         &mut self,
-        export: Export,
-        line_break: bool,
-        what: String,
+        what: TextOf,
+        label: String,
         target: Option<CopyTarget>,
     ) -> Task<Message> {
         self.copies += 1;
-        let number = self.copies;
-        let text = async move {
-            tokio::task::spawn_blocking(move || {
-                let mut text = export.text();
-                if !line_break && text.ends_with('\n') {
-                    text.pop();
-                }
-                let chars = text.chars().count();
-                (text, chars)
-            })
-            .await
-            .map_err(|e| e.to_string())
-        };
-        Task::perform(text, move |text| Message::CopyReady {
-            number,
-            what: what.clone(),
-            target,
-            text,
-        })
+        self.copy_target = target;
+        self.send(Request::MakeText {
+            number: self.copies,
+            what,
+            label,
+        });
+        Task::none()
     }
 
-    pub(super) fn copy_ready(
+    pub(super) fn text_made(
         &mut self,
         number: u64,
-        what: &str,
-        target: Option<CopyTarget>,
+        label: &str,
         text: Result<(String, usize), String>,
-    ) -> Task<Message> {
+    ) {
         // The user copied something else in the meantime.
         if number != self.copies {
-            return Task::none();
+            return;
         }
         match text {
             Ok((text, chars)) => {
-                if let Some(target) = target {
+                if let Some(target) = self.copy_target.take() {
                     self.copied = Some((target, self.motion.now));
                     self.animate(1500);
                 }
-                self.copied_to_clipboard(what, chars);
-                iced::clipboard::write(text)
+                self.copied_to_clipboard(label, chars);
+                self.tasks.push(iced::clipboard::write(text));
             }
             Err(e) => {
                 self.log(format!("Copy failed: {e}"));
                 self.toast(ToastKind::Error, "Copy failed", e);
-                Task::none()
             }
         }
     }
@@ -336,6 +315,7 @@ impl App {
 mod tests {
     use super::*;
     use datadam_core::domain::Cell;
+    use datadam_core::testing::with_off_ui;
 
     fn export(rows: usize) -> Export {
         let rs = ResultSet {
@@ -377,7 +357,16 @@ mod tests {
         for rows in [0, 3, 120_000] {
             let export = export(rows);
             export.write(&path).unwrap();
-            assert!(std::fs::read_to_string(&path).unwrap() == export.text());
+            let text = with_off_ui(|off| {
+                export::export(
+                    &export.rs,
+                    &export.block,
+                    export.format,
+                    &export.options,
+                    off,
+                )
+            });
+            assert!(std::fs::read_to_string(&path).unwrap() == text);
         }
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(export(3).write(&path).is_err(), "the folder is gone");

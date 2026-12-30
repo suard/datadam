@@ -811,14 +811,25 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
             Message::Copy(value.clone(), "Cell value".into()),
         )],
         Menu::Cell { tab, row, col } => {
-            let Some((value, row_tsv)) = app.cell_texts(*tab, *row, *col) else {
+            let rows = app.shown_rows(*tab);
+            if rows.is_none_or(|rows| rows.cell(*row, *col).is_none()) {
                 return Vec::new();
-            };
+            }
             let mut items = vec![
-                entry("Copy value", Message::Copy(value, "Cell value".into())),
+                entry(
+                    "Copy value",
+                    Message::CopyCell {
+                        tab: *tab,
+                        row: *row,
+                        col: *col,
+                    },
+                ),
                 entry(
                     "Copy row (TSV)",
-                    Message::Copy(row_tsv, "Row as TSV".into()),
+                    Message::CopyRow {
+                        tab: *tab,
+                        row: *row,
+                    },
                 ),
                 entry("Copy all (TSV with header)", Message::CopyResult(*tab)),
                 entry("Export…", Message::OpenExport(*tab)),

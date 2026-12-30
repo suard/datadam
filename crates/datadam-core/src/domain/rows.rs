@@ -2,9 +2,30 @@
 //! copied: sorting only makes another order for the same rows.
 
 use std::fmt;
+use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
 use super::Cell;
+
+/// Proof of not being on the UI thread: going through all rows of a result
+/// needs one, as there can be a million. Only [`off_ui`] makes it.
+///
+/// It stays on the thread that got it:
+///
+/// ```compile_fail,E0277
+/// datadam_core::domain::off_ui(|off| {
+///     std::thread::scope(|scope| {
+///         scope.spawn(|| drop(off));
+///     });
+/// });
+/// ```
+pub struct OffUi(PhantomData<*const ()>);
+
+/// Runs `job` with an [`OffUi`]. Only call this on a thread that may be busy
+/// for long. The app may not call it: that is for the jobs of the worker.
+pub fn off_ui<T>(job: impl FnOnce(&OffUi) -> T) -> T {
+    job(&OffUi(PhantomData))
+}
 
 /// Rows of cells. A clone shares them.
 #[derive(Clone, Default)]
@@ -18,6 +39,8 @@ pub struct Rows {
 struct Data {
     rows: Vec<Vec<Cell>>,
     widest: OnceLock<Vec<usize>>,
+    /// Per column, whether a value in it is binary.
+    binary: Vec<bool>,
 }
 
 /// Sort on one result column.
@@ -34,9 +57,19 @@ const MEASURED_CHARS: usize = 60;
 
 impl From<Vec<Vec<Cell>>> for Rows {
     fn from(rows: Vec<Vec<Cell>>) -> Self {
+        let mut binary = Vec::new();
+        for row in &rows {
+            if binary.len() < row.len() {
+                binary.resize(row.len(), false);
+            }
+            for (binary, cell) in binary.iter_mut().zip(row) {
+                *binary |= matches!(cell, Cell::Binary { .. });
+            }
+        }
         let data = Data {
             rows,
             widest: OnceLock::new(),
+            binary,
         };
         Self {
             data: Arc::new(data),
@@ -95,14 +128,35 @@ impl Rows {
         })
     }
 
-    /// In the order shown.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[Cell]> {
+    /// Whether a value in this column is binary. Worked out when the `Rows` is
+    /// made.
+    pub fn has_binary(&self, column: usize) -> bool {
+        self.data.binary.get(column).is_some_and(|binary| *binary)
+    }
+
+    /// All rows, in the order shown.
+    ///
+    /// ```
+    /// use datadam_core::domain::{Rows, off_ui};
+    /// let rows = Rows::default();
+    /// assert_eq!(off_ui(|off| rows.iter(off).count()), 0);
+    /// ```
+    ///
+    /// Without an [`OffUi`] it does not compile:
+    ///
+    /// ```compile_fail,E0061
+    /// use datadam_core::domain::Rows;
+    /// let rows = Rows::default();
+    /// assert_eq!(rows.iter().count(), 0);
+    /// ```
+    pub fn iter(&self, _: &OffUi) -> impl ExactSizeIterator<Item = &[Cell]> {
         (0..self.len()).map(|row| self.row(row).expect("the order has every row once"))
     }
 
     /// The same rows in another order. Equal values stay in the order they came
-    /// in, whatever order these rows have now.
-    pub fn sorted(&self, sort: Sort) -> Rows {
+    /// in, whatever order these rows have now. A row without a cell in the
+    /// column comes before NULL.
+    pub fn sorted(&self, sort: Sort, _: &OffUi) -> Rows {
         let rows = &self.data.rows;
         let count =
             u32::try_from(rows.len()).expect("memory is full before there are this many rows");
@@ -111,7 +165,7 @@ impl Rows {
         order.sort_by(|&a, &b| {
             let ord = match (cell(a), cell(b)) {
                 (Some(a), Some(b)) => a.sort_cmp(b),
-                _ => std::cmp::Ordering::Equal,
+                (a, b) => a.is_some().cmp(&b.is_some()),
             };
             if sort.descending { ord.reverse() } else { ord }
         });
@@ -147,6 +201,7 @@ mod tests {
 
     use super::*;
     use crate::domain::FirstRows;
+    use crate::testing::with_off_ui;
 
     fn text(s: &str) -> Cell {
         Cell::Text(s.into())
@@ -167,7 +222,11 @@ mod tests {
 
     /// The numbers of the rows, in the order shown.
     fn numbers(rows: &Rows) -> Vec<String> {
-        rows.iter().map(|r| r[1].to_clipboard()).collect()
+        with_off_ui(|off| rows.iter(off).map(|r| r[1].to_clipboard()).collect())
+    }
+
+    fn sorted(rows: &Rows, sort: Sort) -> Rows {
+        with_off_ui(|off| rows.sorted(sort, off))
     }
 
     fn by_first(descending: bool) -> Sort {
@@ -180,7 +239,7 @@ mod tests {
     #[test]
     fn sorting_keeps_the_data() {
         let rows = numbered(&[text("2"), text("1")]);
-        let sorted = rows.sorted(by_first(false));
+        let sorted = sorted(&rows, by_first(false));
         assert_eq!(numbers(&sorted), ["1", "0"]);
         for other in [&sorted, &sorted.unsorted(), &rows.clone()] {
             assert!(Arc::ptr_eq(&rows.data, &other.data));
@@ -202,16 +261,16 @@ mod tests {
             Cell::Null,
         ]);
         let up = ["3", "8", "5", "7", "2", "4", "1", "6", "0"];
-        assert_eq!(numbers(&rows.sorted(by_first(false))), up);
+        assert_eq!(numbers(&sorted(&rows, by_first(false))), up);
         // Equal values keep their order here too.
         let down = ["0", "6", "1", "4", "2", "5", "7", "3", "8"];
-        assert_eq!(numbers(&rows.sorted(by_first(true))), down);
+        assert_eq!(numbers(&sorted(&rows, by_first(true))), down);
     }
 
     #[test]
     fn unsorted_is_the_order_it_came_in() {
         let rows = numbered(&[text("2"), text("3"), text("1")]);
-        let sorted = rows.sorted(by_first(true));
+        let sorted = sorted(&rows, by_first(true));
         assert_eq!(numbers(&sorted), ["1", "0", "2"]);
         assert_eq!(numbers(&sorted.unsorted()), ["0", "1", "2"]);
     }
@@ -219,13 +278,56 @@ mod tests {
     #[test]
     fn sorting_twice_starts_from_the_first_order() {
         let rows = numbered(&[text("1"), text("2"), text("1")]);
-        let twice = rows
-            .sorted(Sort {
-                column: 1,
-                descending: true,
-            })
-            .sorted(by_first(false));
+        let by_second = Sort {
+            column: 1,
+            descending: true,
+        };
+        let twice = sorted(&sorted(&rows, by_second), by_first(false));
         assert_eq!(numbers(&twice), ["0", "2", "1"]);
+    }
+
+    /// Such as from a server that leaves out what is at the end of a row.
+    #[test]
+    fn a_missing_cell_comes_before_all_others() {
+        let mut cells = Vec::new();
+        for n in 0..100 {
+            let number = text(&n.to_string());
+            cells.push(vec![number.clone(), text(&(100 - n).to_string())]);
+            cells.push(vec![number.clone()]);
+            cells.push(vec![number, Cell::Null]);
+        }
+        let rows = Rows::from(cells);
+        let by_second = |descending| {
+            let sort = Sort {
+                column: 1,
+                descending,
+            };
+            let rows = sorted(&rows, sort);
+            let second = (0..rows.len()).map(|row| match rows.cell(row, 1) {
+                None => -2,
+                Some(Cell::Text(s)) => s.parse().unwrap(),
+                Some(_) => -1,
+            });
+            second.collect::<Vec<i32>>()
+        };
+        let mut up = [[-2; 100], [-1; 100]].concat();
+        up.extend(1..=100);
+        assert_eq!(by_second(false), up);
+        up.reverse();
+        assert_eq!(by_second(true), up);
+    }
+
+    #[test]
+    fn a_binary_value_far_down_is_found() {
+        let mut cells = vec![vec![text("a"), Cell::Null, text("b")]; 5_000];
+        cells.push(vec![blob(1), Cell::Null]);
+        let rows = Rows::from(cells);
+        let up = sorted(&rows, by_first(false));
+        let down = sorted(&rows, by_first(true));
+        for rows in [&rows, &up, &down, &up.unsorted()] {
+            let found = [0, 1, 2, 3].map(|column| rows.has_binary(column));
+            assert_eq!(found, [true, false, false, false]);
+        }
     }
 
     #[test]
@@ -236,7 +338,7 @@ mod tests {
         let rows = Rows::from(cells);
         assert_eq!(rows.widest(), [4, 4, 18, 60]);
         // Sorting brings the last row to the top.
-        assert_eq!(rows.sorted(by_first(true)).widest(), [4, 4, 18, 60]);
+        assert_eq!(sorted(&rows, by_first(true)).widest(), [4, 4, 18, 60]);
         assert!(Rows::default().widest().is_empty());
     }
 

@@ -878,6 +878,7 @@ async fn a_row_that_cannot_be_fetched_during_another_question_says_so() {
         lost_session: false,
         in_transaction: None,
         session_database: None,
+        goes_on: true,
     }))
     .await;
     s.send(Message::Do(Action::Disconnect(s.shop))).await;
@@ -1520,6 +1521,7 @@ fn rows_answer(tab: u64, result: Result<Vec<ResultSet>, String>) -> Message {
         lost_session: false,
         in_transaction: None,
         session_database: None,
+        goes_on: true,
     })
 }
 

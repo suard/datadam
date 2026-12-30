@@ -81,6 +81,7 @@ fn answer(app: &mut App, tab: u64, result: Result<Vec<ResultSet>, String>) {
         lost_session: false,
         in_transaction: None,
         session_database: None,
+        goes_on: true,
     }));
 }
 
@@ -405,6 +406,7 @@ fn transaction(app: &mut App, conn: ConnId) -> u64 {
         lost_session: false,
         in_transaction: Some(true),
         session_database: None,
+        goes_on: true,
     }));
     tab
 }
@@ -678,6 +680,7 @@ fn every_message_about_a_transaction_names_the_connection() {
             lost_session: lost,
             in_transaction: open,
             session_database: None,
+            goes_on: true,
         }
     }
     fn end(tab: u64, commit: bool, open: Option<bool>) -> Response {
