@@ -1,9 +1,9 @@
 //! Keyboard navigation between panes, in the grid and in the navigator,
 //! driven through `App::update` with worker responses fed in directly.
 
-use datadam::app::{Action, ActivePane, App, GridSelection, Message};
+use datadam::app::{Action, ActivePane, App, GridSelection, Message, Node};
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ResultSet, ServerInfo};
+use datadam_core::domain::{Cell, ColumnMeta, ResultSet, ServerInfo, TableInfo, TableKind};
 use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
 use iced::keyboard::key::Named;
 
@@ -243,9 +243,6 @@ fn moving_below_the_viewport_scrolls() {
     let q = app.tab(tab).unwrap().kind.query().unwrap();
     assert_eq!(q.scroll.y, 0.0);
 }
-
-use datadam::app::Node;
-use datadam_core::domain::{TableInfo, TableKind};
 
 fn table(name: &str) -> TableInfo {
     TableInfo {

@@ -330,6 +330,10 @@ impl App {
 
     /// Quits, once what has to finish first has done so.
     pub(super) fn quit(&mut self) -> Task<Message> {
+        // Once is enough: everything is closed only once.
+        if self.quitting {
+            return Task::none();
+        }
         self.quitting = true;
         // A download must not go on to an install while quitting waits.
         self.updates.updater.cancel();

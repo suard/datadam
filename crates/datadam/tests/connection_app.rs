@@ -1819,3 +1819,34 @@ async fn a_failed_save_shows_a_toast() {
         Some(RuntimeAction::Output(Message::Exit))
     ));
 }
+
+#[tokio::test]
+async fn a_save_that_fails_while_quitting_waits_does_not_stop_it() {
+    let mut s = setup();
+    s.app = app_with(Ports {
+        config: Arc::new(Unwritable),
+        ..datadam_core::testing::ports()
+    });
+    s.app.motion.enabled = false;
+    s.send(Message::Do(Action::NewConnection(DriverKind::MariaDb)))
+        .await;
+    s.send(Message::Dialog(DialogMessage::Host("db.example".into())))
+        .await;
+    let save = s.app.update(Message::Dialog(DialogMessage::Save));
+    let quit = s.app.update(Message::CloseRequested);
+    if let Some(mut actions) = task::into_stream(quit) {
+        assert!(actions.next().await.is_none(), "not saved yet");
+    }
+
+    let mut actions = task::into_stream(save).expect("the save");
+    let Some(RuntimeAction::Output(failed)) = actions.next().await else {
+        panic!("no answer to the save");
+    };
+    let quit = s.app.update(failed);
+    assert_eq!(s.app.toasts.last().unwrap().title, "Connections not saved");
+    let mut actions = task::into_stream(quit).expect("quitting goes on");
+    assert!(matches!(
+        actions.next().await,
+        Some(RuntimeAction::Output(Message::Exit))
+    ));
+}

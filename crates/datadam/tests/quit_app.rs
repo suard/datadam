@@ -277,6 +277,32 @@ async fn quitting_waits_for_a_save() {
 }
 
 #[tokio::test]
+async fn a_save_started_while_quitting_is_waited_for() {
+    use datadam::app::updates::UpdateMessage;
+    for logout in [false, true] {
+        let mut s = setup();
+        s.stage().await;
+        let quit = if logout {
+            s.logout()
+        } else {
+            Message::CloseRequested
+        };
+        let quit = s.app.update(quit);
+        let save = s
+            .app
+            .update(Message::Update(UpdateMessage::SetCheck(false)));
+        // Everything is closed and installed, but the settings are not saved.
+        assert!(!s.settle(quit).await, "logout: {logout}");
+        assert_eq!(s.answers(), []);
+        // macOS ends the app itself after a logout.
+        assert_eq!(s.settle(save).await, !logout);
+        let answered: &[bool] = if logout { &[true] } else { &[] };
+        assert_eq!(s.answers(), answered);
+        assert_eq!(s.installs(), 1, "closed once");
+    }
+}
+
+#[tokio::test]
 async fn the_question_to_quit_is_above_everything_else() {
     let mut s = setup_with_transaction();
     let _ = s

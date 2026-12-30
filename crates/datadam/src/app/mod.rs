@@ -411,7 +411,8 @@ impl App {
             Message::ToggleMonoGrid => self.toggle_mono_grid(),
             Message::CloseRequested => self.request_quit(),
             Message::QuitRequested(logout) => self.system_quit(logout),
-            Message::Exit => self.exit(),
+            // What was changed while closing is saved first.
+            Message::Exit => self.leave(Leaving::Exit),
             Message::NavKey { key, shift } => self.nav_key(key, shift),
             Message::PaneClicked(pane) => self.pane_clicked(pane),
             Message::Escape => self.escape(),

@@ -1142,6 +1142,28 @@ async fn quitting_takes_the_place_of_a_restart_that_waits() {
     assert!(calls(&s).is_empty());
 }
 
+/// The restart was asked for first, but by now this Datadam only quits.
+#[tokio::test]
+async fn no_new_version_is_started_once_quitting() {
+    let mut s = staged();
+    let _install = update(&mut s.app, UpdateMessage::Restart);
+    let quit = s.app.update(Message::CloseRequested);
+    assert!(settle(&mut s.app, quit).await);
+    let task = answer(&mut s.app, Response::UpdateInstalled(Ok(new_version())));
+    assert!(!settle(&mut s.app, task).await);
+    assert!(calls(&s).is_empty(), "{:?}", calls(&s));
+}
+
+#[tokio::test]
+async fn a_new_version_that_starts_while_quitting_does_not_quit_twice() {
+    let mut s = installed();
+    let _relaunch = update(&mut s.app, UpdateMessage::Restart);
+    let quit = s.app.update(Message::CloseRequested);
+    let task = answer(&mut s.app, Response::UpdateRelaunched(Ok(())));
+    assert!(!settle(&mut s.app, task).await);
+    assert!(settle(&mut s.app, quit).await);
+}
+
 // Before the window opens
 
 /// What `before_start` tells the app.

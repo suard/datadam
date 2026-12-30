@@ -9,15 +9,18 @@ pub(super) enum Leaving {
     Quit,
     /// Starting the new version; this one quits when that worked.
     Relaunch,
+    /// All is closed for a quit; only the end is left.
+    Exit,
 }
 
 impl App {
     /// Goes on with it now, or once nothing is out that has to finish first.
     pub(super) fn leave(&mut self, how: Leaving) -> Task<Message> {
         // Whoever quits does not get a new version started as well.
-        if self.leaving != Some(Leaving::Quit) {
-            self.leaving = Some(how);
+        if how == Leaving::Relaunch && self.quitting {
+            return Task::none();
         }
+        self.leaving = Some(how);
         self.go_on_leaving()
     }
 
@@ -32,6 +35,7 @@ impl App {
                 self.send(Request::RelaunchUpdate);
                 Task::none()
             }
+            Some(Leaving::Exit) => self.exit(),
             None => Task::none(),
         }
     }
