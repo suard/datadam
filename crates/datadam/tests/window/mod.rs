@@ -10,8 +10,10 @@ use iced::advanced::widget::{Id, Operation};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, Size, Task, mouse, window};
 use iced_test::core::clipboard;
+use iced_test::futures::futures::StreamExt;
 use iced_test::futures::futures::executor::block_on;
 use iced_test::runtime::user_interface::{Cache, UserInterface};
+use iced_test::runtime::{Action, task};
 use iced_test::selector::{Candidate, Selector};
 
 /// A window that keeps the widget state (hover, focus) between events, as the
@@ -66,6 +68,42 @@ impl Window {
                 self.tasks.push(self.app.update(message));
             }
         }
+    }
+
+    /// Handles a message, and does everything the app wants to have done after
+    /// it, such as moving the focus.
+    pub async fn update(&mut self, message: Message) {
+        self.tasks.clear();
+        let mut tasks = vec![self.app.update(message)];
+        while let Some(task) = tasks.pop() {
+            let Some(mut actions) = task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = actions.next().await {
+                match action {
+                    Action::Output(message) => tasks.push(self.app.update(message)),
+                    Action::Widget(operation) => self.operate(operation),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn operate(&mut self, operation: Box<dyn Operation>) {
+        let mut ui = UserInterface::build(
+            self.app.view(),
+            self.size,
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        let mut next = Some(operation);
+        while let Some(mut operation) = next.take() {
+            ui.operate(&self.renderer, operation.as_mut());
+            if let Outcome::Chain(chained) = operation.finish() {
+                next = Some(chained);
+            }
+        }
+        self.cache = ui.into_cache();
     }
 
     pub fn bounds(&self, label: &str) -> Option<Rectangle> {

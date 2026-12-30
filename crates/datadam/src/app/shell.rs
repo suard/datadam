@@ -24,6 +24,8 @@ impl App {
         Task::none()
     }
 
+    /// Closes the window on top: the last one that [`ui::view`] draws. One that
+    /// is busy stays, and so does what is below it.
     pub(super) fn escape(&mut self) -> Task<Message> {
         if self.confirm_discard.is_some() {
             self.confirm_discard = None;
@@ -31,24 +33,23 @@ impl App {
             self.menu = None;
         } else if self.fk_peek.is_some() {
             self.fk_peek = None;
-        } else if self.dialog.is_some() {
-            self.dialog = None;
-        } else if self.password_prompt.is_some() {
-            return self.update(Message::PromptCancel);
+        } else if self.confirm_delete.is_some() {
+            if !self.deleting {
+                self.confirm_delete = None;
+            }
         } else if self.confirm_run.is_some() {
             self.confirm_run = None;
+        } else if self.password_prompt.is_some() {
+            return self.prompt_cancel();
         } else if self.export_dialog.is_some() {
             self.export_dialog = None;
-        } else if self.confirm_delete.is_some() && !self.deleting {
-            self.confirm_delete = None;
-        } else if self.row_editor.as_mut().is_some_and(|e| e.close_picker()) {
+        } else if let Some(editor) = &mut self.row_editor {
             // The date picker closes first; the dialog stays.
-        } else if self
-            .row_editor
-            .as_ref()
-            .is_some_and(|e| !matches!(e.status, crate::ui::row_editor::Status::Saving))
-        {
-            self.row_editor = None;
+            if !editor.close_picker() && !matches!(editor.status, Status::Saving) {
+                self.row_editor = None;
+            }
+        } else if self.dialog.is_some() {
+            self.dialog = None;
         } else if self.active_pane() == ActivePane::Grid
             && let Some(q) = self.active_query_mut()
         {

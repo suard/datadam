@@ -70,6 +70,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     } else {
         toasts(app)
     });
+    // Escape closes these from the last to the first: see `App::escape`.
     if let Some(dialog) = &app.dialog {
         let shown = app.motion.progress(app.dialog_opened, 260);
         layers = layers.push(modal(dialog.view(app.motion).map(Message::Dialog), shown));

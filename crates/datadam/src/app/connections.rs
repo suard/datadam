@@ -17,6 +17,7 @@ impl App {
 
     pub(super) fn prompt_submit(&mut self) -> Task<Message> {
         if let Some(p) = self.password_prompt.take() {
+            self.focus_below_prompt();
             let id = p.conn;
             let Some(mut cfg) = self.config.get(id).cloned() else {
                 return Task::none();
@@ -35,12 +36,29 @@ impl App {
 
     pub(super) fn prompt_cancel(&mut self) -> Task<Message> {
         if let Some(p) = self.password_prompt.take() {
+            self.focus_below_prompt();
             let state = self.conns.entry(p.conn).or_default();
             let now = self.motion.now;
             state.set_status(ConnStatus::Disconnected, now);
             self.fail_waiting(p.conn, "No password given");
         }
         Task::none()
+    }
+
+    /// The question for a password took the focus from what was below it. Gives
+    /// it to the field where typing starts there, if there is one.
+    fn focus_below_prompt(&mut self) {
+        if self.row_editor.is_some() || self.export_dialog.is_some() {
+            // No field has the focus when these open either: a click gives it.
+            // What is below them gets no keys.
+            return;
+        }
+        let field = match self.active_tab {
+            _ if self.dialog.is_some() => name_input_id(),
+            Some(tab) if self.active_pane() == ActivePane::Editor => ui::tabs::editor_id(tab),
+            _ => return,
+        };
+        self.tasks.push(operation::focus(field));
     }
 
     pub(super) fn dialog_message(&mut self, msg: DialogMessage) -> Task<Message> {
