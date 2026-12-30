@@ -1,5 +1,6 @@
 //! The result grid: selecting cells, copying, sorting and scrolling.
 
+use super::exporting::Export;
 use super::*;
 
 pub fn grid_header_id(tab: TabId) -> Id {
@@ -120,32 +121,41 @@ impl App {
         else {
             return Task::none();
         };
-        let text = export::export(
-            rs,
-            &block,
-            export::Format::Tsv,
-            &export::Options {
+        let export = Export {
+            rs: rs.clone(),
+            format: export::Format::Tsv,
+            options: export::Options {
                 header: false,
+                null: "",
                 table: String::new(),
                 dialect: self.dialect(conn),
             },
-        );
-        let what = format!("{} as TSV", block.size_label());
-        self.copy(text, &what)
+            block,
+        };
+        let what = format!("{} as TSV", export.block.size_label());
+        self.copy_export(export, true, what, None)
     }
 
     pub(super) fn copy_result(&mut self, tab: TabId) -> Task<Message> {
-        let Some(rs) = self
+        let Some((conn, rs)) = self
             .tab(tab)
-            .and_then(|t| t.kind.query())
-            .and_then(QueryState::selected_result)
+            .and_then(|t| Some((t.conn, t.kind.query()?.selected_result()?)))
         else {
             return Task::none();
         };
-        let (text, rows) = (result_to_tsv(rs), rs.rows.len());
-        self.copied = Some((CopyTarget::Result(tab), self.motion.now));
-        self.animate(1500);
-        self.copy(text, &format!("{rows} row(s) as TSV, with header"))
+        let export = Export {
+            block: Block::all(rs),
+            rs: rs.clone(),
+            format: export::Format::Tsv,
+            options: export::Options {
+                header: true,
+                null: "NULL",
+                table: String::new(),
+                dialect: self.dialect(conn),
+            },
+        };
+        let what = format!("{} row(s) as TSV, with header", export.rs.rows.len());
+        self.copy_export(export, false, what, Some(CopyTarget::Result(tab)))
     }
 
     pub(super) fn select_result(&mut self, tab: TabId, i: usize) -> Task<Message> {

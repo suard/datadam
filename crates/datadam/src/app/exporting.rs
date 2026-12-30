@@ -1,13 +1,49 @@
-//! Exporting a result: the export dialog and saving the file.
+//! Exporting a result: the export dialog, saving the file, and copying rows.
+//! The text of a big result takes a while, so it is always written on a
+//! thread of its own while the app goes on.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use super::*;
 
+/// What to export. Shares the rows, so they stay as they were when the user
+/// asked for it, whatever the tab shows by the time it is written.
+pub(super) struct Export {
+    pub rs: Arc<ResultSet>,
+    pub block: Block,
+    pub format: export::Format,
+    pub options: export::Options,
+}
+
+impl Export {
+    /// What the dialog says, of the result it was opened for.
+    fn chosen(dialog: &ExportDialog, rs: &Arc<ResultSet>) -> Export {
+        Export {
+            rs: rs.clone(),
+            block: dialog.block().clone(),
+            format: dialog.format,
+            options: dialog.options(),
+        }
+    }
+
+    /// The whole text in memory, because the clipboard takes nothing else.
+    fn text(&self) -> String {
+        export::export(&self.rs, &self.block, self.format, &self.options)
+    }
+
+    /// Writes piece by piece: the whole text never has to be in memory.
+    fn write(&self, path: &Path) -> std::io::Result<()> {
+        let mut file = std::fs::File::create(path)?;
+        export::export_to(&self.rs, &self.block, self.format, &self.options, |piece| {
+            file.write_all(piece.as_bytes())
+        })
+    }
+}
+
 /// Asks where to save an export and writes it there. `Ok(None)`: cancelled.
-pub(super) async fn save_export(
-    text: String,
-    file_name: String,
-    format: export::Format,
-) -> Result<Option<std::path::PathBuf>, String> {
+async fn save_export(export: Export, file_name: String) -> Result<Option<PathBuf>, String> {
+    let format = export.format;
     let Some(file) = rfd::AsyncFileDialog::new()
         .set_file_name(&file_name)
         .add_filter(format.label(), &[format.extension()])
@@ -18,7 +54,7 @@ pub(super) async fn save_export(
     };
     let path = file.path().to_path_buf();
     let target = path.clone();
-    tokio::task::spawn_blocking(move || std::fs::write(&target, text))
+    tokio::task::spawn_blocking(move || export.write(&target))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -53,24 +89,81 @@ impl App {
                 self.export_dialog = None;
                 Task::none()
             }
-            ExportAction::Copy(text, what) => {
+            ExportAction::Copy(what) => {
+                let export = Export::chosen(dialog, rs);
                 self.export_dialog = None;
-                self.copy(text, &what)
+                self.copy_export(export, true, what, None)
             }
-            ExportAction::Save {
-                text,
-                file_name,
-                format,
-            } => {
+            ExportAction::Save(file_name) => {
+                let export = Export::chosen(dialog, rs);
                 self.export_dialog = None;
-                Task::perform(save_export(text, file_name, format), Message::ExportSaved)
+                Task::perform(save_export(export, file_name), Message::ExportSaved)
+            }
+        }
+    }
+
+    /// Copies an export once its text is written, with or without the line
+    /// break at its end; `target` is the button that then says so.
+    pub(super) fn copy_export(
+        &mut self,
+        export: Export,
+        line_break: bool,
+        what: String,
+        target: Option<CopyTarget>,
+    ) -> Task<Message> {
+        self.copies += 1;
+        let number = self.copies;
+        let text = async move {
+            tokio::task::spawn_blocking(move || {
+                let mut text = export.text();
+                if !line_break && text.ends_with('\n') {
+                    text.pop();
+                }
+                let chars = text.chars().count();
+                (text, chars)
+            })
+            .await
+            .map_err(|e| e.to_string())
+        };
+        Task::perform(text, move |text| Message::CopyReady {
+            number,
+            what: what.clone(),
+            target,
+            text,
+        })
+    }
+
+    pub(super) fn copy_ready(
+        &mut self,
+        number: u64,
+        what: &str,
+        target: Option<CopyTarget>,
+        text: Result<(String, usize), String>,
+    ) -> Task<Message> {
+        // The user copied something else in the meantime.
+        if number != self.copies {
+            return Task::none();
+        }
+        match text {
+            Ok((text, chars)) => {
+                if let Some(target) = target {
+                    self.copied = Some((target, self.motion.now));
+                    self.animate(1500);
+                }
+                self.copied_to_clipboard(what, chars);
+                iced::clipboard::write(text)
+            }
+            Err(e) => {
+                self.log(format!("Copy failed: {e}"));
+                self.toast(ToastKind::Error, "Copy failed", e);
+                Task::none()
             }
         }
     }
 
     pub(super) fn export_saved(
         &mut self,
-        result: Result<Option<std::path::PathBuf>, String>,
+        result: Result<Option<PathBuf>, String>,
     ) -> Task<Message> {
         match result {
             Ok(None) => {}
@@ -109,12 +202,58 @@ impl App {
     }
 
     /// The result the export dialog works on, while it is still shown.
-    pub fn export_source(&self) -> Option<(&ExportDialog, &ResultSet)> {
+    pub fn export_source(&self) -> Option<(&ExportDialog, &Arc<ResultSet>)> {
         let dialog = self.export_dialog.as_ref()?;
         let q = self.tab(dialog.tab)?.kind.query()?;
         if q.generation != dialog.generation {
             return None;
         }
         Some((dialog, q.selected_result()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn export(rows: usize) -> Export {
+        let rs = ResultSet {
+            columns: vec![ColumnMeta {
+                name: "a".into(),
+                type_name: "TEXT".into(),
+                origin: None,
+            }],
+            rows: (0..rows)
+                .map(|i| vec![Cell::Text(format!("é \"{i}\""))])
+                .collect(),
+            ..ResultSet::default()
+        };
+        Export {
+            block: Block::all(&rs),
+            rs: Arc::new(rs),
+            format: export::Format::Csv,
+            options: export::Options {
+                header: true,
+                null: "",
+                table: String::new(),
+                dialect: Dialect::MySql,
+            },
+        }
+    }
+
+    #[test]
+    fn a_saved_file_has_the_same_text_as_a_copy() {
+        let dir = std::env::temp_dir().join(format!("datadam-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.csv");
+        std::fs::write(&path, "x".repeat(10_000)).unwrap();
+        // The first replaces a longer file, the last is written by threads.
+        for rows in [0, 3, 120_000] {
+            let export = export(rows);
+            export.write(&path).unwrap();
+            assert!(std::fs::read_to_string(&path).unwrap() == export.text());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(export(3).write(&path).is_err(), "the folder is gone");
     }
 }

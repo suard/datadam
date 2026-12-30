@@ -4,6 +4,7 @@
 pub mod connection;
 pub mod dialect;
 pub mod edit;
+mod escape;
 pub mod export;
 pub mod fk;
 pub mod model;
