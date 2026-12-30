@@ -33,6 +33,9 @@ pub(super) fn shortcut(
         keyboard::Key::Character("c") if modifiers.command() && free => {
             return Some(Message::CopySelection);
         }
+        keyboard::Key::Character("c" | "x") if modifiers.command() && !free => {
+            return Some(Message::CopiedInField);
+        }
         _ => {}
     }
     match key {
@@ -364,5 +367,28 @@ mod tests {
             Some(Message::Navigate { forward: true })
         ));
         assert!(pressed(Button::Middle).is_none());
+    }
+
+    #[test]
+    fn a_copy_by_a_text_field_is_noticed() {
+        let press = |c: &str, status| {
+            let key = keyboard::Key::Character(c.into());
+            let event = keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::COMMAND,
+                text: None,
+                repeat: false,
+            };
+            shortcut(Event::Keyboard(event), status, window::Id::unique())
+        };
+        let (used, free) = (event::Status::Captured, event::Status::Ignored);
+        for c in ["c", "x"] {
+            assert!(matches!(press(c, used), Some(Message::CopiedInField)));
+        }
+        assert!(matches!(press("c", free), Some(Message::CopySelection)));
+        assert!(press("x", free).is_none() && press("v", used).is_none());
     }
 }

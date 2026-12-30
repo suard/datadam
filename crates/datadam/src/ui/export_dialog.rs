@@ -6,6 +6,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill, Length};
 
+use crate::ui::format::thousands;
 use crate::ui::style;
 use crate::worker::TabId;
 use datadam_core::domain::export::{Block, Format, Options, export};
@@ -35,6 +36,8 @@ pub struct ExportDialog {
     pub all: Block,
     /// `all` is only what is loaded: the query is to run again for the rest.
     pub whole: bool,
+    /// Why `all` is only what is loaded, and stays so.
+    part: Option<String>,
     /// `QueryState::generation` when the dialog opened: the blocks above are
     /// only valid while the tab still shows those rows.
     pub generation: u64,
@@ -95,6 +98,7 @@ impl ExportDialog {
             selection,
             all: Block::all(rs),
             whole: false,
+            part: None,
             generation: 0,
             preview: text_editor::Content::new(),
         };
@@ -102,8 +106,9 @@ impl ExportDialog {
         dialog
     }
 
-    pub fn set_whole(&mut self, whole: bool, rs: &ResultSet) {
+    pub fn set_whole(&mut self, whole: bool, part: Option<String>, rs: &ResultSet) {
         self.whole = whole;
+        self.part = part;
         self.refresh_preview(rs);
     }
 
@@ -116,10 +121,13 @@ impl ExportDialog {
         };
         let mut preview = export(rs, &head, self.format, &self.options());
         if block.rows.len() > PREVIEW_ROWS {
+            let more = block.rows.len() - PREVIEW_ROWS;
             preview.push_str(&if self.runs_again() {
                 "… and all other rows".to_string()
+            } else if self.part().is_some() {
+                format!("… {more} more loaded rows")
             } else {
-                format!("… {} more rows", block.rows.len() - PREVIEW_ROWS)
+                format!("… {more} more rows")
             });
         }
         self.preview = text_editor::Content::with_text(&preview);
@@ -127,6 +135,11 @@ impl ExportDialog {
 
     fn runs_again(&self) -> bool {
         self.whole && self.scope == Scope::All
+    }
+
+    /// Why this export does not have all rows, when the user asked for them.
+    pub fn part(&self) -> Option<&str> {
+        self.part.as_deref().filter(|_| self.scope == Scope::All)
     }
 
     /// What to export, from the result the dialog was opened for.
@@ -197,13 +210,21 @@ impl ExportDialog {
                 Scope::All,
                 if self.whole {
                     "All rows of the query".into()
+                } else if self.part.is_some() {
+                    format!("Loaded rows ({})", thousands(self.all.rows.len() as u64))
                 } else {
                     format!("All ({} rows)", self.all.rows.len())
                 },
                 true
             ),
         ]
-        .spacing(4);
+        .push(self.part.as_deref().map(|why| {
+            text(why)
+                .size(style::size::SMALL)
+                .style(style::caution_text)
+        }))
+        .spacing(4)
+        .align_y(Alignment::Center);
 
         let formats = row(Format::ALL.into_iter().map(|f| {
             button(text(f.label()))

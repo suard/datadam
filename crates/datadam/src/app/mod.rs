@@ -53,7 +53,7 @@ use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
     TableRelations, TableStructure,
 };
-use datadam_core::ports::{ConfigStore, Ports};
+use datadam_core::ports::{ConfigStore, ExportFiles, Ports};
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::paging::{MAX_ROWS, Ran, goes_on};
@@ -187,6 +187,10 @@ pub struct App {
     /// Number of the last copy: one that is ready after a newer one was asked
     /// for must not replace it.
     copies: u64,
+    /// The copies for which a query runs again, by its tab.
+    whole_copies: HashMap<TabId, exporting::WholeCopy>,
+    /// Where exports are saved.
+    exports: Arc<dyn ExportFiles>,
     /// When the newest log line arrived (highlight).
     pub log_at: Option<Instant>,
     /// Where the keyboard works; see [`App::active_pane`].
@@ -225,6 +229,8 @@ impl App {
         let updates = Updates::new(&ports);
         let mut app = Self {
             updates,
+            exports: ports.exports.clone(),
+            whole_copies: HashMap::new(),
             worker: Worker::new(
                 ports.connector,
                 ports.secrets,
@@ -436,6 +442,7 @@ impl App {
             Message::CountRows(tab) => self.count_rows(tab),
             Message::CopyDdl(tab) => self.copy_ddl(tab),
             Message::CopyResult(tab) => self.copy_result(tab),
+            Message::CopiedInField => self.copied_in_field(),
             Message::CopyReady {
                 number,
                 what,

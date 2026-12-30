@@ -116,6 +116,8 @@ pub enum Message {
     /// Count the rows of a Structure tab's table exactly.
     CountRows(TabId),
     CopyResult(TabId),
+    /// A text field or the editor put something on the clipboard itself.
+    CopiedInField,
     /// The text of [`App::copy_export`] number `number` is there.
     CopyReady {
         number: u64,

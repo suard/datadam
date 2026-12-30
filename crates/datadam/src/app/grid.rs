@@ -2,6 +2,7 @@
 
 use super::exporting::Export;
 use super::*;
+use crate::ui::format::thousands;
 
 pub fn grid_header_id(tab: TabId) -> Id {
     Id::from(format!("grid-header-{tab}"))
@@ -149,13 +150,11 @@ impl App {
             table: String::new(),
             dialect: self.dialect(conn),
         };
-        // Not all rows are loaded: the query runs again for them.
-        if self
-            .tab(tab)
-            .and_then(|t| t.kind.query()?.unread())
-            .is_some()
-        {
-            return self.start_whole_export(tab, None, export::Format::Tsv, options);
+        let part = self.only_loaded(tab);
+        let query = self.tab(tab).and_then(|t| t.kind.query());
+        if part.is_none() && query.is_some_and(|q| q.unread().is_some()) {
+            // Not all rows are loaded: the query runs again for them.
+            return self.start_whole_export(tab, None, export::Format::Tsv, options, false);
         }
         let export = Export {
             block: Block::all(rs),
@@ -163,7 +162,11 @@ impl App {
             format: export::Format::Tsv,
             options,
         };
-        let what = format!("{} row(s) as TSV, with header", export.rs.rows.len());
+        let rows = thousands(export.rs.rows.len() as u64);
+        let what = match part {
+            Some(why) => format!("Only the {rows} loaded row(s) as TSV, with header. {why}"),
+            None => format!("{rows} row(s) as TSV, with header"),
+        };
         self.copy_export(export, false, what, Some(CopyTarget::Result(tab)))
     }
 
