@@ -171,6 +171,10 @@ impl App {
         max_rows: usize,
     ) {
         let (dialect, mode) = (self.dialect(conn), self.mode(conn));
+        let not_on_new = match database {
+            Some(_) => None,
+            None => self.elsewhere_on_new_session(tab),
+        };
         let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
             return;
         };
@@ -189,7 +193,35 @@ impl App {
             sql,
             max_rows,
             begin,
+            not_on_new,
         };
         self.dispatch(conn, req);
+    }
+
+    /// What to tell when the server closed the session of a tab without a
+    /// chosen database. A new one starts in the database from the settings;
+    /// `None` when that is what the bar shows, so nothing changes.
+    fn elsewhere_on_new_session(&self, tab: TabId) -> Option<String> {
+        let t = self.tab(tab)?;
+        let config = self.config.get(t.conn)?;
+        let TabKind::Sql(s) = &t.kind else {
+            return None;
+        };
+        if config.driver.dialect() != Dialect::MySql {
+            return None;
+        }
+        let in_settings = config.default_schema().filter(|d| !d.is_empty());
+        match &s.session_database {
+            SessionDatabase::FromSettings => return None,
+            SessionDatabase::In(shown) if *shown == in_settings => return None,
+            SessionDatabase::In(_) | SessionDatabase::Unknown => {}
+        }
+        let now = match in_settings {
+            Some(database) => format!("it is back in {database}"),
+            None => "it is in no database now".into(),
+        };
+        Some(format!(
+            "The server closed this tab's session, so {now}. Nothing was run; run it again."
+        ))
     }
 }
