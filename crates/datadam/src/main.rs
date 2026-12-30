@@ -48,6 +48,13 @@ fn main() -> iced::Result {
             size: Size::new(1280.0, 800.0),
             min_size: Some(Size::new(800.0, 500.0)),
             icon: window::icon::from_rgba(style::ICON_RGBA.to_vec(), 128, 128).ok(),
+            // The name of `datadam.desktop`: how a Linux desktop finds the
+            // icon and the name that go with the window.
+            #[cfg(target_os = "linux")]
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "datadam".to_owned(),
+                ..Default::default()
+            },
             ..window::Settings::default()
         })
         // Close requests go through `App::update`, which disconnects first.
