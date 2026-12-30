@@ -2,6 +2,8 @@
 //! would roll back an open transaction. Also what happens when a password is
 //! lost or not saved. The worker does what the app asks, on a fake server.
 
+mod window;
+
 use std::sync::Arc;
 
 use datadam::app::{Action, App, ConnStatus, Load, Message, PendingDiscard, TabKind};
@@ -699,11 +701,12 @@ async fn a_password_that_could_not_be_saved_is_still_lost() {
     s.lose(s.shop);
     s.connect(s.shop).await;
     s.answer("typed").await;
-    let failed = Err("disk full".to_string());
-    s.send(Message::Worker(Response::PasswordSaved(s.shop, failed)))
-        .await;
+    s.refuse_saves(true);
+    s.edit(&[]).await;
+    s.save().await;
     s.edit(&[]).await;
     assert!(!s.shows(SAVED));
+    s.refuse_saves(false);
     s.save().await;
     assert_eq!(s.password(), "typed");
 }
@@ -963,4 +966,149 @@ async fn a_late_loss_leaves_the_newer_connection_alone() {
     assert_eq!(s.asked(), None);
     assert!(s.is_connected() && s.in_transaction(tab));
     assert_eq!(s.query_error(tab), None);
+}
+
+const NOT_SAVED: &str = "Password not saved";
+const NOT_REMOVED: &str = "The saved password could not be removed";
+const DAMAGED: &str = "The file with the saved passwords is damaged";
+
+impl Setup {
+    /// The user denies, or allows, what macOS asks when a password is saved.
+    fn refuse_saves(&self, refuse: bool) {
+        let refused = SecretError::Other("The user denied access".into());
+        *self.secrets.set_error.lock().unwrap() = refuse.then_some(refused);
+    }
+
+    fn damage_the_file(&self) {
+        let damaged = SecretError::Other(DAMAGED.into());
+        *self.secrets.delete_error.lock().unwrap() = Some(damaged);
+    }
+
+    /// Saves the form. The store answers when the returned task is settled.
+    fn save_later(&mut self) -> Task<Message> {
+        self.app.update(Message::Dialog(DialogMessage::Save))
+    }
+
+    fn told(&self, title: &str) -> bool {
+        self.app.toasts.iter().any(|t| t.title == title)
+    }
+
+    /// Datadam starts again: only what is stored is left.
+    fn restart(&mut self) {
+        self.app = App::new(Ports {
+            connector: self.connector.clone(),
+            secrets: self.secrets.clone(),
+            config: self.config.clone(),
+            ..datadam_core::testing::ports()
+        });
+        self.app.motion.enabled = false;
+    }
+}
+
+#[tokio::test]
+async fn a_password_whose_save_was_refused_is_saved_by_the_next_save() {
+    // Without a saved password so far, and with an older one.
+    for older in [false, true] {
+        let mut s = setup();
+        if !older {
+            s.secrets.passwords.lock().unwrap().remove(&s.shop);
+        }
+        s.refuse_saves(true);
+        s.edit(&[DialogMessage::Password("typed".into())]).await;
+        s.save().await;
+        assert!(s.told(NOT_SAVED), "older: {older}");
+
+        s.edit(&[]).await;
+        assert!(!s.shows(SAVED), "older: {older}");
+        s.refuse_saves(false);
+        s.save().await;
+        assert_eq!(s.password(), "typed");
+        s.edit(&[]).await;
+        assert!(s.shows(SAVED));
+
+        // In a new run too, where nothing is left of the session.
+        s.restart();
+        s.connect(s.shop).await;
+        assert_eq!(s.sent_passwords(), ["typed"]);
+    }
+}
+
+#[tokio::test]
+async fn an_older_save_does_not_hide_that_the_newer_one_failed() {
+    let mut s = setup();
+    s.edit(&[DialogMessage::Password("first".into())]).await;
+    let first = s.save_later();
+    s.edit(&[DialogMessage::Password("second".into())]).await;
+    s.refuse_saves(true);
+    s.save().await;
+    assert!(s.told(NOT_SAVED));
+    // The store gives way to the newer save, and calls that a success.
+    s.refuse_saves(false);
+    s.settle(first).await;
+    s.edit(&[]).await;
+    assert!(!s.shows(SAVED));
+    s.save().await;
+    assert_eq!(s.password(), "second");
+}
+
+#[tokio::test]
+async fn a_failed_removal_says_that_the_password_was_not_removed() {
+    // Saving is turned off, or the connection is deleted.
+    for delete in [false, true] {
+        let mut s = setup();
+        s.damage_the_file();
+        if delete {
+            s.delete().await;
+        } else {
+            s.edit(&[DialogMessage::SavePassword(false)]).await;
+            s.save().await;
+        }
+        assert!(s.told(NOT_REMOVED), "delete: {delete}");
+        assert!(!s.told(NOT_SAVED));
+        let log = s.app.log.iter().filter(|l| l.contains("assword"));
+        let log: Vec<&str> = log.map(String::as_str).collect();
+        let line =
+            format!("The saved password of Shop could not be removed: Keychain error: {DAMAGED}");
+        assert_eq!(log, [line.as_str()]);
+        // Both texts are on screen, the title on one line.
+        let window = window::Window::new(s.app, (1280.0, 800.0));
+        let title = window.bounds(NOT_REMOVED).expect("the title");
+        let body = window.bounds(&format!("Shop: Keychain error: {DAMAGED}"));
+        let body = body.expect("the body");
+        assert!(title.height < 25.0, "{title:?}");
+        assert!(body.y >= title.y + title.height && body.height < 40.0);
+        assert!(body.x + body.width <= 1280.0 && body.y + body.height <= 800.0);
+    }
+}
+
+#[tokio::test]
+async fn a_password_that_could_not_be_removed_is_still_saved() {
+    let mut s = setup();
+    s.damage_the_file();
+    for save in [false, true] {
+        s.edit(&[DialogMessage::SavePassword(save)]).await;
+        s.save().await;
+    }
+    s.edit(&[]).await;
+    assert!(s.shows(SAVED));
+}
+
+#[tokio::test]
+async fn a_failed_save_that_no_longer_matters_says_nothing() {
+    for delete in [false, true] {
+        let mut s = setup();
+        s.refuse_saves(true);
+        s.edit(&[DialogMessage::Password("typed".into())]).await;
+        let saving = s.save_later();
+        if delete {
+            s.delete().await;
+        } else {
+            s.edit(&[DialogMessage::SavePassword(false)]).await;
+            s.save().await;
+        }
+        let said = (s.app.log.len(), s.app.toasts.len());
+        s.settle(saving).await;
+        assert_eq!((s.app.log.len(), s.app.toasts.len()), said, "{delete}");
+        assert!(!s.told(NOT_SAVED) && !s.told(NOT_REMOVED));
+    }
 }

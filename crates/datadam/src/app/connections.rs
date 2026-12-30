@@ -165,8 +165,24 @@ impl App {
         }
     }
 
+    /// Saves a connection's password, or removes it (`None`).
+    pub(super) fn change_password(&mut self, conn: ConnId, password: Option<String>) {
+        let number = self.password_changes.entry(conn).or_default();
+        *number += 1;
+        let number = *number;
+        let name = self.conn_name(conn);
+        let answer = self.worker.run(Request::SavePassword(conn, password));
+        self.tasks.push(Task::perform(answer, move |response| {
+            Message::PasswordAnswered {
+                number,
+                name: name.clone(),
+                response,
+            }
+        }));
+    }
+
     /// Notes whether the saved password of a connection can't be opened
-    /// anymore, also for its settings when they are open.
+    /// anymore or was never stored, also for its settings when they are open.
     pub(super) fn set_password_lost(&mut self, conn: ConnId, lost: bool) {
         if lost {
             self.lost_passwords.insert(conn);
@@ -304,8 +320,8 @@ impl App {
         }
         match keychain {
             KeychainChange::Keep => {}
-            KeychainChange::Store(p) => self.send(Request::SavePassword(id, Some(p))),
-            KeychainChange::Remove => self.send(Request::SavePassword(id, None)),
+            KeychainChange::Store(p) => self.change_password(id, Some(p)),
+            KeychainChange::Remove => self.change_password(id, None),
         }
         let name = cfg.display_name();
         self.config.upsert(cfg);

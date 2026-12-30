@@ -43,6 +43,14 @@ pub enum Message {
     Worker(Response),
     /// The answer to a connect, with the settings that were sent with it.
     ConnectAnswered(Box<ConnectionConfig>, Response),
+    /// The answer to saving or removing a password.
+    PasswordAnswered {
+        /// Which request this was for the connection.
+        number: u64,
+        /// The connection's name when it was asked: it can be deleted by now.
+        name: String,
+        response: Response,
+    },
     /// Tab, an arrow key or Enter that no widget used.
     NavKey {
         key: key::Named,

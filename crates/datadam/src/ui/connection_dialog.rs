@@ -30,8 +30,8 @@ pub struct ConnectionDialog {
     password_text: String,
     /// Whether the password was kept in the keychain when the dialog opened.
     was_saving: bool,
-    /// Whether that password can't be opened anymore. It then counts as not
-    /// saved, but a test still asks for it, so it never tests without one.
+    /// Whether that password can't be opened anymore, or saving it failed. It
+    /// then counts as not saved, but a test still asks for it, so it never tests without one.
     pub password_lost: bool,
 }
 
@@ -70,8 +70,8 @@ pub struct SavedDialog {
     pub cfg: ConnectionConfig,
     /// The new password, if there is one in the field.
     pub typed: Option<String>,
-    /// Whether there was a saved password when the dialog opened. One that
-    /// can't be opened anymore does not count.
+    /// Whether there was a saved password when the dialog opened. One that is
+    /// lost does not count.
     pub was_saving: bool,
 }
 

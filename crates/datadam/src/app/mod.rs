@@ -131,9 +131,12 @@ pub struct App {
     /// Connections that need a password while that of another is being asked
     /// for: told at the end of the current `update`.
     refused_prompts: Vec<ConnId>,
-    /// Connections whose saved password can't be opened anymore, until another
-    /// is saved.
+    /// Connections whose saved password can't be opened anymore, or whose
+    /// password could not be saved, until one is saved.
     lost_passwords: HashSet<ConnId>,
+    /// How many times a connection's password was saved or removed: only the
+    /// answer to the last time counts.
+    password_changes: HashMap<ConnId, u64>,
     pub confirm_run: Option<PendingRun>,
     /// Closing a tab, disconnecting or quiting would roll back open
     /// transactions: waiting for the user's go-ahead.
@@ -229,6 +232,7 @@ impl App {
             password_prompt: None,
             refused_prompts: Vec::new(),
             lost_passwords: HashSet::new(),
+            password_changes: HashMap::new(),
             confirm_run: None,
             confirm_discard: None,
             discards_asked: 0,
@@ -351,6 +355,11 @@ impl App {
         let task = match message {
             Message::Worker(resp) => self.on_response(resp),
             Message::ConnectAnswered(sent, resp) => self.connect_answered(&sent, resp),
+            Message::PasswordAnswered {
+                number,
+                name,
+                response,
+            } => self.password_answered(number, name, response),
             Message::Frame(_) => self.on_frame(),
             Message::DismissToast(id) => self.dismiss_toast(id),
             Message::ToggleAnimations => self.toggle_animations(),
