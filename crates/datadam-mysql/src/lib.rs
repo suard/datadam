@@ -860,9 +860,29 @@ async fn run_sql(
     use_database(conn, database).await.map_err(db_error)?;
     // One more, to know that there are more.
     let most = max_rows.saturating_add(1);
+    limited(conn, server, script, most, async |conn, sql| {
+        read_sets(conn, sql, max_rows, first).await
+    })
+    .await
+}
+
+/// Has `read` send `script` with a limit of `most` rows for each query. An
+/// error is about what the user wrote.
+async fn limited<T>(
+    conn: &mut Conn,
+    server: DriverKind,
+    script: &str,
+    most: usize,
+    read: impl AsyncFnOnce(&mut Conn, &str) -> Result<T>,
+) -> Result<T, DbError> {
+    if conn.last_ok_packet().is_none() {
+        // After an error the driver no longer knows the status.
+        let asked = conn.query_drop("DO 0").await;
+        asked.map_err(|e| db_error(e.into()))?;
+    }
     let backslash_escapes = !has_status(conn, StatusFlags::SERVER_STATUS_NO_BACKSLASH_ESCAPES);
     let limited = limit_rows(server, script, most, backslash_escapes);
-    let result = read_sets(conn, &limited.sql, max_rows, first).await;
+    let result = read(conn, &limited.sql).await;
     result.map_err(|e| match db_error(e) {
         DbError::Query(mut e) => {
             e.message = limited.said_of(script, &e.message);
@@ -1061,7 +1081,12 @@ impl Session for MySqlSession {
     ) -> Result<(), DbError> {
         self.with_conn(async |c| {
             again(c, database, async |c| {
-                read_all(c, sql, sink).await.map_err(db_error)
+                // `sql_select_limit` would leave out rows without a word. A
+                // LIMIT goes before it, and the session keeps its setting.
+                limited(c, self.server, sql, usize::MAX, async |c, sql| {
+                    read_all(c, sql, sink).await
+                })
+                .await
             })
             .await
         })

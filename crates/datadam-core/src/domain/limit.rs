@@ -320,6 +320,18 @@ mod tests {
     }
 
     #[test]
+    fn the_highest_limit_leaves_that_of_the_user() {
+        let all = |sql| limit_rows(MySql, sql, usize::MAX, true).sql;
+        assert_eq!(all("SELECT 1"), "SELECT 1 LIMIT 18446744073709551615");
+        for sql in [
+            "SELECT 1 LIMIT 5000",
+            "SELECT 1 LIMIT 5, 18446744073709551615",
+        ] {
+            assert_eq!(all(sql), sql);
+        }
+    }
+
+    #[test]
     fn all_else_goes_as_it_is() {
         for sql in [
             "SELECT * FROM t LIMIT 501",
