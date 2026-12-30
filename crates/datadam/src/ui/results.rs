@@ -315,17 +315,3 @@ pub fn row_to_tsv(row: &[Cell]) -> String {
         .collect::<Vec<_>>()
         .join("\t")
 }
-
-pub fn result_to_tsv(rs: &ResultSet) -> String {
-    let mut out = rs
-        .columns
-        .iter()
-        .map(|c| tsv_escape(&c.name))
-        .collect::<Vec<_>>()
-        .join("\t");
-    for row in &rs.rows {
-        out.push('\n');
-        out.push_str(&row_to_tsv(row));
-    }
-    out
-}

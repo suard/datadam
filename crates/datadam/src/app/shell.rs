@@ -282,13 +282,17 @@ impl App {
     }
 
     pub(super) fn copy(&mut self, text: String, what: &str) -> Task<Message> {
-        let chars = text.chars().count();
+        self.copies += 1;
+        self.copied_to_clipboard(what, text.chars().count());
+        iced::clipboard::write(text)
+    }
+
+    pub(super) fn copied_to_clipboard(&mut self, what: &str, chars: usize) {
         self.toast(
             ToastKind::Info,
             "Copied to clipboard",
             format!("{what} · {chars} characters"),
         );
-        iced::clipboard::write(text)
     }
 
     /// Quits, after asking when that would roll back open transactions.

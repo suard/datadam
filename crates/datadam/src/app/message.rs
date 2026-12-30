@@ -116,6 +116,16 @@ pub enum Message {
     /// Count the rows of a Structure tab's table exactly.
     CountRows(TabId),
     CopyResult(TabId),
+    /// The text of [`App::copy_export`] number `number` is there.
+    CopyReady {
+        number: u64,
+        /// What it is, for the notification.
+        what: String,
+        /// The button that was used.
+        target: Option<CopyTarget>,
+        /// With its number of characters.
+        text: Result<(String, usize), String>,
+    },
     PaneResized(pane_grid::ResizeEvent),
     Toggle(Node),
     Select(Node),

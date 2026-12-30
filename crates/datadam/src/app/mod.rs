@@ -39,7 +39,7 @@ use crate::ui::connection_dialog::{
 };
 use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
 use crate::ui::fk_peek::{FkPeek, PeekState};
-use crate::ui::results::{result_to_tsv, row_to_tsv};
+use crate::ui::results::row_to_tsv;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
 use crate::worker::{Request, Response, SessionDatabase, TabId, Worker};
@@ -186,6 +186,9 @@ pub struct App {
     dismissed: Option<(TabId, usize)>,
     /// How often each suggestion was inserted.
     inserted: HashMap<String, u32>,
+    /// Number of the last copy: one that is ready after a newer one was asked
+    /// for must not replace it.
+    copies: u64,
     /// When the newest log line arrived (highlight).
     pub log_at: Option<Instant>,
     /// Where the keyboard works; see [`App::active_pane`].
@@ -277,6 +280,7 @@ impl App {
             completion: None,
             dismissed: None,
             inserted: HashMap::new(),
+            copies: 0,
             log_at: None,
             pane: ActivePane::Navigator,
             history: history::History::default(),
@@ -432,6 +436,12 @@ impl App {
             Message::CountRows(tab) => self.count_rows(tab),
             Message::CopyDdl(tab) => self.copy_ddl(tab),
             Message::CopyResult(tab) => self.copy_result(tab),
+            Message::CopyReady {
+                number,
+                what,
+                target,
+                text,
+            } => self.copy_ready(number, &what, target, text),
             Message::PeekCell { tab, row, col } => self.peek_cell(tab, row, col),
             Message::PeekFollow(col) => self.peek_follow(col),
             Message::Navigate { forward } => self.navigate(forward),

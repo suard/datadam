@@ -4,6 +4,7 @@
 
 use super::DriverKind;
 use super::edit::{EditValue, RowEdit, RowKey};
+use super::escape::{contains, push_escaped};
 
 /// The SQL a server speaks. There is deliberately no default: whoever writes
 /// or reads SQL has to know whose it is.
@@ -39,21 +40,33 @@ impl Dialect {
     /// A string literal, or `NULL`. For MySQL it only shows SQL to the user;
     /// the PostgreSQL adapter executes it, as part of [`Self::key_filter`].
     pub fn literal(self, v: &EditValue) -> String {
-        match (self, v) {
-            (_, EditValue::Null) => "NULL".into(),
-            (Dialect::MySql, EditValue::Text(s)) => mysql_string(s),
-            (Dialect::Postgres, EditValue::Text(s)) => postgres_string(s),
+        match v {
+            EditValue::Null => "NULL".into(),
+            EditValue::Text(s) => {
+                let mut out = String::with_capacity(s.len() + 2);
+                self.push_string(&mut out, s);
+                out
+            }
         }
     }
 
-    /// A whole binary value from its `0x…` preview. For PostgreSQL an escape
-    /// string, which means the same whatever `standard_conforming_strings` is.
-    pub fn binary_literal(self, preview: &str) -> String {
+    /// Appends the string literal for `s`, as [`Self::literal`] writes it.
+    pub fn push_string(self, out: &mut String, s: &str) {
         match self {
-            Dialect::MySql => preview.to_string(),
+            Dialect::MySql => push_mysql_string(out, s),
+            Dialect::Postgres => push_postgres_string(out, s),
+        }
+    }
+
+    /// Appends a whole binary value from its `0x…` preview. For PostgreSQL an escape
+    /// string, which means the same whatever `standard_conforming_strings` is.
+    pub fn push_binary(self, out: &mut String, preview: &str) {
+        match self {
+            Dialect::MySql => out.push_str(preview),
             Dialect::Postgres => {
-                let hex = preview.strip_prefix("0x").unwrap_or(preview);
-                format!("E'\\\\x{hex}'::bytea")
+                out.push_str("E'\\\\x");
+                out.push_str(preview.strip_prefix("0x").unwrap_or(preview));
+                out.push_str("'::bytea");
             }
         }
     }
@@ -169,35 +182,42 @@ impl Dialect {
 /// How a statement writes a value: as a placeholder or as a literal.
 type WriteValue<'a> = &'a mut dyn FnMut(&EditValue) -> String;
 
-fn mysql_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+fn push_mysql_string(out: &mut String, s: &str) {
     out.push('\'');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            c => out.push(c),
-        }
-    }
+    push_escaped(
+        out,
+        s,
+        |b| (b == b'\\') | (b == b'\'') | (b == b'\n') | (b == b'\r') | (b == b'\t') | (b == b'\0'),
+        |out, byte, _| {
+            out.push_str(match byte {
+                b'\\' => "\\\\",
+                b'\'' => "\\'",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                b'\t' => "\\t",
+                _ => "\\0",
+            })
+        },
+    );
     out.push('\'');
-    out
 }
 
 /// A plain string reads backslashes as they are only while the server's
 /// `standard_conforming_strings` is on; an `E` string always escapes them.
 /// So a value with a backslash gets an `E` string, and either is safe with
 /// any setting.
-fn postgres_string(s: &str) -> String {
-    let quoted = s.replace('\'', "''");
-    if quoted.contains('\\') {
-        format!("E'{}'", quoted.replace('\\', "\\\\"))
-    } else {
-        format!("'{quoted}'")
+fn push_postgres_string(out: &mut String, s: &str) {
+    if contains(s, |b| b == b'\\') {
+        out.push('E');
     }
+    out.push('\'');
+    push_escaped(
+        out,
+        s,
+        |b| (b == b'\\') | (b == b'\''),
+        |out, byte, _| out.push_str(if byte == b'\\' { "\\\\" } else { "''" }),
+    );
+    out.push('\'');
 }
 
 #[cfg(test)]
@@ -370,8 +390,11 @@ mod tests {
 
     #[test]
     fn binary_literals_come_from_the_preview() {
-        assert_eq!(MySql.binary_literal("0xDEAD"), "0xDEAD");
-        assert_eq!(Postgres.binary_literal("0xDEAD"), r"E'\\xDEAD'::bytea");
+        for (dialect, sql) in [(MySql, "0xDEAD"), (Postgres, r"E'\\xDEAD'::bytea")] {
+            let mut out = String::new();
+            dialect.push_binary(&mut out, "0xDEAD");
+            assert_eq!(out, sql);
+        }
     }
 
     #[test]

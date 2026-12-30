@@ -128,7 +128,8 @@ impl Failure {
 pub struct QueryState {
     pub running: bool,
     pub started: Option<Instant>,
-    pub results: Vec<ResultSet>,
+    /// Shared with the exports that are still running.
+    pub results: Vec<Arc<ResultSet>>,
     pub selected: usize,
     pub error: Option<Failure>,
     pub last_sql: String,
@@ -217,7 +218,7 @@ impl QueryState {
 
     /// Replaces the results with those of a finished run.
     pub(super) fn set_results(&mut self, sets: Vec<ResultSet>) {
-        self.results = sets;
+        self.results = sets.into_iter().map(Arc::new).collect();
         self.loaded_with = self.asked_with;
         self.changed();
     }
@@ -241,9 +242,9 @@ impl QueryState {
             return;
         };
         let natural = self.natural.get_or_insert_with(|| rs.rows.clone());
-        rs.rows = natural.clone();
+        let mut rows = natural.clone();
         if let Some(s) = sort {
-            rs.rows.sort_by(|a, b| {
+            rows.sort_by(|a, b| {
                 let ord = match (a.get(s.column), b.get(s.column)) {
                     (Some(x), Some(y)) => x.sort_cmp(y),
                     _ => std::cmp::Ordering::Equal,
@@ -253,6 +254,15 @@ impl QueryState {
         } else {
             self.natural = None;
         }
+        // A new one: an export may still be reading the old rows.
+        *rs = Arc::new(ResultSet {
+            rows,
+            columns: rs.columns.clone(),
+            truncated: rs.truncated,
+            affected_rows: rs.affected_rows,
+            last_insert_id: rs.last_insert_id,
+            elapsed: rs.elapsed,
+        });
         self.sort = sort;
         self.changed();
     }
@@ -266,7 +276,7 @@ impl QueryState {
         self.natural = None;
     }
 
-    pub fn selected_result(&self) -> Option<&ResultSet> {
+    pub fn selected_result(&self) -> Option<&Arc<ResultSet>> {
         self.results
             .get(self.selected.min(self.results.len().saturating_sub(1)))
     }
@@ -620,7 +630,7 @@ mod tests {
     #[test]
     pub(super) fn sorting_clears_selection() {
         let mut q = QueryState {
-            results: vec![ResultSet {
+            results: vec![Arc::new(ResultSet {
                 columns: vec![datadam_core::domain::ColumnMeta {
                     name: "a".into(),
                     type_name: "INT".into(),
@@ -631,7 +641,7 @@ mod tests {
                 affected_rows: 0,
                 last_insert_id: None,
                 elapsed: Default::default(),
-            }],
+            })],
             selection: Some(GridSelection {
                 anchor: (0, 0),
                 focus: (1, 0),
@@ -656,7 +666,7 @@ mod tests {
     #[test]
     pub(super) fn every_result_change_bumps_the_generation() {
         let mut q = QueryState {
-            results: vec![ResultSet {
+            results: vec![Arc::new(ResultSet {
                 columns: vec![datadam_core::domain::ColumnMeta {
                     name: "a".into(),
                     type_name: "INT".into(),
@@ -667,7 +677,7 @@ mod tests {
                 affected_rows: 0,
                 last_insert_id: None,
                 elapsed: Default::default(),
-            }],
+            })],
             ..QueryState::default()
         };
         let mut seen = vec![q.generation];

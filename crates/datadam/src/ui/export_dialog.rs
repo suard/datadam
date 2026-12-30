@@ -55,14 +55,10 @@ pub enum ExportMessage {
 
 pub enum ExportAction {
     None,
-    /// Copy this text; the string says what (for the notification).
-    Copy(String, String),
-    /// Save this text; `file_name` is the suggestion for the save dialog.
-    Save {
-        text: String,
-        file_name: String,
-        format: Format,
-    },
+    /// Copy the export; the string says what it is (for the notification).
+    Copy(String),
+    /// Save the export; the string is the file name to suggest.
+    Save(String),
     Cancel,
 }
 
@@ -110,23 +106,21 @@ impl ExportDialog {
         self.preview = text_editor::Content::with_text(&preview);
     }
 
-    fn block(&self) -> &Block {
+    /// What to export, from the result the dialog was opened for.
+    pub fn block(&self) -> &Block {
         match (self.scope, &self.selection) {
             (Scope::Selection, Some(b)) => b,
             _ => &self.all,
         }
     }
 
-    fn options(&self) -> Options {
+    pub fn options(&self) -> Options {
         Options {
             header: self.header || !self.format.header_optional(),
+            null: "",
             table: self.table.clone(),
             dialect: self.dialect,
         }
-    }
-
-    fn text(&self, rs: &ResultSet) -> String {
-        export(rs, self.block(), self.format, &self.options())
     }
 
     pub fn update(&mut self, message: ExportMessage, rs: &ResultSet) -> ExportAction {
@@ -143,14 +137,11 @@ impl ExportDialog {
             }
             ExportMessage::Copy => {
                 let what = format!("{} as {}", self.block().size_label(), self.format.label());
-                return ExportAction::Copy(self.text(rs), what);
+                return ExportAction::Copy(what);
             }
             ExportMessage::Save => {
-                return ExportAction::Save {
-                    text: self.text(rs),
-                    file_name: format!("{}.{}", self.file_stem, self.format.extension()),
-                    format: self.format,
-                };
+                let extension = self.format.extension();
+                return ExportAction::Save(format!("{}.{extension}", self.file_stem));
             }
             ExportMessage::Cancel => return ExportAction::Cancel,
         }
@@ -304,7 +295,7 @@ mod tests {
 
     fn copied(d: &mut ExportDialog) -> String {
         match d.update(ExportMessage::Copy, &rs()) {
-            ExportAction::Copy(text, _) => text,
+            ExportAction::Copy(_) => export(&rs(), d.block(), d.format, &d.options()),
             _ => panic!("expected a copy"),
         }
     }
@@ -346,6 +337,7 @@ mod tests {
             Format::Csv,
             &Options {
                 header: true,
+                null: "",
                 table: "`d`.`t`".into(),
                 dialect: Dialect::MySql,
             },
@@ -358,7 +350,7 @@ mod tests {
         let mut d = dialog(None);
         d.update(ExportMessage::Format(Format::Markdown), &rs());
         match d.update(ExportMessage::Save, &rs()) {
-            ExportAction::Save { file_name, .. } => assert_eq!(file_name, "t.md"),
+            ExportAction::Save(file_name) => assert_eq!(file_name, "t.md"),
             _ => panic!("expected a save"),
         }
     }
