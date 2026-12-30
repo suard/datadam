@@ -533,10 +533,15 @@ impl App {
                 query.last_sql = sql;
                 // The user may be looking at the first rows already: they stay
                 // where they are, with the others below them.
-                let first = matches!(std::mem::take(&mut query.doing), Doing::Rest);
-                let seen = first && result.is_ok();
+                let doing = std::mem::take(&mut query.doing);
+                let seen = matches!(doing, Doing::Rest) && result.is_ok();
+                // The same table in another order: that is not worth an
+                // animation, and the user goes on at the same column.
+                let sorted = matches!(doing, Doing::Sort) && result.is_ok();
                 let selection = query.selection.filter(|_| seen);
-                if !seen {
+                if sorted {
+                    query.scroll.y = 0.0;
+                } else if !seen {
                     query.finished = Some(now);
                     query.scroll = GridScroll::default();
                 }
@@ -585,8 +590,16 @@ impl App {
                         )
                     }
                 };
-                if !seen {
+                if sorted {
+                    self.tasks.push(scroll_grid_to_top(tab));
+                } else if !seen {
                     self.tasks.push(reset_grid_scroll(tab));
+                }
+                // A menu of a cell is about the row that was there.
+                let of_cell =
+                    |m: &OpenMenu| matches!(m.menu, Menu::Cell { tab: t, .. } if t == tab);
+                if !seen && self.menu.as_ref().is_some_and(of_cell) {
+                    self.menu = None;
                 }
                 self.log(log_line);
                 if !(quiet && toast.0 == ToastKind::Success) {

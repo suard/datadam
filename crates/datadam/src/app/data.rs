@@ -129,6 +129,12 @@ impl App {
         d.key_columns().map(|_| ())
     }
 
+    /// Whether rows of a data tab can be changed now. Not while other rows are
+    /// on their way: they are pointed out by their place in the grid.
+    pub fn can_change_rows(&self, tab: TabId) -> bool {
+        self.rows_editable(tab).is_ok() && self.data_tab(tab).is_some_and(|d| !d.query.running)
+    }
+
     /// Opens (or shows) a table's data tab; `filter` replaces its WHERE.
     pub(super) fn open_data(
         &mut self,
@@ -174,6 +180,12 @@ impl App {
     /// is not there or can be from another server: rows are changed by the key
     /// that it gives.
     pub(super) fn reload_data(&mut self, tab: TabId) {
+        self.load_data(tab, Doing::Run);
+    }
+
+    /// Like [`Self::reload_data`]; `doing` tells whether the rows that are
+    /// there stay in view until the new ones come.
+    pub(super) fn load_data(&mut self, tab: TabId, doing: Doing) {
         let Some(conn) = self.tab(tab).map(|t| t.conn) else {
             return;
         };
@@ -203,6 +215,7 @@ impl App {
         });
         d.query.asked_with = settings;
         d.query.start();
+        d.query.doing = doing;
         d.loaded_filter = d.filter.clone();
         let rows = Request::SelectTable {
             conn,
@@ -247,7 +260,7 @@ impl App {
         let Some(t) = self.tab(tab) else { return };
         let conn = t.conn;
         let TabKind::Data(d) = &t.kind else { return };
-        if self.rows_editable(tab).is_err() {
+        if !self.can_change_rows(tab) {
             return;
         }
         let Some(columns) = d.columns() else {

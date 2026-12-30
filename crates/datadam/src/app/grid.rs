@@ -18,6 +18,15 @@ pub(super) fn reset_grid_scroll(tab: TabId) -> Task<Message> {
     ])
 }
 
+/// Back to the first row, at the same columns.
+pub(super) fn scroll_grid_to_top(tab: TabId) -> Task<Message> {
+    let top = AbsoluteOffset {
+        x: None,
+        y: Some(0.0),
+    };
+    operation::scroll_to(grid_body_id(tab), top)
+}
+
 /// Takes element `i` out of a vector of options.
 pub(super) trait TakeAt<T> {
     fn swap_remove_opt(self, i: usize) -> Option<T>;
@@ -217,7 +226,7 @@ impl App {
                         d.sort = None;
                     }
                 }
-                self.handle_action(Action::ReloadData(tab));
+                self.load_data(tab, Doing::Sort);
             }
             TabKind::Sql(s) => {
                 let q = &mut s.query;

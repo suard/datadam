@@ -242,6 +242,13 @@ impl Window {
         self.send(iced_test::simulator::tap_key(key, None).collect());
     }
 
+    /// Handles what the widgets tell with the next frame, such as how far they
+    /// are scrolled.
+    pub fn frame(&mut self) {
+        let redraw = window::Event::RedrawRequested(std::time::Instant::now());
+        self.send(vec![Event::Window(redraw)]);
+    }
+
     /// The window as it looks now, with `scale` pixels to a point.
     pub fn pixels(&mut self, theme: &iced::Theme, scale: f32) -> Pixels {
         let mut ui = UserInterface::build(

@@ -85,7 +85,7 @@ mod structure;
 mod transactions;
 pub mod updates;
 
-use grid::{TakeAt, reset_grid_scroll};
+use grid::{TakeAt, reset_grid_scroll, scroll_grid_to_top};
 use keys::shortcut;
 use navigator::parent_of;
 use updates::{UpdateMessage, Updates};

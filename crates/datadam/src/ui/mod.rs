@@ -846,7 +846,7 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                 let show = Message::Do(Action::ShowRelations(*tab, *row));
                 items.extend([Item::Separator, entry("Show relations", show)]);
             }
-            if app.rows_editable(*tab).is_ok() {
+            if app.can_change_rows(*tab) {
                 items.extend([
                     Item::Separator,
                     entry("Edit row…", Message::Do(Action::EditRow(*tab, *row))),

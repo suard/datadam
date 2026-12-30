@@ -412,12 +412,12 @@ fn data_sort(t: &DataTab) -> Option<Sort> {
 }
 
 /// "+ Add row", or why rows of this table can't be edited.
-fn edit_controls<'a>(app: &App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
+fn edit_controls<'a>(app: &App, id: TabId, busy: bool) -> Element<'a, Message> {
     match app.rows_editable(id) {
         Ok(_) => tooltip(
             button(text("+ Add row"))
                 .style(style::secondary)
-                .on_press_maybe((!t.query.running).then_some(Message::Do(Action::AddRow(id)))),
+                .on_press_maybe((!busy).then_some(Message::Do(Action::AddRow(id)))),
             tip("Double-click a row to edit it; right-click for more"),
             tooltip::Position::Bottom,
         )
@@ -484,7 +484,9 @@ fn outdated_rows<'a>(app: &App, id: TabId, busy: bool) -> Option<Element<'a, Mes
 
 fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
     let reload = Message::Do(Action::ReloadData(id));
-    let busy = t.query.running;
+    let busy = t.query.shows_busy(app.motion.now);
+    // A wider button can make the row higher, and move the rows in view.
+    let loading = busy && !t.query.shows_rows();
     let filters = row![
         text("WHERE"),
         text_input("e.g. id > 10 AND name LIKE 'a%'", &t.filter)
@@ -503,7 +505,7 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
             .on_input(move |v| Message::Limit(id, v))
             .on_submit(reload.clone())
             .width(90),
-        button(busy_label(busy, "⟳ Refresh", "Loading…", app.motion))
+        button(busy_label(loading, "⟳ Refresh", "Loading…", app.motion))
             .on_press_maybe((!busy).then_some(reload)),
         space().width(Fill),
     ]
@@ -518,7 +520,7 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
     let filters = if outdated.is_some() && writes {
         filters
     } else {
-        filters.push(edit_controls(app, id, t))
+        filters.push(edit_controls(app, id, busy))
     };
 
     let mut content = column![filters]
@@ -659,19 +661,26 @@ fn query_results<'a>(
     }
     // The numbers count up from zero, which makes a fresh result stand out.
     let count = motion.progress(q.finished, 600);
-    if q.running {
+    if q.shows_busy(motion.now) {
         let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
         let doing = match &q.doing {
             Doing::Export(rows) => {
                 let rows = rows.load(std::sync::atomic::Ordering::Relaxed);
                 format!("exporting all, {} so far", format::thousands(rows))
             }
+            Doing::Sort => "sorting".into(),
             _ => "loading more".into(),
+        };
+        // All that was asked for is there while it is sorted.
+        let part = if matches!(q.doing, Doing::Sort) {
+            ""
+        } else {
+            "First "
         };
         let bar = row![
             anim::spinner(14.0, motion),
             text(format!(
-                "First {} row(s)",
+                "{part}{} row(s)",
                 format::thousands(rs.rows.len() as u64)
             ))
             .font(style::BOLD),

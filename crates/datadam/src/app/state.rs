@@ -136,9 +136,15 @@ pub enum Doing {
     Rest,
     /// The same query again, for more rows.
     More,
+    /// The rows of a table in another order.
+    Sort,
     /// The same query again, for a file or the clipboard. Counts its rows.
     Export(Arc<AtomicU64>),
 }
+
+/// How long a sort goes on before the tab shows that it runs. Most are done
+/// sooner, and then that would only flicker.
+const QUIET_SORT: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub struct QueryState {
@@ -230,6 +236,15 @@ impl QueryState {
     /// Whether there are rows to see, also while a run goes on.
     pub fn shows_rows(&self) -> bool {
         !self.running || !matches!(self.doing, Doing::Run)
+    }
+
+    /// Whether the tab shows that a run goes on.
+    pub fn shows_busy(&self, now: Instant) -> bool {
+        let quiet = matches!(self.doing, Doing::Sort)
+            && self
+                .started
+                .is_some_and(|s| now.saturating_duration_since(s) < QUIET_SORT);
+        self.running && !quiet
     }
 
     /// The query of the results when there are rows that are not loaded, and it
@@ -527,6 +542,11 @@ impl TabKind {
             TabKind::Relations(r) => r.is_loading(),
             _ => self.query().is_some_and(|q| q.running),
         }
+    }
+
+    /// Whether the tab shows that it waits.
+    pub fn shows_busy(&self, now: Instant) -> bool {
+        self.is_busy() && self.query().is_none_or(|q| q.shows_busy(now))
     }
 }
 
