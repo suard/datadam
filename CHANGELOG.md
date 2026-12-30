@@ -19,7 +19,7 @@ You always see which connection you are on, and Datadam no longer ends up on ano
 - After you change the server of a connection, you refresh old rows before you can change them.
 - SQL that was waiting for a connection is not run when its settings changed in the meantime.
 - The connection settings scroll in a small window, so Save stays in view.
-- The back and forward buttons of your mouse go through the tabs, filters and related rows you looked at.
+- The back and forward buttons of your mouse go through the tabs, filters and rows behind a foreign key you looked at.
 
 ## 0.4.0
 
