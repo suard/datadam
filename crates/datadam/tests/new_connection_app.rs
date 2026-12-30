@@ -2,7 +2,8 @@
 
 mod window;
 
-use datadam::app::{App, Menu, Message};
+use datadam::app::{Action, App, Menu, Message};
+use datadam::ui::connection_dialog::{DialogMessage, TestState};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, Size, mouse};
@@ -386,4 +387,34 @@ fn the_dialog_switches_to_postgres() {
     let cfg = &app.dialog.as_ref().expect("dialog").cfg;
     assert_eq!(cfg.driver, DriverKind::Postgres);
     assert_eq!(cfg.user, "postgres");
+}
+
+/// In the smallest window the form scrolls, and its buttons stay.
+#[test]
+fn the_dialog_fits_in_the_smallest_window() {
+    let mut window = Window::new(app(), SMALLEST);
+    let new = Action::NewConnection(DriverKind::Postgres);
+    let _ = window.app.update(Message::Do(new));
+    for message in [
+        DialogMessage::Host("db.example.com".into()),
+        DialogMessage::UseTls(true),
+        DialogMessage::AcceptInvalidCerts(true),
+    ] {
+        let _ = window.app.update(Message::Dialog(message));
+    }
+    let dialog = window.app.dialog.as_mut().unwrap();
+    dialog.test = TestState::Failed("No route to host. ".repeat(40));
+    let inside = |r: Rectangle| r.y >= 0.0 && r.y + r.height <= SMALLEST.1;
+    for label in ["New connection", "Test connection", "Save", "Cancel"] {
+        let seen = window
+            .visible(label)
+            .unwrap_or_else(|| panic!("no {label}"));
+        assert!(inside(seen) && seen.height > 10.0, "{label}: {seen:?}");
+    }
+    assert!(window.visible("Cautious").is_none());
+    // The last stop before the buttons.
+    for _ in 0..11 {
+        window.key(Named::Tab);
+    }
+    assert!(window.visible("Cautious").is_some_and(inside));
 }
