@@ -63,9 +63,8 @@ pub fn result_grid<'a>(
 
     let widths = column_widths(rs, font);
     // Header and stripes reach the right edge, even when the columns don't.
-    let cells_width = widths
-        .iter()
-        .sum::<f32>()
+    // The last column can be scrolled clear of the vertical scrollbar.
+    let cells_width = (widths.iter().sum::<f32>() + SCROLLBAR_ROOM)
         .max(available.width - SCROLLBAR_ROOM - NUMBER_WIDTH);
     let sides: Vec<Alignment> = rs.columns.iter().map(side).collect();
 
