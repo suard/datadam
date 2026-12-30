@@ -88,7 +88,23 @@ impl App {
     }
 
     pub(super) fn show_menu_at(&mut self, menu: Menu, at: Point) -> Task<Message> {
+        if self.menu.as_ref().is_some_and(|open| open.menu == menu) {
+            return self.close_menu();
+        }
         self.open_menu(menu, at);
+        Task::none()
+    }
+
+    pub(super) fn move_to_menu(&mut self, menu: Menu, at: Point, focus: bool) -> Task<Message> {
+        if let Some(open) = &mut self.menu
+            && open.menu != menu
+        {
+            // It does not pop open again: `opened` stays.
+            open.menu = menu;
+            open.at = at;
+            open.focus = focus;
+            open.submenu = None;
+        }
         Task::none()
     }
 
@@ -239,6 +255,7 @@ impl App {
             menu,
             at,
             opened: self.motion.now,
+            focus: false,
             submenu: None,
         });
         self.animate(200);

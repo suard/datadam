@@ -26,14 +26,14 @@ pub mod widgets;
 use std::time::Instant;
 
 use iced::widget::{
-    button, center, column, container, float, mouse_area, opaque, pane_grid, pin, row, rule,
+    button, center, column, container, float, hover, mouse_area, opaque, pane_grid, pin, row, rule,
     scrollable, space, stack, text,
 };
 use iced::{Alignment, Element, Fill, Point, Vector};
 
 use crate::app::{
-    Action, ActivePane, App, MainPane, Menu, Message, OpenMenu, OpenSubmenu, PendingDiscard,
-    PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
+    Action, ActivePane, App, MainPane, Menu, Message, OpenMenu, PendingDiscard, PendingRun,
+    TOAST_EXIT_MS, ThemeChoice, Toast,
 };
 use crate::ui::driver_icon::driver_icon;
 use datadam_core::domain::{ConnectionMode, DriverKind};
@@ -64,7 +64,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .on_resize(8, Message::PaneResized)
     .spacing(3);
 
-    let mut layers = stack![column![menu_bar(), updates::strip(app), panes]];
+    let mut layers = stack![column![menu_bar(app), updates::strip(app), panes]];
     // Always a layer, even when empty: widget state goes by position, so a
     // toast that comes or goes would reset the focus in an open dialog.
     layers = layers.push(if app.toasts.is_empty() {
@@ -120,30 +120,64 @@ pub fn view(app: &App) -> Element<'_, Message> {
     widgets::track_pointer(&app.pointer, layers)
 }
 
-fn menu_bar<'a>() -> Element<'a, Message> {
-    let entries = [
-        ("File", Menu::File),
-        ("SQL", Menu::Sql),
-        ("View", Menu::View),
-        ("Help", Menu::Help),
-    ];
-    let width = 64.0;
-    let buttons = row(entries.into_iter().enumerate().map(|(i, (label, menu))| {
-        let at = Point::new(4.0 + i as f32 * (width + 2.0), MENU_BAR_HEIGHT);
-        button(text(label).align_x(Alignment::Center).width(Fill))
-            .width(width)
-            .style(style::flat)
-            .on_press(Message::ShowMenuAt(menu, at))
-            .into()
+const MENU_BAR: [(&str, Menu); 4] = [
+    ("File", Menu::File),
+    ("SQL", Menu::Sql),
+    ("View", Menu::View),
+    ("Help", Menu::Help),
+];
+const MENU_TITLE_WIDTH: f32 = 64.0;
+
+/// Where the menu of the title at `i` in the menu bar opens.
+fn below_title(i: usize) -> Point {
+    Point::new(4.0 + i as f32 * (MENU_TITLE_WIDTH + 2.0), MENU_BAR_HEIGHT)
+}
+
+/// The place in the menu bar of the menu that is open.
+fn open_title(app: &App) -> Option<usize> {
+    let open = app.menu.as_ref()?;
+    MENU_BAR.iter().position(|(_, menu)| *menu == open.menu)
+}
+
+/// A press opens a menu, not a click, so that it can also be dragged to an
+/// entry. While one is open the mouse only has to come over another title.
+fn menu_bar(app: &App) -> Element<'_, Message> {
+    let open = open_title(app);
+    let titles = row(MENU_BAR.into_iter().enumerate().map(|(i, (label, menu))| {
+        let title = |lit| {
+            container(text(label))
+                .center_x(MENU_TITLE_WIDTH)
+                .padding([5, 0])
+                .style(style::menu_title(lit))
+        };
+        let at = below_title(i);
+        let title = mouse_area(hover(title(open == Some(i)), title(true)))
+            .on_press(Message::ShowMenuAt(menu.clone(), at));
+        match open {
+            Some(open) if open != i => title.on_enter(Message::MoveToMenu {
+                menu,
+                at,
+                focus: false,
+            }),
+            _ => title,
+        }
+        .into()
     }))
     .spacing(2);
-    container(buttons)
+    let bar = container(titles)
         .padding([2, 4])
         .height(MENU_BAR_HEIGHT)
         .width(Fill)
         .align_y(Alignment::Center)
-        .style(style::bar)
-        .into()
+        .style(style::bar);
+    // An open menu leaves the bar free, so this closes it there.
+    let close = open.map(|_| Message::CloseMenu);
+    let bar = mouse_area(bar);
+    match close {
+        Some(close) => bar.on_press(close.clone()).on_right_press(close),
+        None => bar,
+    }
+    .into()
 }
 
 fn center_pane(app: &App) -> Element<'_, Message> {
@@ -829,6 +863,23 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
     let x = open.at.x.min(bounds.width - MENU_WIDTH - 4.0).max(0.0);
     let y = menu_top(open.at.y, &items, bounds.height);
 
+    // Left and Right go to the menus next to this one in the menu bar.
+    let title = open_title(app);
+    let beside = title.map(|i| {
+        let to = |i: usize| {
+            let i = i % MENU_BAR.len();
+            Message::MoveToMenu {
+                menu: MENU_BAR[i].1.clone(),
+                at: below_title(i),
+                focus: true,
+            }
+        };
+        focus::Beside {
+            left: to(i + MENU_BAR.len() - 1),
+            right: to(i + 1),
+        }
+    });
+
     // Every submenu has a layer, open or not, so that none gets the focus of
     // another: widget state goes by position.
     let mut submenus = Vec::new();
@@ -847,7 +898,13 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
                         right.min(bounds.width - MENU_WIDTH).max(0.0)
                     };
                     let y = menu_top(top, &items, bounds.height);
-                    let list = menu_list(items, None, Some(sub));
+                    let list = MenuList {
+                        focus: sub.focus,
+                        is_submenu: true,
+                        beside: beside.clone(),
+                        ..MenuList::default()
+                    };
+                    let list = menu_list(items, list);
                     menu_box(app, list, Point::new(x, y), sub.opened)
                 }
                 None => space().into(),
@@ -855,9 +912,17 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
         }
         top += item.height();
     }
-    let list = menu_list(items, open.submenu.as_ref().map(|s| &s.menu), None);
-    let menu = menu_box(app, list, Point::new(x, y), open.opened);
-    menu_layer(std::iter::once(menu).chain(submenus))
+    let list = MenuList {
+        opened: open.submenu.as_ref().map(|s| &s.menu),
+        focus: open.focus,
+        is_submenu: false,
+        beside,
+        number: title.map_or(0, |i| i as u64 + 1),
+    };
+    let menu = menu_box(app, menu_list(items, list), Point::new(x, y), open.opened);
+    // The menu bar stays free, to go to another menu with the mouse.
+    let free = title.map_or(0.0, |_| MENU_BAR_HEIGHT);
+    menu_layer(free, std::iter::once(menu).chain(submenus))
 }
 
 /// Where the top of a menu goes, so that it stays inside the window.
@@ -886,27 +951,40 @@ fn menu_box<'a>(
 }
 
 /// Puts a popup menu and its submenus over the rest of the UI; a click next
-/// to them closes them.
-fn menu_layer<'a>(menus: impl IntoIterator<Item = Element<'a, Message>>) -> Element<'a, Message> {
+/// to them closes them. The mouse still reaches the top `free` pixels.
+fn menu_layer<'a>(
+    free: f32,
+    menus: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
     let below = mouse_area(space().width(Fill).height(Fill))
         .on_press(Message::CloseMenu)
         .on_right_press(Message::CloseMenu);
+    let below = column![space().height(free), below];
     focus::trap(stack(std::iter::once(below.into()).chain(menus)))
 }
 
-/// The entries of a popup menu; the arrow keys and Enter work too. `opened`
-/// is the submenu that is open next to it, and `this` is set for a submenu.
-fn menu_list<'a>(
-    items: Vec<Item>,
-    opened: Option<&Menu>,
-    this: Option<&OpenSubmenu>,
-) -> Element<'a, Message> {
+/// What a list of menu entries has to know besides its entries.
+#[derive(Default)]
+struct MenuList<'a> {
+    /// The submenu that is open next to it.
+    opened: Option<&'a Menu>,
+    /// Opened with the keyboard.
+    focus: bool,
+    is_submenu: bool,
+    beside: Option<focus::Beside<Message>>,
+    /// Which menu of the menu bar it is.
+    number: u64,
+}
+
+/// The entries of a popup menu; the arrow keys and Enter work too.
+fn menu_list<'a>(items: Vec<Item>, this: MenuList<'_>) -> Element<'a, Message> {
+    let opened = this.opened;
     // With a check mark somewhere, every entry leaves room for one, so that
     // the labels line up.
     let marks = items.iter().any(|i| matches!(i, Item::Check(..)));
     let in_submenu = opened.is_some();
     // Only the first entry that can be chosen starts with the focus.
-    let mut focus = this.is_some_and(|sub| sub.focus);
+    let mut focus = this.focus;
     let list = column(items.into_iter().map(|item| match item {
         Item::Entry(label, message) => {
             let first = message.is_some() && std::mem::take(&mut focus);
@@ -931,16 +1009,19 @@ fn menu_list<'a>(
         }
         Item::Submenu(label, menu) => {
             let is_open = opened == Some(&menu);
+            let first = std::mem::take(&mut focus);
             submenu_entry(
                 mark(marks.then_some(false), label),
                 menu,
                 is_open,
+                first,
                 in_submenu,
             )
         }
         Item::Separator => container(rule::horizontal(1)).padding([4, 4]).into(),
     }));
-    focus::menu(list, this.map(|_| Message::CloseSubmenu))
+    let back = this.is_submenu.then_some(Message::CloseSubmenu);
+    focus::menu(list, back, this.beside, this.number)
 }
 
 /// The label of a menu entry. `on`: whether there is a check mark, or `None`
@@ -966,7 +1047,12 @@ fn menu_entry<'a>(
 ) -> Element<'a, Message> {
     let entry = menu_button(label).on_press_maybe(message.clone());
     match message {
-        Some(m) => focus::entry(entry, m, starts_focused, in_submenu),
+        // The button keeps a click for itself. What is left is a press on the
+        // menu bar that was dragged to here.
+        Some(m) => {
+            let entry = mouse_area(entry).on_release(m.clone());
+            focus::entry(entry, m, starts_focused, in_submenu)
+        }
         None => entry.into(),
     }
 }
@@ -977,6 +1063,7 @@ fn submenu_entry<'a>(
     label: Element<'a, Message>,
     menu: Menu,
     is_open: bool,
+    starts_focused: bool,
     in_submenu: bool,
 ) -> Element<'a, Message> {
     let open = |focus| Message::OpenSubmenu {
@@ -996,7 +1083,7 @@ fn submenu_entry<'a>(
         })
         .on_press(open(false));
     let entry = mouse_area(entry).on_enter(open(false));
-    focus::submenu_entry(entry, open(true), in_submenu)
+    focus::submenu_entry(entry, open(true), starts_focused, in_submenu)
 }
 
 #[cfg(test)]
@@ -1020,7 +1107,7 @@ mod tests {
                 Message::Do(Action::NewConnection(DriverKind::MariaDb)),
             ),
         ];
-        let mut ui = simulator(menu_list(items, None, None));
+        let mut ui = simulator(menu_list(items, MenuList::default()));
         for key in keys {
             ui.tap_key(*key);
         }
@@ -1072,8 +1159,11 @@ mod tests {
 
     #[test]
     fn keys_do_not_reach_what_is_below_a_menu() {
-        let menu = menu_list(vec![entry("Quit", Message::CloseRequested)], None, None);
-        let sent = keys_over_a_dialog(menu_layer([menu]));
+        let menu = menu_list(
+            vec![entry("Quit", Message::CloseRequested)],
+            MenuList::default(),
+        );
+        let sent = keys_over_a_dialog(menu_layer(0.0, [menu]));
         assert!(sent.is_empty(), "{sent:?}");
     }
 

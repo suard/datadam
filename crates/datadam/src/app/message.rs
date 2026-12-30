@@ -91,8 +91,16 @@ pub enum Message {
     Do(Action),
     /// Opens a context menu at the mouse cursor.
     ShowMenu(Menu),
-    /// Opens a menu at a fixed position (menu bar).
+    /// Opens a menu at a fixed position (menu bar), or closes it when it is
+    /// open there.
     ShowMenuAt(Menu, Point),
+    /// Goes from the open menu of the menu bar to this one; `focus` when a key
+    /// did it.
+    MoveToMenu {
+        menu: Menu,
+        at: Point,
+        focus: bool,
+    },
     CloseMenu,
     /// Opens this submenu of the open menu; `focus` when a key did it.
     OpenSubmenu {

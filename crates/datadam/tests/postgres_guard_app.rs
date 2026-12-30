@@ -140,6 +140,7 @@ fn select_in_sql_editor_quotes_the_table() {
         menu: Menu::Table(id, "shop".into(), "Orders".into()),
         at: iced::Point::new(100.0, 100.0),
         opened: std::time::Instant::now(),
+        focus: false,
         submenu: None,
     });
     let mut ui = iced_test::Simulator::with_size(

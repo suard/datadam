@@ -533,6 +533,7 @@ fn help(app: &mut App) {
         menu: Menu::Help,
         at: Point::new(200.0, 32.0),
         opened: std::time::Instant::now(),
+        focus: false,
         submenu: None,
     });
 }
