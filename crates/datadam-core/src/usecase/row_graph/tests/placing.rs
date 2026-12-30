@@ -11,6 +11,7 @@ const SIZES: Sizes = Sizes {
     padding: 6.0,
     column_gap: 90.0,
     row_gap: 16.0,
+    lane: 18.0,
     margin: 40.0,
 };
 
@@ -59,6 +60,9 @@ fn check(graph: &RowGraph) -> Layout {
                 assert!(near((first.y + last.bottom()) / 2.0, a.center().y));
             }
         }
+    }
+    for (i, curve) in layout.links.iter().enumerate() {
+        assert!(!layout.links[..i].contains(curve), "a line over another");
     }
     for (link, curve) in graph.links().iter().zip(&layout.links) {
         for (end, point) in [(link.from, curve.from), (link.to, curve.to)] {
@@ -153,6 +157,101 @@ fn line_within_the_last_column_has_room_for_its_names() {
     assert!(curve.middle.x > right, "it goes around the last column");
     let names = SIZES.column_gap / 2.0;
     assert!(curve.middle.x + names + SIZES.margin <= layout.width);
+}
+
+/// Orders with three keys to an address, where 1040 has one for all of them.
+fn addresses() -> Shop {
+    Shop::default()
+        .table("address", "id", "id street", &["443 Mill", "7 Quay"])
+        .table("customer", "id", "id name", &["222 Ann"])
+        .table(
+            "orders",
+            "id",
+            "id customer_id billing shipping pickup",
+            &["1040 222 443 443 443", "1041 222 443 443 7"],
+        )
+        .key("orders", "customer_id", "customer", "id")
+        .key("orders", "billing", "address", "id")
+        .key("orders", "shipping", "address", "id")
+        .key("orders", "pickup", "address", "id")
+}
+
+/// The lines from a row to another: how high they start and end, from where a
+/// single line would, sorted by the names of their keys.
+fn lanes(graph: &RowGraph, from: &str, to: &str) -> Vec<(String, f32, f32)> {
+    let layout = check(graph);
+    let (from, to) = (id(graph, from), id(graph, to));
+    let middle = |id| {
+        let at = graph.blocks().iter().position(|b| b.id == id).unwrap();
+        layout.blocks[at].center().y
+    };
+    let links = graph.links().iter().zip(&layout.links);
+    let between = links.filter(|(l, _)| l.from.block == from && l.to.block == to);
+    let lane = |(link, curve): (&Link, &Curve)| {
+        let (start, end) = (curve.from.y - middle(from), curve.to.y - middle(to));
+        (link.columns.join(" "), start, end)
+    };
+    let mut lanes: Vec<_> = between.map(lane).collect();
+    lanes.sort_by(|a, b| a.0.cmp(&b.0));
+    lanes
+}
+
+fn lane(name: &str, at: f32) -> (String, f32, f32) {
+    (name.into(), at, at)
+}
+
+#[test]
+fn keys_to_the_same_row_run_beside_each_other() {
+    let shop = addresses();
+    let three = [
+        lane("billing", -18.0),
+        lane("pickup", 0.0),
+        lane("shipping", 18.0),
+    ];
+    let mut graph = shop.open("orders", "1040 222 443 443 443");
+    assert_eq!(lanes(&graph, "orders 1040", "address 443"), three);
+    // One line stays where it was.
+    let one = [lane("customer_id", 0.0)];
+    assert_eq!(lanes(&graph, "orders 1040", "customer 222"), one);
+
+    // From a row that was opened from a list.
+    graph.toggle(id(&graph, "customer 222"));
+    shop.settle(&mut graph);
+    let orders = graph.blocks().iter().find(|b| {
+        let of_customer = graph.block(b.parent.unwrap_or(b.id)).unwrap();
+        b.table == "orders" && of_customer.table == "customer"
+    });
+    let orders = orders.unwrap().id;
+    graph.toggle_line(orders, 1);
+    shop.settle(&mut graph);
+    let two = [lane("billing", -9.0), lane("shipping", 9.0)];
+    assert_eq!(lanes(&graph, "orders 1041", "address 443"), two);
+    assert_eq!(lanes(&graph, "orders 1040", "address 443"), three);
+
+    // The other way around: what refers to the address the drawing starts from.
+    let mut graph = shop.open("address", "443 Mill");
+    let list = graph.blocks()[1].id;
+    graph.toggle_line(list, 0);
+    shop.settle(&mut graph);
+    assert_eq!(lanes(&graph, "orders 1040", "address 443").len(), 2);
+}
+
+#[test]
+fn lines_of_a_row_to_itself_are_apart() {
+    let shop = Shop::default()
+        .table("person", "id", "id boss coach", &["1 1 1"])
+        .key("person", "boss", "person", "id")
+        .key("person", "coach", "person", "id");
+    let graph = shop.open("person", "1 1 1");
+    let loops = lanes(&graph, "person 1", "person 1");
+    let [(_, boss_from, boss_to), (_, coach_from, coach_to)] = loops[..] else {
+        panic!("{loops:?}");
+    };
+    assert!(boss_from < boss_to && coach_from < coach_to, "{loops:?}");
+    assert!(boss_to < coach_from, "{loops:?}");
+    let apart = (coach_from + coach_to - boss_from - boss_to) / 2.0;
+    assert!(apart >= SIZES.lane, "{loops:?}");
+    assert!(near(boss_from, -coach_to) && near(boss_to, -coach_from));
 }
 
 #[test]

@@ -36,6 +36,7 @@ pub const SIZES: Sizes = Sizes {
     padding: 6.0,
     column_gap: 135.0,
     row_gap: 20.0,
+    lane: 20.0,
     margin: 32.0,
 };
 
