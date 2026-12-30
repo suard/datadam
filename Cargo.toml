@@ -41,3 +41,29 @@ tokio-postgres = "0.7"
 tokio-postgres-rustls = { version = "0.14", default-features = false }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 webpki-roots = "1"
+
+# The tests lay out and draw whole windows without a graphics card, which is
+# about ten times slower when these are not optimized. Only for tests, so that a
+# plain `cargo build` does not wait for it.
+[profile.test.package.cosmic-text]
+opt-level = 2
+[profile.test.package.harfrust]
+opt-level = 2
+[profile.test.package.skrifa]
+opt-level = 2
+[profile.test.package.read-fonts]
+opt-level = 2
+[profile.test.package.swash]
+opt-level = 2
+[profile.test.package.fontdb]
+opt-level = 2
+[profile.test.package.ttf-parser]
+opt-level = 2
+[profile.test.package.tiny-skia]
+opt-level = 2
+[profile.test.package.tiny-skia-path]
+opt-level = 2
+[profile.test.package.iced_tiny_skia]
+opt-level = 2
+[profile.test.package.iced_graphics]
+opt-level = 2
