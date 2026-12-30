@@ -149,8 +149,8 @@ need, so `begins_before` and `after_run` don't parse the script again on the UI 
   own **(call)**: Run is disabled, and the old result, selection and error stay on screen. They only
   go when the run starts, as now, so nothing changes when there is nothing to run or the user says no.
 - The analysis is of the text as it was at the click, and exactly that text is run.
-- If only the mode (Normal or Cautious) or the dialect changed before the answer, the analysis is done
-  again with the new one. If settings changed that need a new session (such as the server, the user or
+- If only the mode (Normal or Cautious) changed before the answer, the stricter of the two counts: what
+  would have been asked about at the click is still asked about. If settings changed that need a new session (such as the server, the user or
   read-only), nothing is run and the user is told: the SQL was meant for what they saw. After closing the tab, a Disconnect, deleting the connection or
   quitting, the answer is dropped: nothing runs, and nothing connects again.
 - Whether a query can run again for more rows (`Ran`) comes from the same analysis.
