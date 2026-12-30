@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::domain::{Blocked, Progress, Release, Settings, Version};
+use crate::domain::{Blocked, Progress, Release, UpdateSettings, Version};
 use crate::error::UpdateError;
 use crate::ports::{Installer, ReleaseSource};
 
@@ -101,7 +101,7 @@ impl Next {
 pub struct Updater {
     current: Version,
     blocked: Option<Blocked>,
-    settings: Settings,
+    settings: UpdateSettings,
     state: State,
     dismissed: bool,
     recheck: Option<Recheck>,
@@ -121,7 +121,7 @@ struct Recheck {
 
 impl Updater {
     /// `current` is the version that runs; `blocked` is why it can't update.
-    pub fn new(current: Version, blocked: Option<Blocked>, settings: Settings) -> Self {
+    pub fn new(current: Version, blocked: Option<Blocked>, settings: UpdateSettings) -> Self {
         Self {
             current,
             blocked,
@@ -139,7 +139,7 @@ impl Updater {
     pub fn not_relaunched(
         current: Version,
         blocked: Option<Blocked>,
-        settings: Settings,
+        settings: UpdateSettings,
         installed: Version,
         error: UpdateError,
     ) -> Self {
@@ -157,7 +157,7 @@ impl Updater {
         &self.state
     }
 
-    pub fn settings(&self) -> &Settings {
+    pub fn settings(&self) -> &UpdateSettings {
         &self.settings
     }
 
@@ -578,7 +578,11 @@ pub enum StartStep {
 
 /// Installs a version that an earlier run left ready. This is what makes
 /// automatic updating work when the app did not quit normally.
-pub fn at_start(installer: &dyn Installer, settings: &Settings, current: Version) -> StartStep {
+pub fn at_start(
+    installer: &dyn Installer,
+    settings: &UpdateSettings,
+    current: Version,
+) -> StartStep {
     let Some(staged) = installer.staged() else {
         return StartStep::Continue;
     };
@@ -633,25 +637,25 @@ mod tests {
         UpdateError::Install("ditto failed".into())
     }
 
-    fn auto() -> Settings {
-        Settings {
+    fn auto() -> UpdateSettings {
+        UpdateSettings {
             auto_update: true,
-            ..Settings::default()
+            ..UpdateSettings::default()
         }
     }
 
     /// Version 0.9.0, not blocked.
-    fn updater(settings: Settings) -> Updater {
+    fn updater(settings: UpdateSettings) -> Updater {
         Updater::new(version("0.9.0"), None, settings)
     }
 
-    fn blocked(why: Blocked, settings: Settings) -> Updater {
+    fn blocked(why: Blocked, settings: UpdateSettings) -> Updater {
         Updater::new(version("0.9.0"), Some(why), settings)
     }
 
     /// 0.10.0 was found by a check at the start.
     fn available() -> Updater {
-        let mut u = updater(Settings::default());
+        let mut u = updater(UpdateSettings::default());
         u.started();
         u.checked(NOW, Ok(release("0.10.0")));
         assert!(matches!(u.state(), State::Available(_)));
@@ -697,7 +701,7 @@ mod tests {
 
     #[test]
     fn every_start_checks() {
-        for settings in [Settings::default(), auto()] {
+        for settings in [UpdateSettings::default(), auto()] {
             // An earlier run had an answer just before.
             let mut earlier = updater(settings);
             earlier.started();
@@ -709,7 +713,7 @@ mod tests {
 
     #[test]
     fn a_start_does_not_check_when_turned_off() {
-        let mut u = updater(Settings {
+        let mut u = updater(UpdateSettings {
             check_updates: false,
             ..auto()
         });
@@ -720,13 +724,13 @@ mod tests {
     #[test]
     fn only_a_copy_that_may_check_does() {
         for why in [Blocked::NoKey, Blocked::Platform, Blocked::NotBundled] {
-            let mut u = blocked(why, Settings::default());
+            let mut u = blocked(why, UpdateSettings::default());
             assert!(is_nothing(&u.started()));
             assert!(is_nothing(&u.check_now()));
             assert!(matches!(u.state(), State::Idle));
         }
         for why in [Blocked::Translocated, Blocked::NotWritable("/x".into())] {
-            let mut u = blocked(why, Settings::default());
+            let mut u = blocked(why, UpdateSettings::default());
             assert!(matches!(u.started().job, Some(Job::Check)));
         }
     }
@@ -735,9 +739,9 @@ mod tests {
 
     #[test]
     fn check_now_ignores_the_settings() {
-        let mut u = updater(Settings {
+        let mut u = updater(UpdateSettings {
             check_updates: false,
-            ..Settings::default()
+            ..UpdateSettings::default()
         });
         assert!(matches!(u.check_now().job, Some(Job::Check)));
         assert!(matches!(u.state(), State::Checking { asked: true }));
@@ -758,7 +762,7 @@ mod tests {
 
     #[test]
     fn check_now_during_the_check_at_the_start_gives_an_answer() {
-        let mut u = updater(Settings::default());
+        let mut u = updater(UpdateSettings::default());
         u.started();
         assert!(u.check_now().job.is_none());
         let next = u.checked(NOW, Ok(release("0.9.0")));
@@ -778,7 +782,7 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_offered() {
-        let mut u = updater(Settings::default());
+        let mut u = updater(UpdateSettings::default());
         u.started();
         let next = u.checked(NOW, Ok(release("0.10.0")));
         assert!(next.job.is_none() && next.say.is_none());
@@ -809,7 +813,7 @@ mod tests {
     #[test]
     fn the_same_or_an_older_version_is_never_offered() {
         for text in ["0.9.0", "0.8.9"] {
-            for settings in [Settings::default(), auto()] {
+            for settings in [UpdateSettings::default(), auto()] {
                 let mut u = updater(settings.clone());
                 u.started();
                 let next = u.checked(NOW, Ok(release(text)));
@@ -828,7 +832,7 @@ mod tests {
 
     #[test]
     fn a_failed_check_is_only_shown_when_asked() {
-        let mut u = updater(Settings::default());
+        let mut u = updater(UpdateSettings::default());
         u.started();
         let next = u.checked(NOW, Err(offline()));
         let Some(Say::Log(line)) = next.say else {
@@ -850,7 +854,7 @@ mod tests {
     }
 
     /// Started at `NOW`, with this answer to the check.
-    fn started_with(settings: Settings, answer: Result<Release, UpdateError>) -> Updater {
+    fn started_with(settings: UpdateSettings, answer: Result<Release, UpdateError>) -> Updater {
         let mut u = updater(settings);
         assert!(checks(&u.started()));
         u.checked(NOW, answer);
@@ -866,7 +870,7 @@ mod tests {
             Err(UpdateError::Server("500".into())),
             Err(UpdateError::Untrusted("signature".into())),
         ] {
-            let mut u = started_with(Settings::default(), answer);
+            let mut u = started_with(UpdateSettings::default(), answer);
             for early in [0, HOUR, DAY - 1] {
                 assert!(is_nothing(&u.time_passed(NOW + early)), "{early}");
             }
@@ -882,7 +886,7 @@ mod tests {
 
     #[test]
     fn a_check_the_user_asked_for_counts_for_the_day() {
-        let mut u = started_with(Settings::default(), Ok(release("0.9.0")));
+        let mut u = started_with(UpdateSettings::default(), Ok(release("0.9.0")));
         u.check_now();
         u.checked(NOW + DAY - 1, Ok(release("0.9.0")));
         assert!(is_nothing(&u.time_passed(NOW + DAY)));
@@ -895,7 +899,7 @@ mod tests {
 
     #[test]
     fn a_check_that_failed_is_repeated_after_an_hour() {
-        let mut u = started_with(Settings::default(), Err(offline()));
+        let mut u = started_with(UpdateSettings::default(), Err(offline()));
         for hour in 1..4 {
             let now = NOW + hour * HOUR;
             assert!(is_nothing(&u.time_passed(now - 1)));
@@ -908,32 +912,32 @@ mod tests {
     #[test]
     fn a_clock_that_was_set_back_does_not_stop_the_checks() {
         for answer in [Ok(release("0.9.0")), Err(offline())] {
-            let mut u = started_with(Settings::default(), answer);
+            let mut u = started_with(UpdateSettings::default(), answer);
             assert!(checks(&u.time_passed(NOW - DAY)));
         }
     }
 
     #[test]
     fn it_does_not_check_by_itself_when_turned_off_or_blocked() {
-        let off = Settings {
+        let off = UpdateSettings {
             check_updates: false,
             ..auto()
         };
         let mut all = vec![updater(off)];
         for why in [Blocked::NoKey, Blocked::Platform, Blocked::NotBundled] {
-            all.push(blocked(why, Settings::default()));
+            all.push(blocked(why, UpdateSettings::default()));
         }
         for mut u in all {
             assert!(!u.checks_itself());
             assert!(is_nothing(&u.time_passed(NOW)));
         }
-        assert!(updater(Settings::default()).checks_itself());
+        assert!(updater(UpdateSettings::default()).checks_itself());
         assert!(blocked(Blocked::Translocated, auto()).checks_itself());
     }
 
     #[test]
     fn turning_checking_on_or_off_works_at_once() {
-        let mut u = started_with(Settings::default(), Ok(release("0.9.0")));
+        let mut u = started_with(UpdateSettings::default(), Ok(release("0.9.0")));
         u.set_check(false);
         assert!(is_nothing(&u.time_passed(NOW + DAY)));
         u.set_check(true);
@@ -941,9 +945,9 @@ mod tests {
         assert!(checks(&u.time_passed(NOW + DAY)));
 
         // It was off at the start, so there was no check yet.
-        let mut u = updater(Settings {
+        let mut u = updater(UpdateSettings {
             check_updates: false,
-            ..Settings::default()
+            ..UpdateSettings::default()
         });
         u.started();
         u.set_check(true);
@@ -1109,7 +1113,7 @@ mod tests {
 
     #[test]
     fn update_needs_a_release() {
-        let mut idle = updater(Settings::default());
+        let mut idle = updater(UpdateSettings::default());
         for u in [&mut idle, &mut preparing(), &mut staged(), &mut installed()] {
             assert!(is_nothing(&u.update()), "{:?}", u.state());
         }
@@ -1192,7 +1196,7 @@ mod tests {
 
     #[test]
     fn a_restart_needs_a_new_version() {
-        let mut idle = updater(Settings::default());
+        let mut idle = updater(UpdateSettings::default());
         for u in [&mut idle, &mut available(), &mut preparing()] {
             assert!(is_nothing(&u.restart()), "{:?}", u.state());
         }
@@ -1350,7 +1354,7 @@ mod tests {
 
     #[test]
     fn the_two_settings_do_not_change_each_other() {
-        let mut u = updater(Settings::default());
+        let mut u = updater(UpdateSettings::default());
         let next = u.set_check(false);
         assert!(next.save && next.job.is_none());
         let next = u.set_auto(true);
@@ -1498,7 +1502,10 @@ mod tests {
         installer
     }
 
-    fn start(installer: &FakeInstaller, settings: &Settings) -> (StartStep, Vec<InstallerCall>) {
+    fn start(
+        installer: &FakeInstaller,
+        settings: &UpdateSettings,
+    ) -> (StartStep, Vec<InstallerCall>) {
         installer.calls.lock().unwrap().clear();
         let step = at_start(installer, settings, version("0.9.0"));
         (step, installer.calls.lock().unwrap().clone())
@@ -1523,7 +1530,7 @@ mod tests {
         for (text, settings) in [
             ("0.9.0", auto()),
             ("0.8.10", auto()),
-            ("0.10.0", Settings::default()),
+            ("0.10.0", UpdateSettings::default()),
         ] {
             let installer = with_staged(text, None);
             let expected = (StartStep::Continue, vec![InstallerCall::CleanUp]);

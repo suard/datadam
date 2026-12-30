@@ -190,8 +190,10 @@ page, put it in Applications, and do step 3 as well.
   a big table without an index does not hold up the rest.
 - A MySQL or MariaDB server is recognized on connect (`VERSION()`), so you get a notice
   when a "MySQL" connection is actually a MariaDB server (or the other way round).
-- Light and dark theme, or follow the system (View menu).
-- **Monospaced table font** (View menu): the rows of a result in the font of the SQL editor.
+- Light and dark theme, or follow the system (View menu). Datadam remembers what you choose in this
+  menu.
+- **Monospaced table font** (View menu): a result, with its column names, in the font of the SQL
+  editor.
 - **Updates itself** on macOS, when you ask it to or automatically (Help menu); see
   [Updating](#updating).
 - **Visible progress everywhere**: connection status dots, spinners and progress lines while

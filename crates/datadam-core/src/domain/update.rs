@@ -110,14 +110,14 @@ impl Release {
 /// The user's choices about updating.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Settings {
+pub struct UpdateSettings {
     /// Look for a new version at every start, and daily while Datadam is open.
     pub check_updates: bool,
     /// Download and install a new version without asking.
     pub auto_update: bool,
 }
 
-impl Default for Settings {
+impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
             check_updates: true,
@@ -302,10 +302,11 @@ mod tests {
 
     #[test]
     fn missing_settings_get_defaults_and_unknown_ones_are_ignored() {
-        let settings: Settings = serde_json::from_str(r#"{"auto_update":true,"new":1}"#).unwrap();
+        let settings: UpdateSettings =
+            serde_json::from_str(r#"{"auto_update":true,"new":1}"#).unwrap();
         assert_eq!(
             settings,
-            Settings {
+            UpdateSettings {
                 check_updates: true,
                 auto_update: true,
             }
@@ -327,11 +328,12 @@ mod tests {
             auto_update: true,
             last_check: Some(1_800_000_000),
         };
-        let ours = Settings {
+        let ours = UpdateSettings {
             check_updates: false,
             auto_update: true,
         };
-        let read: Settings = serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
+        let read: UpdateSettings =
+            serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
         assert_eq!(read, ours);
         let read: First = serde_json::from_str(&serde_json::to_string(&ours).unwrap()).unwrap();
         let last_check = None;

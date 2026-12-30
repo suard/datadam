@@ -50,7 +50,7 @@ mod tests {
     use super::*;
     use crate::config_file::FileConfigStore;
     use crate::testing::TempDir;
-    use datadam_core::domain::AppConfig;
+    use datadam_core::domain::{AppConfig, ThemeChoice, UpdateSettings, ViewSettings};
     use datadam_core::ports::ConfigStore;
 
     #[test]
@@ -59,8 +59,15 @@ mod tests {
         let path = dir.path().join("config").join("settings.json");
         let store = FileSettingsStore::at(Some(path.clone()));
         let settings = Settings {
-            check_updates: false,
-            auto_update: true,
+            updates: UpdateSettings {
+                check_updates: false,
+                auto_update: true,
+            },
+            view: ViewSettings {
+                theme: ThemeChoice::Dark,
+                mono_grid: true,
+                animations: false,
+            },
         };
         store.save(&settings).unwrap();
         store.save(&settings).unwrap();
@@ -88,9 +95,9 @@ mod tests {
     fn a_file_of_another_version_keeps_what_is_known() {
         let dir = TempDir::new();
         let path = dir.path().join("settings.json");
-        std::fs::write(&path, r#"{"auto_update":true,"theme":"dark"}"#).unwrap();
+        std::fs::write(&path, r#"{"auto_update":true,"language":"nl"}"#).unwrap();
         let settings = FileSettingsStore::at(Some(path)).load();
-        assert!(settings.auto_update && settings.check_updates);
+        assert!(settings.updates.auto_update && settings.updates.check_updates);
     }
 
     #[test]

@@ -43,6 +43,7 @@ use crate::ui::results::row_to_tsv;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
 use crate::worker::{Request, Response, SessionDatabase, TabId, Worker};
+pub use datadam_core::domain::ThemeChoice;
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::sql;
@@ -53,7 +54,8 @@ use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
     TableRelations, TableStructure,
 };
-use datadam_core::ports::{ConfigStore, ExportFiles, Ports};
+use datadam_core::domain::{Settings, ViewSettings};
+use datadam_core::ports::{ConfigStore, ExportFiles, Ports, SettingsStore};
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::paging::{MAX_ROWS, Ran, goes_on};
@@ -112,6 +114,7 @@ pub struct App {
     worker: Worker,
     /// Where the saved connections are kept.
     config_store: Arc<dyn ConfigStore>,
+    settings_store: Arc<dyn SettingsStore>,
     /// Worker tasks queued during the current `update`.
     tasks: Vec<Task<Message>>,
     pub config: AppConfig,
@@ -165,7 +168,7 @@ pub struct App {
     pub selected: Option<Node>,
     pub menu: Option<OpenMenu>,
     pub theme: ThemeChoice,
-    /// Whether the rows of a result are in the monospaced font.
+    /// Whether a result is in the monospaced font.
     pub mono_grid: bool,
     pub pointer: Pointer,
     /// The time for animations, and whether they are on.
@@ -229,7 +232,8 @@ impl App {
                 b: Box::new(Configuration::Pane(MainPane::Log)),
             }),
         });
-        let updates = Updates::new(&ports);
+        let settings = ports.settings.load();
+        let updates = Updates::new(&ports, settings.updates);
         let mut app = Self {
             updates,
             exports: ports.exports.clone(),
@@ -245,6 +249,7 @@ impl App {
             tasks: Vec::new(),
             config: ports.config.load(),
             config_store: ports.config,
+            settings_store: ports.settings,
             conns: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
@@ -275,10 +280,10 @@ impl App {
             expanded: HashSet::new(),
             selected: None,
             menu: None,
-            theme: ThemeChoice::System,
-            mono_grid: false,
+            theme: settings.view.theme,
+            mono_grid: settings.view.mono_grid,
             pointer: Pointer::default(),
-            motion: Motion::new(true),
+            motion: Motion::new(settings.view.animations),
             animate_until: Instant::now(),
             toasts: Vec::new(),
             next_toast_id: 1,

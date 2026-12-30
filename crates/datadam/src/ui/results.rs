@@ -55,8 +55,18 @@ pub fn result_grid<'a>(
     // Header and stripes reach the right edge, even when the columns don't.
     let total_width = (NUMBER_WIDTH + widths.iter().sum::<f32>()).max(available - SCROLLBAR_ROOM);
 
+    // The monospaced font comes without a bold one.
+    let name_font = if font == style::MONO {
+        font
+    } else {
+        style::BOLD
+    };
     let header = row(std::iter::once(grid_cell(
-        text("#").size(TEXT_SIZE).style(style::weak_text).into(),
+        text("#")
+            .size(TEXT_SIZE)
+            .font(font)
+            .style(style::weak_text)
+            .into(),
         NUMBER_WIDTH,
     ))
     .chain(
@@ -76,7 +86,7 @@ pub fn result_grid<'a>(
                     container(
                         text(&col.name)
                             .size(TEXT_SIZE)
-                            .font(style::BOLD)
+                            .font(name_font)
                             .wrapping(Wrapping::None),
                     )
                     .width(Fill)
@@ -274,7 +284,7 @@ fn cell_view(
     }
 }
 
-/// Column widths estimated from the header and the first rows, which are in
+/// Column widths estimated from the header and the first rows, for a grid in
 /// `font`.
 pub(crate) fn column_widths(rs: &ResultSet, font: Font) -> Vec<f32> {
     let char_width = if font == style::MONO {
@@ -298,8 +308,7 @@ pub(crate) fn column_widths(rs: &ResultSet, font: Font) -> Vec<f32> {
                 })
                 .max()
                 .unwrap_or(0);
-            let name = col.name.chars().count() as f32 * CHAR_WIDTH;
-            let widest = (widest as f32 * char_width).max(name);
+            let widest = widest.max(col.name.chars().count()) as f32 * char_width;
             (widest + 14.0 + SORT_ICON_GAP + sort_icon::WIDTH).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
         })
         .collect()
