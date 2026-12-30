@@ -1107,6 +1107,20 @@ pub fn transaction_effect(dialect: Dialect, statement: &str) -> TxEffect {
     }
 }
 
+/// Whether `statement` may bring a MySQL or MariaDB session in another
+/// database, or in none. What is not certain counts as a yes.
+pub fn may_change_database(statement: &str) -> bool {
+    let words = top_level_words(Dialect::MySql, statement);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    // The server runs what is in such a comment.
+    let hidden = statement.contains("/*!") || statement.contains("/*M!");
+    hidden
+        || matches!(
+            words[..],
+            [] | ["USE" | "EXECUTE" | "CALL", ..] | ["DROP", "DATABASE" | "SCHEMA", ..]
+        )
+}
+
 /// Never [`TxEffect::ImplicitCommit`]: PostgreSQL has DDL in transactions.
 fn transaction_effect_postgres(statement: &str) -> TxEffect {
     let words = top_level_words(Dialect::Postgres, statement);
@@ -1222,6 +1236,32 @@ mod tests {
 
     fn transaction_effect(sql: &str) -> TxEffect {
         super::transaction_effect(Dialect::MySql, sql)
+    }
+
+    #[test]
+    fn only_a_few_statements_can_change_the_database() {
+        for sql in [
+            "USE shop",
+            "use `shop`",
+            "-- go\nUSE shop",
+            "/*! USE shop */",
+            "/*M! USE shop */",
+            "EXECUTE IMMEDIATE 'USE shop'",
+            "CALL p()",
+            "DROP DATABASE shop",
+            "drop schema if exists shop",
+        ] {
+            assert!(may_change_database(sql), "{sql:?}");
+        }
+        for sql in [
+            "SELECT * FROM t USE INDEX (a)",
+            "SELECT 'USE shop'",
+            "DROP TABLE t",
+            "UPDATE t SET a = 1",
+            "CREATE DATABASE shop",
+        ] {
+            assert!(!may_change_database(sql), "{sql:?}");
+        }
     }
 
     #[test]

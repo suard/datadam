@@ -70,6 +70,7 @@ fn setup_with_transaction() -> Setup {
         result: Ok(vec![]),
         lost_session: false,
         in_transaction: Some(true),
+        session_database: None,
     }));
     assert!(s.in_transaction());
     s

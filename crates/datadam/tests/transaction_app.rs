@@ -55,6 +55,7 @@ fn run_ok(app: &mut App, tab: u64, sql: &str) {
         result: Ok(vec![]),
         lost_session: false,
         in_transaction: None,
+        session_database: None,
     }));
 }
 
@@ -93,6 +94,7 @@ fn a_write_in_manual_mode_opens_a_transaction() {
         result: Ok(vec![]),
         lost_session: false,
         in_transaction: None,
+        session_database: None,
     }));
     let s = sql(&app, tab);
     assert!(s.tx.open);
@@ -144,6 +146,7 @@ fn commit_ends_the_transaction_once_the_server_confirms() {
         commit: true,
         result: Ok(()),
         in_transaction: None,
+        lost_session: false,
     }));
     assert!(!sql(&app, tab).tx.open);
     assert_eq!(sql(&app, tab).ending, None);
@@ -158,6 +161,7 @@ fn a_failed_rollback_keeps_the_transaction() {
         commit: false,
         result: Err("lock wait timeout".into()),
         in_transaction: None,
+        lost_session: false,
     }));
     assert!(sql(&app, tab).tx.open);
 }
@@ -188,6 +192,7 @@ fn a_lost_session_ends_the_transaction() {
         result: Err("connection lost".into()),
         lost_session: true,
         in_transaction: None,
+        session_database: None,
     }));
     assert!(!sql(&app, tab).tx.open);
     assert!(
@@ -268,6 +273,7 @@ fn run_done(app: &mut App, tab: u64, sql: &str, ok: bool, in_transaction: Option
         result: if ok { Ok(vec![]) } else { Err("failed".into()) },
         lost_session: false,
         in_transaction,
+        session_database: None,
     }));
 }
 
@@ -333,6 +339,7 @@ fn a_failed_commit_the_server_rolled_back_ends_the_transaction() {
         commit: true,
         result: Err("Deadlock found".into()),
         in_transaction: Some(false),
+        lost_session: false,
     }));
     assert!(!sql(&app, tab).tx.open);
     assert!(

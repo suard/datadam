@@ -132,7 +132,8 @@ pub trait Session: Send + Sync {
     async fn in_transaction(&self) -> Result<bool, DbError>;
 
     /// The database this session is in now, also after a typed `USE`. For
-    /// PostgreSQL the schema that new tables go in. `None` without any.
+    /// PostgreSQL the schema that new tables go in. `None` without any. The
+    /// user's next statement sees nothing of this question.
     async fn current_database(&self) -> Result<Option<String>, DbError>;
 
     /// Rolls back what is still open and closes the connection.

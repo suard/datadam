@@ -234,6 +234,8 @@ pub struct SqlTab {
     pub began: bool,
     /// A commit (`true`) or rollback (`false`) waiting for the server.
     pub ending: Option<bool>,
+    /// Where the session is when no database is chosen.
+    pub session_database: SessionDatabase,
 }
 
 pub struct DataTab {

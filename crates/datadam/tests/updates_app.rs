@@ -236,6 +236,7 @@ fn write_in(app: &mut App, tab: u64) {
             result: Ok(vec![]),
             lost_session: false,
             in_transaction: Some(true),
+            session_database: None,
         },
     );
     assert!(has_open_transaction(app, tab));
@@ -249,6 +250,7 @@ fn commit(app: &mut App, tab: u64) {
             commit: true,
             result: Ok(()),
             in_transaction: Some(false),
+            lost_session: false,
         },
     );
     assert!(!has_open_transaction(app, tab));

@@ -87,6 +87,7 @@ impl App {
         commit: bool,
         result: Result<(), String>,
         in_transaction: Option<bool>,
+        lost_session: bool,
     ) {
         let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
             return;
@@ -98,6 +99,9 @@ impl App {
             return;
         };
         s.ending = None;
+        if lost_session {
+            s.session_database = SessionDatabase::FromSettings;
+        }
         let rolled_back = s.tx.after_end(result.is_ok(), in_transaction);
         let verb = if commit { "Committed" } else { "Rolled back" };
         match result {
@@ -214,6 +218,7 @@ impl App {
                 s.tx.end();
                 s.began = false;
                 s.ending = None;
+                s.session_database = SessionDatabase::FromSettings;
             }
         }
     }

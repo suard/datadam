@@ -11,7 +11,7 @@ use datadam_core::domain::{
     Cell, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableProps,
     TableStructure,
 };
-use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode};
+use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sql};
 use datadam_core::domain::{Progress, Release, Version};
 use datadam_core::error::{DbError, SecretError, UpdateError};
 use datadam_core::ports::{Connector, Database, Installer, ReleaseSource, SecretStore, Session};
@@ -195,6 +195,9 @@ pub enum Response {
         /// Whether the server has a transaction open on the tab's session
         /// after the run, if it could tell (`Some(false)` without a session).
         in_transaction: Option<bool>,
+        /// Where the tab's session is now. `None` when nothing was run on one,
+        /// and for PostgreSQL.
+        session_database: Option<SessionDatabase>,
     },
     TransactionEnded {
         tab: TabId,
@@ -202,6 +205,8 @@ pub enum Response {
         result: Result<(), String>,
         /// As in `QueryDone`, after the commit or rollback.
         in_transaction: Option<bool>,
+        /// As in `QueryDone`.
+        lost_session: bool,
     },
     SessionClosed(TabId),
     RowFetched(TabId, Result<Vec<Cell>, String>),
@@ -229,6 +234,17 @@ pub enum Response {
     UpdateInstalled(Result<Version, UpdateError>),
     UpdateRelaunched(Result<(), UpdateError>),
     UpdateCleanedUp,
+}
+
+/// Where the session of a SQL tab on MySQL or MariaDB is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SessionDatabase {
+    /// There is no session: the next one starts in the database from the
+    /// settings.
+    #[default]
+    FromSettings,
+    In(Option<String>),
+    Unknown,
 }
 
 type ConnMap = Arc<Mutex<HashMap<ConnId, Arc<dyn Database>>>>;
@@ -473,6 +489,42 @@ async fn transaction_state(sessions: &SessionMap, tab: TabId) -> Option<bool> {
     let open = s.in_transaction().await.ok()?;
     set_in_transaction(sessions, tab, open);
     Some(open)
+}
+
+/// Where the tab's session is after a run in `chosen`. The server is only asked
+/// when nothing was chosen; else it is there, as far as the SQL can tell.
+async fn session_database(
+    conns: &ConnMap,
+    sessions: &SessionMap,
+    (conn, tab): (ConnId, TabId),
+    chosen: Option<&str>,
+    sql: &str,
+    ok: bool,
+) -> Option<SessionDatabase> {
+    let open = sessions.lock().unwrap().open.get(&tab).cloned();
+    let Some(open) = open else {
+        return Some(SessionDatabase::FromSettings);
+    };
+    let dialect = get(conns, conn).ok()?.server_info().flavor.dialect();
+    if dialect != Dialect::MySql {
+        return None;
+    }
+    Some(match chosen.filter(|d| !d.is_empty()) {
+        None => match open.session.current_database().await {
+            Ok(database) => SessionDatabase::In(database),
+            Err(_) => SessionDatabase::Unknown,
+        },
+        Some(chosen) => {
+            let statements = sql::split_statements(dialect, sql);
+            let mut statements = statements.into_iter().map(|range| &sql[range]);
+            if ok && !statements.any(sql::may_change_database) {
+                SessionDatabase::In(Some(chosen.into()))
+            } else {
+                // A run that failed may not even have come there.
+                SessionDatabase::Unknown
+            }
+        }
+    })
 }
 
 /// Closes and forgets the sessions `which` picks, all at the same time: a
@@ -728,12 +780,22 @@ async fn handle(req: Request, env: Env) -> Response {
                     state => state,
                 }
             };
+            let session_database = session_database(
+                &conns,
+                &sessions,
+                (conn, tab),
+                database.as_deref(),
+                &sql,
+                result.is_ok(),
+            )
+            .await;
             Response::QueryDone {
                 tab,
                 sql,
                 result: result.map_err(err),
                 lost_session,
                 in_transaction,
+                session_database,
             }
         }
         Request::EndTransaction { tab, commit } => {
@@ -750,7 +812,8 @@ async fn handle(req: Request, env: Env) -> Response {
                     "No open transaction: the tab has no session".into(),
                 )),
             };
-            if matches!(result, Err(DbError::Unreachable(_))) {
+            let lost_session = matches!(result, Err(DbError::Unreachable(_)));
+            if lost_session {
                 close_sessions(&sessions, |t, _| t == tab).await;
             }
             let in_transaction = match transaction_state(&sessions, tab).await {
@@ -762,6 +825,7 @@ async fn handle(req: Request, env: Env) -> Response {
                 commit,
                 result: result.map_err(err),
                 in_transaction,
+                lost_session,
             }
         }
         Request::CloseSession(tab) => {
@@ -797,6 +861,7 @@ async fn handle(req: Request, env: Env) -> Response {
                 result,
                 lost_session: false,
                 in_transaction: None,
+                session_database: None,
             }
         }
         Request::FetchRow {

@@ -3,6 +3,7 @@
 
 mod window;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use datadam::app::{Action, App, Message, PendingRun};
@@ -14,6 +15,9 @@ use datadam_core::domain::DriverKind::{self, MariaDb, MySql, Postgres};
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ConnId, ConnectionConfig, IndexInfo, ResultSet, TableStructure,
 };
+use datadam_core::error::DbError;
+use datadam_core::ports::Ports;
+use datadam_core::testing::{FakeConnector, FakeDatabase};
 use iced::{Event, Rectangle, Size, Theme, mouse};
 use window::Window;
 
@@ -75,6 +79,7 @@ fn answer(app: &mut App, tab: u64, result: Result<Vec<ResultSet>, String>) {
         result,
         lost_session: false,
         in_transaction: None,
+        session_database: None,
     }));
 }
 
@@ -371,7 +376,10 @@ async fn a_changed_connection_shows_at_once() {
     let (_, shown) = texts(app, SIZE);
     let server = "db.example.com:3306";
     assert!(
-        has(&shown, &["My", "Production", server, "⚠ Cautious"]),
+        has(
+            &shown,
+            &["My", "Production", "› no database", server, "⚠ Cautious"]
+        ),
         "{shown:?}"
     );
     assert!(has(&shown, &["shop.klant", "· Production", "⚠"]));
@@ -395,6 +403,7 @@ fn transaction(app: &mut App, conn: ConnId) -> u64 {
         result: Ok(vec![]),
         lost_session: false,
         in_transaction: Some(true),
+        session_database: None,
     }));
     tab
 }
@@ -428,6 +437,7 @@ fn log_messages_and_questions_name_the_connection() {
         commit,
         result,
         in_transaction: Some(true),
+        lost_session: false,
     };
     let _ = app.update(Message::EndTransaction { tab, commit: true });
     let _ = app.update(Message::Worker(ended(true, Err("deadlock".into()))));
@@ -771,4 +781,226 @@ fn the_bar_and_the_tabs_are_readable() {
             assert!(contrast >= 4.5, "{mode:?}, {theme}: {contrast}");
         }
     }
+}
+
+/// An SQL tab on a fake server that answers, with the worker in between.
+struct Live {
+    window: Window,
+    server: Arc<FakeDatabase>,
+    conn: ConnId,
+    tab: u64,
+}
+
+impl Live {
+    async fn new(driver: DriverKind, in_settings: Option<&str>) -> Self {
+        let server = Arc::new(FakeDatabase::with_flavor(driver));
+        let mut app = App::new(Ports {
+            connector: Arc::new(FakeConnector::to(server.clone())),
+            ..datadam_core::testing::ports()
+        });
+        app.motion.enabled = false;
+        let mut connection = config(driver, "Bob-db", Normal);
+        connection.save_password = false;
+        connection.database = in_settings.map(str::to_string);
+        let conn = add(&mut app, connection);
+        let mut live = Self {
+            window: Window::new(app, SIZE),
+            server,
+            conn,
+            tab: 0,
+        };
+        let open = Action::OpenSql {
+            conn,
+            database: None,
+            sql: String::new(),
+        };
+        live.window.update(Message::Do(open)).await;
+        live.tab = live.window.app.active_tab.unwrap();
+        live.choose(None).await;
+        live
+    }
+
+    async fn choose(&mut self, database: Option<&str>) {
+        let choice = datadam::app::DbChoice(database.map(str::to_string));
+        let tab = self.tab;
+        self.window.update(Message::SetDatabase(tab, choice)).await;
+    }
+
+    /// Runs `sql`, after which the server says that the session is there.
+    async fn run(&mut self, sql: &str, then_in: Result<Option<&str>, DbError>) {
+        *self.server.current_database.lock().unwrap() =
+            then_in.map(|database| database.map(str::to_string));
+        let tab = self.tab;
+        let all = iced::widget::text_editor::Action::SelectAll;
+        self.window.update(Message::Editor(tab, all)).await;
+        let edit = iced::widget::text_editor::Edit::Paste(Arc::new(sql.to_string()));
+        let edit = iced::widget::text_editor::Action::Edit(edit);
+        self.window.update(Message::Editor(tab, edit)).await;
+        let run = Message::Run { tab, script: true };
+        self.window.update(run).await;
+        assert!(!self.running(), "{sql} has an answer");
+    }
+
+    fn running(&self) -> bool {
+        self.window.app.tab(self.tab).unwrap().kind.is_busy()
+    }
+
+    /// What the bar has between the name and the server.
+    fn path(&self) -> String {
+        let texts = self.window.texts();
+        let bar = texts.iter().rposition(|t| t.starts_with("db.example.com"));
+        let bar = &texts[..bar.expect("a server in the bar")];
+        let name = bar.iter().rposition(|t| t == "Bob-db").unwrap();
+        bar[name + 1..].join(" ")
+    }
+
+    fn questions(&self) -> usize {
+        *self.server.database_questions.lock().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_typed_use_is_shown() {
+    for driver in [MySql, MariaDb] {
+        let mut live = Live::new(driver, Some("shop")).await;
+        assert_eq!(live.path(), "› shop", "from the settings, before any run");
+        live.run("USE archive", Ok(Some("archive"))).await;
+        assert_eq!(live.path(), "› archive");
+        assert_eq!(live.questions(), 1);
+        // Also when the script fails after it.
+        *live.server.session_error.lock().unwrap() = Some(DbError::Query("no".into()));
+        live.run("USE crm; SELECT nope", Ok(Some("crm"))).await;
+        assert_eq!(live.path(), "› crm");
+    }
+}
+
+#[tokio::test]
+async fn none_after_a_choice_shows_where_the_session_still_is() {
+    let mut live = Live::new(MySql, None).await;
+    live.choose(Some("shop")).await;
+    live.run("SELECT 1", Ok(None)).await;
+    live.choose(None).await;
+    assert_eq!(live.path(), "› shop", "before another run");
+    live.run("SELECT 1", Ok(Some("shop"))).await;
+    assert_eq!(live.path(), "› shop");
+
+    // Only choosing one does nothing to the session.
+    live.choose(Some("crm")).await;
+    live.choose(None).await;
+    assert_eq!(live.path(), "› shop");
+
+    // Nobody asked, and it may not be there.
+    for (sql, error) in [
+        ("USE archive", None),
+        ("SELECT nope", Some(DbError::Query("no".into()))),
+    ] {
+        live.choose(Some("shop")).await;
+        *live.server.session_error.lock().unwrap() = error;
+        live.run(sql, Ok(None)).await;
+        assert_eq!(live.path(), "› shop", "the chosen one");
+        live.choose(None).await;
+        assert_eq!(live.path(), "› database unknown", "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn no_database_says_so() {
+    let mut live = Live::new(MariaDb, None).await;
+    assert_eq!(live.path(), "› no database", "before any run");
+    live.run("SELECT 1", Ok(None)).await;
+    assert_eq!(live.path(), "› no database");
+    // The one in the settings is no more.
+    let mut live = Live::new(MariaDb, Some("shop")).await;
+    live.run("SELECT 1", Ok(None)).await;
+    assert_eq!(live.path(), "› no database");
+}
+
+#[tokio::test]
+async fn a_failed_question_is_no_error_of_the_run() {
+    let mut live = Live::new(MySql, Some("shop")).await;
+    let failed = || Err(DbError::Query("question failed".into()));
+    live.run("SELECT 1", failed()).await;
+    assert_eq!(live.path(), "› database unknown");
+    let app = &live.window.app;
+    let datadam::app::TabKind::Sql(s) = &app.tab(live.tab).unwrap().kind else {
+        panic!("an SQL tab");
+    };
+    assert_eq!(s.query.error, None);
+    assert_eq!(s.query.results.len(), 1);
+    let texts = live.window.texts();
+    assert!(!texts.iter().any(|t| t.contains("question failed")));
+    // The next answer is shown again.
+    live.run("SELECT 1", Ok(Some("shop"))).await;
+    assert_eq!(live.path(), "› shop");
+}
+
+#[tokio::test]
+async fn a_new_session_starts_over() {
+    let lost = || Some(DbError::Unreachable("gone".into()));
+    // Lost in a run.
+    let mut live = Live::new(MySql, Some("shop")).await;
+    live.run("USE archive", Ok(Some("archive"))).await;
+    *live.server.session_error.lock().unwrap() = lost();
+    live.run("SELECT 1", Ok(Some("archive"))).await;
+    assert_eq!(live.path(), "› shop", "lost in a run");
+    assert_eq!(live.questions(), 1, "a session that is gone is not asked");
+    assert_eq!(
+        *live.server.sessions.lock().unwrap(),
+        1,
+        "nor opened for it"
+    );
+
+    // Lost in a commit.
+    live.run("USE archive", Ok(Some("archive"))).await;
+    live.run("START TRANSACTION", Ok(Some("archive"))).await;
+    assert_eq!(live.path(), "› archive");
+    *live.server.session_error.lock().unwrap() = lost();
+    let end = Message::EndTransaction {
+        tab: live.tab,
+        commit: true,
+    };
+    live.window.update(end).await;
+    assert_eq!(live.path(), "› shop", "lost in a commit");
+
+    // Disconnected.
+    live.run("USE archive", Ok(Some("archive"))).await;
+    let disconnect = Action::Disconnect(live.conn);
+    live.window.update(Message::Do(disconnect)).await;
+    assert_eq!(live.path(), "› shop", "disconnected");
+
+    // Never opened.
+    *live.server.open_error.lock().unwrap() = lost();
+    live.run("SELECT 1", Ok(Some("archive"))).await;
+    assert_eq!(live.path(), "› shop", "never opened");
+}
+
+#[tokio::test]
+async fn with_a_database_chosen_nothing_is_asked() {
+    let mut live = Live::new(MySql, None).await;
+    live.choose(Some("shop")).await;
+    live.run("USE archive", Ok(Some("archive"))).await;
+    live.run("SELECT 1", Ok(Some("archive"))).await;
+    assert_eq!(live.questions(), 0);
+    assert_eq!(live.path(), "› shop");
+}
+
+#[tokio::test]
+async fn postgres_is_not_asked() {
+    let mut live = Live::new(Postgres, Some("shop")).await;
+    live.run("SET search_path TO crm", Ok(Some("crm"))).await;
+    assert_eq!(live.questions(), 0);
+    assert_eq!(live.path(), "› shop");
+}
+
+/// A run that is refused never reaches the session.
+#[tokio::test]
+async fn a_refused_run_changes_nothing() {
+    let mut live = Live::new(MySql, Some("shop")).await;
+    live.run("USE archive", Ok(Some("archive"))).await;
+    let mut settings = live.window.app.config.get(live.conn).unwrap().clone();
+    settings.mode = ReadOnly;
+    live.window.app.config.upsert(settings);
+    live.run("DROP TABLE t", Ok(Some("crm"))).await;
+    assert_eq!(live.path(), "› archive");
+    assert_eq!(live.questions(), 1);
 }

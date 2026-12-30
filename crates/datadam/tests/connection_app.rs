@@ -871,6 +871,7 @@ async fn a_row_that_cannot_be_fetched_during_another_question_says_so() {
         result: Ok(vec![rows]),
         lost_session: false,
         in_transaction: None,
+        session_database: None,
     }))
     .await;
     s.send(Message::Do(Action::Disconnect(s.shop))).await;

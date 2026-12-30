@@ -80,6 +80,7 @@ impl App {
                         tx: Transaction::default(),
                         began: false,
                         ending: None,
+                        session_database: SessionDatabase::default(),
                     }),
                 );
                 // Make sure the connection (and so the database list) is there.
