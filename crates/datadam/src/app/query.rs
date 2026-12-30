@@ -1,5 +1,6 @@
 //! The SQL editor: running SQL under the connection's mode.
 
+use super::completion::Typed;
 use super::*;
 
 /// Decides which SQL to run (like DBeaver):
@@ -27,22 +28,7 @@ pub(super) fn sql_to_run(
 
 /// Byte offset of the editor cursor in `editor.text()`.
 pub(super) fn cursor_offset(editor: &text_editor::Content) -> usize {
-    use iced::advanced::text::editor::LineEnding;
-
-    let position = editor.cursor().position;
-    let mut offset = 0;
-    for (i, line) in editor.lines().enumerate() {
-        if i == position.line {
-            return offset + position.column.min(line.text.len());
-        }
-        let ending = if line.ending == LineEnding::None {
-            LineEnding::default()
-        } else {
-            line.ending
-        };
-        offset += line.text.len() + ending.as_str().len();
-    }
-    offset
+    edit_history::offset_of(editor, editor.cursor().position)
 }
 
 impl App {
@@ -56,8 +42,26 @@ impl App {
             ..
         }) = self.tab_mut(tab)
         {
-            s.editor.perform(action);
+            let typed = Typed::by(&action);
+            s.history.perform(&mut s.editor, action);
+            self.follow_typing(tab, typed);
         }
+        Task::none()
+    }
+
+    pub(super) fn undo_edit(&mut self, tab: TabId, redo: bool) -> Task<Message> {
+        if let Some(Tab {
+            kind: TabKind::Sql(s),
+            ..
+        }) = self.tab_mut(tab)
+        {
+            if redo {
+                s.history.redo(&mut s.editor);
+            } else {
+                s.history.undo(&mut s.editor);
+            }
+        }
+        self.completion = None;
         Task::none()
     }
 
@@ -69,6 +73,8 @@ impl App {
         {
             s.database = choice.0;
         }
+        self.completion = None;
+        self.load_names(tab);
         Task::none()
     }
 
@@ -107,6 +113,7 @@ impl App {
     }
 
     pub(super) fn run_sql(&mut self, tab: TabId, script: bool) -> Task<Message> {
+        self.completion = None;
         let Some(conn) = self.tab(tab).map(|t| t.conn) else {
             return Task::none();
         };

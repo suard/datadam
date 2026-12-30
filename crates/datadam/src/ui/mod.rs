@@ -1,6 +1,8 @@
 //! The view: layout, menu bar, popup menus and the connection dialog.
 
 pub mod anim;
+pub mod caret_popup;
+pub mod completion;
 pub mod connection_dialog;
 pub mod date_picker;
 pub mod driver_icon;

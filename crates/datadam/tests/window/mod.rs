@@ -286,6 +286,11 @@ pub struct Pixels {
 }
 
 impl Pixels {
+    /// Four bytes for each, row by row.
+    pub fn raw(&self) -> &[u8] {
+        &self.rgba
+    }
+
     pub fn at(&self, x: usize, y: usize) -> [u8; 3] {
         let at = (y * self.width + x) * 4;
         [self.rgba[at], self.rgba[at + 1], self.rgba[at + 2]]

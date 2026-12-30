@@ -103,6 +103,7 @@ impl App {
             s.session_database = SessionDatabase::FromSettings;
         }
         let rolled_back = s.tx.after_end(result.is_ok(), in_transaction);
+        self.reload_changed_names(tab);
         let verb = if commit { "Committed" } else { "Rolled back" };
         match result {
             Ok(()) => {
@@ -136,7 +137,7 @@ impl App {
     pub(super) fn follow_transaction(
         &mut self,
         tab: TabId,
-        sql: &str,
+        script: &str,
         ok: bool,
         lost: bool,
         in_transaction: Option<bool>,
@@ -160,11 +161,13 @@ impl App {
             s.tx.after_run(RunOutcome {
                 dialect,
                 began,
-                script: sql,
+                script,
                 ok,
                 in_transaction,
             })
         };
+        s.tables_changed |= sql::changes_tables(dialect, script);
+        self.reload_changed_names(tab);
         if lost && was_open {
             self.log(format!(
                 "[{label}] The connection was lost: the open transaction was rolled back"

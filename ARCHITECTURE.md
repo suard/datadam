@@ -76,6 +76,7 @@ first, and an update to this file.
 | change how macOS asks Datadam to quit | `platform.rs` in `crates/datadam/src/`; what then happens is in `app/shell.rs` |
 | add a setting | a field with a default on `Settings` in `domain/update.rs`; an older `settings.json` lacks it |
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect` |
+| change what the SQL editor suggests | `usecase/complete/` in `datadam-core`; the popup is `app/completion.rs` and `ui/completion.rs` in `crates/datadam/src/` |
 | add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector`, and an icon of our own in `ui/driver_icon.rs` |
 
 ## Testing

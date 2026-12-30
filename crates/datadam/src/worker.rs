@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datadam_core::domain::{
-    Cell, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableProps,
-    TableStructure,
+    Cell, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Schema, ServerInfo, TableInfo,
+    TableProps, TableStructure,
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sql};
 use datadam_core::domain::{Progress, Release, Version};
@@ -106,6 +106,13 @@ pub enum Request {
     /// Loads the foreign keys of a database. `round` comes back in the answer,
     /// which says whether that is still wanted.
     ForeignKeys {
+        conn: ConnId,
+        round: u64,
+        database: String,
+    },
+    /// Loads the names of all tables and columns of a database. `round` is as
+    /// in `ForeignKeys`.
+    LoadSchema {
         conn: ConnId,
         round: u64,
         database: String,
@@ -219,6 +226,12 @@ pub enum Response {
         database: String,
         result: Result<Vec<ForeignKey>, String>,
     },
+    SchemaLoaded {
+        conn: ConnId,
+        round: u64,
+        database: String,
+        result: Result<Arc<Schema>, String>,
+    },
     Referenced(u64, Result<Option<PeekRow>, String>),
     RowLookup {
         conn: ConnId,
@@ -249,6 +262,14 @@ pub enum SessionDatabase {
     FromSettings,
     In(Option<String>),
     Unknown,
+}
+
+async fn load_schema(conn: &dyn Database, database: &str) -> Result<Arc<Schema>, DbError> {
+    let tables = conn.list_tables(database).await?;
+    let columns = conn.columns(database).await?;
+    // Without the keys there are still names to suggest.
+    let keys = conn.foreign_keys(database).await.unwrap_or_default();
+    Ok(Arc::new(Schema::new(tables, columns, keys)))
 }
 
 type ConnMap = Arc<Mutex<HashMap<ConnId, Arc<dyn Database>>>>;
@@ -898,6 +919,22 @@ async fn handle(req: Request, env: Env) -> Response {
                 result,
             }
         }
+        Request::LoadSchema {
+            conn,
+            round,
+            database,
+        } => {
+            let result = match get(&conns, conn) {
+                Ok(c) => load_schema(&*c, &database).await.map_err(err),
+                Err(e) => Err(e),
+            };
+            Response::SchemaLoaded {
+                conn,
+                round,
+                database,
+                result,
+            }
+        }
         Request::FetchReferenced {
             conn,
             peek,
@@ -947,7 +984,7 @@ async fn handle(req: Request, env: Env) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datadam_core::domain::{Blocked, DriverKind};
+    use datadam_core::domain::{Blocked, DriverKind, TableColumn, TableKind};
     use datadam_core::testing::{
         FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, MemorySecrets,
     };
@@ -1194,6 +1231,57 @@ mod tests {
         worker.run(Request::Disconnect(cfg.id)).await;
         let took = start.elapsed();
         assert!(took < CLOSE_TIMEOUT * 3 / 2, "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn names_come_with_the_columns_and_keys_of_their_tables() {
+        let db = Arc::new(FakeDatabase::default());
+        let table = |name: &str| TableInfo {
+            name: name.into(),
+            kind: TableKind::Table,
+            engine: None,
+            rows_estimate: None,
+            comment: String::new(),
+        };
+        let column = |table: &str, name: &str| TableColumn {
+            table: table.into(),
+            name: name.into(),
+            column_type: "int".into(),
+            nullable: false,
+            primary: false,
+            comment: String::new(),
+        };
+        let key = ForeignKey {
+            name: "fk".into(),
+            table: "orders".into(),
+            columns: vec!["customer_id".into()],
+            ref_database: "shop".into(),
+            ref_table: "customers".into(),
+            ref_columns: vec!["id".into()],
+        };
+        *db.schema.lock().unwrap() = Schema::new(
+            vec![table("customers"), table("orders")],
+            vec![column("customers", "id"), column("orders", "customer_id")],
+            vec![key],
+        );
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        let ask = Request::LoadSchema {
+            conn: cfg.id,
+            round: 3,
+            database: "shop".into(),
+        };
+        let Response::SchemaLoaded { round, result, .. } = worker.run(ask).await else {
+            panic!("another answer");
+        };
+        let schema = result.unwrap();
+        assert_eq!(round, 3);
+        assert_eq!(
+            schema.table("orders").unwrap().columns[0].name,
+            "customer_id"
+        );
+        assert_eq!(schema.foreign_keys.len(), 1);
     }
 
     #[tokio::test]

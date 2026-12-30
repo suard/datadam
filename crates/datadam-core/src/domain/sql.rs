@@ -1034,6 +1034,15 @@ const DATA_CHANGES: &[&str] = &[
     "INSERT", "UPDATE", "DELETE", "REPLACE", "LOAD", "CALL", "EXECUTE",
 ];
 
+/// Whether a script can change which tables there are, or their columns.
+pub fn changes_tables(dialect: Dialect, sql: &str) -> bool {
+    split_statements(dialect, sql).into_iter().any(|range| {
+        let words = top_level_words(dialect, &sql[range]);
+        let first = words.first().map(String::as_str);
+        matches!(first, Some("CREATE" | "ALTER" | "DROP" | "RENAME"))
+    })
+}
+
 /// What a PostgreSQL transaction can roll back on top of [`DATA_CHANGES`].
 const POSTGRES_CHANGES: &[&str] = &[
     "MERGE", "TRUNCATE", "COPY", "DO", "CREATE", "ALTER", "DROP", "GRANT", "REVOKE", "COMMENT",
@@ -1326,6 +1335,16 @@ mod tests {
             "CREATE DATABASE shop",
         ] {
             assert!(!may_change_database(sql), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn knows_which_scripts_change_tables() {
+        for dialect in [Dialect::MySql, Dialect::Postgres] {
+            let changes = |sql| super::changes_tables(dialect, sql);
+            assert!(changes("SELECT 1; /* a */ create table t (a int)"));
+            assert!(changes("ALTER TABLE t ADD b int"));
+            assert!(!changes("SELECT 'DROP TABLE t'; INSERT INTO t VALUES (1)"));
         }
     }
 

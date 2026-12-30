@@ -10,8 +10,8 @@
 //! - `navigator`: the tree on the left
 //! - `connections`: connecting, passwords, the connection dialog
 //! - `connector`: the adapter that fits a connection's type
-//! - `query`: the SQL editor; `data`: the data viewer and row edits;
-//!   `structure`: the Structure tab; `grid`: the result grid
+//! - `query`: the SQL editor; `edit_history`: undo and redo in it; `data`: the data viewer and row edits;
+//!   `completion`: suggestions while typing; `structure`: the Structure tab; `grid`: the result grid
 //! - `row_graph`: the drawing of a row and the rows related to it
 //! - `history`: the back and forward buttons of the mouse
 //! - `peek`: foreign keys and the peek window; `exporting`: the export dialog
@@ -58,12 +58,15 @@ use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::passwords::{self, KeychainChange};
 use datadam_core::usecase::rows;
 use datadam_core::usecase::run::{RunDecision, decide_run};
+use datadam_core::usecase::schema_cache::SchemaCache;
 use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, TxNotice};
 
 mod actions;
+mod completion;
 mod connections;
 pub mod connector;
 mod data;
+mod edit_history;
 mod exporting;
 mod grid;
 mod history;
@@ -85,6 +88,7 @@ use keys::shortcut;
 use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
 
+pub use completion::{CompletionMessage, OpenCompletion};
 pub use connections::password_prompt_id;
 pub use data::{loaded_before, outdated_reason};
 pub use grid::{grid_body_id, grid_header_id};
@@ -174,6 +178,12 @@ pub struct App {
     pub selected_at: Option<Instant>,
     pub dialog_opened: Option<Instant>,
     pub copied: Option<(CopyTarget, Instant)>,
+    /// The suggestions at the caret of the SQL editor.
+    pub completion: Option<OpenCompletion>,
+    /// The word (its tab and where it starts) for which they were closed.
+    dismissed: Option<(TabId, usize)>,
+    /// How often each suggestion was inserted.
+    inserted: HashMap<String, u32>,
     /// When the newest log line arrived (highlight).
     pub log_at: Option<Instant>,
     /// Where the keyboard works; see [`App::active_pane`].
@@ -261,6 +271,9 @@ impl App {
             selected_at: None,
             dialog_opened: None,
             copied: None,
+            completion: None,
+            dismissed: None,
+            inserted: HashMap::new(),
             log_at: None,
             pane: ActivePane::Navigator,
             history: history::History::default(),
@@ -352,6 +365,7 @@ impl App {
         let navigating = matches!(message, Message::Navigate { .. });
         let before = self.whereabouts();
         let task = self.handle(message);
+        self.close_stale_completion();
         if !navigating {
             self.remember(before);
         }
@@ -425,6 +439,8 @@ impl App {
             Message::Toggle(node) => self.on_toggle(node),
             Message::Select(node) => self.on_select(node),
             Message::Editor(tab, action) => self.editor_action(tab, action),
+            Message::UndoEdit { tab, redo } => self.undo_edit(tab, redo),
+            Message::Completion(tab, msg) => self.completion_message(tab, msg),
             Message::Ddl(tab, action) => self.ddl_action(tab, action),
             Message::Run { tab, script } => self.run_sql(tab, script),
             Message::RunActive { script } => match self.active_tab {

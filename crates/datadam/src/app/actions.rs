@@ -48,6 +48,7 @@ impl App {
                 for tab in tabs {
                     self.load_fks_for_tab(tab);
                 }
+                self.load_names_for_tabs(id);
             }
             Action::LoadTables(id, database) => {
                 let state = self.conns.entry(id).or_default();
@@ -67,11 +68,13 @@ impl App {
                     a: Box::new(Configuration::Pane(SqlPane::Editor)),
                     b: Box::new(Configuration::Pane(SqlPane::Results)),
                 });
+                let editor = text_editor::Content::with_text(&sql);
                 self.open_tab(
                     conn,
                     "SQL".into(),
                     TabKind::Sql(SqlTab {
-                        editor: text_editor::Content::with_text(&sql),
+                        history: edit_history::EditHistory::new(&editor),
+                        editor,
                         database,
                         max_rows: DEFAULT_MAX_ROWS.to_string(),
                         split,
@@ -81,10 +84,12 @@ impl App {
                         began: false,
                         ending: None,
                         session_database: SessionDatabase::default(),
+                        tables_changed: false,
                     }),
                 );
                 // Make sure the connection (and so the database list) is there.
                 self.start_connect(conn);
+                self.load_names_for_tabs(conn);
             }
             Action::OpenData {
                 conn,
