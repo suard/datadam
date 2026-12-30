@@ -35,6 +35,9 @@ pub struct ConnState {
     /// Primary and foreign keys per table (database, name), for the drawings
     /// of related rows.
     pub relations: HashMap<(String, String), TableRelations>,
+    /// Goes up when `fks` and `relations` are cleared, and never starts again.
+    /// An answer to what was asked in an earlier round is not kept.
+    pub round: u64,
     /// Requests waiting for the connection to be established.
     pub(super) pending: Vec<Request>,
 }
@@ -56,6 +59,13 @@ impl ConnState {
         matches!(self.status, ConnStatus::Connecting)
             || matches!(self.databases, Load::Loading)
             || self.tables.values().any(|t| matches!(t, Load::Loading))
+    }
+
+    /// Forgets the keys of tables, also those that are still on their way.
+    pub(super) fn forget_keys(&mut self) {
+        self.fks.clear();
+        self.relations.clear();
+        self.round += 1;
     }
 
     pub(super) fn set_status(&mut self, status: ConnStatus, at: Instant) {

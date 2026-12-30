@@ -95,10 +95,11 @@ fn sorting_quotes_the_column() {
 fn a_peeked_row_opens_with_its_key_as_filter() {
     let (mut app, id) = app();
     let tab = orders_tab(&mut app, id);
-    let _ = app.update(Message::Worker(Response::ForeignKeys(
-        id,
-        "shop".into(),
-        Ok(vec![ForeignKey {
+    let _ = app.update(Message::Worker(Response::ForeignKeys {
+        conn: id,
+        round: 0,
+        database: "shop".into(),
+        result: Ok(vec![ForeignKey {
             name: "fk".into(),
             table: "orders".into(),
             columns: vec!["customer".into()],
@@ -106,7 +107,7 @@ fn a_peeked_row_opens_with_its_key_as_filter() {
             ref_table: "customer".into(),
             ref_columns: vec!["name".into()],
         }]),
-    )));
+    }));
     let _ = app.update(Message::PeekCell {
         tab,
         row: 0,

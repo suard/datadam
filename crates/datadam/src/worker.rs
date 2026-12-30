@@ -98,9 +98,11 @@ pub enum Request {
         table: String,
         key: RowKey,
     },
-    /// Loads the foreign keys of a database.
+    /// Loads the foreign keys of a database. `round` comes back in the answer,
+    /// which says whether that is still wanted.
     ForeignKeys {
         conn: ConnId,
+        round: u64,
         database: String,
     },
     /// Loads the row a foreign key value refers to (`peek` identifies the request).
@@ -115,6 +117,7 @@ pub enum Request {
     RowLookup {
         conn: ConnId,
         tab: TabId,
+        round: u64,
         lookup: Lookup,
     },
     /// Saves a row edit from the row editor.
@@ -169,11 +172,17 @@ pub enum Response {
     },
     SessionClosed(TabId),
     RowFetched(TabId, Result<Vec<Cell>, String>),
-    ForeignKeys(ConnId, String, Result<Vec<ForeignKey>, String>),
+    ForeignKeys {
+        conn: ConnId,
+        round: u64,
+        database: String,
+        result: Result<Vec<ForeignKey>, String>,
+    },
     Referenced(u64, Result<Option<PeekRow>, String>),
     RowLookup {
         conn: ConnId,
         tab: TabId,
+        round: u64,
         lookup: Lookup,
         answer: Answer,
     },
@@ -771,12 +780,21 @@ async fn handle(req: Request, env: Env) -> Response {
             };
             Response::RowFetched(tab, result)
         }
-        Request::ForeignKeys { conn, database } => {
+        Request::ForeignKeys {
+            conn,
+            round,
+            database,
+        } => {
             let result = match get(&conns, conn) {
                 Ok(c) => c.foreign_keys(&database).await.map_err(err),
                 Err(e) => Err(e),
             };
-            Response::ForeignKeys(conn, database, result)
+            Response::ForeignKeys {
+                conn,
+                round,
+                database,
+                result,
+            }
         }
         Request::FetchReferenced {
             conn,
@@ -794,11 +812,17 @@ async fn handle(req: Request, env: Env) -> Response {
             };
             Response::Referenced(peek, result)
         }
-        Request::RowLookup { conn, tab, lookup } => {
+        Request::RowLookup {
+            conn,
+            tab,
+            round,
+            lookup,
+        } => {
             let answer = row_lookup(get(&conns, conn), &lookup).await;
             Response::RowLookup {
                 conn,
                 tab,
+                round,
                 lookup,
                 answer,
             }

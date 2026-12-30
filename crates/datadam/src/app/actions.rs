@@ -36,8 +36,7 @@ impl App {
                 let state = self.conns.entry(id).or_default();
                 state.databases = Load::Loading;
                 state.tables.clear();
-                state.fks.clear();
-                state.relations.clear();
+                state.forget_keys();
                 self.dispatch(id, Request::ListDatabases(id));
                 // Grids on screen keep their links.
                 let tabs: Vec<TabId> = self

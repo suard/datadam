@@ -1005,3 +1005,59 @@ async fn name_of_a_key_leaves_its_line_and_arrow_in_view() {
         }
     }
 }
+
+/// The answers of a server that is slow with the keys of a table: they come
+/// after what happens next.
+async fn late(desk: &mut Desk) -> Vec<Message> {
+    let mut messages = Vec::new();
+    for task in std::mem::take(&mut desk.window.tasks) {
+        let mut actions = task::into_stream(task).expect("something to do");
+        while let Some(action) = actions.next().await {
+            if let RuntimeAction::Output(message) = action {
+                messages.push(message);
+            }
+        }
+    }
+    messages
+}
+
+#[tokio::test]
+async fn late_keys_do_not_refill_a_cache_that_was_cleared() {
+    for disconnect in [true, false] {
+        let mut desk = Desk::new(mariadb()).await;
+        let show = Message::Do(Action::ShowRelations(desk.grid, 0));
+        let task = desk.window.app.update(show);
+        desk.window.tasks.push(task);
+        let answers = late(&mut desk).await;
+        assert_eq!(answers.len(), 1, "the keys of its table");
+
+        let conn = desk.conn;
+        desk.send(Message::Do(if disconnect {
+            Action::Disconnect(conn)
+        } else {
+            Action::RefreshDatabases(conn)
+        }))
+        .await;
+        for answer in answers {
+            desk.send(answer).await;
+        }
+        let kept = &desk.app().conns[&conn].relations;
+        let orders = ("shop".to_string(), "orders".to_string());
+        assert!(!kept.contains_key(&orders), "disconnect: {disconnect}");
+        // What was drawn before a refresh may use it.
+        assert_eq!(desk.shows("order_line"), !disconnect);
+
+        // By now the table has no keys: another server, or they were dropped.
+        let keys = TableRelations {
+            primary_key: vec!["id".into()],
+            ..TableRelations::default()
+        };
+        let mut relations = desk.db.relations.lock().unwrap();
+        relations.insert("shop.orders".into(), Ok(keys));
+        drop(relations);
+        let grid = desk.grid;
+        desk.send(Message::Do(Action::ActivateTab(grid))).await;
+        desk.show_relations(1).await;
+        assert!(desk.shows("No foreign keys to or from this table"));
+    }
+}

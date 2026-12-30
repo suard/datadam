@@ -488,6 +488,7 @@ impl App {
         let Some(conn) = self.tab(tab).map(|t| t.conn) else {
             return;
         };
+        let round = self.conns.get(&conn).map_or(0, |state| state.round);
         loop {
             let Some(relations) = self.relations_mut(tab) else {
                 return;
@@ -507,7 +508,15 @@ impl App {
                 if let Some(relations) = self.relations_mut(tab) {
                     relations.out.push(lookup.clone());
                 }
-                self.dispatch(conn, Request::RowLookup { conn, tab, lookup });
+                self.dispatch(
+                    conn,
+                    Request::RowLookup {
+                        conn,
+                        tab,
+                        round,
+                        lookup,
+                    },
+                );
             }
         }
         self.draw_relations(tab);
@@ -535,12 +544,14 @@ impl App {
         &mut self,
         conn: ConnId,
         tab: TabId,
+        round: u64,
         lookup: Lookup,
         answer: Answer,
     ) {
         if let (Wanted::Relations { database, table }, Answer::Relations(Ok(found))) =
             (&lookup.wanted, &answer)
             && let Some(state) = self.conns.get_mut(&conn)
+            && state.round == round
         {
             let name = (database.clone(), table.clone());
             state.relations.insert(name, found.clone());
