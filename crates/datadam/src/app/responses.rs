@@ -481,7 +481,8 @@ impl App {
                 self.edit_done(&label, tab, &edit, result);
             }
             Response::Analysed { tab, number, found } => self.analysed(tab, number, found),
-            Response::ExportedLoaded(result) => self.exported_loaded(result),
+            // Those of a file come through `export_answered`.
+            Response::ExportedLoaded(result) => self.exported_loaded(result, false),
             Response::Exported {
                 tab,
                 sql,
@@ -491,7 +492,7 @@ impl App {
                 in_transaction,
             } => {
                 self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
-                self.exported(tab, copy, result);
+                self.exported(tab, copy, result, false);
             }
             Response::Sorted {
                 tab,
@@ -511,7 +512,6 @@ impl App {
                 lost_session,
                 in_transaction,
                 session_database,
-                goes_on,
             } => {
                 self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
                 let now = self.motion.now;
@@ -519,9 +519,6 @@ impl App {
                 let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
                     return;
                 };
-                let dialect = self
-                    .tab(tab)
-                    .map_or(Dialect::MySql, |t| self.dialect(t.conn));
                 let Some(t) = self.tab_mut(tab) else {
                     return;
                 };
@@ -535,7 +532,7 @@ impl App {
                 };
                 if matches!(t.kind.query(), Some(q) if matches!(q.doing, Doing::More)) {
                     t.unseen = false;
-                    self.more_rows(tab, result, goes_on);
+                    self.more_rows(tab, result);
                     return;
                 }
                 // A data tab in view shows its new rows itself (e.g. after a
@@ -559,23 +556,16 @@ impl App {
                 let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
                 let ms = elapsed.as_millis();
                 let (log_line, toast) = match result {
-                    Ok(sets) => {
-                        // Prefer showing the first set that has rows.
-                        query.selected = sets
-                            .iter()
-                            .position(|s| s.has_rows())
-                            .unwrap_or(sets.len().saturating_sub(1));
-                        let rows: usize = sets.iter().map(|s| s.rows.len()).sum();
-                        let affected: u64 = sets.iter().map(|s| s.affected_rows).sum();
-                        let summary = if sets.iter().any(|s| s.has_rows()) {
-                            let part = sets.iter().any(|s| s.truncated);
-                            let first = if part { "first " } else { "" };
-                            format!("{first}{} row(s)", thousands(rows as u64))
+                    Ok(results) => {
+                        query.selected = results.shown;
+                        let summary = if results.has_rows {
+                            let first = if results.truncated { "first " } else { "" };
+                            format!("{first}{} row(s)", thousands(results.rows as u64))
                         } else {
-                            format!("{affected} row(s) affected")
+                            format!("{} row(s) affected", results.affected)
                         };
-                        let n = sets.len();
-                        query.set_results(sets);
+                        let n = results.sets.len();
+                        query.set_results(results.sets);
                         query.selection = selection;
                         query.error = None;
                         (
@@ -587,11 +577,10 @@ impl App {
                             ),
                         )
                     }
-                    Err(e) => {
-                        let failure = Failure::new(dialect, sql.text().to_string(), e);
+                    Err(failure) => {
                         let log_line = format!("[{label}] {}", failure.full_text());
                         let summary = failure.summary();
-                        query.error = Some(failure);
+                        query.error = Some(*failure);
                         query.set_results(Vec::new());
                         (
                             log_line,

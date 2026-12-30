@@ -51,7 +51,6 @@ fn load(app: &mut App, tab: u64) {
     };
     let _ = app.update(Message::Worker(Response::QueryDone {
         session_database: None,
-        goes_on: true,
         tab,
         sql: script(Dialect::MySql, "SELECT"),
         result: Ok(vec![ResultSet {
@@ -61,7 +60,8 @@ fn load(app: &mut App, tab: u64) {
             affected_rows: 0,
             last_insert_id: None,
             elapsed: std::time::Duration::ZERO,
-        }]),
+        }]
+        .into()),
         lost_session: false,
         in_transaction: None,
     }));

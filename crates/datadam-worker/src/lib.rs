@@ -8,12 +8,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datadam_core::domain::export::{Block, Format, Options};
+use datadam_core::domain::failure::Failure;
 use datadam_core::domain::{
     AppConfig, Bin, Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Rows, Schema,
     Script, ServerError, ServerInfo, Settings, Sort, TableInfo, TableProps, TableStructure,
@@ -25,11 +27,11 @@ use datadam_core::ports::{
     Connector, Database, ExportFiles, Installer, Ports, ReleaseSource, SecretStore, Session,
 };
 use datadam_core::usecase::export_all::{ExportJob, Exported, export_all};
-use datadam_core::usecase::paging::goes_on;
 use datadam_core::usecase::row_graph::{Answer, Lookup, LookupError, Wanted};
 use datadam_core::usecase::run::check_table_select;
 use datadam_core::usecase::update;
 
+use futures_util::FutureExt;
 use futures_util::future::join_all;
 
 use jobs::Loaded;
@@ -37,11 +39,13 @@ use saving::Saving;
 
 mod connector;
 mod jobs;
+mod results;
 mod saving;
 mod start;
 
 pub use connector::DriverConnector;
 pub use jobs::{Analysis, Pick, TextOf};
+pub use results::Results;
 pub use saving::Saved;
 pub use start::{First, Start, before_start};
 
@@ -292,7 +296,7 @@ pub enum Response {
     QueryDone {
         tab: TabId,
         sql: Arc<Script>,
-        result: Result<Vec<ResultSet>, ServerError>,
+        result: Result<Results, Box<Failure>>,
         /// The tab's session dropped (and with it any open transaction); the
         /// next run opens a new one.
         lost_session: bool,
@@ -302,9 +306,6 @@ pub enum Response {
         /// Where the tab's session is now. `None` when nothing was run on one,
         /// and for PostgreSQL.
         session_database: Option<SessionDatabase>,
-        /// Whether the rows it was asked for more `after` are still the first
-        /// ones.
-        goes_on: bool,
     },
     Sorted {
         tab: TabId,
@@ -996,18 +997,9 @@ async fn handle(req: Request, env: Env) -> Response {
                 let sets = s
                     .run(sql.text(), database.as_deref(), max_rows, &first)
                     .await?;
-                Ok(for_app(sets, &bin))
+                Ok(Results::from(for_app(sets, &bin)))
             }
             .await;
-            let goes_on = match (after, &result) {
-                (Some(old), Ok(new)) => {
-                    let new = new.clone();
-                    // Without an answer they may have changed place.
-                    let same = jobs::run("compare", move |off| goes_on(&old, &new, off)).await;
-                    same.unwrap_or(false)
-                }
-                _ => true,
-            };
             let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
             let session_database = session_database(
                 &conns,
@@ -1018,14 +1010,20 @@ async fn handle(req: Request, env: Env) -> Response {
                 result.is_ok(),
             )
             .await;
+            let result = match result {
+                Ok(results) => Ok(match after {
+                    Some(old) => jobs::follow(old, results).await,
+                    None => results,
+                }),
+                Err(e) => Err(jobs::explain(sql.clone(), refused(e)).await),
+            };
             Response::QueryDone {
                 tab,
                 sql,
-                result: result.map_err(refused),
+                result,
                 lost_session,
                 in_transaction,
                 session_database,
-                goes_on,
             }
         }
         Request::Sort {
@@ -1072,12 +1070,26 @@ async fn handle(req: Request, env: Env) -> Response {
             copy,
             not_on_new,
         } => {
-            let result = async {
+            let export = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
                 export_all(&*s, &*exports, &job).await
-            }
-            .await;
-            let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
+            };
+            // The app counts the exports that are out, also for quitting: there
+            // is an answer after a panic too.
+            let (result, (lost_session, in_transaction)) =
+                match AssertUnwindSafe(export).catch_unwind().await {
+                    Ok(result) => {
+                        let after = after_run(&sessions, tab, &result).await;
+                        (result, after)
+                    }
+                    Err(_) => {
+                        // Its session may be halfway through reading.
+                        let lost = sessions.lock().unwrap().open.contains_key(&tab);
+                        close_sessions(&sessions, |t, _| t == tab).await;
+                        let why = "Something went wrong in Datadam";
+                        (Err(DbError::Other(why.into())), (lost, Some(false)))
+                    }
+                };
             Response::Exported {
                 tab,
                 sql: job.sql,
@@ -1139,7 +1151,8 @@ async fn handle(req: Request, env: Env) -> Response {
                     let result = match check_table_select(dialect, &sql, mode) {
                         Ok(()) => {
                             let sets = c.execute(&sql, None, limit).await;
-                            sets.map(|sets| for_app(sets, &bin)).map_err(refused)
+                            sets.map(|sets| Results::from(for_app(sets, &bin)))
+                                .map_err(refused)
                         }
                         Err(e) => Err(e.into()),
                     };
@@ -1148,6 +1161,10 @@ async fn handle(req: Request, env: Env) -> Response {
                 // There is no SQL, so it does not matter whose it is.
                 Err(e) => (jobs::read_own(Dialect::MySql, ""), Err(e.into())),
             };
+            let result = match result {
+                Ok(results) => Ok(results),
+                Err(e) => Err(jobs::explain(sql.clone(), e).await),
+            };
             Response::QueryDone {
                 tab,
                 sql,
@@ -1155,7 +1172,6 @@ async fn handle(req: Request, env: Env) -> Response {
                 lost_session: false,
                 in_transaction: None,
                 session_database: None,
-                goes_on: true,
             }
         }
         Request::FetchRow {
@@ -1939,10 +1955,10 @@ mod tests {
             if let Request::Execute { after, .. } = &mut request {
                 *after = old;
             }
-            let Response::QueryDone { goes_on, .. } = worker.run(request).await else {
+            let Response::QueryDone { result, .. } = worker.run(request).await else {
                 panic!("another answer");
             };
-            assert_eq!(goes_on, expect);
+            assert_eq!(result.unwrap().goes_on, expect);
         }
     }
 
@@ -1977,6 +1993,96 @@ mod tests {
             drop(answer);
             assert_eq!(freed.iter().count(), 1, "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_run_comes_back_explained() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        let message = "You have an error in your SQL syntax near 'FORM t' at line 1";
+        *db.session_error.lock().unwrap() = Some(DbError::Query(ServerError {
+            code: Some("1064".into()),
+            ..message.into()
+        }));
+        let resp = worker
+            .run(execute(cfg.id, 1, "SELECT * FORM t", false))
+            .await;
+        let Response::QueryDone {
+            sql,
+            result: Err(failure),
+            ..
+        } = resp
+        else {
+            panic!("another answer");
+        };
+        // The text is shared, not copied.
+        assert!(Arc::ptr_eq(&failure.sql, &sql));
+        assert_eq!(failure.explained.title, "Syntax error");
+        let marked = failure.lines.iter().flatten().filter(|p| p.marked);
+        let marked: Vec<&str> = marked.map(|p| p.text.as_str()).collect();
+        assert_eq!(marked, ["FORM"]);
+    }
+
+    /// Export files that panic, as a bug would.
+    struct Panicking;
+
+    impl ExportFiles for Panicking {
+        fn create(
+            &self,
+            _: &Path,
+        ) -> Result<Box<dyn datadam_core::ports::ExportFile>, datadam_core::error::ExportError>
+        {
+            panic!("on purpose")
+        }
+    }
+
+    /// The app counts the exports that are out, and quitting waits for them.
+    #[tokio::test]
+    async fn an_export_of_all_rows_that_panics_gives_an_answer() {
+        let db = Arc::new(FakeDatabase::default());
+        let worker = Worker::new(Ports {
+            connector: Arc::new(FakeConnector::to(db.clone())),
+            exports: Arc::new(Panicking),
+            ..ports()
+        });
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        let job = ExportJob {
+            sql: script(Dialect::MySql, "SELECT 1"),
+            database: None,
+            format: Format::Csv,
+            options: Options {
+                header: true,
+                null: "",
+                table: String::new(),
+                dialect: Dialect::MySql,
+            },
+            path: Some("t.csv".into()),
+            written: Arc::default(),
+        };
+        let request = Request::ExportAll {
+            conn: cfg.id,
+            tab: 1,
+            job,
+            copy: None,
+            not_on_new: None,
+        };
+        let Response::Exported {
+            result,
+            lost_session,
+            in_transaction,
+            ..
+        } = worker.run(request).await
+        else {
+            panic!("another answer");
+        };
+        assert_eq!(result.unwrap_err(), "Something went wrong in Datadam");
+        // The session may be halfway through reading, so it is closed.
+        assert!(lost_session);
+        assert_eq!(in_transaction, Some(false));
+        assert_eq!(executed(&db).last().unwrap(), "CLOSE");
     }
 
     #[tokio::test]

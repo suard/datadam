@@ -59,11 +59,10 @@ fn done(app: &mut App, tab: u64, sql: &str, result: ResultSet, in_transaction: b
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::Postgres, sql),
-        result: Ok(vec![result]),
+        result: Ok(vec![result].into()),
         lost_session: false,
         in_transaction: Some(in_transaction),
         session_database: None,
-        goes_on: true,
     }));
 }
 

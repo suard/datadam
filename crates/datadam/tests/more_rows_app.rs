@@ -64,11 +64,10 @@ async fn more_rows_are_compared_with_those_in_view() {
         let page = Message::Worker(Response::QueryDone {
             tab,
             sql: script(Dialect::MySql, "SELECT id FROM t"),
-            result: Ok(vec![part(first..first + 1_000)]),
+            result: Ok(vec![part(first..first + 1_000)].into()),
             lost_session: false,
             in_transaction: None,
             session_database: None,
-            goes_on: true,
         });
         window.update(page).await;
         let cell = Message::CellPress {

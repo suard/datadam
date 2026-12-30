@@ -56,11 +56,10 @@ fn finish(app: &mut App, tab: u64, rs: ResultSet) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, "SELECT 1"),
-        result: Ok(vec![rs]),
+        result: Ok(vec![rs].into()),
         lost_session: false,
         in_transaction: None,
         session_database: None,
-        goes_on: true,
     }));
 }
 

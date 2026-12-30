@@ -42,11 +42,10 @@ fn window() -> (Window, u64) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, "SELECT 1"),
-        result: Ok(vec![result]),
+        result: Ok(vec![result].into()),
         lost_session: false,
         in_transaction: Some(false),
         session_database: None,
-        goes_on: true,
     }));
     (Window::new(app, (1200.0, 700.0)), tab)
 }

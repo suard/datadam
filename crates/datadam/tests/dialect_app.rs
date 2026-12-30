@@ -54,11 +54,11 @@ fn orders_tab(app: &mut App, id: ConnId) -> u64 {
             columns: vec![col("id"), col("customer")],
             rows: vec![vec![Cell::Text("1".into()), Cell::Text(r"O'B\".into())]].into(),
             ..ResultSet::default()
-        }]),
+        }]
+        .into()),
         lost_session: false,
         in_transaction: None,
         session_database: None,
-        goes_on: true,
     }));
     tab
 }

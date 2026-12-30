@@ -198,9 +198,14 @@ fn ended_by_failed_run(script: &Script, was_open: bool) -> Option<TxNotice> {
     (was_open && !ended_by_user).then_some(TxNotice::RolledBack)
 }
 
+/// More of a statement than any notification shows.
+const NAMED_CHARS: usize = 1_000;
+
 fn implicit(script: &Script, statement: &StatementFacts) -> TxNotice {
+    // It can be megabytes long, and this is made on the UI thread.
+    let statement = script.statement(statement).chars().take(NAMED_CHARS);
     TxNotice::ImplicitCommit {
-        statement: script.statement(statement).to_string(),
+        statement: statement.collect(),
     }
 }
 
@@ -219,6 +224,17 @@ mod tests {
     /// A script for as long as the tests run: a [`RunOutcome`] only borrows it.
     pub fn read(dialect: Dialect, sql: &str) -> &'static Script {
         Box::leak(Box::new(crate::testing::script(dialect, sql)))
+    }
+
+    #[test]
+    fn a_notice_names_only_the_start_of_a_long_statement() {
+        let long = format!("CREATE TABLE t (c INT) COMMENT '{}'", "é".repeat(10_000));
+        let Some(TxNotice::ImplicitCommit { statement }) = open(0).after_run(ran(false, &long))
+        else {
+            panic!("a notice");
+        };
+        assert_eq!(statement.chars().count(), NAMED_CHARS);
+        assert!(long.starts_with(&statement));
     }
 
     fn closed() -> Transaction {

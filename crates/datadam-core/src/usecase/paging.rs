@@ -63,10 +63,10 @@ impl Ran {
 
 /// Whether the rows in `old` are still the first ones in `new`, which came when
 /// the query ran again. Without an `ORDER BY` they can change place.
-pub fn goes_on(old: &Rows, new: &[ResultSet], off: &OffUi) -> bool {
+pub fn goes_on(old: &Rows, new: &[impl Borrow<ResultSet>], off: &OffUi) -> bool {
     match new {
         [new] => {
-            let new = &new.rows;
+            let new = &new.borrow().rows;
             old.len() <= new.len() && old.iter(off).zip(new.iter(off)).all(|(a, b)| a == b)
         }
         _ => false,
@@ -138,6 +138,6 @@ mod tests {
         assert!(same_start(&old, &[set(&["1", "2", "3"], false)]));
         assert!(!same_start(&old, &[set(&["2", "1", "3"], false)]));
         assert!(!same_start(&old, &[set(&["1"], false)]));
-        assert!(!same_start(&old, &[]));
+        assert!(!same_start(&old, &[] as &[ResultSet]));
     }
 }

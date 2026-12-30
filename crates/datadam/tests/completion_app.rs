@@ -508,11 +508,10 @@ fn ran(desk: &mut Desk, sql: &str, in_transaction: Option<bool>) {
     desk.answer(Response::QueryDone {
         tab: desk.tab,
         sql: script(Dialect::MySql, sql),
-        result: Ok(vec![ResultSet::default()]),
+        result: Ok(vec![ResultSet::default()].into()),
         lost_session: false,
         in_transaction,
         session_database: None,
-        goes_on: true,
     });
 }
 
@@ -555,11 +554,10 @@ fn names_follow_the_database_of_the_session() {
     desk.answer(Response::QueryDone {
         tab: desk.tab,
         sql: script(Dialect::MySql, "USE stock"),
-        result: Ok(vec![ResultSet::default()]),
+        result: Ok(vec![ResultSet::default()].into()),
         lost_session: false,
         in_transaction: None,
         session_database: Some(SessionDatabase::In(Some("stock".into()))),
-        goes_on: true,
     });
     assert!(
         desk.window.app.conns[&desk.conn]

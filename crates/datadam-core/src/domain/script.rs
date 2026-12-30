@@ -61,6 +61,17 @@ impl Script {
         }
     }
 
+    /// No SQL at all, for an error that is about none.
+    pub fn empty(dialect: Dialect) -> Arc<Self> {
+        Arc::new(Self {
+            text: "".into(),
+            dialect,
+            statements: Vec::new(),
+            can_read_again: false,
+            may_change_database: false,
+        })
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }

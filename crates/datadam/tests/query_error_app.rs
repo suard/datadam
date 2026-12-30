@@ -4,8 +4,8 @@ mod window;
 
 use datadam::app::{Action, Message, TabKind};
 use datadam::worker::Response;
-use datadam_core::domain::{ConnectionConfig, Dialect, DriverKind, ServerError};
-use datadam_core::testing::script;
+use datadam_core::domain::{ConnectionConfig, DriverKind, ServerError};
+use datadam_core::testing::{failure, script};
 use window::{Window, app_with};
 
 const SQL: &str = "SELECT * FROM item WHERE YEAR(item.created) == YEAR(NOW())";
@@ -24,14 +24,14 @@ fn failed(driver: DriverKind, sql: &str, e: ServerError) -> Window {
         sql: sql.into(),
     }));
     let tab = app.active_tab.unwrap();
+    let run = script(driver.dialect(), sql);
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: script(Dialect::MySql, sql),
-        result: Err(e),
+        sql: run.clone(),
+        result: Err(failure(&run, e)),
         lost_session: false,
         in_transaction: Some(false),
         session_database: None,
-        goes_on: true,
     }));
     Window::new(app, (1280.0, 800.0))
 }
@@ -108,4 +108,36 @@ fn postgres_errors_are_read_as_postgres() {
     for label in ["Syntax error", "$$a b$$", "item"] {
         assert!(window.shows(label), "{label}: {:?}", window.texts());
     }
+}
+
+/// Longer than what is drawn of one text.
+fn long_error() -> ServerError {
+    ServerError {
+        hint: Some("ü".repeat(10_000)),
+        ..ServerError::from("é".repeat(10_000))
+    }
+}
+
+#[test]
+fn a_long_error_is_cut_on_screen() {
+    let window = failed(DriverKind::MySql, "SELECT 1", long_error());
+    let texts = window.texts();
+    for c in ["é", "ü"] {
+        let cut = format!("{}…", c.repeat(4_000));
+        assert!(texts.contains(&cut), "{c}");
+        // The log below has all of it.
+        assert!(!texts.contains(&c.repeat(10_000)), "{c}");
+    }
+}
+
+#[test]
+fn copy_gives_the_whole_error() {
+    let mut window = failed(DriverKind::MySql, "SELECT 1", long_error());
+    window.click("Copy");
+    let copied = window.sent.iter().find_map(|m| match m {
+        Message::Copy(text, _) => Some(text.as_str()),
+        _ => None,
+    });
+    let expect = format!("Error: {}", long_error());
+    assert!(copied == Some(expect.as_str()), "cut or nothing");
 }

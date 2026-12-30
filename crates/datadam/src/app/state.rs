@@ -4,8 +4,6 @@ use std::sync::atomic::AtomicU64;
 
 use super::*;
 use crate::ui::results::ROW_HEIGHT;
-use datadam_core::domain::ServerError;
-use datadam_core::domain::failure::{Explained, explain};
 
 #[derive(Default)]
 pub enum Load<T> {
@@ -89,42 +87,6 @@ pub struct GridScroll {
     pub y: f32,
     pub height: f32,
     pub width: f32,
-}
-
-/// Why a run gave nothing.
-pub struct Failure {
-    pub sql: String,
-    pub said: ServerError,
-    pub explained: Explained,
-}
-
-impl Failure {
-    pub(super) fn new(dialect: Dialect, sql: String, said: ServerError) -> Self {
-        Self {
-            explained: explain(dialect, &sql, &said),
-            sql,
-            said,
-        }
-    }
-
-    /// All that the server said, for the log and to copy.
-    pub fn full_text(&self) -> String {
-        match &self.said.code {
-            Some(code) => format!("Error {code}: {}", self.said),
-            None => format!("Error: {}", self.said),
-        }
-    }
-
-    /// The short version, for a notification.
-    pub(super) fn summary(&self) -> String {
-        let Explained {
-            title, text, tip, ..
-        } = &self.explained;
-        match tip {
-            Some(tip) => format!("{title}. {tip}"),
-            None => format!("{title}. {text}"),
-        }
-    }
 }
 
 /// What a run is for. All but the first keep the rows on the screen.
@@ -272,13 +234,13 @@ impl QueryState {
         if matches!(self.doing, Doing::Rest) {
             // More of the same rows.
             let selection = self.selection;
-            self.set_results(vec![set]);
+            self.set_results(vec![Arc::new(set)]);
             self.selection = selection;
         } else {
             self.selected = 0;
             self.scroll = GridScroll::default();
             self.finished = Some(now);
-            self.set_results(vec![set]);
+            self.set_results(vec![Arc::new(set)]);
         }
         self.doing = Doing::Rest;
         true
@@ -297,8 +259,8 @@ impl QueryState {
     }
 
     /// Replaces the results with those of a finished run.
-    pub(super) fn set_results(&mut self, sets: Vec<ResultSet>) {
-        self.results = sets.into_iter().map(Arc::new).collect();
+    pub(super) fn set_results(&mut self, sets: Vec<Arc<ResultSet>>) {
+        self.results = sets;
         self.sort = None;
         self.applied = None;
         self.loaded_with = self.asked_with;

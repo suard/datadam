@@ -2,7 +2,6 @@
 
 use super::completion::Typed;
 use super::*;
-use datadam_core::domain::ServerError;
 
 /// What the user asks to run: all of it (`script`), or what is selected or at the
 /// cursor. The worker picks that out of the text.
@@ -173,13 +172,13 @@ impl App {
     /// The same, but the tabs get `why` as the error of the run. Says whether
     /// there were any.
     pub(super) fn fail_runs(&mut self, conn: ConnId, why: &str) -> bool {
-        let dialect = self.dialect(conn);
+        let sql = Script::empty(self.dialect(conn));
         let tabs = self.take_runs(Some(conn));
         for &tab in &tabs {
             if let Some(query) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
                 query.start();
                 query.running = false;
-                query.error = Some(Failure::new(dialect, String::new(), why.into()));
+                query.error = Some(Failure::plain(sql.clone(), why.into()));
             }
             let label = self.tab(tab).map(|t| self.tab_label(t));
             self.log(format!("[{}] {why}", label.unwrap_or_default()));
@@ -247,14 +246,15 @@ impl App {
                     "Connection is read only; nothing was run. This statement may change data: {}",
                     one_line(&statement, 120)
                 );
+                // It is about no place in the SQL, so nothing has to read that.
+                let failure = Failure::plain(sql.clone(), e.into());
                 self.handle_response(Response::QueryDone {
                     tab,
                     sql,
-                    result: Err(e.into()),
+                    result: Err(Box::new(failure)),
                     lost_session: false,
                     in_transaction: None,
                     session_database: None,
-                    goes_on: true,
                 });
             }
             RunDecision::Confirm { writes, unbounded } => {
@@ -421,26 +421,22 @@ impl App {
         })
     }
 
-    /// The answer to [`Self::load_more_rows`]. `goes_on`: the rows that were
-    /// there are still the first ones.
-    pub(super) fn more_rows(
-        &mut self,
-        tab: TabId,
-        result: Result<Vec<ResultSet>, ServerError>,
-        goes_on: bool,
-    ) {
+    /// The answer to [`Self::load_more_rows`].
+    pub(super) fn more_rows(&mut self, tab: TabId, result: Result<Results, Box<Failure>>) {
         let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) else {
             return;
         };
         q.running = false;
         q.doing = Doing::Run;
-        match result {
-            Ok(sets) => {
-                let selection = q.selection.filter(|_| goes_on);
-                q.set_results(sets);
+        let goes_on = match result {
+            Ok(results) => {
+                let selection = q.selection.filter(|_| results.goes_on);
+                q.set_results(results.sets);
                 q.selection = selection;
+                results.goes_on
             }
-            Err(e) => {
+            Err(failure) => {
+                let e = failure.said;
                 // What is there stays, and it is not asked again and again.
                 if let Some(ran) = &mut q.ran {
                     ran.give_up();
@@ -449,7 +445,7 @@ impl App {
                 self.toast(ToastKind::Error, "Could not load more rows", e.message);
                 return;
             }
-        }
+        };
         if !goes_on {
             self.toast(
                 ToastKind::Info,
@@ -491,7 +487,8 @@ impl App {
 mod tests {
     use super::*;
     use datadam_core::domain::Cell;
-    use datadam_core::testing::script;
+    use datadam_core::domain::ServerError;
+    use datadam_core::testing::{failure, script};
     use datadam_core::usecase::paging::FIRST_ROWS;
 
     fn cells(rows: usize) -> Vec<Vec<Cell>> {
@@ -571,11 +568,12 @@ mod tests {
         Message::Worker(Response::QueryDone {
             tab,
             sql: script(Dialect::MySql, "SELECT 1"),
-            result,
+            result: result
+                .map(Into::into)
+                .map_err(|e| failure(&script(Dialect::MySql, "SELECT 1"), e)),
             lost_session: false,
             in_transaction: None,
             session_database: None,
-            goes_on: true,
         })
     }
 
@@ -681,8 +679,12 @@ mod tests {
             ..set(0)
         };
         let mut answer = done(tab, Ok(vec![other]));
-        if let Message::Worker(Response::QueryDone { goes_on, .. }) = &mut answer {
-            *goes_on = false;
+        if let Message::Worker(Response::QueryDone {
+            result: Ok(results),
+            ..
+        }) = &mut answer
+        {
+            results.goes_on = false;
         }
         let _ = app.update(answer);
         assert_eq!(app.toasts.last().unwrap().title, "The rows changed place");

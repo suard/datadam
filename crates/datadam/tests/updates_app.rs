@@ -11,14 +11,15 @@ use datadam::version;
 use datadam::worker::{Response, before_start};
 use datadam_core::domain::export::{Block, Format, Options};
 use datadam_core::domain::{
-    Blocked, ConnectionConfig, Dialect, DriverKind, Progress, Release, ResultSet, ServerInfo,
-    Settings, Version,
+    Blocked, ColumnMeta, ConnectionConfig, Dialect, DriverKind, Progress, Release, ResultSet,
+    ServerInfo, Settings, Version,
 };
 use datadam_core::error::{ExportError, UpdateError};
 use datadam_core::ports::{Installer, Ports, ReleaseSource};
 use datadam_core::testing::{
     FakeInstaller, FakeReleases, InstallerCall, MemoryExports, MemorySettings, script,
 };
+use datadam_core::usecase::export_all::ExportJob;
 use datadam_core::usecase::update::State;
 use iced::{Point, Task};
 use iced_test::futures::futures::StreamExt;
@@ -264,11 +265,10 @@ fn write_in(app: &mut App, tab: u64) {
         Response::QueryDone {
             tab,
             sql: script(Dialect::MySql, WRITE),
-            result: Ok(vec![]),
+            result: Ok(vec![].into()),
             lost_session: false,
             in_transaction: Some(true),
             session_database: None,
-            goes_on: true,
         },
     );
     assert!(has_open_transaction(app, tab));
@@ -1298,6 +1298,57 @@ async fn a_restart_that_fails_after_all_leaves_exports_as_they_were() {
     assert!(shows(&s.app, FINISHING));
     assert!(settle(&mut s.app, writing).await);
     assert!(exported(&s));
+}
+
+/// Also when this version stayed by the time its answer comes.
+#[tokio::test]
+async fn an_export_of_all_rows_that_was_stopped_stays_stopped() {
+    let (mut s, tab) = with_sql("SELECT 1");
+    let _ = window::run_sql(&mut s.app, tab, true);
+    let cut = ResultSet {
+        columns: vec![ColumnMeta {
+            name: "id".into(),
+            type_name: "INT".into(),
+            origin: None,
+        }],
+        truncated: true,
+        ..ResultSet::default()
+    };
+    let done = Response::QueryDone {
+        tab,
+        sql: script(Dialect::MySql, "SELECT 1"),
+        result: Ok(vec![cut].into()),
+        lost_session: false,
+        in_transaction: Some(false),
+        session_database: None,
+    };
+    let _ = answer(&mut s.app, done);
+    let error = UpdateError::Install("No permission".into());
+    *s.installer.failing.lock().unwrap() = Some((InstallerCall::Relaunch, error));
+    // The worker is not connected, so it fails.
+    let stopped = s.app.update(Message::ExportTo {
+        tab,
+        job: Some(Box::new(ExportJob {
+            sql: script(Dialect::MySql, "SELECT 1"),
+            database: None,
+            format: Format::Csv,
+            options: Options {
+                header: true,
+                null: "",
+                table: String::new(),
+                dialect: Dialect::MySql,
+            },
+            path: Some("t.csv".into()),
+            written: Default::default(),
+        })),
+    });
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(!press(&mut s.app, "Quit anyway").await);
+    s.app.toasts.clear();
+    assert!(!settle(&mut s.app, stopped).await);
+    assert!(s.app.toasts.is_empty(), "it was stopped by the user");
+    let last = s.app.log.last().unwrap();
+    assert!(last.starts_with("Export failed: "), "{last}");
 }
 
 /// A restart that waits, and then a quit that would lose a transaction.

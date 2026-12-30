@@ -4,7 +4,7 @@
 use datadam::app::{Action, App, Message, SqlTab, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, Dialect, DriverKind, ServerInfo};
-use datadam_core::testing::script;
+use datadam_core::testing::{failure, script};
 use datadam_core::usecase::transaction::CommitMode;
 
 mod window;
@@ -56,11 +56,10 @@ fn run_ok(app: &mut App, tab: u64, sql: &str) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, sql),
-        result: Ok(vec![]),
+        result: Ok(vec![].into()),
         lost_session: false,
         in_transaction: None,
         session_database: None,
-        goes_on: true,
     }));
 }
 
@@ -96,11 +95,10 @@ fn a_write_in_manual_mode_opens_a_transaction() {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, "UPDATE t SET a = 1 WHERE id = 1"),
-        result: Ok(vec![]),
+        result: Ok(vec![].into()),
         lost_session: false,
         in_transaction: None,
         session_database: None,
-        goes_on: true,
     }));
     let s = sql(&app, tab);
     assert!(s.tx.open);
@@ -195,11 +193,10 @@ fn a_lost_session_ends_the_transaction() {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, "UPDATE t SET a = 1 WHERE id = 1"),
-        result: Err("connection lost".into()),
+        result: Err(failure(&script(Dialect::MySql, ""), "connection lost")),
         lost_session: true,
         in_transaction: None,
         session_database: None,
-        goes_on: true,
     }));
     assert!(!sql(&app, tab).tx.open);
     assert!(
@@ -277,11 +274,14 @@ fn run_done(app: &mut App, tab: u64, sql: &str, ok: bool, in_transaction: Option
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, sql),
-        result: if ok { Ok(vec![]) } else { Err("failed".into()) },
+        result: if ok {
+            Ok(Default::default())
+        } else {
+            Err(failure(&script(Dialect::MySql, sql), "failed"))
+        },
         lost_session: false,
         in_transaction,
         session_database: None,
-        goes_on: true,
     }));
 }
 

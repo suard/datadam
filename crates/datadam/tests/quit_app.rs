@@ -102,11 +102,10 @@ fn setup_with_transaction() -> Setup {
     let _ = s.app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, "UPDATE t SET a = 1"),
-        result: Ok(vec![]),
+        result: Ok(vec![].into()),
         lost_session: false,
         in_transaction: Some(true),
         session_database: None,
-        goes_on: true,
     }));
     assert!(s.in_transaction());
     s
@@ -568,6 +567,9 @@ async fn quit_anyway_does_not_wait() {
         assert!(!s.settle(export).await);
         assert_eq!(s.errors(), [], "{of:?}");
         assert_eq!(s.saved(), None);
+        // The log does.
+        let logged = |l: &String| l.starts_with("Export failed: ");
+        assert!(s.app.log.iter().any(logged), "{of:?}: {:?}", s.app.log);
         assert!(!s.send(Message::CloseRequested).await, "it is quitting");
     }
 }

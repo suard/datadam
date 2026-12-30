@@ -131,27 +131,43 @@ impl App {
         })
     }
 
-    /// One that the user did not want to wait for is not heard of again, unless
-    /// it was done already.
+    /// The answer to an export to a file. `stop` is what it got when it
+    /// started: set, the user did not want to wait for it.
     pub(super) fn export_answered(
         &mut self,
         stop: &AtomicBool,
         response: Response,
     ) -> Task<Message> {
-        if stop.load(Ordering::Relaxed) && matches!(response, Response::ExportedLoaded(Err(_))) {
-            self.exports.ended();
-            return self.go_on_leaving();
+        let stopped = stop.load(Ordering::Relaxed);
+        match response {
+            Response::ExportedLoaded(result) => self.exported_loaded(result, stopped),
+            Response::Exported {
+                tab,
+                sql,
+                copy,
+                result,
+                lost_session,
+                in_transaction,
+            } => {
+                self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
+                self.exported(tab, copy, result, stopped);
+            }
+            other => self.handle_response(other),
         }
-        self.on_response(response)
+        self.go_on_leaving()
     }
 
-    pub(super) fn exported_loaded(&mut self, result: Result<PathBuf, String>) {
+    /// One that was stopped by the user and failed is only in the log. One that
+    /// was done already is heard of.
+    pub(super) fn exported_loaded(&mut self, result: Result<PathBuf, String>, stopped: bool) {
         self.exports.ended();
         match result {
             Ok(path) => {
                 self.log(format!("Exported to {}", path.display()));
                 self.toast(ToastKind::Success, "Exported", path.display().to_string());
             }
+            // Quitting can be what it failed of.
+            Err(e) if stopped => self.log_export_failure(&e),
             Err(e) => {
                 self.export_failed(e);
                 self.give_up_leaving();
@@ -159,8 +175,12 @@ impl App {
         }
     }
 
-    fn export_failed(&mut self, e: String) {
+    fn log_export_failure(&mut self, e: &str) {
         self.log(format!("Export failed: {e}"));
+    }
+
+    fn export_failed(&mut self, e: String) {
+        self.log_export_failure(&e);
         self.toast(ToastKind::Error, "Export failed", e);
     }
 
@@ -269,17 +289,23 @@ impl App {
         }
         // A file is no copy: what is being copied goes on.
         let copy = (!to_file).then(|| self.next_copy(None));
-        if to_file {
-            self.exports.started();
-        }
-        self.send(Request::ExportAll {
+        let request = Request::ExportAll {
             conn,
             tab,
             job: *job,
             copy,
             not_on_new,
-        });
-        Task::none()
+        };
+        if !to_file {
+            self.send(request);
+            return Task::none();
+        }
+        let stop = self.exports.started();
+        let answer = self.worker.run(request);
+        Task::perform(answer, move |response| Message::ExportAnswered {
+            stop: stop.clone(),
+            response,
+        })
     }
 
     /// The answer to [`Self::export_all`]; `copy` is `None` for a file.
@@ -288,6 +314,7 @@ impl App {
         tab: TabId,
         copy: Option<u64>,
         result: Result<Exported, String>,
+        stopped: bool,
     ) {
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
             q.running = false;
@@ -321,8 +348,7 @@ impl App {
                 let body = format!("{rows} row(s) · {}", path.display());
                 self.toast(ToastKind::Success, "Exported", body);
             }
-            // Quitting can be what it failed of.
-            Err(_) if to_file && self.exports.skipped() => {}
+            Err(e) if stopped => self.log_export_failure(&e),
             Err(e) => {
                 self.export_failed(e);
                 if to_file {

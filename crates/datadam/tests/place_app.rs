@@ -18,7 +18,7 @@ use datadam_core::domain::{
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase, script};
+use datadam_core::testing::{FakeConnector, FakeDatabase, failure, script};
 use iced::{Event, Rectangle, Size, Theme, mouse};
 use window::{Window, app_with};
 
@@ -77,11 +77,12 @@ fn answer(app: &mut App, tab: u64, result: Result<Vec<ResultSet>, String>) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, "SELECT 1"),
-        result: result.map_err(Into::into),
+        result: result
+            .map(Into::into)
+            .map_err(|e| failure(&script(Dialect::MySql, ""), e)),
         lost_session: false,
         in_transaction: None,
         session_database: None,
-        goes_on: true,
     }));
 }
 
@@ -402,11 +403,10 @@ fn transaction(app: &mut App, conn: ConnId) -> u64 {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, sql),
-        result: Ok(vec![]),
+        result: Ok(vec![].into()),
         lost_session: false,
         in_transaction: Some(true),
         session_database: None,
-        goes_on: true,
     }));
     tab
 }
@@ -676,11 +676,14 @@ fn every_message_about_a_transaction_names_the_connection() {
         Response::QueryDone {
             tab,
             sql: script(Dialect::MySql, sql),
-            result: if ok { Ok(vec![]) } else { Err("gone".into()) },
+            result: if ok {
+                Ok(Default::default())
+            } else {
+                Err(failure(&script(Dialect::MySql, sql), "gone"))
+            },
             lost_session: lost,
             in_transaction: open,
             session_database: None,
-            goes_on: true,
         }
     }
     fn end(tab: u64, commit: bool, open: Option<bool>) -> Response {

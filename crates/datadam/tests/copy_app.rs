@@ -46,11 +46,11 @@ fn app() -> (App, u64) {
             columns: vec![col("id"), col("name")],
             rows: vec![vec![text("2"), Cell::Null], vec![text("1"), text("a\tb")]].into(),
             ..ResultSet::default()
-        }]),
+        }]
+        .into()),
         lost_session: false,
         in_transaction: None,
         session_database: None,
-        goes_on: true,
     }));
     app.toasts.clear();
     (app, tab)

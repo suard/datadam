@@ -59,11 +59,10 @@ fn app() -> (App, ConnId, u64) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, "SELECT 1"),
-        result: Ok(vec![rows]),
+        result: Ok(vec![rows].into()),
         lost_session: false,
         in_transaction: None,
         session_database: None,
-        goes_on: true,
     }));
     (app, conn, tab)
 }

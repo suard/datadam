@@ -4,9 +4,15 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
-use super::Dialect;
 use super::sql::{TokenKind, split_statements, tokenize};
+use super::{Dialect, OffUi, Script};
+
+/// Lines around the mistake, and characters around it on a long line.
+const LINES_BEFORE: usize = 2;
+const LINES_AFTER: usize = 1;
+const CHARS_AROUND: usize = 160;
 
 /// An error as the server gave it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,6 +66,76 @@ pub struct Explained {
     pub tip: Option<String>,
 }
 
+/// Why a run gave nothing.
+#[derive(Clone, Debug)]
+pub struct Failure {
+    /// What was run.
+    pub sql: Arc<Script>,
+    pub said: ServerError,
+    pub explained: Explained,
+    /// The lines to show of the SQL, when the mistake has a place in it.
+    pub lines: Vec<Vec<Piece>>,
+}
+
+impl Failure {
+    /// Reads all of the SQL, to find the mistake in it.
+    pub fn new(sql: Arc<Script>, said: ServerError, _: &OffUi) -> Self {
+        let dialect = sql.dialect();
+        let explained = explain(dialect, sql.text(), &said);
+        let lines = explained.place.as_ref();
+        let lines = lines.map(|place| snippet(dialect, sql.text(), place));
+        Self {
+            lines: lines.unwrap_or_default(),
+            sql,
+            said,
+            explained,
+        }
+    }
+
+    /// For an error that is not about a place in the SQL, such as one that
+    /// Datadam itself says: nothing of the SQL is read.
+    pub fn plain(sql: Arc<Script>, said: ServerError) -> Self {
+        Self {
+            explained: Explained {
+                title: FAILED,
+                text: said_text(&said),
+                place: None,
+                tip: said.hint.clone(),
+            },
+            lines: Vec::new(),
+            sql,
+            said,
+        }
+    }
+
+    /// All that the server said, for the log and to copy.
+    pub fn full_text(&self) -> String {
+        match &self.said.code {
+            Some(code) => format!("Error {code}: {}", self.said),
+            None => format!("Error: {}", self.said),
+        }
+    }
+
+    /// The short version, for a notification.
+    pub fn summary(&self) -> String {
+        let Explained {
+            title, text, tip, ..
+        } = &self.explained;
+        match tip {
+            Some(tip) => format!("{title}. {tip}"),
+            None => format!("{title}. {text}"),
+        }
+    }
+}
+
+/// The message, with what the server said more about it.
+fn said_text(error: &ServerError) -> String {
+    match &error.detail {
+        Some(detail) => format!("{}\n{detail}", error.message),
+        None => error.message.clone(),
+    }
+}
+
 /// Explains why the server refused `sql`.
 pub fn explain(dialect: Dialect, sql: &str, error: &ServerError) -> Explained {
     let code = error.code.as_deref().unwrap_or_default();
@@ -94,10 +170,7 @@ pub fn explain(dialect: Dialect, sql: &str, error: &ServerError) -> Explained {
             "The SQL stops here, but the server expected more.".into()
         }
         Some(_) if unclear => "The server could not read the SQL from here on.".into(),
-        _ => match &error.detail {
-            Some(detail) => format!("{}\n{detail}", error.message),
-            None => error.message.clone(),
-        },
+        _ => said_text(error),
     };
     let tip = tip
         .or_else(|| error.hint.clone())
@@ -249,6 +322,110 @@ fn near(sql: &str, dialect: Dialect, message: &str) -> Option<usize> {
         (None, _) if found.len() == 1 => Some(found[0]),
         // Better nothing than the wrong place.
         _ => None,
+    }
+}
+
+/// A piece of a line of SQL in one colour.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub text: String,
+    pub kind: TokenKind,
+    pub marked: bool,
+}
+
+/// The lines to show of the SQL, cut into pieces.
+fn snippet(dialect: Dialect, sql: &str, place: &Range<usize>) -> Vec<Vec<Piece>> {
+    let line_of = |at: usize| sql[..at].matches('\n').count();
+    let first = line_of(place.start).saturating_sub(LINES_BEFORE);
+    let last = line_of(place.start) + LINES_AFTER;
+    let tokens = tokenize(dialect, sql);
+    let mut start = 0;
+    let mut lines = Vec::new();
+    for (i, line) in sql.split('\n').enumerate() {
+        let whole = start..start + line.len();
+        start = whole.end + 1;
+        if (first..=last).contains(&i) {
+            let shown = around(sql, &whole, place);
+            let mut pieces = Vec::new();
+            if shown.start > whole.start {
+                pieces.push(dots());
+            }
+            for token in &tokens {
+                cut(sql, token.kind, &token.range, &shown, place, &mut pieces);
+            }
+            if place.is_empty() && place.start == shown.end {
+                pieces.push(missing());
+            }
+            if shown.end < whole.end {
+                pieces.push(dots());
+            }
+            lines.push(pieces);
+        }
+    }
+    // Empty lines at the edges say nothing.
+    let blank = |line: &Vec<Piece>| line.iter().all(|p| !p.marked && p.text.trim().is_empty());
+    while lines.first().is_some_and(blank) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(blank) {
+        lines.pop();
+    }
+    lines
+}
+
+fn dots() -> Piece {
+    Piece {
+        text: "…".into(),
+        kind: TokenKind::Comment,
+        marked: false,
+    }
+}
+
+/// Where the server expected more.
+fn missing() -> Piece {
+    Piece {
+        text: " ".into(),
+        kind: TokenKind::Whitespace,
+        marked: true,
+    }
+}
+
+/// The part of a line that is shown: all of it, or what is near the mistake.
+fn around(sql: &str, line: &Range<usize>, place: &Range<usize>) -> Range<usize> {
+    let middle = place.start.clamp(line.start, line.end);
+    let before = sql[line.start..middle].char_indices().rev();
+    let after = sql[middle..line.end].char_indices();
+    let start = before.take(CHARS_AROUND).last();
+    let end = after.map(|(i, _)| i).nth(CHARS_AROUND);
+    start.map_or(line.start, |(i, _)| line.start + i)..end.map_or(line.end, |i| middle + i)
+}
+
+/// Adds the shown part of a token, in up to three pieces: before, in and after
+/// the mistake.
+fn cut(
+    sql: &str,
+    kind: TokenKind,
+    token: &Range<usize>,
+    shown: &Range<usize>,
+    place: &Range<usize>,
+    pieces: &mut Vec<Piece>,
+) {
+    let (from, to) = (token.start.max(shown.start), token.end.min(shown.end));
+    if from >= to {
+        return;
+    }
+    let (a, b) = (place.start.clamp(from, to), place.end.clamp(from, to));
+    for (part, marked) in [(from..a, false), (a..b, true), (b..to, false)] {
+        let text = sql[part.clone()].replace('\t', "    ").replace('\r', "");
+        match pieces.last_mut() {
+            _ if text.is_empty() => {}
+            // One mark around the whole mistake.
+            Some(last) if marked && last.marked => last.text += &text,
+            _ => pieces.push(Piece { text, kind, marked }),
+        }
+        if !marked && part.end == a && place.is_empty() && place.start == a && a > from && a < to {
+            pieces.push(missing());
+        }
     }
 }
 
@@ -605,6 +782,7 @@ fn one_slip(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{script, with_off_ui};
 
     const MY: Dialect = Dialect::MySql;
     const PG: Dialect = Dialect::Postgres;
@@ -908,6 +1086,96 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The lines with the mistake in brackets.
+    fn shown(sql: &str, place: Range<usize>) -> Vec<String> {
+        let line = |pieces: Vec<Piece>| {
+            let text = |p: Piece| match p.marked {
+                true => format!("[{}]", p.text),
+                false => p.text,
+            };
+            pieces.into_iter().map(text).collect()
+        };
+        let lines = snippet(MY, sql, &place);
+        lines.into_iter().map(line).collect()
+    }
+
+    #[test]
+    fn the_mistake_is_marked_between_the_lines_around_it() {
+        let sql = "SELECT *\nFROM item\n\nWHERE id == 1\nORDER BY id\nLIMIT 3";
+        assert_eq!(
+            shown(sql, 29..31),
+            ["FROM item", "", "WHERE id [==] 1", "ORDER BY id"]
+        );
+        assert_eq!(shown("SELECT", 0..6), ["[SELECT]"]);
+        // A part of a token.
+        assert_eq!(shown("a = 'b", 4..5), ["a = [']b"]);
+    }
+
+    #[test]
+    fn what_is_missing_is_a_gap() {
+        assert_eq!(shown("SELECT * FROM", 13..13), ["SELECT * FROM[ ]"]);
+        assert_eq!(shown("SELECT *\n", 8..8), ["SELECT *[ ]"]);
+        assert_eq!(shown("", 0..0), ["[ ]"]);
+    }
+
+    #[test]
+    fn a_long_line_is_cut_around_the_mistake() {
+        let long = "é, ".repeat(200);
+        let sql = format!("{long}x{long}");
+        let lines = shown(&sql, long.len()..long.len() + 1);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with('…') && lines[0].ends_with('…'));
+        assert!(lines[0].contains("[x]"));
+        assert_eq!(lines[0].chars().count(), 2 * CHARS_AROUND + 4);
+    }
+
+    fn failure(dialect: Dialect, sql: &str, said: ServerError) -> Failure {
+        let sql = script(dialect, sql);
+        with_off_ui(|off| Failure::new(sql, said, off))
+    }
+
+    #[test]
+    fn an_error_in_a_long_script_shows_only_its_lines() {
+        // A megabyte, also on the lines around the mistake.
+        let long = "é, ".repeat(100_000);
+        let sql = format!("{long}\n{long}\n{long}x, {long}\n{long}\n{long}");
+        let at = sql[..sql.find('x').unwrap()].chars().count();
+        let said = ServerError {
+            code: Some("42601".into()),
+            at: Some(at),
+            ..ServerError::from("syntax error at or near \"x\"")
+        };
+        assert!(sql.len() > 1_000_000);
+        let failure = failure(PG, &sql, said);
+        assert_eq!(failure.lines.len(), 4);
+        for line in &failure.lines {
+            let chars: usize = line.iter().map(|p| p.text.chars().count()).sum();
+            assert!(chars <= 2 * CHARS_AROUND + 2, "{chars}");
+        }
+        assert!(
+            failure
+                .lines
+                .iter()
+                .flatten()
+                .any(|p| p.marked && p.text == "x")
+        );
+    }
+
+    #[test]
+    fn an_error_without_a_place_needs_no_reading() {
+        let said = ServerError {
+            detail: Some("Because.".into()),
+            hint: Some("Do not.".into()),
+            ..ServerError::from("Not connected")
+        };
+        for dialect in [MY, PG] {
+            let read = failure(dialect, "SELECT 1", said.clone());
+            let plain = Failure::plain(Script::empty(dialect), said.clone());
+            assert_eq!(plain.explained, read.explained);
+            assert_eq!(plain.lines, read.lines);
         }
     }
 }

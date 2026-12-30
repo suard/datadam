@@ -596,11 +596,8 @@ fn query_results<'a>(
 
     if let Some(e) = &q.error {
         let shake = motion.shake(q.finished, 500);
-        let dialect = app
-            .tab(id)
-            .map_or(Dialect::MySql, |tab| app.dialect(tab.conn));
         let error_flash = 1.0 - motion.progress(q.finished, 900);
-        return container(query_error::view(e, dialect, error_flash))
+        return container(query_error::view(e, error_flash))
             .padding(iced::Padding {
                 top: 0.0,
                 bottom: 0.0,

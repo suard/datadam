@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
+use crate::domain::failure::Failure;
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
     AppConfig, Blocked, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, FirstRows, ForeignKey,
     OffUi, PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, Schema, Script,
-    ServerInfo, Settings, TableColumn, TableInfo, TableProps, TableRelations, TableStructure,
-    Version, off_ui,
+    ServerError, ServerInfo, Settings, TableColumn, TableInfo, TableProps, TableRelations,
+    TableStructure, Version, off_ui,
 };
 use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
 use crate::ports::{
@@ -25,6 +26,12 @@ use crate::ports::{
 /// Runs `job` with an [`OffUi`], for a test that looks at all rows.
 pub fn with_off_ui<T>(job: impl FnOnce(&OffUi) -> T) -> T {
     off_ui(job)
+}
+
+/// Why `sql` gave nothing, as the worker explains it.
+pub fn failure(sql: &Arc<Script>, said: impl Into<ServerError>) -> Box<Failure> {
+    let said = said.into();
+    Box::new(with_off_ui(|off| Failure::new(sql.clone(), said, off)))
 }
 
 /// SQL as the worker reads it.

@@ -328,7 +328,7 @@ impl App {
     fn fail_running_tabs(&mut self, conn: ConnId, err: &str) {
         // What is still being read waits for the connection as well.
         self.fail_runs(conn, err);
-        let dialect = self.dialect(conn);
+        let sql = Script::empty(self.dialect(conn));
         for tab in self.tabs.iter_mut().filter(|t| t.conn == conn) {
             if let TabKind::Data(d) = &mut tab.kind
                 && matches!(d.structure, Load::Loading)
@@ -343,7 +343,7 @@ impl App {
                     if !matches!(std::mem::take(&mut query.doing), Doing::Run) {
                         query.set_results(Vec::new());
                     }
-                    query.error = Some(Failure::new(dialect, String::new(), err.into()));
+                    query.error = Some(Failure::plain(sql.clone(), err.into()));
                 }
                 TabKind::Structure(s) => {
                     if matches!(s.structure, Load::Loading) {

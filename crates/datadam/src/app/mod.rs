@@ -42,9 +42,11 @@ use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
 use crate::worker::{
-    Analysis, Pick, Request, Response, Saved, SessionDatabase, Start, TabId, TextOf, Worker,
+    Analysis, Pick, Request, Response, Results, Saved, SessionDatabase, Start, TabId, TextOf,
+    Worker,
 };
 use datadam_core::domain::export::{self, Block};
+use datadam_core::domain::failure::Failure;
 use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::{
     AppConfig, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, FirstRows,

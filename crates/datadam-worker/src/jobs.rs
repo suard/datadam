@@ -1,6 +1,6 @@
 //! Work that takes longer the more rows a result has: sorting it, making text
-//! of it, writing it to a file and comparing it. And reading SQL, which takes
-//! longer the more text there is. The app asks for it and goes on meanwhile. What
+//! of it, writing it to a file and comparing it. And reading SQL, to run it or
+//! to explain why it was refused, which takes longer the more text there is. The app asks for it and goes on meanwhile. What
 //! goes through all of it needs an [`OffUi`], and only [`run`] and [`read_own`]
 //! give one.
 
@@ -9,10 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use datadam_core::domain::export::{Block, Format, Options, export, export_to, row_to_tsv};
-use datadam_core::domain::{Cell, Dialect, OffUi, ResultSet, Rows, Script, Sort, off_ui, sql};
+use datadam_core::domain::failure::Failure;
+use datadam_core::domain::{
+    Cell, Dialect, OffUi, ResultSet, Rows, Script, ServerError, Sort, off_ui, sql,
+};
 use datadam_core::error::ExportError;
 use datadam_core::ports::ExportFiles;
 use datadam_core::usecase::run::Decisions;
+
+use crate::Results;
 
 /// What to make text of. Shares the rows, so it is of what the user chose,
 /// whatever the tab shows by the time the text is there.
@@ -108,6 +113,26 @@ fn sql_to_run(dialect: Dialect, pick: &Pick) -> Option<&str> {
         return None;
     }
     Some(picked.trim())
+}
+
+/// Explains why `sql` gave nothing. That reads all of it.
+pub(crate) async fn explain(sql: Arc<Script>, said: ServerError) -> Box<Failure> {
+    let plain = (sql.clone(), said.clone());
+    let explained = run("error", move |off| Failure::new(sql, said, off)).await;
+    // What the server said is told also when explaining it panicked.
+    Box::new(explained.unwrap_or_else(|_| Failure::plain(plain.0, plain.1)))
+}
+
+/// Compares the rows that were there with those of `results`.
+pub(crate) async fn follow(old: Rows, mut results: Results) -> Results {
+    let mut unknown = results.clone();
+    // Without an answer they may have changed place.
+    unknown.goes_on = false;
+    let followed = run("compare", move |off| {
+        results.follow(&old, off);
+        results
+    });
+    followed.await.unwrap_or(unknown)
 }
 
 /// Reads SQL that Datadam wrote itself around a filter that was typed: that is

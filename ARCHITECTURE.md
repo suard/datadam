@@ -61,7 +61,7 @@ first, and an update to this file.
    Nor does `update` or `view` go through all rows of a result: there can be a
    million. What does, such as `Rows::iter`, `Rows::sorted` and `export`, needs an
    `&OffUi`, so in `update` and `view` it does not compile. `off_ui` makes one:
-   for the jobs of the worker (`jobs.rs`), which also read SQL, and for each part of an export of all
+   for the jobs of the worker (`jobs.rs`), which also read SQL and explain errors, and for each part of an export of all
    rows (`usecase/export_all.rs` in the core, which the worker runs).
    `clippy.toml` refuses `off_ui` in the app. Do not add a way around it, nor a
    loop with `Rows::row` over all rows. Freeing many rows takes long too, and the
@@ -78,6 +78,13 @@ first, and an update to this file.
    meanwhile, nothing runs and the user is told (`App::settings_changed`): the SQL
    was meant for what they saw. Only a `Script` can be executed, so what runs is
    the text that was judged. Reading is linear in the length of the text.
+   What a run gave comes back summed up (`Results`: which result to show, how many
+   rows, and whether more rows go on from those that were there), so `update`
+   does not work that out. A run that the server refused comes back explained (a
+   `Failure` with the lines of SQL to draw): finding the mistake splits all of the
+   SQL, so `Failure::new` needs an `&OffUi`. An error that Datadam says itself
+   has no place in the SQL: `Failure::plain` reads none of it, and the app may
+   make one. Of a text of the server the view draws at most 4,000 characters.
 6. **Only `main.rs` picks the adapters.** The worker receives them as
    `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
    holds no port. `DriverConnector` in the worker picks a database adapter by the
