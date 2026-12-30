@@ -323,7 +323,7 @@ impl App {
             }
         };
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
-            q.start_beside(Doing::Export(job.written.clone()));
+            q.start_beside(Doing::Export(Exporting::new(job.written.clone())));
         }
         self.send(Request::ExportAll {
             conn,

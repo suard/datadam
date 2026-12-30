@@ -1,6 +1,6 @@
 //! The app's UI state: connections, tabs, query results, menus and toasts.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::ui::results::ROW_HEIGHT;
@@ -137,7 +137,33 @@ pub enum Doing {
     /// The same query again, for more rows.
     More,
     /// The same query again, for a file or the clipboard. Counts its rows.
-    Export(Arc<AtomicU64>),
+    Export(Exporting),
+}
+
+/// How far an export of all rows is, as the screen says it. The rows come in
+/// much faster than anyone can read, so this only changes once a second.
+#[derive(Debug, Default, Clone)]
+pub struct Exporting {
+    written: Arc<AtomicU64>,
+    pub rows: u64,
+    pub seconds: u64,
+}
+
+impl Exporting {
+    pub(super) fn new(written: Arc<AtomicU64>) -> Self {
+        Self {
+            written,
+            ..Self::default()
+        }
+    }
+
+    fn tick(&mut self, elapsed: Duration) {
+        let seconds = elapsed.as_secs();
+        if seconds != self.seconds {
+            self.seconds = seconds;
+            self.rows = self.written.load(Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -261,6 +287,13 @@ impl QueryState {
         self.started = Some(Instant::now());
         self.first = None;
         self.doing = doing;
+    }
+
+    /// Brings what the screen says about an export up to date.
+    pub(super) fn tick_export(&mut self, now: Instant) {
+        if let (Doing::Export(export), Some(started)) = (&mut self.doing, self.started) {
+            export.tick(now.saturating_duration_since(started));
+        }
     }
 
     /// Shows the first rows of the run, when there are new ones.

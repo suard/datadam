@@ -661,13 +661,16 @@ fn query_results<'a>(
     // The numbers count up from zero, which makes a fresh result stand out.
     let count = motion.progress(q.finished, 600);
     if q.running {
-        let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
         let doing = match &q.doing {
-            Doing::Export(rows) => {
-                let rows = rows.load(std::sync::atomic::Ordering::Relaxed);
-                format!("exporting all, {} so far", format::thousands(rows))
+            Doing::Export(export) => format!(
+                "exporting all, {} so far… {} s",
+                format::thousands(export.rows),
+                export.seconds
+            ),
+            _ => {
+                let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
+                format!("loading more… {:.1} s", elapsed.as_secs_f32())
             }
-            _ => "loading more".into(),
         };
         let bar = row![
             anim::spinner(14.0, motion),
@@ -676,7 +679,7 @@ fn query_results<'a>(
                 format::thousands(rs.rows.len() as u64)
             ))
             .font(style::BOLD),
-            text(format!("{doing}… {:.1} s", elapsed.as_secs_f32())).style(style::weak_text),
+            text(doing).style(style::weak_text),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
