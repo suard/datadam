@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use super::{Block, BlockId, Content, End, Part, RowGraph, Side};
+use super::{Block, BlockId, Content, End, Link, Part, RowGraph, Side};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sizes {
@@ -20,6 +20,9 @@ pub struct Sizes {
     pub column_gap: f32,
     /// Between blocks above each other.
     pub row_gap: f32,
+    /// Between lines that connect the same two blocks, so that the names on
+    /// them fit under each other.
+    pub lane: f32,
     /// Around the drawing.
     pub margin: f32,
 }
@@ -46,6 +49,21 @@ pub struct Curve {
     pub to: Point,
     /// The middle of the curve, for the names of the columns.
     pub middle: Point,
+}
+
+impl Curve {
+    /// A point on the curve, from 0 where it starts to 1 where it ends.
+    pub fn at(&self, t: f32) -> Point {
+        let mix = |a: f32, b: f32, c: f32, d: f32| {
+            let s = 1.0 - t;
+            s * s * s * a + 3.0 * s * s * t * b + 3.0 * s * t * t * c + t * t * t * d
+        };
+        let [b, c] = self.control;
+        Point {
+            x: mix(self.from.x, b.x, c.x, self.to.x),
+            y: mix(self.from.y, b.y, c.y, self.to.y),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,8 +237,11 @@ pub fn layout(graph: &RowGraph, sizes: &Sizes, text_height: impl Fn(&Block) -> f
     let bottom = rects.iter().map(Rect::bottom).fold(0.0, f32::max);
 
     let place: HashMap<BlockId, Rect> = blocks.iter().map(|b| b.id).zip(rects.clone()).collect();
-    let links = graph.links().iter();
-    let links: Vec<Curve> = links.map(|l| curve(&place, l.from, l.to, sizes)).collect();
+    let lanes = lanes(graph.links());
+    let links = graph.links().iter().zip(lanes);
+    let links: Vec<Curve> = links
+        .map(|(link, lane)| curve(&place, link, lane, sizes))
+        .collect();
     // A line within the last column goes around on the right, with its names.
     let names = |c: &Curve| c.middle.x + sizes.column_gap / 2.0;
     let around = links.iter().filter(|c| c.middle.x > right);
@@ -233,20 +254,60 @@ pub fn layout(graph: &RowGraph, sizes: &Sizes, text_height: impl Fn(&Block) -> f
     }
 }
 
+/// The place of a line among those that connect the same two blocks.
+#[derive(Clone, Copy)]
+struct Lane {
+    at: usize,
+    of: usize,
+}
+
+impl Lane {
+    /// How far it is below the middle of them all.
+    fn below(&self, apart: f32) -> f32 {
+        (self.at as f32 - (self.of as f32 - 1.0) / 2.0) * apart
+    }
+}
+
+/// In the order of the names of the keys, whichever answer came first.
+fn lanes(links: &[Link]) -> Vec<Lane> {
+    let mut between: HashMap<(BlockId, BlockId), Vec<usize>> = HashMap::new();
+    for (i, link) in links.iter().enumerate() {
+        let (a, b) = (link.from.block, link.to.block);
+        between.entry((a.min(b), a.max(b))).or_default().push(i);
+    }
+    let mut lanes = vec![Lane { at: 0, of: 1 }; links.len()];
+    for mut same in between.into_values() {
+        same.sort_by_key(|&i| (&links[i].columns, i));
+        let of = same.len();
+        for (at, i) in same.into_iter().enumerate() {
+            lanes[i] = Lane { at, of };
+        }
+    }
+    lanes
+}
+
 /// From the side of one block to the side of the other that faces it. Within a
 /// column it goes out and back on the right.
-fn curve(place: &HashMap<BlockId, Rect>, from: End, to: End, sizes: &Sizes) -> Curve {
+fn curve(place: &HashMap<BlockId, Rect>, link: &Link, lane: Lane, sizes: &Sizes) -> Curve {
+    let (from, to) = (link.from, link.to);
     let rect = |end: End| place.get(&end.block).copied().unwrap_or_default();
     let (a, b) = (rect(from), rect(to));
+    // Many lines are closer together, to stay on the side of the block.
+    let room = a.height.min(b.height) - sizes.lane;
+    let apart = sizes.lane.min(room / (lane.of as f32 - 1.0).max(1.0));
     let y = |end: End, rect: Rect| match end.line {
         Some(line) => rect.y + sizes.line_middle(line),
-        None => rect.center().y,
+        None => rect.center().y + lane.below(apart),
     };
     let (mut from_y, mut to_y) = (y(from, a), y(to, b));
     if from == to {
-        // A row that refers to itself.
-        from_y -= a.height / 4.0;
-        to_y += a.height / 4.0;
+        // A row that refers to itself. Several of those are below each other,
+        // each with most of its own part of the height: the names need that.
+        let part = a.height / lane.of as f32;
+        let middle = a.center().y + lane.below(part);
+        let half = part * if lane.of == 1 { 0.25 } else { 0.42 };
+        from_y = middle - half;
+        to_y = middle + half;
     }
     let bend = sizes.column_gap / 2.0;
     // The start of the line, the end, and which way each of them leaves.
@@ -260,14 +321,12 @@ fn curve(place: &HashMap<BlockId, Rect>, from: End, to: End, sizes: &Sizes) -> C
     let point = |x, y| Point { x, y };
     let (start, end) = (point(from_x, from_y), point(to_x, to_y));
     let control = [point(from_x + out, from_y), point(to_x + back, to_y)];
-    let middle = |a: f32, b: f32, c: f32, d: f32| (a + 3.0 * b + 3.0 * c + d) / 8.0;
-    Curve {
+    let mut curve = Curve {
         from: start,
         control,
         to: end,
-        middle: point(
-            middle(start.x, control[0].x, control[1].x, end.x),
-            middle(start.y, control[0].y, control[1].y, end.y),
-        ),
-    }
+        middle: start,
+    };
+    curve.middle = curve.at(0.5);
+    curve
 }
