@@ -8,8 +8,8 @@ use datadam::app::{Action, ActivePane, App, Clause, ClauseEdit, DataTab, Message
 use datadam::ui::clause_input::clause_id;
 use datadam::worker::Response;
 use datadam_core::domain::{
-    Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet, Schema, ServerInfo, TableColumn,
-    TableInfo, TableKind,
+    Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet, RowKey, Schema, ServerInfo,
+    TableColumn, TableInfo, TableKind,
 };
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers, key};
@@ -126,6 +126,23 @@ fn command(window: &mut Window, letter: &str, code: key::Code, more: Modifiers) 
         text: None,
         repeat: false,
     })]);
+}
+
+/// Such as a foreign key to it, on the server that keeps a break as it is.
+#[test]
+fn a_key_with_a_line_break_is_in_view_and_can_be_added_to() {
+    for driver in [DriverKind::MySql, DriverKind::Postgres] {
+        let key = RowKey(vec![("code".into(), "one\r\ntwo\nx".into())]);
+        let filter = driver.dialect().key_filter(&key);
+        let mut window = window_on(driver);
+        paste(&mut window, Clause::Where, &filter);
+        assert_eq!(data(&window).filter.content().line_count(), 1);
+        assert!(filter.contains(r"one\r\ntwo\nx"), "{filter}");
+        window.click("WHERE");
+        window.key(Named::End);
+        write(&mut window, " AND x");
+        assert_eq!(data(&window).filter.text(), format!("{filter} AND x"));
+    }
 }
 
 /// The right end of the field: the left side of what is next to it.

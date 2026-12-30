@@ -35,8 +35,7 @@ impl ClauseText {
         &self.content
     }
 
-    /// The text without its keyword. It has a line break only when the app put
-    /// it there, as a part of a value.
+    /// The text without its keyword.
     pub fn text(&self) -> String {
         self.content.text()
     }

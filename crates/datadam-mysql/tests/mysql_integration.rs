@@ -114,6 +114,19 @@ async fn end_to_end() {
     assert!(matches!(&rs.rows[0][1], Cell::Text(s) if s == "Émile"));
     assert!(matches!(&rs.rows[1][2], Cell::Null));
 
+    // A comment ends with its own field.
+    for (filter, order_by) in [
+        ("id > 0 -- one", "id DESC"),
+        ("id > 0 # one", "id DESC -- two"),
+        ("id > 0 --", "id DESC #"),
+        ("id > 0 /* one */", "id DESC /* two */"),
+    ] {
+        let sql = conn.select_table_sql("datadam_test", "customer", filter, order_by, 2);
+        let sets = conn.execute(&sql, None, 200).await.unwrap();
+        let names: Vec<_> = sets[0].rows.iter().map(|r| r[1].to_clipboard()).collect();
+        assert_eq!(names, ["Émile", "Grace"], "{sql}");
+    }
+
     // Binary column, default database, truncation and multiple result sets.
     let sets = conn
         .execute(

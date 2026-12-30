@@ -187,6 +187,31 @@ async fn end_to_end() {
     assert!(matches!(&rs.rows[0][1], Cell::Text(s) if s == "Émile"));
     assert!(matches!(&rs.rows[1][2], Cell::Null));
 
+    // A comment ends with its own field.
+    for (filter, order_by) in [
+        ("id > 0 -- one", "id DESC"),
+        ("id > 0 --one", "id DESC -- two"),
+        ("id > 0 /* one */", "id DESC /* two */"),
+    ] {
+        let sql = conn.select_table_sql(S, "customer", filter, order_by, 2);
+        let rs = run(&conn, &sql, None).await.remove(0);
+        let names: Vec<_> = rs.rows.iter().map(|r| r[1].to_clipboard()).collect();
+        assert_eq!(names, ["Émile", "Grace"], "{sql}");
+    }
+    // A key with line breaks, as one line.
+    let broken = "one\r\ntwo\\n's";
+    let filter = Dialect::Postgres.key_filter(&key("v", broken));
+    assert!(!filter.contains(['\r', '\n']), "{filter}");
+    let quoted = Dialect::Postgres.literal(&EditValue::Text(broken.into()));
+    for conforming in ["off", "on"] {
+        let sql = format!(
+            "SET standard_conforming_strings = {conforming}; \
+             SELECT count(*) FROM (SELECT {quoted}::text AS v) x WHERE {filter}"
+        );
+        let rs = run(&conn, &sql, None).await.pop().unwrap();
+        assert_eq!(rs.rows[0][0].to_clipboard(), "1", "{conforming}: {filter}");
+    }
+
     // Binary column, chosen schema, truncation and multiple result sets.
     let sets = conn
         .execute(

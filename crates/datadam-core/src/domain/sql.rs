@@ -313,6 +313,13 @@ pub fn on_one_line(dialect: Dialect, before: &str, text: &str) -> Option<String>
     Some(line)
 }
 
+/// Whether what comes behind `text` on the same line is a part of a comment.
+pub fn ends_in_line_comment(dialect: Dialect, text: &str) -> bool {
+    tokenize(dialect, text)
+        .last()
+        .is_some_and(|t| t.kind == TokenKind::Comment && !text[t.range.clone()].starts_with("/*"))
+}
+
 fn tokenize_with_state(dialect: Dialect, text: &str) -> (Vec<Token>, LexState) {
     match dialect {
         Dialect::MySql => tokenize_mysql(text),
