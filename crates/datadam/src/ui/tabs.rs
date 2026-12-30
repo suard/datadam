@@ -511,7 +511,7 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    let outdated = outdated_rows(app, id, busy);
+    let outdated = outdated_rows(app, id, t.query.running);
     // That line says why there is nothing to add then.
     let editable = app.rows_editable(id).is_ok();
     let writes = app
@@ -668,11 +668,11 @@ fn query_results<'a>(
                 let rows = rows.load(std::sync::atomic::Ordering::Relaxed);
                 format!("exporting all, {} so far", format::thousands(rows))
             }
-            Doing::Sort => "sorting".into(),
+            Doing::Reload { .. } => "loading".into(),
             _ => "loading more".into(),
         };
-        // All that was asked for is there while it is sorted.
-        let part = if matches!(q.doing, Doing::Sort) {
+        // A table tab has all that was asked for.
+        let part = if matches!(q.doing, Doing::Reload { .. }) {
             ""
         } else {
             "First "

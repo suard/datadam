@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ui::format::thousands;
+use crate::ui::results::ROW_HEIGHT;
 use datadam_core::domain::RowEdit;
 
 impl App {
@@ -535,12 +536,20 @@ impl App {
                 // where they are, with the others below them.
                 let doing = std::mem::take(&mut query.doing);
                 let seen = matches!(doing, Doing::Rest) && result.is_ok();
-                // The same table in another order: that is not worth an
-                // animation, and the user goes on at the same column.
-                let sorted = matches!(doing, Doing::Sort) && result.is_ok();
+                // The table was in view already: that is not worth an animation,
+                // and the user goes on at the same columns. With the same rows
+                // also at the same height, as far as there still are rows.
+                let reloaded = match (&doing, &result) {
+                    (Doing::Reload { same }, Ok(sets)) => {
+                        let rows = sets.first().map_or(0, |s| s.rows.len());
+                        let end = (rows as f32 * ROW_HEIGHT - query.scroll.height).max(0.0);
+                        Some(if *same { query.scroll.y.min(end) } else { 0.0 })
+                    }
+                    _ => None,
+                };
                 let selection = query.selection.filter(|_| seen);
-                if sorted {
-                    query.scroll.y = 0.0;
+                if let Some(y) = reloaded {
+                    query.scroll.y = y;
                 } else if !seen {
                     query.finished = Some(now);
                     query.scroll = GridScroll::default();
@@ -590,8 +599,8 @@ impl App {
                         )
                     }
                 };
-                if sorted {
-                    self.tasks.push(scroll_grid_to_top(tab));
+                if let Some(y) = reloaded {
+                    self.tasks.push(scroll_grid_to(tab, y));
                 } else if !seen {
                     self.tasks.push(reset_grid_scroll(tab));
                 }

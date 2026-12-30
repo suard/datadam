@@ -1,4 +1,5 @@
-//! Sorting an open table: its rows stay in view until the sorted ones are there.
+//! Sorting or refreshing an open table: its rows stay in view until the new
+//! ones are there.
 
 mod window;
 
@@ -142,7 +143,7 @@ fn the_rows_stay_where_they_are_while_they_are_sorted() {
         before[..3].iter().copied().map(Some).collect::<Vec<_>>()
     );
     let texts = window.texts();
-    assert!(texts.iter().any(|t| t.starts_with("sorting…")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("loading…")), "{texts:?}");
 }
 
 #[test]
@@ -236,47 +237,77 @@ fn a_sort_that_fails_says_why() {
 }
 
 #[test]
-fn a_refresh_still_shows_that_it_runs() {
+fn a_refresh_keeps_the_rows_and_the_place() {
     let (mut window, tab) = window();
-    let _ = window.app.update(Message::Do(Action::ReloadData(tab)));
-    assert!(window.shows(WORKING));
+    let to = AbsoluteOffset {
+        x: 300.0,
+        y: 1200.0,
+    };
+    block_on(window.finish(operation::scroll_to(grid_body_id(tab), to)));
+    follow_scroll(&mut window);
+
+    let mut refresh = |rows: ResultSet| {
+        let _ = window.app.update(Message::Do(Action::ReloadData(tab)));
+        assert!(data(&window, tab).query.running && !window.shows(WORKING));
+        let task = window.app.update(answer(tab, Ok(rows)));
+        block_on(window.finish(task));
+        follow_scroll(&mut window);
+        let q = &data(&window, tab).query;
+        assert!(q.finished.is_none(), "no animation");
+        let last = q.results[0].rows.len() - 1;
+        let shown = |r: usize| format!("new value {r} 5");
+        let in_view = (0..=last).filter(|r| window.visible(&shown(*r)).is_some());
+        let in_view: Vec<_> = in_view.collect();
+        let at = data(&window, tab).query.scroll;
+        (at.x, at.y, in_view)
+    };
+    let (x, y, in_view) = refresh(rows("new"));
+    assert_eq!((x, y), (300.0, 1200.0));
+    assert!(in_view.contains(&52), "{in_view:?}");
+
+    // Rows were deleted: the last ones are in view, or all of them.
+    for left in [40, 3] {
+        let mut fewer = rows("new");
+        fewer.rows.truncate(left);
+        let (_, y, in_view) = refresh(fewer);
+        assert!(y < 1200.0);
+        assert!(in_view.contains(&(left - 1)), "{left}: {in_view:?}");
+    }
 }
 
-/// Typed in the field above the grid, instead of a click on a header.
+/// Typed in the fields above the grid, instead of a click on a header.
 #[test]
-fn the_rows_stay_when_another_order_is_typed() {
+fn the_rows_stay_when_something_else_is_typed() {
     let (mut window, tab) = window();
     let reload = || Message::Do(Action::ReloadData(tab));
-    let _ = window.app.update(Message::OrderBy(tab, "id DESC".into()));
-    let _ = window.app.update(reload());
-    assert!(data(&window, tab).query.running);
-    assert!(!window.shows(WORKING) && window.shows("old value 0 0"));
-    let _ = window.app.update(answer(tab, Ok(rows("new"))));
-    assert!(data(&window, tab).query.finished.is_none(), "no animation");
-
-    // The same order again is a refresh.
-    let _ = window.app.update(reload());
-    assert!(window.shows(WORKING));
-    let _ = window.app.update(answer(tab, Ok(rows("new"))));
-
-    // With another filter or limit these are other rows.
-    for other in [
+    for typed in [
+        Message::OrderBy(tab, "id DESC".into()),
         Message::Filter(tab, "id > 10".into()),
         Message::Limit(tab, "50".into()),
     ] {
-        let order = format!("{} ASC", data(&window, tab).order_by);
-        let _ = window.app.update(Message::OrderBy(tab, order));
-        let _ = window.app.update(other);
-        let _ = window.app.update(reload());
-        assert!(window.shows(WORKING));
-        let _ = window.app.update(answer(tab, Ok(rows("new"))));
-    }
+        let to = AbsoluteOffset { x: 0.0, y: 600.0 };
+        block_on(window.finish(operation::scroll_to(grid_body_id(tab), to)));
+        follow_scroll(&mut window);
+        assert_eq!(data(&window, tab).query.scroll.y, 600.0);
 
-    // After a mistake there are no rows to keep.
-    let _ = window.app.update(Message::OrderBy(tab, "idd".into()));
+        let _ = window.app.update(typed);
+        let _ = window.app.update(reload());
+        assert!(data(&window, tab).query.running && !window.shows(WORKING));
+        let task = window.app.update(answer(tab, Ok(rows("new"))));
+        block_on(window.finish(task));
+        follow_scroll(&mut window);
+        let q = &data(&window, tab).query;
+        assert!(q.finished.is_none(), "no animation");
+        assert_eq!(q.scroll.y, 0.0, "these are other rows");
+    }
+}
+
+#[test]
+fn without_rows_the_tab_shows_that_it_loads() {
+    let (mut window, tab) = window();
+    let reload = || Message::Do(Action::ReloadData(tab));
     let _ = window.app.update(reload());
     let _ = window.app.update(answer(tab, Err("no such column".into())));
-    let _ = window.app.update(Message::OrderBy(tab, "id".into()));
     let _ = window.app.update(reload());
     assert!(window.shows(WORKING));
 }

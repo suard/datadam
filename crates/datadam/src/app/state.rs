@@ -136,15 +136,16 @@ pub enum Doing {
     Rest,
     /// The same query again, for more rows.
     More,
-    /// The rows of a table in another order.
-    Sort,
+    /// The rows of a table again. `same` when nothing about them was changed,
+    /// such as the order or the filter.
+    Reload { same: bool },
     /// The same query again, for a file or the clipboard. Counts its rows.
     Export(Arc<AtomicU64>),
 }
 
-/// How long a sort goes on before the tab shows that it runs. Most are done
+/// How long a reload goes on before the tab shows that it runs. Most are done
 /// sooner, and then that would only flicker.
-const QUIET_SORT: Duration = Duration::from_millis(250);
+const QUIET_RELOAD: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub struct QueryState {
@@ -240,10 +241,10 @@ impl QueryState {
 
     /// Whether the tab shows that a run goes on.
     pub fn shows_busy(&self, now: Instant) -> bool {
-        let quiet = matches!(self.doing, Doing::Sort)
+        let quiet = matches!(self.doing, Doing::Reload { .. })
             && self
                 .started
-                .is_some_and(|s| now.saturating_duration_since(s) < QUIET_SORT);
+                .is_some_and(|s| now.saturating_duration_since(s) < QUIET_RELOAD);
         self.running && !quiet
     }
 
@@ -454,13 +455,16 @@ impl DataTab {
         self.key_columns().is_ok()
     }
 
-    /// Whether a load now gives the rows that are shown in another order, as
-    /// far as the fields above them tell.
-    pub(super) fn only_order_changed(&self) -> bool {
-        self.query.selected_result().is_some()
-            && self.order_by != self.loaded_order_by
-            && self.filter == self.loaded_filter
-            && self.limit == self.loaded_limit
+    /// What a load now does: rows that are shown stay until the new ones come.
+    pub(super) fn next_load(&self) -> Doing {
+        if self.query.error.is_some() || self.query.selected_result().is_none() {
+            return Doing::Run;
+        }
+        Doing::Reload {
+            same: self.order_by == self.loaded_order_by
+                && self.filter == self.loaded_filter
+                && self.limit == self.loaded_limit,
+        }
     }
 
     /// The primary key of a shown row.

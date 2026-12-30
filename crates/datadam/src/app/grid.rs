@@ -18,13 +18,13 @@ pub(super) fn reset_grid_scroll(tab: TabId) -> Task<Message> {
     ])
 }
 
-/// Back to the first row, at the same columns.
-pub(super) fn scroll_grid_to_top(tab: TabId) -> Task<Message> {
-    let top = AbsoluteOffset {
+/// Goes to this height, at the same columns.
+pub(super) fn scroll_grid_to(tab: TabId, y: f32) -> Task<Message> {
+    let to = AbsoluteOffset {
         x: None,
-        y: Some(0.0),
+        y: Some(y),
     };
-    operation::scroll_to(grid_body_id(tab), top)
+    operation::scroll_to(grid_body_id(tab), to)
 }
 
 /// Takes element `i` out of a vector of options.
@@ -226,7 +226,7 @@ impl App {
                         d.sort = None;
                     }
                 }
-                self.load_data(tab, Doing::Sort);
+                self.handle_action(Action::ReloadData(tab));
             }
             TabKind::Sql(s) => {
                 let q = &mut s.query;

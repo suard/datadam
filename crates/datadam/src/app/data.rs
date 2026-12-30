@@ -182,13 +182,6 @@ impl App {
     /// is not there or can be from another server: rows are changed by the key
     /// that it gives.
     pub(super) fn reload_data(&mut self, tab: TabId) {
-        let sorts = self.data_tab(tab).is_some_and(DataTab::only_order_changed);
-        self.load_data(tab, if sorts { Doing::Sort } else { Doing::Run });
-    }
-
-    /// Like [`Self::reload_data`]; `doing` tells whether the rows that are
-    /// there stay in view until the new ones come.
-    pub(super) fn load_data(&mut self, tab: TabId, doing: Doing) {
         let Some(conn) = self.tab(tab).map(|t| t.conn) else {
             return;
         };
@@ -217,6 +210,7 @@ impl App {
             }
         });
         d.query.asked_with = settings;
+        let doing = d.next_load();
         d.query.start();
         d.query.doing = doing;
         d.loaded_filter = d.filter.clone();
