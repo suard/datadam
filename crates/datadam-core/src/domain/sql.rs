@@ -1040,6 +1040,62 @@ const POSTGRES_CHANGES: &[&str] = &[
     "REFRESH", "REINDEX", "IMPORT", "REASSIGN", "SECURITY",
 ];
 
+/// Whether the server may stop after the rows that are shown, for all the
+/// statements in `sql`. Not when that would lock fewer rows, or write a file
+/// that is not whole.
+///
+/// MySQL limits a whole script with one setting. It leaves alone what an
+/// `INSERT … SELECT`, a subquery or a procedure reads, but not `INTO OUTFILE`,
+/// which a prepared statement can hide. `FOUND_ROWS()` would count only what
+/// was sent. PostgreSQL has no such setting, so there it takes a single
+/// `SELECT` that can be a subquery.
+pub fn can_limit_rows(dialect: Dialect, sql: &str) -> bool {
+    match dialect {
+        Dialect::MySql => can_limit_rows_mysql(sql),
+        Dialect::Postgres => can_limit_rows_postgres(sql),
+    }
+}
+
+fn can_limit_rows_mysql(sql: &str) -> bool {
+    const NOT_WITH: &[&str] = &[
+        "OUTFILE",
+        "DUMPFILE",
+        "EXECUTE",
+        "FOUND_ROWS",
+        "SQL_CALC_FOUND_ROWS",
+    ];
+    let mut words: Vec<String> = Vec::new();
+    for tok in tokenize(Dialect::MySql, sql) {
+        let text = &sql[tok.range];
+        match tok.kind {
+            // An executable comment can hold any of them.
+            TokenKind::Comment if text.starts_with("/*!") || text.starts_with("/*M!") => {
+                return false;
+            }
+            TokenKind::Keyword | TokenKind::Word => words.push(text.to_ascii_uppercase()),
+            _ => {}
+        }
+    }
+    !words.iter().any(|w| NOT_WITH.contains(&w.as_str()))
+        && !words.windows(2).any(|w| {
+            matches!(
+                (w[0].as_str(), w[1].as_str()),
+                ("FOR", "UPDATE" | "SHARE") | ("LOCK", "IN")
+            )
+        })
+}
+
+fn can_limit_rows_postgres(statement: &str) -> bool {
+    let parts = parts(statement);
+    parts
+        .first()
+        .is_some_and(|p| p.is("(") || p.is_any(&["SELECT", "WITH", "VALUES", "TABLE"]))
+        && !is_write_postgres(statement)
+        && !parts
+            .windows(2)
+            .any(|w| w[0].is("FOR") && w[1].is_any(&["UPDATE", "SHARE", "NO", "KEY"]))
+}
+
 /// Whether a statement sets how transactions work: `SET [SESSION]
 /// TRANSACTION …`, and `SET autocommit = …` or, for PostgreSQL, `SET
 /// default_transaction_… = …`. Such a statement must run outside a
@@ -1240,6 +1296,38 @@ fn transaction_effect_mysql(statement: &str) -> TxEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_limited_only_where_that_changes_nothing_else() {
+        for dialect in [Dialect::MySql, Dialect::Postgres] {
+            let can = |sql| super::can_limit_rows(dialect, sql);
+            assert!(can("SELECT * FROM t"));
+            assert!(can("-- all\n(SELECT 1) UNION (SELECT 2)"));
+            assert!(can("WITH q AS (SELECT 1) SELECT * FROM q -- FOR UPDATE"));
+            assert!(can(
+                "SELECT 'for update', substring(a for 2) FROM t LIMIT 9"
+            ));
+            assert!(!can("SELECT * FROM t FOR UPDATE"));
+            assert!(!can("select * from (select * from t for share) x"));
+        }
+        let mysql = |sql| super::can_limit_rows(Dialect::MySql, sql);
+        assert!(mysql("INSERT INTO t SELECT * FROM u; SELECT * FROM t"));
+        assert!(!mysql("SELECT 1; SELECT * FROM t LOCK IN SHARE MODE"));
+        assert!(!mysql("SELECT * FROM t INTO OUTFILE '/tmp/t'"));
+        assert!(!mysql("SELECT * FROM t /*!50000 FOR UPDATE */"));
+        assert!(!mysql("SELECT * FROM t; SELECT FOUND_ROWS()"));
+        assert!(!mysql("EXECUTE s"));
+        let postgres = |sql| super::can_limit_rows(Dialect::Postgres, sql);
+        assert!(postgres("TABLE t") && postgres("VALUES (1), (2)"));
+        assert!(!postgres("SELECT * FROM t FOR NO KEY UPDATE"));
+        assert!(!postgres("SELECT * INTO u FROM t"));
+        assert!(!postgres("SELECT nextval('s') FROM t"));
+        assert!(!postgres(
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"
+        ));
+        assert!(!postgres("EXPLAIN SELECT 1") && !postgres("SHOW ALL"));
+        assert!(!postgres("DELETE FROM t RETURNING *") && !postgres(""));
+    }
 
     // The MySQL tests from before there were dialects call these.
     fn split_statements(text: &str) -> Vec<Range<usize>> {

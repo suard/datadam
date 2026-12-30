@@ -16,6 +16,7 @@ use mysql_async::{
     Column, Conn, Opts, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value,
 };
 
+use datadam_core::domain::sql;
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect,
     DriverKind, EditValue, ForeignKey, IndexInfo, PeekRow, ReferringRows, ResultSet, RowEdit,
@@ -771,16 +772,28 @@ fn binary_cell(bytes: &[u8]) -> Cell {
 }
 
 /// Runs `sql` on `conn`, after `USE database` if one is given.
+///
+/// The server is told how many rows are of use: it would send all the others
+/// too, and they have to be read before the connection can do anything else.
+/// A `LIMIT` in a statement goes before this setting. It is set for every run,
+/// as it stays behind in the session.
 async fn run_sql(
     conn: &mut Conn,
     sql: &str,
     database: Option<&str>,
     max_rows: usize,
 ) -> Result<Vec<ResultSet>> {
+    let limit = if sql::can_limit_rows(SQL, sql) {
+        // One more, to know that there are more.
+        max_rows.saturating_add(1).to_string()
+    } else {
+        "DEFAULT".into()
+    };
+    let mut setup = format!("SET SESSION sql_select_limit = {limit}");
     if let Some(db) = database.filter(|d| !d.is_empty()) {
-        conn.query_drop(format!("USE {}", SQL.quote_ident(db)))
-            .await?;
+        setup = format!("USE {}; {setup}", SQL.quote_ident(db));
     }
+    conn.query_drop(setup).await?;
 
     let mut mark = Instant::now();
     let mut result = conn.query_iter(sql).await?;

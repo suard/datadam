@@ -113,7 +113,9 @@ page, put it in Applications, and do step 3 as well.
   For PostgreSQL the middle level lists the schemas of the one database you connect to.
   Right-click for context menus, double-click a table to open its data.
 - **SQL editor** with syntax highlighting, a choice of default database (PostgreSQL: schema) and a
-  row limit.
+  row limit. The server stops after that many rows, so a query on a big table is quick; a
+  function in the `SELECT` then only runs for those rows. Locking reads (`FOR UPDATE`) and
+  `INTO OUTFILE` always do all rows. In MySQL and MariaDB a `LIMIT` of your own goes first.
   - `Ctrl+Enter`: the selection, or else the statement under the cursor (like DBeaver)
   - `Ctrl+Shift+Enter`: the whole script; each statement gets its own result tab
   - **Transactions per tab**: every SQL tab has its own database session. In *Manual commit*

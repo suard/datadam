@@ -1297,3 +1297,85 @@ async fn never_goes_to_another_server_through_a_socket() {
             .unwrap();
     }
 }
+
+/// The server stops after the rows that are shown, but never does less of
+/// anything else.
+#[tokio::test]
+async fn the_server_limits_the_rows() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let session = conn.open_session().await.unwrap();
+    let run = async |sql: &str| {
+        let sets = session.execute(sql, None, 3).await;
+        sets.unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    run(
+        "DROP DATABASE IF EXISTS datadam_limit; CREATE DATABASE datadam_limit; \
+         USE datadam_limit; CREATE TABLE t (id INT PRIMARY KEY, a INT); \
+         INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0)",
+    )
+    .await;
+
+    for sql in ["SELECT * FROM t", "SELECT id FROM t UNION SELECT 9 FROM t"] {
+        let set = run(sql).await.remove(0);
+        assert_eq!((set.rows.len(), set.truncated), (3, true), "{sql}");
+    }
+    let set = run("SELECT * FROM t WHERE id < 4").await.remove(0);
+    assert_eq!((set.rows.len(), set.truncated), (3, false));
+    // Billions of rows, if the server went on.
+    let many = ["t"; 11]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{t} t{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let set = run(&format!("SELECT t0.id FROM {many}")).await.remove(0);
+    assert_eq!((set.rows.len(), set.truncated), (3, true));
+
+    let count = async |sql: &str| match &run(sql).await.last().unwrap().rows[0][0] {
+        Cell::Text(n) => n.clone(),
+        other => panic!("unexpected: {other:?}"),
+    };
+    for (sql, expect) in [
+        ("SELECT COUNT(*) FROM (SELECT * FROM t) x", "8"),
+        (
+            "CREATE TABLE u AS SELECT * FROM t; SELECT COUNT(*) FROM u",
+            "8",
+        ),
+        (
+            "INSERT INTO u SELECT id + 10, a FROM t; SELECT COUNT(*) FROM u",
+            "16",
+        ),
+        (
+            "UPDATE u SET a = 1 WHERE id IN (SELECT id FROM t); SELECT SUM(a) FROM u",
+            "8",
+        ),
+        (
+            "DELETE FROM u WHERE id IN (SELECT id FROM t); SELECT COUNT(*) FROM u",
+            "8",
+        ),
+        ("SELECT * FROM t; SELECT FOUND_ROWS()", "8"),
+    ] {
+        assert_eq!(count(sql).await, expect, "{sql}");
+    }
+
+    // A locking read locks all its rows: another session can't have the last.
+    session.begin().await.unwrap();
+    run("SELECT * FROM t FOR UPDATE").await;
+    let other = conn.open_session().await.unwrap();
+    let locked = other
+        .execute(
+            "SET innodb_lock_wait_timeout = 1; UPDATE t SET a = 5 WHERE id = 8",
+            Some("datadam_limit"),
+            3,
+        )
+        .await;
+    assert!(locked.is_err(), "{locked:?}");
+    session.rollback().await.unwrap();
+    run("DROP DATABASE datadam_limit").await;
+    other.close().await.unwrap();
+    session.close().await.unwrap();
+}

@@ -1891,3 +1891,54 @@ async fn a_time_limit_of_the_user_fails_the_transaction() {
     assert!(e.to_string().contains("can only be rolled back"), "{e}");
     s.close().await.unwrap();
 }
+
+/// The server stops after the rows that are shown, and the result is
+/// otherwise that of the statement itself.
+#[tokio::test]
+async fn the_server_limits_the_rows() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PG_PORT not set — test skipped");
+        return;
+    };
+    let conn = PgConnector.connect(&cfg).await.expect("connect");
+    let session = conn.open_session().await.unwrap();
+    let run = async |sql: &str| {
+        let sets = session.execute(sql, None, 3).await;
+        sets.unwrap_or_else(|e| panic!("{sql}: {e}")).remove(0)
+    };
+    run("CREATE TEMP TABLE t AS SELECT g AS id FROM generate_series(1, 8) g").await;
+    for (sql, expect) in [
+        ("SELECT id FROM t ORDER BY id DESC -- last first", "8 7 6 +"),
+        ("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 3;", "4 5"),
+        ("SELECT id FROM t WHERE id < 4 ORDER BY 1", "1 2 3"),
+        (
+            "(SELECT 1) UNION ALL (SELECT 2) ORDER BY 1 DESC /* x */",
+            "2 1",
+        ),
+        ("WITH q AS (SELECT id FROM t) SELECT count(*) FROM q", "8"),
+        ("VALUES (1), (2)", "1 2"),
+        // Far more rows than fit, if the server went on.
+        (
+            "SELECT 1 FROM t a, t b, t c, t d, t e, t f, t g, t h, t i, t j, t k",
+            "1 1 1 +",
+        ),
+        ("SELECT id FROM t ORDER BY id FOR UPDATE", "1 2 3 +"),
+    ] {
+        let set = run(sql).await;
+        let mut found: Vec<String> = set.rows.iter().map(|r| shown(r)[0].clone()).collect();
+        if set.truncated {
+            found.push("+".into());
+        }
+        assert_eq!(found.join(" "), expect, "{sql}");
+        assert_eq!(set.affected_rows, 0, "{sql}");
+    }
+    // Names that are there twice, and none at all.
+    let set = run("SELECT 1 AS a, 2 AS a, 'x', NULL, ROW(1, 2)").await;
+    let names: Vec<_> = set.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["a", "a", "?column?", "?column?", "row"]);
+    assert_eq!(shown(&set.rows[0])[..3], ["1", "2", "x"]);
+
+    let set = run("DELETE FROM t RETURNING id").await;
+    assert_eq!((set.rows.len(), set.affected_rows), (3, 8));
+    session.close().await.unwrap();
+}

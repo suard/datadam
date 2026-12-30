@@ -195,7 +195,9 @@ pub async fn run_statement(
             .collect(),
         ..ResultSet::default()
     };
-    let messages = client.driver().simple_query_raw(statement).await;
+    let limited = limited(statement, max_rows).filter(|_| set.has_rows());
+    let sent = limited.as_deref().unwrap_or(statement);
+    let messages = client.driver().simple_query_raw(sent).await;
     let mut messages = pin!(messages.map_err(db_error)?);
     while let Some(message) = messages.next().await {
         match message.map_err(db_error)? {
@@ -221,6 +223,19 @@ pub async fn run_statement(
     }
     set.elapsed = start.elapsed();
     Ok(set)
+}
+
+/// The statement with a limit on its rows, one more than are kept to know that
+/// there are more. Otherwise the server sends all of them, and they have to be
+/// read before the connection can do anything else. As a subquery it keeps
+/// its order and a `LIMIT` of its own.
+fn limited(statement: &str, max_rows: usize) -> Option<String> {
+    sql::can_limit_rows(SQL, statement).then(|| {
+        let statement = statement.trim_end().trim_end_matches(';');
+        let limit = max_rows.saturating_add(1);
+        // The statement can end in a comment.
+        format!("SELECT * FROM ({statement}\n) AS limited LIMIT {limit}")
+    })
 }
 
 fn origin_key(c: &Column) -> Option<(u32, i16)> {
