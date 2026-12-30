@@ -10,7 +10,7 @@ use datadam_core::domain::{
     ConnId, ConnectionConfig, Dialect, DriverKind, ForeignKey, ResultSet, Schema, ServerInfo,
     TableColumn, TableInfo, TableKind,
 };
-use datadam_core::testing::script;
+use datadam_core::testing::{readings, script};
 use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::widget::text_editor;
 use iced::{Event, Point, Theme, mouse};
@@ -351,6 +351,107 @@ fn it_can_be_asked_for() {
         desk.press(key::Named::Backspace);
     }
     assert_eq!(desk.chosen(), "id");
+}
+
+#[test]
+fn a_letter_reads_the_text_once() {
+    let mut desk = Desk::new("SELECT * FROM orders WHERE ");
+    let mut reads = |what: &str, action: fn(&mut Desk)| {
+        let before = readings();
+        action(&mut desk);
+        assert_eq!(readings() - before, 1, "{what}");
+        desk.is_open()
+    };
+    assert!(reads("a letter", |d| d.types("c")));
+    assert!(reads("asked for", |d| d
+        .press_with(key::Named::Space, Modifiers::CTRL)));
+    assert!(reads("the same word", |d| d.types("u")));
+    assert!(!reads("the word after it", |d| d.types(" ")));
+    assert!(reads("asked for", |d| d
+        .press_with(key::Named::Space, Modifiers::CTRL)));
+    assert!(!reads("nothing to suggest", |d| d.types("'")));
+}
+
+#[test]
+fn it_was_asked_for_one_word_only() {
+    // Without a table there are columns only when someone asks.
+    let mut desk = Desk::new("SELECT ");
+    desk.types("cu");
+    assert!(!desk.labels().contains(&"currency"));
+    desk.press_with(key::Named::Space, Modifiers::CTRL);
+    assert!(desk.labels().contains(&"currency"));
+    desk.types("r");
+    assert_eq!(desk.chosen(), "currency", "the same word");
+    desk.types(",");
+    assert!(!desk.is_open(), "nobody asked for this one");
+    desk.types("cu");
+    assert!(!desk.labels().contains(&"currency"));
+    // Also when the next word has a list of its own.
+    let mut desk = Desk::new("SELECT * FROM orders o");
+    desk.press_with(key::Named::Space, Modifiers::CTRL);
+    assert!(desk.is_open());
+    desk.types(" JOIN");
+    desk.types(" ");
+    assert_eq!(desk.chosen(), "customers");
+    let list = desk.window.app.completion.as_ref().unwrap();
+    assert!(
+        list.found
+            .items
+            .iter()
+            .any(|s| s.detail == "via customer_id")
+    );
+}
+
+#[test]
+fn asking_does_not_last_where_nothing_fits() {
+    // A new name is made up after `AS`, and a string is no place for one.
+    for (sql, typed) in [("SELECT id AS", " "), ("SELECT id", "'")] {
+        let mut desk = Desk::new(sql);
+        desk.press_with(key::Named::Space, Modifiers::CTRL);
+        assert!(desk.is_open());
+        desk.types(typed);
+        assert!(!desk.is_open(), "{typed:?}");
+        desk.types("cu");
+        assert!(!desk.is_open(), "{typed:?}");
+    }
+}
+
+#[test]
+fn a_list_that_was_asked_for_and_closed_stays_closed() {
+    let mut desk = Desk::new("SELECT ");
+    desk.press_with(key::Named::Space, Modifiers::CTRL);
+    desk.types("c");
+    desk.escape();
+    desk.types("u");
+    assert!(!desk.is_open(), "still the same word");
+    desk.types(",");
+    assert!(!desk.is_open());
+    desk.types("c");
+    assert!(desk.is_open());
+    assert!(!desk.labels().contains(&"currency"), "nobody asked");
+}
+
+#[test]
+fn asking_in_one_tab_does_not_count_in_another() {
+    let mut desk = Desk::new("SELECT ");
+    let first = desk.tab;
+    let _ = desk.window.app.update(Message::Do(Action::OpenSql {
+        conn: desk.conn,
+        database: Some("shop".into()),
+        sql: "SELECT ".into(),
+    }));
+    desk.tab = desk.window.app.active_tab.unwrap();
+    desk.editor(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+    let ask = Message::Completion(desk.tab, CompletionMessage::Ask);
+    let _ = desk.window.app.update(ask);
+    assert!(desk.labels().contains(&"currency"));
+    // The first tab has a word at the same place.
+    desk.window.app.active_tab = Some(first);
+    desk.tab = first;
+    desk.editor(text_editor::Action::Edit(text_editor::Edit::Insert('c')));
+    let list = desk.window.app.completion.as_ref().expect("a list");
+    assert_eq!(list.tab, first);
+    assert!(!desk.labels().contains(&"currency"), "nobody asked here");
 }
 
 #[test]

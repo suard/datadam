@@ -3,7 +3,7 @@
 //! suggested is up to [`datadam_core::usecase::complete`].
 
 use datadam_core::domain::Schema;
-use datadam_core::usecase::complete::{self, Completion, Names, Suggestion};
+use datadam_core::usecase::complete::{self, Asked, Completion, Names, Suggestion};
 use iced::widget::text_editor::{Action as EditorAction, Edit};
 
 use super::*;
@@ -202,22 +202,18 @@ impl App {
             // The caret is not where the user left it.
             return;
         }
-        let forced = asked || old.as_ref().is_some_and(|c| c.forced);
-        let mut found = self.find_suggestions(tab, forced);
-        if let (Some(new), Some(old)) = (&found, &old)
-            && forced
-            && !asked
-            && new.word.start != old.found.word.start
-        {
-            // It was asked for the word before this one.
-            found = self.find_suggestions(tab, false);
-        }
-        let Some(found) = found else {
+        let was_forced = old.as_ref().is_some_and(|c| c.forced);
+        let asked_for = match &old {
+            _ if asked => Asked::Now,
+            Some(old) if old.forced => Asked::ForWordAt(old.found.word.start),
+            _ => Asked::No,
+        };
+        let Some(found) = self.find_suggestions(tab, asked_for) else {
             self.dismissed = self.dismissed.filter(|(t, _)| *t != tab);
             return;
         };
         let same_word = old.as_ref().map(|c| c.found.word.start) == Some(found.word.start);
-        let forced = asked || forced && same_word;
+        let forced = asked || was_forced && same_word;
         let word = (tab, found.word.start);
         if self.dismissed != Some(word) {
             self.dismissed = None;
@@ -257,7 +253,7 @@ impl App {
         self.completion = Some(list);
     }
 
-    fn find_suggestions(&self, tab: TabId, forced: bool) -> Option<Completion> {
+    fn find_suggestions(&self, tab: TabId, asked: Asked) -> Option<Completion> {
         let t = self.tab(tab)?;
         let TabKind::Sql(s) = &t.kind else {
             return None;
@@ -280,7 +276,7 @@ impl App {
                 schema: &schema,
                 used: &used,
             },
-            forced,
+            asked,
         )
     }
 

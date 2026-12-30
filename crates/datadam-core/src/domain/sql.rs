@@ -304,7 +304,8 @@ pub(crate) struct Lexer<'a> {
 impl Iterator for Lexer<'_> {
     type Item = Token;
 
-    // Without these it takes twice as long: a script can have a million tokens.
+    // Without `inline(always)` here, on `next_mysql` and on `next_postgres`, reading a
+    // long script takes twice as long.
     #[inline(always)]
     fn next(&mut self) -> Option<Token> {
         (self.at < self.text.len()).then(|| match self.dialect {

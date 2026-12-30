@@ -72,8 +72,19 @@ pub struct Completion {
 /// More than anyone will scroll through.
 const MOST: usize = 200;
 
-/// The suggestions at `caret`, a position in bytes. `forced`: someone asked for
-/// them, so rather too much than nothing.
+/// Whether someone asked for suggestions: then rather too many than none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    No,
+    /// For the word at the caret, whichever that is.
+    Now,
+    /// Earlier, for the word that starts here. It does not count for another one.
+    ForWordAt(usize),
+}
+
+/// The suggestions at `caret`, a position in bytes.
+///
+/// It reads all of the text before the caret, so call it once per key.
 ///
 /// `None` where there is nothing to suggest: in a string or a comment, where a
 /// new name is made up, or when nothing fits.
@@ -82,10 +93,15 @@ pub fn complete(
     text: &str,
     caret: usize,
     names: &Names<'_>,
-    forced: bool,
+    asked: Asked,
 ) -> Option<Completion> {
     let statement = tokens::read(dialect, text, caret)?;
     let word = statement.word.clone();
+    let forced = match asked {
+        Asked::No => false,
+        Asked::Now => true,
+        Asked::ForWordAt(start) => start == word.range.start,
+    };
     let scope = scope::read(statement);
     let found = candidates::find(dialect, &scope, names, forced);
     let now = &text[word.range.clone()];

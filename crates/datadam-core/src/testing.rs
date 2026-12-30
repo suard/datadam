@@ -23,6 +23,20 @@ use crate::ports::{
     RowSink, SecretStore, Session, SettingsStore,
 };
 
+thread_local! {
+    static READINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread read SQL for the suggestions. A long script takes
+/// milliseconds, so a key may do it only once.
+pub fn readings() -> usize {
+    READINGS.get()
+}
+
+pub(crate) fn count_reading() {
+    READINGS.set(READINGS.get() + 1);
+}
+
 /// Runs `job` with an [`OffUi`], for a test that looks at all rows.
 pub fn with_off_ui<T>(job: impl FnOnce(&OffUi) -> T) -> T {
     off_ui(job)
