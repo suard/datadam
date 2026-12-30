@@ -13,7 +13,8 @@ use datadam::worker::Response;
 use datadam_core::domain::ConnectionMode::{self, Cautious, Normal, ReadOnly};
 use datadam_core::domain::DriverKind::{self, MariaDb, MySql, Postgres};
 use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ConnId, ConnectionConfig, IndexInfo, ResultSet, TableStructure,
+    Cell, ColumnInfo, ColumnMeta, ConnId, ConnectionConfig, IndexInfo, ResultSet, RowEdit,
+    TableStructure,
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
@@ -475,11 +476,16 @@ fn every_window_names_the_connection() {
                 let window = below(&shown, title);
                 assert!(window.iter().any(|t| t == "Bob-db"), "{window:?}");
                 let all = window.join(" ");
+                assert!(!all.contains("Other"), "{mode:?}: {all}");
                 assert_eq!(all.matches("Bob-db").count(), 1, "{mode:?}: {all}");
                 assert_eq!(all.matches(server).count(), 1, "{mode:?}: {all}");
                 (app, all)
             };
-            let (mut app, conn) = with(driver, "Bob-db", mode);
+            // The same table on a connection before it, in the other mode.
+            let other_mode = if mode == Normal { Cautious } else { Normal };
+            let (mut app, other) = with(driver, "Other", other_mode);
+            open_rows(&mut app, other, schema, "klant", 2);
+            let conn = add(&mut app, config(driver, "Bob-db", mode));
             let tab = open_rows(&mut app, conn, schema, "klant", 2);
 
             let mut all;
@@ -528,6 +534,263 @@ fn every_window_names_the_connection() {
                     assert_eq!(note, mode == Cautious, "{all}");
                     let _ = app.update(Message::CancelRun);
                 }
+            }
+        }
+    }
+}
+
+/// What is said about a row that was changed names the connection, also when
+/// another tab is in front or its own tab is gone.
+#[tokio::test]
+async fn a_changed_row_is_told_with_the_connection() {
+    let key = || datadam_core::domain::RowKey(vec![("id".into(), "12".into())]);
+    let (database, table) = (|| "public".to_string(), || "klant".to_string());
+    let edits = [
+        (
+            RowEdit::Insert {
+                database: database(),
+                table: table(),
+                values: vec![],
+            },
+            "Added a row",
+        ),
+        (
+            RowEdit::Update {
+                database: database(),
+                table: table(),
+                key: key(),
+                set: vec![],
+            },
+            "Updated row id = 12",
+        ),
+        (
+            RowEdit::Delete {
+                database: database(),
+                table: table(),
+                key: key(),
+            },
+            "Deleted row id = 12",
+        ),
+    ];
+    let (mut app, test) = with(Postgres, "Test", Normal);
+    let production = add(&mut app, config(Postgres, "Production", Normal));
+    let on_test = open_rows(&mut app, test, "public", "klant", 2);
+    let tab = open_rows(&mut app, production, "public", "klant", 2);
+    let _ = app.update(Message::Do(Action::ActivateTab(on_test)));
+    for closed in [false, true] {
+        if closed {
+            let _ = app.update(Message::Do(Action::CloseTab(tab)));
+        }
+        for (edit, what) in &edits {
+            let done = |result| {
+                Message::Worker(Response::EditDone {
+                    conn: production,
+                    tab,
+                    edit: edit.clone(),
+                    result,
+                })
+            };
+            let _ = app.update(done(Ok(1)));
+            let toast = app.toasts.last().unwrap();
+            let said = format!("public.klant · Production: {what}");
+            assert_eq!((&*toast.title, &toast.body), ("Saved", &said));
+            let logged = format!("[public.klant · Production] {what}");
+            assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
+
+            let _ = app.update(done(Err("no rights".into())));
+            let toast = app.toasts.last().unwrap();
+            let title = match edit {
+                RowEdit::Delete { .. } => "Delete failed",
+                _ => "Saving failed",
+            };
+            let said = "public.klant · Production: no rights";
+            assert_eq!((&*toast.title, &*toast.body), (title, said));
+            let logged = format!("[public.klant · Production] {title}: no rights");
+            assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
+        }
+    }
+}
+
+/// Everything that is said about a transaction, with one open on two
+/// connections.
+#[test]
+fn every_message_about_a_transaction_names_the_connection() {
+    type Answer = fn(u64) -> Response;
+    fn run(tab: u64, sql: &str, ok: bool, lost: bool, open: Option<bool>) -> Response {
+        Response::QueryDone {
+            tab,
+            sql: sql.into(),
+            result: if ok { Ok(vec![]) } else { Err("gone".into()) },
+            lost_session: lost,
+            in_transaction: open,
+            session_database: None,
+        }
+    }
+    fn end(tab: u64, commit: bool, open: Option<bool>) -> Response {
+        Response::TransactionEnded {
+            tab,
+            commit,
+            result: Err("gone".into()),
+            in_transaction: open,
+            lost_session: false,
+        }
+    }
+    let cases: [(&str, Answer); 7] = [
+        ("Commit failed", |t| end(t, true, Some(true))),
+        ("Commit failed", |t| end(t, true, Some(false))),
+        ("Rollback failed", |t| end(t, false, Some(true))),
+        ("Transaction rolled back", |t| {
+            run(t, "SELECT 1", false, true, None)
+        }),
+        ("Transaction committed", |t| {
+            run(t, "ALTER TABLE t ADD b INT", true, false, Some(false))
+        }),
+        ("Transaction rolled back", |t| {
+            run(
+                t,
+                "UPDATE t SET a = 2 WHERE id = 1",
+                false,
+                false,
+                Some(false),
+            )
+        }),
+        ("Transaction ended", |t| {
+            run(t, "SET autocommit = 1", true, false, Some(false))
+        }),
+    ];
+    for (i, (title, answer)) in cases.into_iter().enumerate() {
+        let (mut app, test) = with(MySql, "Test", Normal);
+        let production = add(&mut app, config(MySql, "Production", Normal));
+        transaction(&mut app, test);
+        let tab = transaction(&mut app, production);
+        app.toasts.clear();
+        app.log.clear();
+        let _ = app.update(Message::Worker(answer(tab)));
+        let told: Vec<_> = app.toasts.iter().map(|t| (&*t.title, &*t.body)).collect();
+        let toast = told.iter().find(|(t, _)| *t == title);
+        let (_, body) = toast.unwrap_or_else(|| panic!("{i}: no {title} in {told:?}"));
+        assert!(body.starts_with("SQL · Production: "), "{i}: {body}");
+        assert!(body.len() > 20, "{i}: it says why: {body}");
+        let first = app.log.first().expect("a line in the log");
+        assert!(first.contains("[SQL · Production] "), "{i}: {first}");
+        assert!(!app.log.iter().any(|l| l.contains("Test")), "{i}");
+    }
+}
+
+/// Two databases on one server that differ in nothing else.
+#[test]
+fn without_a_name_the_label_has_the_postgres_database() {
+    let mut app = app();
+    for database in ["shop", "archive"] {
+        let mut connection = config(Postgres, "", Normal);
+        connection.database = Some(database.into());
+        connection.user = "bob".into();
+        let conn = add(&mut app, connection);
+        transaction(&mut app, conn);
+    }
+    let conn = add(&mut app, config(MySql, "", Normal));
+    transaction(&mut app, conn);
+    let _ = app.update(Message::CloseRequested);
+    let (app, shown) = texts(app, SIZE);
+    let question = below(&shown, "Quit Datadam?");
+    for label in [
+        "SQL · bob@db.example.com:5432 (shop)",
+        "SQL · bob@db.example.com:5432 (archive)",
+        "SQL · root@db.example.com:3306",
+    ] {
+        let line = format!("{label} · 1 statement");
+        assert!(question.contains(&line), "{line} in {question:?}");
+        let logged = format!("[{label}] ");
+        assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
+    }
+}
+
+/// "Change data?" and "Change every row?" have the database that the bar has.
+#[test]
+fn the_questions_before_a_run_name_the_database() {
+    for (driver, chosen, words) in [
+        (MySql, Some("shop_test"), "Database shop_test on Bob-db"),
+        (MySql, Some("shop"), "Database shop on Bob-db"),
+        (MariaDb, None, "No database on Bob-db"),
+        (Postgres, Some("crm"), "Schema crm on Bob-db (shop on "),
+        (Postgres, None, "On Bob-db (shop on "),
+    ] {
+        for (sql, title) in [
+            ("DELETE FROM t", "Change every row?"),
+            ("DELETE FROM t WHERE id = 1", "Change data?"),
+        ] {
+            let (mut app, conn) = with(driver, "Bob-db", Cautious);
+            let tab = open_sql(&mut app, conn, chosen, sql);
+            run(&mut app, tab);
+            let (_, shown) = texts(app, SIZE);
+            let question = below(&shown, title).join(" ");
+            let words = format!("{title} {words}");
+            assert!(question.starts_with(&words), "{words}: {question}");
+        }
+    }
+}
+
+/// With nothing chosen: where the session is, or that nobody knows.
+#[tokio::test]
+async fn the_question_before_a_run_says_where_the_session_is() {
+    let mut live = Live::new(MySql, Some("shop")).await;
+    let unknown = Err(DbError::Query("question failed".into()));
+    for (sql, then_in, words) in [
+        ("SELECT 1", Ok(Some("shop")), "Database shop on Bob-db"),
+        ("USE crm", Ok(Some("crm")), "Database crm on Bob-db"),
+        ("SELECT 1", Ok(None), "No database on Bob-db"),
+        ("SELECT 1", unknown, "Database unknown on Bob-db"),
+    ] {
+        live.run(sql, then_in).await;
+        live.type_sql("DELETE FROM t").await;
+        let run = Message::Run {
+            tab: live.tab,
+            script: true,
+        };
+        live.window.update(run).await;
+        let texts = live.window.texts();
+        let question = below(&texts, "Change every row?").join(" ");
+        assert!(question.contains(words), "{words}: {question}");
+        live.window.update(Message::CancelRun).await;
+    }
+}
+
+/// The navigator dragged as far as the mouse goes, in the smallest window.
+#[test]
+fn a_narrow_pane_keeps_the_mode_and_the_name() {
+    use iced::widget::pane_grid::{Node, ResizeEvent};
+    for name in ["Bob-db", "Production of the shop in Amsterdam"] {
+        for mode in [Cautious, ReadOnly] {
+            for ratio in [0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 0.99] {
+                let (mut app, conn) = with(Postgres, name, mode);
+                open_rows(&mut app, conn, "public", "klant", 2);
+                let Node::Split { id: split, .. } = app.panes.layout() else {
+                    panic!("no panes");
+                };
+                let split = *split;
+                let _ = app.update(Message::PaneResized(ResizeEvent { split, ratio }));
+                let mut window = Window::new(app, SMALLEST);
+                let shown = window.texts();
+                let mode = mode_text(mode).unwrap();
+                let whole = window.bounds(mode).expect("the mode");
+                let seen = window.visible(mode).expect("the mode in view");
+                let wide = datadam::ui::text_width::text_width(
+                    mode,
+                    datadam::ui::style::size::BODY,
+                    datadam::ui::style::BOLD,
+                );
+                let cut = whole.width - seen.width;
+                assert!(cut < 0.5 && seen.width > wide * 0.9, "{ratio}: {seen:?}");
+                assert!(seen.x + seen.width <= SMALLEST.0, "{ratio}: {seen:?}");
+                // No part that has only room for dots, and the name stays.
+                let at = shown.iter().position(|t| t == mode).unwrap();
+                let tab = shown.iter().position(|t| t == "✕").unwrap();
+                let bar: Vec<_> = shown[tab + 1..at].iter().filter(|t| *t != "Pg").collect();
+                assert!(!bar.iter().any(|t| *t == "…"), "{ratio}: {bar:?}");
+                let start: String = bar[0].chars().take_while(|c| *c != '…').collect();
+                assert!(!start.is_empty() && name.starts_with(&start), "{bar:?}");
+                let seen = window.visible(bar[0]).expect("the name in view");
+                assert!(seen.width > 20.0, "{ratio}: {seen:?}");
             }
         }
     }
@@ -830,15 +1093,20 @@ impl Live {
     async fn run(&mut self, sql: &str, then_in: Result<Option<&str>, DbError>) {
         *self.server.current_database.lock().unwrap() =
             then_in.map(|database| database.map(str::to_string));
+        self.type_sql(sql).await;
+        let tab = self.tab;
+        let run = Message::Run { tab, script: true };
+        self.window.update(run).await;
+        assert!(!self.running(), "{sql} has an answer");
+    }
+
+    async fn type_sql(&mut self, sql: &str) {
         let tab = self.tab;
         let all = iced::widget::text_editor::Action::SelectAll;
         self.window.update(Message::Editor(tab, all)).await;
         let edit = iced::widget::text_editor::Edit::Paste(Arc::new(sql.to_string()));
         let edit = iced::widget::text_editor::Action::Edit(edit);
         self.window.update(Message::Editor(tab, edit)).await;
-        let run = Message::Run { tab, script: true };
-        self.window.update(run).await;
-        assert!(!self.running(), "{sql} has an answer");
     }
 
     fn running(&self) -> bool {

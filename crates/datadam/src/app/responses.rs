@@ -398,34 +398,46 @@ impl App {
                     self.animate(900);
                 }
             }
-            Response::EditDone { tab, edit, result } => {
+            Response::EditDone {
+                conn,
+                tab,
+                edit,
+                result,
+            } => {
                 let now = self.motion.now;
                 let was_delete = matches!(edit, datadam_core::domain::RowEdit::Delete { .. });
+                // Its tab can be closed by now, or another one in front.
+                let (database, table) = edit.table();
+                let label = self.label(&format!("{database}.{table}"), conn);
                 match result {
                     Ok(_) => {
                         let summary = edit.describe();
-                        self.log(summary.clone());
+                        self.log(format!("[{label}] {summary}"));
                         if was_delete {
                             self.confirm_delete = None;
                             self.deleting = false;
                         } else if self.row_editor.as_ref().is_some_and(|e| e.tab == tab) {
                             self.row_editor = None;
                         }
-                        self.toast(ToastKind::Success, "Saved", summary);
+                        self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
                         self.handle_action(Action::ReloadData(tab));
                     }
                     Err(e) => {
-                        self.log(format!("Saving failed: {e}"));
+                        let what = if was_delete {
+                            "Delete failed"
+                        } else {
+                            "Saving failed"
+                        };
+                        self.log(format!("[{label}] {what}: {e}"));
                         if was_delete {
                             self.confirm_delete = None;
                             self.deleting = false;
-                            self.toast(ToastKind::Error, "Delete failed", e);
-                        } else if let Some(editor) = &mut self.row_editor
-                            && editor.tab == tab
-                        {
-                            editor.save_failed(e, now);
-                        } else {
-                            self.toast(ToastKind::Error, "Saving failed", e);
+                        }
+                        match &mut self.row_editor {
+                            Some(editor) if !was_delete && editor.tab == tab => {
+                                editor.save_failed(e, now);
+                            }
+                            _ => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
                         }
                     }
                 }

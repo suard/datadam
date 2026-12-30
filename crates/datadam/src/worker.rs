@@ -225,6 +225,7 @@ pub enum Response {
         answer: Answer,
     },
     EditDone {
+        conn: ConnId,
         tab: TabId,
         edit: RowEdit,
         result: Result<u64, String>,
@@ -929,7 +930,12 @@ async fn handle(req: Request, env: Env) -> Response {
                 Ok(c) => c.apply_edit(&edit).await.map_err(err),
                 Err(e) => Err(e),
             };
-            Response::EditDone { tab, edit, result }
+            Response::EditDone {
+                conn,
+                tab,
+                edit,
+                result,
+            }
         }
     }
 }

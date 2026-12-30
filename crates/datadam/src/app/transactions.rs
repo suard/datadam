@@ -122,11 +122,11 @@ impl App {
                     self.toast(
                         ToastKind::Error,
                         what,
-                        format!("{e}. The server rolled back the transaction."),
+                        format!("{label}: {e}. The server rolled back the transaction."),
                     );
                 } else {
                     self.log(format!("[{label}] {what}: {e}"));
-                    self.toast(ToastKind::Error, what, e);
+                    self.toast(ToastKind::Error, what, format!("{label}: {e}"));
                 }
             }
         }
@@ -172,7 +172,7 @@ impl App {
             self.toast(
                 ToastKind::Error,
                 "Transaction rolled back",
-                "The connection was lost; nothing of the open transaction was kept.",
+                format!("{label}: The connection was lost; nothing of it was kept."),
             );
         }
         match notice {
@@ -184,9 +184,7 @@ impl App {
                 self.toast(
                     ToastKind::Info,
                     "Transaction committed",
-                    format!(
-                        "{statement} commits implicitly, so the open transaction was committed."
-                    ),
+                    format!("{label}: {statement} commits implicitly."),
                 );
             }
             Some(TxNotice::RolledBack) => {
@@ -196,7 +194,7 @@ impl App {
                 self.toast(
                     ToastKind::Error,
                     "Transaction rolled back",
-                    "A statement failed (a deadlock, for one) and the server rolled back the open transaction.",
+                    format!("{label}: A statement failed (a deadlock, for one)."),
                 );
             }
             Some(TxNotice::Ended) => {
@@ -204,7 +202,7 @@ impl App {
                 self.toast(
                     ToastKind::Info,
                     "Transaction ended",
-                    "The server ended the open transaction (SET autocommit = 1 commits, for one).",
+                    format!("{label}: The server ended it (SET autocommit = 1 commits, for one)."),
                 );
             }
             None => {}
