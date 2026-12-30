@@ -1110,3 +1110,31 @@ async fn resizing_the_window_does_not_lose_the_place() {
         assert_eq!(desk.place("customer"), customer, "{width} wide");
     }
 }
+
+#[tokio::test]
+async fn the_keyboard_shows_on_every_block() {
+    let mut desk = Desk::drawing(mariadb()).await;
+    let blocks: Vec<(BlockId, String)> = {
+        let blocks = desk.relations().graph.blocks().iter();
+        blocks.map(|b| (b.id, format!("{:?}", b.content))).collect()
+    };
+    assert_eq!(blocks.len(), 4);
+    let themes = [iced::Theme::Light, iced::Theme::Dark];
+    let plain = themes.clone().map(|t| desk.window.pixels(&t, 1.0));
+    let mut seen = std::collections::HashSet::new();
+    // The start, the two on the right from top to bottom, and the customer.
+    let down = std::iter::repeat_n(Named::ArrowDown, 20);
+    let keys = [Named::ArrowLeft, Named::ArrowLeft, Named::ArrowRight];
+    for key in keys.into_iter().chain([Named::ArrowRight]).chain(down) {
+        desk.key(key).await;
+        let (id, _) = desk.relations().current().expect("in a block");
+        let place = desk.block(|b| b.id == id);
+        for (theme, plain) in themes.iter().zip(&plain) {
+            let now = desk.window.pixels(theme, 1.0);
+            let changed = now.part(place) != plain.part(place);
+            assert!(changed, "{id:?}, {theme}");
+        }
+        seen.insert(id);
+    }
+    assert_eq!(seen.len(), blocks.len(), "{blocks:?}");
+}

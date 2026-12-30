@@ -214,7 +214,9 @@ impl Looks {
                 SIZES.part(part)
             };
             let content = self.part(block, part, room, names);
-            let focused = self.focus == Some((block.id, Spot::Part(part)));
+            // Without a header the text shows that the keyboard is here.
+            let spot = if empty { Spot::Block } else { Spot::Part(part) };
+            let focused = self.focus == Some((block.id, spot));
             parts = parts.push(
                 container(center_y(content).padding(0))
                     .height(height)
