@@ -403,22 +403,24 @@ fn error<'a>(app: &App, depth: usize, msg: &str, since: Option<Instant>) -> Elem
     )
 }
 
-/// Content with a tooltip, but not while a menu is open: a tooltip is on top
-/// of everything, and it stays until the mouse moves.
-fn explained<'a>(
+/// Content with a tooltip, but not while a menu or a dialog is open: a tooltip
+/// is on top of everything, and it stays until the mouse moves.
+pub(super) fn explained<'a>(
     app: &App,
     content: impl Into<Element<'a, Message>>,
     explanation: impl text::IntoFragment<'a>,
     position: tooltip::Position,
 ) -> Element<'a, Message> {
-    if app.menu.is_some() {
+    if app.menu.is_some() || app.modal_open() {
         return content.into();
     }
     tooltip(content, tip(explanation), position).into()
 }
 
 pub fn tip<'a, M: 'a>(content: impl text::IntoFragment<'a>) -> Element<'a, M> {
-    container(text(content).size(style::size::SMALL))
+    // A name can be one very long word.
+    let content = text(content).wrapping(text::Wrapping::WordOrGlyph);
+    container(content.size(style::size::SMALL))
         .padding([4, 8])
         .max_width(600)
         .style(style::popup)

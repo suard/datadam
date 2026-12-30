@@ -121,5 +121,5 @@ fn a_cautious_dialog_always_names_the_connection() {
     let _ = app.update(Message::Run { tab, script: true });
     let mut ui = simulator(&app);
     assert!(ui.find("Change every row?").is_ok());
-    assert!(ui.find("⚠ You are about to change data on Shop.").is_ok());
+    assert!(ui.find("⚠ You are about to change data.").is_ok());
 }

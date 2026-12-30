@@ -67,7 +67,7 @@ impl App {
     }
 
     /// A dialog or confirmation is open: shortcuts for the main window wait.
-    pub(super) fn modal_open(&self) -> bool {
+    pub fn modal_open(&self) -> bool {
         self.dialog.is_some()
             || self.row_editor.is_some()
             || self.export_dialog.is_some()

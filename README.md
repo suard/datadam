@@ -103,6 +103,9 @@ page, put it in Applications, and do step 3 as well.
   `DELETE` without a `WHERE` asks for confirmation first, because it hits every row of its
   table. This is a guard against mistakes, not a security boundary: for real protection give
   the database user read-only grants.
+- **Always the connection in view**: a bar above every tab names the connection, the database, the
+  table and the server, with the mode when it is not *Normal*. Each tab has the connection's name
+  too, and so has every window that changes data.
 - **Database Navigator**: connection → databases → tables/views, loaded lazily when expanded.
   An icon shows the type of each connection: My (MySQL), Ma (MariaDB) or Pg (PostgreSQL).
   The + makes a new connection, as File > New connection does.

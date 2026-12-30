@@ -179,7 +179,7 @@ async fn deleting_with_an_open_transaction_asks_first() {
     assert!(
         s.shows("⚠ A transaction is still open. Its changes are lost unless you commit first.")
     );
-    assert!(s.shows("SQL: Shop · 1 statement"));
+    assert!(s.shows("SQL · Shop · 1 statement"));
 }
 
 #[tokio::test]
@@ -323,7 +323,7 @@ async fn saving_with_an_open_transaction_asks_first() {
     assert!(
         s.shows("⚠ A transaction is still open. Its changes are lost unless you commit first.")
     );
-    assert!(s.shows("SQL: Shop · 1 statement"));
+    assert!(s.shows("SQL · Shop · 1 statement"));
     s.assert_kept();
     assert_eq!(s.saved().name, "Shop");
     assert_eq!(s.password(), "secret");

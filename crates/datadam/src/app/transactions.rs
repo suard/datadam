@@ -88,10 +88,12 @@ impl App {
         result: Result<(), String>,
         in_transaction: Option<bool>,
     ) {
+        let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
+            return;
+        };
         let Some(t) = self.tab_mut(tab) else {
             return;
         };
-        let title = t.title.clone();
         let TabKind::Sql(s) = &mut t.kind else {
             return;
         };
@@ -100,8 +102,8 @@ impl App {
         let verb = if commit { "Committed" } else { "Rolled back" };
         match result {
             Ok(()) => {
-                self.log(format!("[{title}] {verb}"));
-                self.toast(ToastKind::Success, verb, title);
+                self.log(format!("[{label}] {verb}"));
+                self.toast(ToastKind::Success, verb, label);
             }
             Err(e) => {
                 let what = if commit {
@@ -111,7 +113,7 @@ impl App {
                 };
                 if rolled_back {
                     self.log(format!(
-                        "[{title}] {what}: {e}; the server rolled back the transaction"
+                        "[{label}] {what}: {e}; the server rolled back the transaction"
                     ));
                     self.toast(
                         ToastKind::Error,
@@ -119,7 +121,7 @@ impl App {
                         format!("{e}. The server rolled back the transaction."),
                     );
                 } else {
-                    self.log(format!("[{title}] {what}: {e}"));
+                    self.log(format!("[{label}] {what}: {e}"));
                     self.toast(ToastKind::Error, what, e);
                 }
             }
@@ -135,13 +137,13 @@ impl App {
         lost: bool,
         in_transaction: Option<bool>,
     ) {
-        let Some(dialect) = self.tab(tab).map(|t| self.dialect(t.conn)) else {
+        let Some(t) = self.tab(tab) else {
             return;
         };
+        let (dialect, label) = (self.dialect(t.conn), self.tab_label(t));
         let Some(t) = self.tab_mut(tab) else {
             return;
         };
-        let title = t.title.clone();
         let TabKind::Sql(s) = &mut t.kind else {
             return;
         };
@@ -161,7 +163,7 @@ impl App {
         };
         if lost && was_open {
             self.log(format!(
-                "[{title}] The connection was lost: the open transaction was rolled back"
+                "[{label}] The connection was lost: the open transaction was rolled back"
             ));
             self.toast(
                 ToastKind::Error,
@@ -173,7 +175,7 @@ impl App {
             Some(TxNotice::ImplicitCommit { statement }) => {
                 let statement = one_line(&statement, 60);
                 self.log(format!(
-                    "[{title}] {statement} committed the open transaction"
+                    "[{label}] {statement} committed the open transaction"
                 ));
                 self.toast(
                     ToastKind::Info,
@@ -185,7 +187,7 @@ impl App {
             }
             Some(TxNotice::RolledBack) => {
                 self.log(format!(
-                    "[{title}] A statement failed and the server rolled back the open transaction"
+                    "[{label}] A statement failed and the server rolled back the open transaction"
                 ));
                 self.toast(
                     ToastKind::Error,
@@ -194,7 +196,7 @@ impl App {
                 );
             }
             Some(TxNotice::Ended) => {
-                self.log(format!("[{title}] The server ended the open transaction"));
+                self.log(format!("[{label}] The server ended the open transaction"));
                 self.toast(
                     ToastKind::Info,
                     "Transaction ended",

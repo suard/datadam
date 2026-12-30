@@ -2,6 +2,8 @@
 //! connection. Each script here means something else in MySQL, so a call site
 //! that forgets the dialect makes its test fail.
 
+mod window;
+
 use datadam::app::{
     Action, App, MainPane, Menu, Message, OpenMenu, SqlTab, StructureView, TabKind,
 };
@@ -13,6 +15,8 @@ use datadam_core::domain::{
 use datadam_core::ports::Database;
 use datadam_core::testing::FakeDatabase;
 use datadam_core::usecase::transaction::Transaction;
+use iced::{Point, Rectangle, Size};
+use window::Window;
 
 /// An app connected to PostgreSQL in `mode`, with a SQL tab holding `sql`.
 fn sql_app(mode: ConnectionMode, sql: &str) -> (App, ConnId, u64) {
@@ -174,32 +178,15 @@ fn an_export_of_a_query_quotes_its_made_up_table() {
 #[test]
 fn the_ddl_view_colours_what_postgres_reads() {
     let same_picture = |ddl: &str| {
-        let hash = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ddl-view");
-        for file in std::fs::read_dir(env!("CARGO_TARGET_TMPDIR")).unwrap() {
-            let path = file.unwrap().path();
-            if path
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("ddl-view")
-            {
-                std::fs::remove_file(path).unwrap();
-            }
-        }
-        // The first picture is saved, the second compared with it.
-        let same = [DriverKind::MySql, DriverKind::Postgres].map(|kind| {
-            let app = ddl_view(kind, ddl);
-            let mut ui = iced_test::Simulator::with_size(
-                datadam::ui::style::settings(),
-                (800.0, 500.0),
-                app.view(),
-            );
-            ui.find("Copy DDL").expect("the DDL view");
-            let picture = ui.snapshot(&iced::Theme::Dark).unwrap();
-            picture.matches_hash(&hash).unwrap()
+        let [mysql, postgres] = [DriverKind::MySql, DriverKind::Postgres].map(|kind| {
+            let mut window = Window::new(ddl_view(kind, ddl), (800.0, 500.0));
+            let button = window.bounds("Copy DDL").expect("the DDL view");
+            // Only the DDL: the bar above it names the type of the connection.
+            let top = button.y + button.height + 8.0;
+            let view = Rectangle::new(Point::new(0.0, top), Size::new(800.0, 500.0 - top));
+            window.pixels(&iced::Theme::Dark, 1.0).part(view)
         });
-        same[0] && same[1]
+        mysql == postgres
     };
     assert!(
         same_picture("CREATE TABLE t (id int)"),

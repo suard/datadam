@@ -179,6 +179,21 @@ pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
+/// The connection's name in a [`tab`], weaker than the title before it.
+pub fn tab_name(active: bool) -> impl Fn(&Theme) -> text::Style {
+    move |theme| {
+        let palette = theme.extended_palette();
+        let (behind, title) = if active {
+            (palette.primary.weak.color, palette.primary.weak.text)
+        } else {
+            (palette.background.base.color, palette.background.base.text)
+        };
+        text::Style {
+            color: Some(super::anim::mix(behind, title, 0.85)),
+        }
+    }
+}
+
 /// Flat button for menu entries and other list items: only a background on hover.
 pub fn flat(theme: &Theme, status: button::Status) -> button::Style {
     let palette = theme.extended_palette();
@@ -523,27 +538,6 @@ pub fn caution_button(theme: &Theme, status: button::Status) -> button::Style {
         text_color: Color::WHITE,
         ..base
     }
-}
-
-/// Small badge showing a connection's mode, `None` for normal connections.
-pub fn mode_badge<'a, M: 'a>(
-    mode: datadam_core::domain::ConnectionMode,
-) -> Option<iced::Element<'a, M>> {
-    use datadam_core::domain::ConnectionMode;
-    let (label, color) = match mode {
-        ConnectionMode::Normal => return None,
-        ConnectionMode::ReadOnly => ("🔒 read only", None),
-        ConnectionMode::Cautious => ("⚠ cautious", Some(caution_color())),
-    };
-    Some(
-        iced::widget::text(label)
-            .size(size::SMALL)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .style(move |theme: &Theme| text::Style {
-                color: Some(color.unwrap_or_else(|| weak_color(theme))),
-            })
-            .into(),
-    )
 }
 
 /// Background of a selected result cell.

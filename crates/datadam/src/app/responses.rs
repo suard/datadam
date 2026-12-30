@@ -356,6 +356,7 @@ impl App {
             Response::Structure(tab, result) => {
                 let now = self.motion.now;
                 let active = self.active_tab == Some(tab);
+                let label = self.tab(tab).map(|t| self.tab_label(t));
                 let mut failed = None;
                 if let Some(t) = self.tab_mut(tab)
                     && let TabKind::Data(d) = &mut t.kind
@@ -377,13 +378,13 @@ impl App {
                             Load::Ready(v)
                         }
                         Err(e) => {
-                            failed = Some((t.title.clone(), e.clone()));
+                            failed = Some(e.clone());
                             Load::Failed(e)
                         }
                     };
                 }
-                if let Some((title, e)) = failed {
-                    self.toast(ToastKind::Error, format!("Loading {title} failed"), e);
+                if let (Some(label), Some(e)) = (label, failed) {
+                    self.toast(ToastKind::Error, format!("Loading {label} failed"), e);
                 }
                 self.animate(600);
             }
@@ -439,10 +440,12 @@ impl App {
                 self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
                 let now = self.motion.now;
                 let active = self.active_tab == Some(tab);
+                let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
+                    return;
+                };
                 let Some(t) = self.tab_mut(tab) else {
                     return;
                 };
-                let title = t.title.clone();
                 t.unseen = !active;
                 // A data tab in view shows its new rows itself (e.g. after a
                 // sort click), so a success toast would only be noise.
@@ -476,10 +479,10 @@ impl App {
                         query.set_results(sets);
                         query.error = None;
                         (
-                            format!("[{title}] {n} statement(s) executed in {ms} ms"),
+                            format!("[{label}] {n} statement(s) executed in {ms} ms"),
                             (
                                 ToastKind::Success,
-                                format!("Done: {title}"),
+                                format!("Done: {label}"),
                                 format!("{n} statement(s) · {summary} · {ms} ms"),
                             ),
                         )
@@ -488,8 +491,8 @@ impl App {
                         query.error = Some(e.clone());
                         query.set_results(Vec::new());
                         (
-                            format!("[{title}] Error: {e}"),
-                            (ToastKind::Error, format!("Failed: {title}"), e),
+                            format!("[{label}] Error: {e}"),
+                            (ToastKind::Error, format!("Failed: {label}"), e),
                         )
                     }
                 };

@@ -61,14 +61,6 @@ impl App {
             } => {
                 let database =
                     database.or_else(|| self.config.get(conn).and_then(|c| c.default_schema()));
-                let title = format!(
-                    "SQL: {}{}",
-                    self.conn_name(conn),
-                    database
-                        .as_ref()
-                        .map(|d| format!(" / {d}"))
-                        .unwrap_or_default()
-                );
                 let split = pane_grid::State::with_configuration(Configuration::Split {
                     axis: Axis::Horizontal,
                     ratio: 0.4,
@@ -77,7 +69,7 @@ impl App {
                 });
                 self.open_tab(
                     conn,
-                    title,
+                    "SQL".into(),
                     TabKind::Sql(SqlTab {
                         editor: text_editor::Content::with_text(&sql),
                         database,
