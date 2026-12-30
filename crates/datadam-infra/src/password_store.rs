@@ -22,15 +22,32 @@ const KEY_ACCOUNT: &str = "passwords-key";
 
 /// Text items in a keychain, by account name.
 pub trait KeychainItems: Send + Sync {
-    /// Asks nothing.
-    fn exists(&self, account: &str) -> Result<bool, SecretError>;
-    /// May ask. `None` only when there certainly is no such item.
-    fn read(&self, account: &str) -> Result<Option<String>, SecretError>;
-    /// Makes the item, in place of one that is there. Asks nothing.
+    /// The item as it is now. Asks nothing. `None` only when there certainly is
+    /// no such item.
+    fn find(&self, account: &str) -> Result<Option<Arc<dyn KeychainItem>>, SecretError>;
+    /// Makes the item, in place of one that is there. Asks nothing, unless the
+    /// keychain is locked.
     fn write(&self, account: &str, text: &str) -> Result<(), SecretError>;
     /// Asks nothing; a missing item is fine. An item that is still there
     /// afterwards is an error.
     fn remove(&self, account: &str) -> Result<(), SecretError>;
+
+    /// Asks nothing.
+    fn exists(&self, account: &str) -> Result<bool, SecretError> {
+        Ok(self.find(account)?.is_some())
+    }
+}
+
+/// One item, as it was found. When another program changes it or makes it
+/// again, this does not become the new one. Do not keep it longer than needed:
+/// until it is dropped, macOS may not show this program the new item.
+pub trait KeychainItem: Send + Sync {
+    /// May ask.
+    fn read(&self) -> Result<String, SecretError>;
+    /// Whether it is still there, unchanged. Asks nothing.
+    fn is_current(&self) -> Result<bool, SecretError>;
+    /// Removes it if it is still there, unchanged. Asks nothing.
+    fn remove(&self) -> Result<(), SecretError>;
 }
 
 /// The [`SecretStore`] with one keychain item for all passwords.
@@ -51,7 +68,18 @@ enum Found {
     Malformed,
 }
 
-type Question = OnceLock<Result<Found, SecretError>>;
+/// What the keychain said, and the item that said it.
+#[derive(Clone)]
+struct Answer {
+    found: Found,
+    /// `None` when there is no item, or when the key comes from memory.
+    item: Option<Arc<dyn KeychainItem>>,
+}
+
+type Question = OnceLock<Result<Answer, SecretError>>;
+
+/// How often something may change under our hands before we give up.
+const TRIES: usize = 4;
 
 #[derive(Default)]
 struct KeyState {
@@ -114,20 +142,28 @@ impl EncryptedStore {
 
     /// The key from memory if `fits` accepts it, and else from the keychain.
     /// Everyone who needs it at the same time shares one question.
-    fn find_key(&self, fits: impl Fn(&Key) -> bool) -> Result<Found, SecretError> {
+    fn find_key(&self, fits: impl Fn(&Key) -> bool) -> Result<Answer, SecretError> {
         let question = {
             let mut state = lock(&self.key);
             if let Some(key) = state.known.as_ref().filter(|key| fits(key)) {
-                return Ok(Found::Key(key.clone()));
+                return Ok(Answer {
+                    found: Found::Key(key.clone()),
+                    item: None,
+                });
             }
             state.question.get_or_insert_default().clone()
         };
         let answer = question.get_or_init(|| {
-            Ok(match self.items.read(KEY_ACCOUNT)? {
-                None => Found::Nothing,
-                Some(text) => {
-                    Key::parse(&text).map_or(Found::Malformed, |key| Found::Key(Arc::new(key)))
-                }
+            let Some((text, item)) = self.read_item(KEY_ACCOUNT)? else {
+                return Ok(Answer {
+                    found: Found::Nothing,
+                    item: None,
+                });
+            };
+            let found = Key::parse(&text).map_or(Found::Malformed, |key| Found::Key(Arc::new(key)));
+            Ok(Answer {
+                found,
+                item: Some(item),
             })
         });
         let mut state = lock(&self.key);
@@ -138,7 +174,7 @@ impl EncryptedStore {
             .is_some_and(|open| Arc::ptr_eq(open, &question))
         {
             state.question = None;
-            match answer {
+            match answer.as_ref().map(|answer| &answer.found) {
                 Ok(Found::Key(key)) => state.known = Some(key.clone()),
                 Ok(Found::Nothing | Found::Malformed) => state.known = None,
                 Err(_) => {}
@@ -147,12 +183,31 @@ impl EncryptedStore {
         answer.clone()
     }
 
+    /// Reads an item. When it is replaced during the question, reads the new one.
+    fn read_item(
+        &self,
+        account: &str,
+    ) -> Result<Option<(String, Arc<dyn KeychainItem>)>, SecretError> {
+        let mut tries = 1;
+        loop {
+            let Some(item) = self.items.find(account)? else {
+                return Ok(None);
+            };
+            match item.read() {
+                Ok(text) => return Ok(Some((text, item))),
+                Err(_) if tries < TRIES && !item.is_current()? => tries += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Makes a key and checks that the keychain has it. Only for when there
     /// certainly is no usable one: a new key makes the old passwords useless.
     fn make_key(&self) -> Result<Arc<Key>, SecretError> {
         let key = Arc::new(Key::random()?);
         self.items.write(KEY_ACCOUNT, &key.text)?;
-        if self.items.read(KEY_ACCOUNT)?.as_ref() != Some(&key.text) {
+        let kept = self.read_item(KEY_ACCOUNT)?;
+        if kept.is_none_or(|(text, _)| text != key.text) {
             return Err(SecretError::Other(
                 "The keychain did not keep the key".into(),
             ));
@@ -184,7 +239,7 @@ impl EncryptedStore {
                 None if file.incomplete => return Err(SecretError::Lost),
                 None | Some(None) => return Ok(None),
             };
-            if let Found::Key(key) = self.find_key(|key| key.id == file.key_id)?
+            if let Found::Key(key) = self.find_key(|key| key.id == file.key_id)?.found
                 && key.id == file.key_id
             {
                 return key.open(id, entry).map(Some).ok_or(SecretError::Lost);
@@ -197,72 +252,101 @@ impl EncryptedStore {
         }
     }
 
-    /// Writes the password to the file, checks it, and removes the old item.
-    /// Does nothing when a later request changed the password. A `moving`
-    /// password comes from the old item, so it is outdated when that is gone.
-    fn save(
-        &self,
-        id: ConnId,
-        password: &str,
-        number: u64,
-        moving: bool,
-    ) -> Result<(), SecretError> {
-        let path = self.path()?;
+    /// The key for a save, or why there is none.
+    fn key_for_saving(&self) -> Result<Answer, SecretError> {
         // Before a question that would be for nothing.
-        if password_file::read(path)? == Contents::Newer {
+        if password_file::read(self.path()?)? == Contents::Newer {
             return Err(newer());
         }
-        let mut found = self.find_key(|_| true)?;
-        let mut asked_again = false;
+        self.find_key(|_| true)
+    }
+
+    /// Writes the password to the file, checks it, and removes the old item.
+    /// Not a newer one that version 0.3.0 made since: that one wins. Does
+    /// nothing when a later request changed the password.
+    fn save(&self, save: Save, mut answer: Answer) -> Result<(), SecretError> {
+        let Save { id, old, .. } = save;
+        let path = self.path()?;
+        let mut tries = 1;
         loop {
             let locked = password_file::lock(path)?;
-            if self.overtaken(id, number) || moving && !self.items.exists(&account(id))? {
+            if self.overtaken(id, save.number) {
+                return Ok(());
+            }
+            if let (true, Some(old)) = (save.moving, old)
+                && !old.is_current()?
+            {
+                // What was read is outdated.
                 return Ok(());
             }
             let contents = password_file::read(path)?;
             if contents == Contents::Newer {
                 return Err(newer());
             }
-            let key_is_there = self.items.exists(KEY_ACCOUNT)?;
-            let changed = key_is_there == matches!(found, Found::Nothing);
-            let fits = match (&found, &contents) {
-                (Found::Key(key), Contents::Usable(file)) => key.id == file.key_id,
-                (_, Contents::Usable(_)) => false,
-                _ => true,
+            let fits = matches!((&answer.found, &contents),
+                (Found::Key(key), Contents::Usable(file)) if key.id == file.key_id);
+            // An answer can be outdated: another Datadam may have made a key
+            // during the question. A key from memory is only good for the file
+            // that has it; a new file needs the key that is in the keychain now.
+            let certain = match &answer {
+                Answer {
+                    item: None,
+                    found: Found::Key(_),
+                } => fits && self.items.exists(KEY_ACCOUNT)?,
+                Answer { item: None, .. } => !self.items.exists(KEY_ACCOUNT)?,
+                Answer {
+                    item: Some(item), ..
+                } => item.is_current()?,
             };
-            if !asked_again && (changed || !fits) {
-                // Another Datadam may have made a key since. The lock is not
-                // held during a question.
+            if !certain {
+                // The lock is not held during a question.
                 drop(locked);
-                asked_again = true;
-                found = self.find_key(|_| false)?;
+                if tries == TRIES {
+                    return Err(SecretError::Other(
+                        "The key in the keychain keeps changing".into(),
+                    ));
+                }
+                tries += 1;
+                // Until the old item is dropped, a new one may not be found.
+                drop(answer);
+                answer = self.find_key(|_| false)?;
                 continue;
             }
-            if changed {
-                return Err(SecretError::Other(
-                    "The key in the keychain keeps changing".into(),
-                ));
-            }
-            let key = match &found {
+            let key = match &answer.found {
                 Found::Key(key) => key.clone(),
                 Found::Nothing | Found::Malformed => self.make_key()?,
             };
             let mut file = match contents {
                 Contents::Usable(file) if fits => file,
                 // A key without a file had one before.
-                Contents::Missing => PasswordFile::new(&key.id, key_is_there),
+                Contents::Missing => {
+                    PasswordFile::new(&key.id, !matches!(answer.found, Found::Nothing))
+                }
                 _ => {
                     password_file::set_aside(path)?;
                     PasswordFile::new(&key.id, true)
                 }
             };
-            file.passwords.insert(id, Some(key.seal(id, password)?));
+            file.passwords
+                .insert(id, Some(key.seal(id, save.password)?));
             file.write(path)?;
-            check(path, &key, id, password)?;
+            check(path, &key, id, save.password)?;
             // Under the lock, so that no other Datadam still moves it.
-            return self.items.remove(&account(id));
+            return old.map_or(Ok(()), |old| old.remove());
         }
     }
+}
+
+/// A password that goes to the file.
+#[derive(Clone, Copy)]
+struct Save<'a> {
+    id: ConnId,
+    password: &'a str,
+    number: u64,
+    /// The item to remove: the one that was there when the request started.
+    old: Option<&'a dyn KeychainItem>,
+    /// Whether the password comes from `old`.
+    moving: bool,
 }
 
 impl SecretStore for EncryptedStore {
@@ -272,20 +356,39 @@ impl SecretStore for EncryptedStore {
         let old = account(id);
         // An old item beside an entry means that someone went back to 0.3.0
         // and saved a newer password there.
-        if self.items.exists(&old)?
-            && let Some(password) = self.items.read(&old)?
-        {
-            if let Err(e) = self.save(id, &password, number, true) {
-                eprintln!("Saved password {id} stays in its own keychain item for now: {e}");
+        if self.items.exists(&old)? {
+            // The question for the key comes first. The other way around, the
+            // old item could change while that one is open.
+            let answer = self.key_for_saving();
+            if let Some((password, item)) = self.read_item(&old)? {
+                let save = Save {
+                    id,
+                    password: &password,
+                    number,
+                    old: Some(&*item),
+                    moving: true,
+                };
+                if let Err(e) = answer.and_then(|answer| self.save(save, answer)) {
+                    eprintln!("Saved password {id} stays in its own keychain item for now: {e}");
+                }
+                return Ok(Some(password));
             }
-            return Ok(Some(password));
         }
         self.read_entry(path, id)
     }
 
     fn set(&self, id: ConnId, password: &str) -> Result<(), SecretError> {
+        self.path()?;
         let number = self.start(id, true);
-        self.save(id, password, number, false)
+        let old = self.items.find(&account(id))?;
+        let save = Save {
+            id,
+            password,
+            number,
+            old: old.as_deref(),
+            moving: false,
+        };
+        self.save(save, self.key_for_saving()?)
     }
 
     /// Never needs the key, so it never asks.
@@ -293,9 +396,12 @@ impl SecretStore for EncryptedStore {
         let path = self.path()?;
         self.start(id, true);
         let locked = password_file::lock(path);
+        // The entry first: the old item can be newer, so stopping halfway leaves
+        // the newest password, not an older one.
+        let entry = locked.as_ref().map_err(SecretError::clone);
+        let entry = entry.and_then(|_| remove_entry(path, id));
         let old = self.items.remove(&account(id));
-        let entry = locked.and_then(|_locked| remove_entry(path, id));
-        old.and(entry)
+        entry.and(old)
     }
 }
 
@@ -350,23 +456,38 @@ mod tests {
     use crate::testing::TempDir;
 
     /// A keychain in memory. Reading is what macOS asks a question for.
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Shared>);
+
     #[derive(Default)]
-    struct Fake {
+    struct Shared {
         state: Mutex<State>,
         changed: Condvar,
     }
 
     #[derive(Default)]
     struct State {
-        items: HashMap<String, String>,
+        /// The texts, each with a number of its own.
+        items: HashMap<String, (u64, String)>,
+        made: u64,
+        /// The accounts that were looked up, in order.
+        finds: Vec<String>,
         /// The accounts that were read, in order.
         reads: Vec<String>,
         refuse: bool,
+        /// The program is killed after it removed an item.
+        die_after_remove: bool,
         /// The account whose question stays open.
         hold: Option<String>,
-        /// The call, e.g. `read passwords-key`, and how many of them go well
-        /// before one fails.
-        fail: Option<(String, usize)>,
+        /// The call that fails, e.g. `read passwords-key`.
+        fail: Option<String>,
+    }
+
+    /// An item as it was found, by its number.
+    struct FakeItem {
+        keychain: Fake,
+        account: String,
+        number: u64,
     }
 
     fn refused() -> SecretError {
@@ -375,23 +496,23 @@ mod tests {
 
     impl Fake {
         fn state(&self) -> MutexGuard<'_, State> {
-            lock(&self.state)
+            lock(&self.0.state)
         }
 
         fn item(&self, account: &str) -> Option<String> {
-            self.state().items.get(account).cloned()
+            self.state().items.get(account).map(|item| item.1.clone())
         }
 
         fn put(&self, account: &str, text: &str) {
-            self.state().items.insert(account.into(), text.into());
+            self.state().put(account, text);
         }
 
         fn take_reads(&self) -> Vec<String> {
             std::mem::take(&mut self.state().reads)
         }
 
-        fn fail(&self, call: &str, after: usize) {
-            self.state().fail = Some((call.into(), after));
+        fn fail(&self, call: &str) {
+            self.state().fail = Some(call.into());
         }
 
         /// Leaves the question for this item open until `release`.
@@ -410,73 +531,108 @@ mod tests {
 
         fn release(&self) {
             self.state().hold = None;
-            self.changed.notify_all();
+            self.0.changed.notify_all();
         }
     }
 
     impl State {
-        fn call(&mut self, name: &str, account: &str) -> Result<(), SecretError> {
-            match &mut self.fail {
-                Some((call, after)) if *call == format!("{name} {account}") => {
-                    if *after == 0 {
-                        return Err(refused());
-                    }
-                    *after -= 1;
-                    Ok(())
-                }
-                _ => Ok(()),
+        fn put(&mut self, account: &str, text: &str) {
+            self.made += 1;
+            self.items.insert(account.into(), (self.made, text.into()));
+        }
+
+        fn remove(&mut self, account: &str) {
+            self.items.remove(account);
+            assert!(!self.die_after_remove, "killed");
+        }
+
+        fn call(&self, name: &str, account: &str) -> Result<(), SecretError> {
+            if self.fail.as_deref() == Some(&format!("{name} {account}")) {
+                return Err(refused());
             }
+            Ok(())
         }
     }
 
     impl KeychainItems for Fake {
-        fn exists(&self, account: &str) -> Result<bool, SecretError> {
+        fn find(&self, account: &str) -> Result<Option<Arc<dyn KeychainItem>>, SecretError> {
             let mut state = self.state();
-            state.call("exists", account)?;
-            Ok(state.items.contains_key(account))
-        }
-
-        fn read(&self, account: &str) -> Result<Option<String>, SecretError> {
-            let mut state = self.state();
-            state.call("read", account)?;
-            // As it was when the question came.
-            let Some(text) = state.items.get(account).cloned() else {
+            state.call("find", account)?;
+            state.finds.push(account.into());
+            let Some((number, _)) = state.items.get(account) else {
                 return Ok(None);
             };
-            state.reads.push(account.into());
-            let held = |state: &mut State| state.hold.as_deref() == Some(account);
-            let state = self.changed.wait_while(state, held).unwrap();
-            if state.refuse {
-                return Err(refused());
-            }
-            Ok(Some(text))
+            Ok(Some(Arc::new(FakeItem {
+                keychain: self.clone(),
+                account: account.into(),
+                number: *number,
+            })))
         }
 
         fn write(&self, account: &str, text: &str) -> Result<(), SecretError> {
             let mut state = self.state();
             state.call("write", account)?;
-            state.items.insert(account.into(), text.into());
+            state.put(account, text);
             Ok(())
         }
 
         fn remove(&self, account: &str) -> Result<(), SecretError> {
             let mut state = self.state();
             state.call("remove", account)?;
-            state.items.remove(account);
+            state.remove(account);
+            Ok(())
+        }
+    }
+
+    impl FakeItem {
+        fn is_in(&self, state: &State) -> bool {
+            let item = state.items.get(&self.account);
+            item.is_some_and(|(number, _)| *number == self.number)
+        }
+    }
+
+    impl KeychainItem for FakeItem {
+        fn read(&self) -> Result<String, SecretError> {
+            let mut state = self.keychain.state();
+            state.call("read", &self.account)?;
+            if !self.is_in(&state) {
+                return Err(refused());
+            }
+            // As it was when the question came.
+            let text = state.items[&self.account].1.clone();
+            state.reads.push(self.account.clone());
+            let held = |state: &mut State| state.hold.as_ref() == Some(&self.account);
+            let state = self.keychain.0.changed.wait_while(state, held).unwrap();
+            if state.refuse {
+                return Err(refused());
+            }
+            Ok(text)
+        }
+
+        fn is_current(&self) -> Result<bool, SecretError> {
+            Ok(self.is_in(&self.keychain.state()))
+        }
+
+        fn remove(&self) -> Result<(), SecretError> {
+            let mut state = self.keychain.state();
+            state.call("remove", &self.account)?;
+            if self.is_in(&state) {
+                state.remove(&self.account);
+            }
             Ok(())
         }
     }
 
     struct Setup {
         dir: TempDir,
-        keychain: Arc<Fake>,
+        keychain: Fake,
     }
 
     impl Setup {
         fn new() -> Self {
             Self {
                 dir: TempDir::new(),
-                keychain: Arc::default(),
+                keychain: Fake::default(),
             }
         }
 
@@ -497,7 +653,7 @@ mod tests {
 
         /// A Datadam that starts now, and knows no key yet.
         fn start(&self) -> EncryptedStore {
-            EncryptedStore::at(Some(self.path()), self.keychain.clone())
+            EncryptedStore::at(Some(self.path()), Arc::new(self.keychain.clone()))
         }
 
         fn file(&self) -> serde_json::Value {
@@ -578,9 +734,9 @@ mod tests {
 
     #[test]
     fn without_a_folder_there_is_no_store() {
-        let keychain = Arc::new(Fake::default());
+        let keychain = Fake::default();
         keychain.put("connection-1", "old");
-        let store = EncryptedStore::at(None, keychain.clone());
+        let store = EncryptedStore::at(None, Arc::new(keychain.clone()));
         let unavailable = |e| matches!(e, SecretError::Unavailable(_));
         assert!(store.get(1).is_err_and(unavailable));
         assert!(store.set(1, "x").is_err_and(unavailable));
@@ -673,16 +829,16 @@ mod tests {
     #[test]
     fn a_move_that_stops_halfway_keeps_the_password() {
         let in_the_way = |setup: &Setup| setup.dir.path().join("passwords.json.tmp");
-        for (call, after) in [
-            ("read passwords-key", 0),
-            ("write passwords-key", 0),
-            ("read passwords-key", 1),
-            ("file", 0),
-            ("remove connection-1", 0),
+        // There is no key yet, so reading it is the check of the new one.
+        for call in [
+            "write passwords-key",
+            "read passwords-key",
+            "file",
+            "remove connection-1",
         ] {
             let setup = Setup::new();
             setup.keychain.put("connection-1", "one");
-            setup.keychain.fail(call, after);
+            setup.keychain.fail(call);
             if call == "file" {
                 std::fs::create_dir(in_the_way(&setup)).unwrap();
             }
@@ -690,7 +846,6 @@ mod tests {
                 assert_eq!(setup.start().get(1), some("one"), "{call}");
                 let old = setup.keychain.item("connection-1");
                 assert_eq!(old.as_deref(), Some("one"), "{call}");
-                setup.keychain.fail(call, 0);
             }
             // And then it goes well.
             setup.keychain.state().fail = None;
@@ -705,7 +860,7 @@ mod tests {
     fn an_old_item_that_can_not_be_read_is_not_none() {
         let setup = Setup::with(&[(1, "one")]);
         setup.keychain.put("connection-1", "newer");
-        setup.keychain.fail("read connection-1", 0);
+        setup.keychain.fail("read connection-1");
         assert_eq!(setup.start().get(1), Err(refused()));
         assert_eq!(setup.keychain.item("connection-1").unwrap(), "newer");
     }
@@ -735,7 +890,7 @@ mod tests {
     fn a_save_whose_old_item_stays_is_an_error() {
         let setup = Setup::new();
         setup.keychain.put("connection-1", "old");
-        setup.keychain.fail("remove connection-1", 0);
+        setup.keychain.fail("remove connection-1");
         assert_eq!(setup.start().set(1, "new"), Err(refused()));
         assert_eq!(setup.start().delete(1), Err(refused()));
     }
@@ -896,10 +1051,10 @@ mod tests {
                 store.delete(1).unwrap();
                 setup.keychain.release();
                 let answer = request.join().unwrap();
-                let expected = if case == "save" {
-                    Ok(None)
-                } else {
-                    some("old")
+                // The key is asked for before the old item is read.
+                let expected = match case {
+                    "old item" => some("old"),
+                    _ => Ok(None),
                 };
                 assert_eq!(answer, expected, "{case}");
             });
@@ -993,6 +1148,217 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_old_item_made_during_the_question_stays() {
+        // Version 0.3.0 saves NEW while this one waits for an answer.
+        for (case, asked) in [
+            ("move", KEY_ACCOUNT),
+            ("move", "connection-1"),
+            ("save", KEY_ACCOUNT),
+        ] {
+            let setup = Setup::with(&[(2, "two")]);
+            setup.keychain.put("connection-1", "OLD");
+            setup.keychain.hold(asked);
+            let store = setup.start();
+            std::thread::scope(|scope| {
+                let request = scope.spawn(|| match case {
+                    "save" => store.set(1, "typed").map(|()| None),
+                    _ => store.get(1),
+                });
+                setup.keychain.wait_for_question(asked);
+                setup.keychain.put("connection-1", "NEW");
+                setup.keychain.release();
+                let answer = request.join().unwrap();
+                match (case, asked) {
+                    ("save", _) => assert_eq!(answer, Ok(None)),
+                    // The key is asked for first, so it reads the new one.
+                    (_, KEY_ACCOUNT) => assert_eq!(answer, some("NEW")),
+                    _ => assert_eq!(answer, some("OLD")),
+                }
+            });
+            assert_eq!(store.get(1), some("NEW"), "{case} {asked}");
+            assert_eq!(setup.start().get(1), some("NEW"), "{case} {asked}");
+            assert_eq!(setup.start().get(2), some("two"), "{case} {asked}");
+        }
+    }
+
+    #[test]
+    fn an_old_item_made_during_a_save_stays() {
+        let setup = Setup::with(&[(1, "one")]);
+        setup.keychain.hold(KEY_ACCOUNT);
+        let store = setup.start();
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| store.set(1, "typed"));
+            setup.keychain.wait_for_question(KEY_ACCOUNT);
+            setup.keychain.put("connection-1", "NEW");
+            setup.keychain.release();
+            request.join().unwrap().unwrap();
+        });
+        assert_eq!(setup.start().get(1), some("NEW"));
+    }
+
+    #[test]
+    fn a_refused_key_does_not_keep_an_old_password_from_being_used() {
+        let setup = Setup::with(&[(2, "two")]);
+        setup.keychain.put("connection-1", "one");
+        setup.keychain.fail("read passwords-key");
+        assert_eq!(setup.start().get(1), some("one"));
+        assert_eq!(setup.keychain.item("connection-1").unwrap(), "one");
+        let mut reads = setup.keychain.take_reads();
+        reads.retain(|read| read != KEY_ACCOUNT);
+        assert_eq!(reads, ["connection-1"]);
+    }
+
+    #[test]
+    fn a_removal_that_stops_halfway_leaves_no_older_password() {
+        let setup = Setup::with(&[(1, "outdated")]);
+        setup.keychain.put("connection-1", "newest");
+        // Killed right after the old item is gone.
+        setup.keychain.state().die_after_remove = true;
+        let store = setup.start();
+        let killed = std::thread::scope(|scope| scope.spawn(|| store.delete(1)).join());
+        assert!(killed.is_err());
+        setup.keychain.state().die_after_remove = false;
+        assert_eq!(setup.keychain.item("connection-1"), None);
+        assert_eq!(setup.start().get(1), Ok(None));
+    }
+
+    #[test]
+    fn a_removal_does_both_when_one_fails() {
+        let setup = Setup::with(&[(1, "outdated")]);
+        setup.keychain.put("connection-1", "newest");
+        setup.keychain.fail("remove connection-1");
+        assert_eq!(setup.start().delete(1), Err(refused()));
+        assert!(setup.file()["passwords"].get("1").is_none());
+        assert_eq!(setup.keychain.item("connection-1").unwrap(), "newest");
+
+        let setup = Setup::with(&[(1, "outdated")]);
+        setup.keychain.put("connection-1", "newest");
+        std::fs::create_dir(setup.dir.path().join("passwords.json.tmp")).unwrap();
+        assert!(setup.start().delete(1).is_err());
+        assert_eq!(setup.keychain.item("connection-1"), None);
+    }
+
+    #[test]
+    fn an_outdated_answer_does_not_replace_a_good_key() {
+        let setup = Setup::with(&[(1, "one")]);
+        setup.keychain.put(KEY_ACCOUNT, "nonsense");
+        let store = setup.start();
+        // The first save asks, and hears "malformed".
+        setup.keychain.hold(KEY_ACCOUNT);
+        std::thread::scope(|scope| {
+            let saves = [2, 3].map(|id| {
+                let store = &store;
+                scope.spawn(move || store.set(id, "typed"))
+            });
+            setup.keychain.wait_for_question(KEY_ACCOUNT);
+            // Another Datadam replaces the bad key and saves password 7.
+            let key = Key::random().unwrap();
+            let mut file = PasswordFile::new(&key.id, true);
+            file.passwords
+                .insert(7, Some(key.seal(7, "seven").unwrap()));
+            setup.keychain.put(KEY_ACCOUNT, &key.text);
+            file.write(&setup.path()).unwrap();
+            setup.keychain.release();
+            for save in saves {
+                save.join().unwrap().unwrap();
+            }
+            assert_eq!(setup.key(), key.text);
+        });
+        assert_eq!(setup.set_aside(), None);
+        assert_eq!(setup.start().get(7), some("seven"));
+        assert_eq!(setup.start().get(2), some("typed"));
+        assert_eq!(setup.start().get(3), some("typed"));
+    }
+
+    #[test]
+    fn a_question_that_was_already_open_does_not_settle_which_key_is_there() {
+        let setup = Setup::with(&[(1, "one")]);
+        setup.keychain.put(KEY_ACCOUNT, "nonsense");
+        let store = setup.start();
+        let good = Key::random().unwrap();
+        // Another thread has a question open, on the malformed text.
+        let open = Arc::<Question>::default();
+        let old = store.items.find(KEY_ACCOUNT).unwrap();
+        setup.keychain.put(KEY_ACCOUNT, &good.text);
+        let mut file = PasswordFile::new(&good.id, true);
+        file.passwords
+            .insert(7, Some(good.seal(7, "seven").unwrap()));
+        file.write(&setup.path()).unwrap();
+        let _ = open.set(Ok(Answer {
+            found: Found::Malformed,
+            item: old,
+        }));
+        lock(&store.key).question = Some(open);
+        store.set(2, "typed").unwrap();
+        assert_eq!(setup.key(), good.text);
+        assert_eq!(setup.start().get(7), some("seven"));
+        assert_eq!(setup.start().get(2), some("typed"));
+    }
+
+    #[test]
+    fn a_new_file_gets_the_key_that_is_in_the_keychain() {
+        for damaged in [false, true] {
+            let setup = Setup::with(&[(1, "one")]);
+            let store = setup.start();
+            store.get(1).unwrap();
+            // Another Datadam made another key, and then the file was lost.
+            setup
+                .keychain
+                .put(KEY_ACCOUNT, &Key::random().unwrap().text);
+            if damaged {
+                std::fs::write(setup.path(), "{ broken").unwrap();
+            } else {
+                std::fs::remove_file(setup.path()).unwrap();
+            }
+            store.set(2, "typed").unwrap();
+            assert_eq!(setup.start().get(2), some("typed"));
+            assert_eq!(setup.start().get(1), LOST);
+        }
+    }
+
+    #[test]
+    fn a_read_waits_for_a_datadam_that_writes_a_new_file() {
+        let setup = Setup::with(&[(1, "one")]);
+        let file = setup.bytes();
+        let writing = password_file::lock(&setup.path()).unwrap();
+        std::fs::remove_file(setup.path()).unwrap();
+        setup.keychain.state().finds.clear();
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| setup.start().get(1));
+            let looked = happens(|| {
+                let state = setup.keychain.state();
+                state.finds.iter().any(|find| find == KEY_ACCOUNT)
+            });
+            std::fs::write(setup.path(), file).unwrap();
+            drop(writing);
+            assert!(looked);
+            assert_eq!(request.join().unwrap(), some("one"));
+        });
+    }
+
+    #[test]
+    fn a_file_that_changes_during_the_question_is_read_again() {
+        let setup = Setup::with(&[(1, "one")]);
+        let before = setup.bytes();
+        // Another Datadam made a new key, and is about to write its file.
+        setup.keychain.state().items.clear();
+        std::fs::remove_file(setup.path()).unwrap();
+        setup.start().set(1, "two").unwrap();
+        let after = setup.bytes();
+        std::fs::write(setup.path(), before).unwrap();
+        setup.keychain.take_reads();
+        setup.keychain.hold(KEY_ACCOUNT);
+        let store = setup.start();
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| store.get(1));
+            setup.keychain.wait_for_question(KEY_ACCOUNT);
+            std::fs::write(setup.path(), after).unwrap();
+            setup.keychain.release();
+            assert_eq!(request.join().unwrap(), some("two"));
+        });
+    }
+
+    #[test]
     fn two_stores_on_one_file_lose_nothing() {
         let setup = Setup::new();
         for id in 0..40 {
@@ -1055,7 +1421,7 @@ mod tests {
         ] {
             let setup = Setup::new();
             setup.keychain.put("connection-1", PASSWORD);
-            setup.keychain.fail(call, 0);
+            setup.keychain.fail(call);
             errors.push(setup.start().set(1, PASSWORD).unwrap_err());
         }
         let setup = Setup::with(&[(1, PASSWORD)]);

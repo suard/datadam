@@ -112,9 +112,10 @@ give a row of questions about connections the human may not be using.
 
 - **Save:** write the entry, then remove an old item if there is one. If that removal fails, report
   that the password was not saved, because the old item would win.
-- **Remove** (connection deleted, *Save password* turned off, or an empty password): remove the old
-  item, then the entry. In an `incomplete` file the entry becomes `null`. Never needs the key, so
-  never asks. If either step fails, report it as now.
+- **Remove** (connection deleted, *Save password* turned off, or an empty password): remove the
+  entry, then the old item, which can be newer. So stopping halfway leaves the newest password, never
+  an older one. In an `incomplete` file the entry becomes `null`. Never needs the key, so never asks.
+  If one step fails, still do the other, and report it as now.
 - **The latest request wins.** A save or move that waited for a question looks, under the lock,
   whether the same connection was saved or removed in the meantime, and then writes nothing. So a
   deleted connection's password cannot come back.

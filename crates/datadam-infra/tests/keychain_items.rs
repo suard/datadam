@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use datadam_core::error::SecretError;
 use datadam_core::ports::SecretStore as _;
-use datadam_infra::password_store::KeychainItems as _;
+use datadam_infra::password_store::KeychainItems;
 use datadam_infra::{EncryptedStore, MacKeychain};
 use security_framework::os::macos::keychain::SecKeychain;
 
@@ -52,6 +52,11 @@ fn users_keychains() -> [String; 2] {
         .map(|list| run(Command::new("/usr/bin/security").args([list, "-d", "user"])))
 }
 
+fn read(keychain: &MacKeychain, account: &str) -> Result<Option<String>, SecretError> {
+    let item = keychain.find(account)?;
+    item.map(|item| item.read()).transpose()
+}
+
 // One test, because the switch for questions is for the whole process.
 #[test]
 fn items_of_another_program_go_without_a_question() {
@@ -72,19 +77,63 @@ fn items_of_another_program_go_without_a_question() {
     // Theirs: seen and removed, but not read.
     assert_eq!(keychain.exists("connection-1"), Ok(true));
     assert_eq!(keychain.exists("connection-2"), Ok(false));
-    assert!(keychain.read("connection-1").is_err());
+    assert!(read(&keychain, "connection-1").is_err());
     keychain.remove("connection-1").unwrap();
     assert_eq!(keychain.exists("connection-1"), Ok(false));
-    assert_eq!(keychain.read("connection-1"), Ok(None));
+    assert_eq!(read(&keychain, "connection-1"), Ok(None));
     keychain.remove("connection-1").unwrap();
 
     // Ours, also in place of theirs.
     add("passwords-key");
     for text in ["one", "twö"] {
         keychain.write("passwords-key", text).unwrap();
-        assert_eq!(keychain.read("passwords-key"), Ok(Some(text.into())));
+        assert_eq!(read(&keychain, "passwords-key"), Ok(Some(text.into())));
     }
     keychain.remove("passwords-key").unwrap();
+
+    // An item that was found stays that one item, also when another program
+    // makes a new one with the same name within the same second.
+    let theirs = |args: &[&str]| {
+        let item = ["-s", "dev.datadam.datadam", "-a", "connection-1"];
+        security(&dir.0, &[args, &item[..], &[path]].concat());
+    };
+    let text = || {
+        let args = ["find-generic-password", "-s", "dev.datadam.datadam"];
+        let mut command = Command::new("/usr/bin/security");
+        let command = command.args(args).args(["-a", "connection-1", "-w", path]);
+        run(command.env("HOME", &dir.0)).trim_end().to_owned()
+    };
+    add("connection-1");
+    let found = keychain.find("connection-1").unwrap().unwrap();
+    assert_eq!(found.is_current(), Ok(true));
+    theirs(&["delete-generic-password"]);
+    assert_eq!(found.is_current(), Ok(false));
+    for _ in 0..5 {
+        add("connection-1");
+        assert_eq!(found.is_current(), Ok(false));
+        assert_eq!(found.remove(), Ok(()));
+        assert_eq!(text(), "theirs", "the new one stays");
+        theirs(&["delete-generic-password"]);
+    }
+    add("connection-1");
+    // macOS still gives the old one here, and that is not passed on.
+    assert!(keychain.find("connection-1").is_err());
+    drop(found);
+    let found = keychain.find("connection-1").unwrap().unwrap();
+    // The same when it is changed in place.
+    theirs(&["add-generic-password", "-U", "-w", "changed"]);
+    assert_eq!(found.is_current(), Ok(false));
+    assert_eq!(found.remove(), Ok(()));
+    assert_eq!(text(), "changed");
+    drop(found);
+    // Locking in between changes nothing.
+    let found = keychain.find("connection-1").unwrap().unwrap();
+    security(&dir.0, &["lock-keychain", path]);
+    security(&dir.0, &["unlock-keychain", "-p", "test", path]);
+    assert_eq!(found.is_current(), Ok(true));
+    assert_eq!(found.remove(), Ok(()));
+    drop(found);
+    assert_eq!(keychain.exists("connection-1"), Ok(false));
 
     // The store on top of it.
     let start = || {
@@ -103,14 +152,14 @@ fn items_of_another_program_go_without_a_question() {
 
     // A locked or missing keychain is an error, never "there is none".
     security(&dir.0, &["lock-keychain", path]);
-    assert!(keychain.read("passwords-key").is_err());
+    assert!(read(&keychain, "passwords-key").is_err());
     assert!(matches!(
         start().set(3, "x"),
         Err(SecretError::Unavailable(_))
     ));
     let missing = MacKeychain::at(dir.0.join("missing.keychain-db"));
     assert!(missing.exists("passwords-key").is_err());
-    assert!(missing.read("passwords-key").is_err());
+    assert!(read(&missing, "passwords-key").is_err());
     assert!(missing.write("passwords-key", "x").is_err());
 
     assert_eq!(users_keychains(), before);
