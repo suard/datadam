@@ -233,6 +233,12 @@ impl App {
                     state.fks.loaded(database, result);
                 }
             }
+            Response::SchemaLoaded {
+                conn,
+                round,
+                database,
+                result,
+            } => self.names_loaded(conn, round, &database, result),
             Response::RowLookup {
                 conn,
                 tab,
@@ -276,6 +282,7 @@ impl App {
                 for req in pending {
                     self.send(req);
                 }
+                self.load_names_for_tabs(id);
             }
             Response::NeedPassword(id, error) => {
                 let reason = error.to_string();
@@ -370,6 +377,7 @@ impl App {
                     Ok(v) => Load::Ready(v),
                     Err(e) => Load::Failed(e),
                 };
+                self.refresh_completion(id);
             }
             Response::Tables(id, db, result) => {
                 if let Err(e) = &result {
@@ -489,7 +497,11 @@ impl App {
                 t.unseen = !active;
                 if let (TabKind::Sql(s), Some(now)) = (&mut t.kind, session_database) {
                     s.session_database = now;
+                    self.load_names(tab);
                 }
+                let Some(t) = self.tab_mut(tab) else {
+                    return;
+                };
                 // A data tab in view shows its new rows itself (e.g. after a
                 // sort click), so a success toast would only be noise.
                 let quiet = active && matches!(t.kind, TabKind::Data(_));

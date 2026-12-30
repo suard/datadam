@@ -2,10 +2,12 @@
 //! machines over domain types. The iced app calls these and only turns the
 //! outcome into UI state; every rule here has its own unit tests.
 
+pub mod complete;
 pub mod fk_cache;
 pub mod passwords;
 pub mod row_graph;
 pub mod rows;
 pub mod run;
+pub mod schema_cache;
 pub mod transaction;
 pub mod update;

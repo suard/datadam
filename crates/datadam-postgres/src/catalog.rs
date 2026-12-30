@@ -3,8 +3,8 @@
 use std::str::FromStr;
 
 use datadam_core::domain::{
-    ColumnInfo, Dialect, EditValue, ForeignKey, IncomingKey, IndexInfo, TableInfo, TableKind,
-    TableProps, TableRelations, TableStructure,
+    ColumnInfo, Dialect, EditValue, ForeignKey, IncomingKey, IndexInfo, TableColumn, TableInfo,
+    TableKind, TableProps, TableRelations, TableStructure,
 };
 use datadam_core::error::DbError;
 
@@ -241,6 +241,37 @@ pub async fn foreign_keys(client: &PgClient, schema: &str) -> Result<Vec<Foreign
     let filter = format!("n.nspname = {} AND {DECLARED}", string(schema));
     let keys = keys_where(client, &filter).await?;
     Ok(keys.into_iter().map(|k| k.key).collect())
+}
+
+/// The columns of all tables and views in a schema.
+pub async fn table_columns(client: &PgClient, schema: &str) -> Result<Vec<TableColumn>, DbError> {
+    let sql = format!(
+        "SELECT c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), \
+         a.attnotnull, coalesce(a.attnum = ANY (k.conkey), false), \
+         pg_catalog.col_description(a.attrelid, a.attnum) \
+         FROM pg_catalog.pg_attribute a \
+         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_constraint k ON k.conrelid = c.oid AND k.contype = 'p' \
+         WHERE n.nspname = {} AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
+         AND a.attnum > 0 AND NOT a.attisdropped \
+         ORDER BY c.relname, a.attnum",
+        string(schema)
+    );
+    let rows = client.rows(&sql).await?.into_iter();
+    Ok(rows
+        .map(|row| {
+            let mut v = Values::new(row);
+            TableColumn {
+                table: v.text(),
+                name: v.text(),
+                column_type: v.text(),
+                nullable: !v.flag(),
+                primary: v.flag(),
+                comment: v.text(),
+            }
+        })
+        .collect())
 }
 
 pub async fn relations(

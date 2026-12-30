@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
     AppConfig, Blocked, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, ForeignKey, PeekRow,
-    Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableInfo,
-    TableProps, TableRelations, TableStructure, Version,
+    Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, Schema, ServerInfo, Settings,
+    TableColumn, TableInfo, TableProps, TableRelations, TableStructure, Version,
 };
 use crate::error::{ConfigError, DbError, SecretError, UpdateError};
 use crate::ports::{
@@ -182,6 +182,8 @@ pub struct FakeDatabase {
     pub referring: Answers<ReferringRows>,
     /// The calls of those three so far.
     pub lookups: Lookups,
+    /// The tables, columns and foreign keys it has in every database.
+    pub schema: Arc<Mutex<Schema>>,
 }
 
 impl Default for FakeDatabase {
@@ -222,6 +224,7 @@ impl FakeDatabase {
             referenced: Arc::default(),
             referring: Arc::default(),
             lookups: Arc::default(),
+            schema: Arc::default(),
         }
     }
 
@@ -242,7 +245,24 @@ impl Database for FakeDatabase {
     }
 
     async fn list_tables(&self, _database: &str) -> Result<Vec<TableInfo>, DbError> {
-        Ok(Vec::new())
+        let schema = self.schema.lock().unwrap();
+        let tables = schema.tables.iter().map(|t| TableInfo {
+            name: t.name.clone(),
+            kind: t.kind.clone(),
+            engine: None,
+            rows_estimate: t.rows,
+            comment: t.comment.clone(),
+        });
+        Ok(tables.collect())
+    }
+
+    async fn columns(&self, _database: &str) -> Result<Vec<TableColumn>, DbError> {
+        let schema = self.schema.lock().unwrap();
+        Ok(schema
+            .tables
+            .iter()
+            .flat_map(|t| t.columns.clone())
+            .collect())
     }
 
     async fn table_structure(
@@ -303,7 +323,7 @@ impl Database for FakeDatabase {
     }
 
     async fn foreign_keys(&self, _database: &str) -> Result<Vec<ForeignKey>, DbError> {
-        Ok(Vec::new())
+        Ok(self.schema.lock().unwrap().foreign_keys.clone())
     }
 
     async fn fetch_referenced(

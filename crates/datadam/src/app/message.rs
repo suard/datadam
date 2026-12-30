@@ -116,6 +116,8 @@ pub enum Message {
         tab: TabId,
         redo: bool,
     },
+    /// The list with suggestions in a tab's SQL editor.
+    Completion(TabId, CompletionMessage),
     Ddl(TabId, text_editor::Action),
     Run {
         tab: TabId,

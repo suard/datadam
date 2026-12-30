@@ -10,8 +10,8 @@ use async_trait::async_trait;
 
 use crate::domain::{
     AppConfig, Blocked, Cell, ConnId, ConnectionConfig, ForeignKey, PeekRow, Progress,
-    ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableInfo,
-    TableProps, TableRelations, TableStructure, Version,
+    ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableColumn,
+    TableInfo, TableProps, TableRelations, TableStructure, Version,
 };
 use crate::error::{ConfigError, DbError, SecretError, UpdateError};
 
@@ -65,6 +65,10 @@ pub trait Database: Send + Sync {
 
     /// All foreign keys declared in a database.
     async fn foreign_keys(&self, database: &str) -> Result<Vec<ForeignKey>, DbError>;
+
+    /// The columns of all tables and views of a database, those of one table in
+    /// its order.
+    async fn columns(&self, database: &str) -> Result<Vec<TableColumn>, DbError>;
 
     /// The row `key` refers to, with its columns; `None` when no row matches.
     /// Long values are cut like in the result grid. With a time limit it

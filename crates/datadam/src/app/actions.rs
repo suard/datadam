@@ -48,6 +48,7 @@ impl App {
                 for tab in tabs {
                     self.load_fks_for_tab(tab);
                 }
+                self.load_names_for_tabs(id);
             }
             Action::LoadTables(id, database) => {
                 let state = self.conns.entry(id).or_default();
@@ -83,10 +84,12 @@ impl App {
                         began: false,
                         ending: None,
                         session_database: SessionDatabase::default(),
+                        tables_changed: false,
                     }),
                 );
                 // Make sure the connection (and so the database list) is there.
                 self.start_connect(conn);
+                self.load_names_for_tabs(conn);
             }
             Action::OpenData {
                 conn,

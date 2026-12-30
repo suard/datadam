@@ -32,10 +32,12 @@ pub struct ConnState {
     pub tables_loaded: HashMap<String, Instant>,
     /// Foreign keys per database, loaded when a result needs them.
     pub fks: FkCache,
+    /// The names of tables and columns, for the suggestions in SQL editors.
+    pub schemas: SchemaCache,
     /// Primary and foreign keys per table (database, name), for the drawings
     /// of related rows.
     pub relations: HashMap<(String, String), TableRelations>,
-    /// Goes up when `fks` and `relations` are cleared, and never starts again.
+    /// Goes up when these three are cleared, and never starts again.
     /// An answer to what was asked in an earlier round is not kept.
     pub round: u64,
     /// Requests waiting for the connection to be established.
@@ -61,10 +63,11 @@ impl ConnState {
             || self.tables.values().any(|t| matches!(t, Load::Loading))
     }
 
-    /// Forgets the keys of tables, also those that are still on their way.
+    /// Forgets the keys and names of tables, also those that are still on their way.
     pub(super) fn forget_keys(&mut self) {
         self.fks.clear();
         self.relations.clear();
+        self.schemas.clear();
         self.round += 1;
     }
 
@@ -250,6 +253,8 @@ pub struct SqlTab {
     pub ending: Option<bool>,
     /// Where the session is when no database is chosen.
     pub session_database: SessionDatabase,
+    /// Tables were changed since their names were last loaded.
+    pub(super) tables_changed: bool,
 }
 
 pub struct DataTab {

@@ -36,7 +36,8 @@ pub(super) fn shortcut(
         _ => {}
     }
     match key {
-        keyboard::Key::Named(key::Named::Escape) => Some(Message::Escape),
+        // With Alt it asks for suggestions in the SQL editor.
+        keyboard::Key::Named(key::Named::Escape) if !modifiers.alt() => Some(Message::Escape),
         keyboard::Key::Named(
             named @ (key::Named::Tab
             | key::Named::ArrowUp
@@ -64,6 +65,7 @@ pub(super) fn shortcut(
 impl App {
     pub(super) fn pane_clicked(&mut self, pane: ActivePane) -> Task<Message> {
         self.pane = pane;
+        self.completion = None;
         Task::none()
     }
 
@@ -136,6 +138,7 @@ impl App {
             (at + 1) % order.len()
         };
         self.pane = order[next];
+        self.completion = None;
         let unfocus = iced::advanced::widget::operate(
             iced::advanced::widget::operation::focusable::unfocus(),
         );

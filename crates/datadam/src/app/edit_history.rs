@@ -79,25 +79,52 @@ impl EditHistory {
             after,
         };
         self.text = text;
-        self.undone.clear();
         let step = match self.done.back_mut() {
             Some(last) if self.open => last.join(step),
             _ => Some(step),
         };
+        self.undone.clear();
         if let Some(step) = step {
-            self.done.push_back(step);
-            if self.done.len() > MAX_STEPS {
-                self.done.pop_front();
-            }
+            self.push(step);
         }
         self.open = kind != Kind::Whole;
+    }
+
+    fn push(&mut self, step: Step) {
+        self.done.push_back(step);
+        if self.done.len() > MAX_STEPS {
+            self.done.pop_front();
+        }
+    }
+
+    /// Puts `with` in the place of a part of the text, as one step, and the
+    /// caret at `caret` in the new text. Undoing it brings the caret back to
+    /// where it is now.
+    pub fn insert(&mut self, content: &mut Content, range: Range<usize>, with: &str, caret: usize) {
+        let before = content.cursor();
+        let removed = self.text[range.clone()].to_string();
+        self.replace(content, range.clone(), with);
+        content.move_to(Cursor {
+            position: position_of(content, caret),
+            selection: None,
+        });
+        self.undone.clear();
+        self.push(Step {
+            at: range.start,
+            removed,
+            inserted: with.to_string(),
+            kind: Kind::Whole,
+            before,
+            after: content.cursor(),
+        });
     }
 
     /// Takes the last step back.
     pub fn undo(&mut self, content: &mut Content) {
         if let Some(step) = self.done.pop_back() {
             let range = step.at..step.at + step.inserted.len();
-            self.replace(content, range, &step.removed, step.before);
+            self.replace(content, range, &step.removed);
+            content.move_to(step.before);
             if step.before.selection.is_some() {
                 // What was selected, also when that was by word or by line:
                 // of those the cursor only knows where they were clicked.
@@ -114,12 +141,13 @@ impl EditHistory {
     pub fn redo(&mut self, content: &mut Content) {
         if let Some(step) = self.undone.pop() {
             let range = step.at..step.at + step.removed.len();
-            self.replace(content, range, &step.inserted, step.after);
+            self.replace(content, range, &step.inserted);
+            content.move_to(step.after);
             self.done.push_back(step);
         }
     }
 
-    fn replace(&mut self, content: &mut Content, range: Range<usize>, with: &str, cursor: Cursor) {
+    fn replace(&mut self, content: &mut Content, range: Range<usize>, with: &str) {
         self.open = false;
         let start = position_of(content, range.start);
         let end = position_of(content, range.end);
@@ -139,7 +167,6 @@ impl EditHistory {
             // ending. The right text matters more than the scroll position.
             *content = Content::with_text(&self.text);
         }
-        content.move_to(cursor);
     }
 }
 
@@ -288,6 +315,11 @@ mod tests {
 
         fn paste(&mut self, text: &str) {
             self.act(Action::Edit(Edit::Paste(Arc::new(text.into()))));
+        }
+
+        fn insert(&mut self, range: Range<usize>, with: &str, caret: usize) {
+            let content = &mut self.content;
+            self.history.insert(content, range, with, caret);
         }
 
         fn undo(&mut self) -> String {
@@ -478,5 +510,28 @@ mod tests {
                 assert_eq!(e.content.text(), last);
             }
         }
+    }
+
+    #[test]
+    fn an_inserted_suggestion_is_one_step_and_gives_the_caret_back() {
+        let mut e = Editor::new("é cou FROM");
+        e.act(Action::Move(Motion::DocumentStart));
+        for _ in 0..5 {
+            e.act(Action::Move(Motion::Right));
+        }
+        let at = |e: &Editor| offset_of(&e.content, e.content.cursor().position);
+        let start = "é ".len();
+        let caret = at(&e);
+        e.insert(start..start + 3, "COUNT()", start + 6);
+        assert_eq!(e.content.text(), "é COUNT() FROM");
+        assert_eq!(at(&e), start + 6);
+        e.typed("*");
+        assert_eq!(e.content.text(), "é COUNT(*) FROM");
+        e.undo();
+        assert_eq!(e.undo(), "é cou FROM");
+        assert_eq!(at(&e), caret);
+        assert!(e.content.selection().is_none());
+        assert_eq!(e.redo(), "é COUNT() FROM");
+        assert_eq!(at(&e), start + 6);
     }
 }

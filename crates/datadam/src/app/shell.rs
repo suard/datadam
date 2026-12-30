@@ -31,7 +31,9 @@ impl App {
     /// Closes the window on top: the last one that [`ui::view`] draws. One that
     /// is busy stays, and so does what is below it.
     pub(super) fn escape(&mut self) -> Task<Message> {
-        if self.confirm_discard.is_some() {
+        if self.completion.is_some() {
+            self.dismiss_completion();
+        } else if self.confirm_discard.is_some() {
             self.confirm_discard = None;
         } else if self.menu.is_some() {
             self.menu = None;
@@ -168,6 +170,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|d| matches!(d.test, TestState::Running))
             || self.updates.is_busy()
+            || self.completion.as_ref().is_some_and(|c| c.loading)
     }
 
     /// Keeps frames coming for a one-shot animation of `ms` milliseconds.

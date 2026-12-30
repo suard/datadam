@@ -625,6 +625,90 @@ fn the_guard_refuses_set_config() {
 }
 
 #[tokio::test]
+async fn columns_of_all_tables() {
+    const S: &str = "dd_columns";
+    let Some(conn) = schema(S).await else { return };
+    run(
+        &conn,
+        "CREATE TABLE \"odd \"\"name\" (\"b c\" int PRIMARY KEY, gone int, a varchar(5),
+             twice int GENERATED ALWAYS AS (\"b c\" * 2) STORED);
+         ALTER TABLE \"odd \"\"name\" DROP COLUMN gone;
+         COMMENT ON COLUMN \"odd \"\"name\".\"b c\" IS 'it''s';
+         CREATE TABLE pair (y int, x int, z int[], PRIMARY KEY (x, y));
+         CREATE TABLE parted (id int PRIMARY KEY) PARTITION BY RANGE (id);
+         CREATE VIEW v AS SELECT a AS \"Größe\" FROM \"odd \"\"name\";
+         CREATE MATERIALIZED VIEW mv AS SELECT x FROM pair;",
+        Some(S),
+    )
+    .await;
+    let columns = conn.columns(S).await.unwrap();
+    let of = |table: &str| -> Vec<_> {
+        let own = columns.iter().filter(|c| c.table == table);
+        own.map(|c| {
+            (
+                c.name.as_str(),
+                c.column_type.as_str(),
+                c.primary,
+                c.nullable,
+            )
+        })
+        .collect()
+    };
+    assert_eq!(
+        of("odd \"name"),
+        [
+            ("b c", "integer", true, false),
+            ("a", "character varying(5)", false, true),
+            ("twice", "integer", false, true)
+        ]
+    );
+    assert_eq!(
+        of("pair"),
+        [
+            ("y", "integer", true, false),
+            ("x", "integer", true, false),
+            ("z", "integer[]", false, true)
+        ]
+    );
+    assert_eq!(of("parted"), [("id", "integer", true, false)]);
+    assert_eq!(of("v"), [("Größe", "character varying(5)", false, true)]);
+    assert_eq!(of("mv"), [("x", "integer", false, true)]);
+    assert_eq!(
+        columns.iter().find(|c| c.name == "b c").unwrap().comment,
+        "it's"
+    );
+    assert!(conn.columns("dd_none").await.unwrap().is_empty());
+    drop_schema(&conn, S).await;
+}
+
+/// Every word this server knows works as a name, the way we write it.
+#[tokio::test]
+async fn names_are_quoted_when_the_server_needs_it() {
+    const S: &str = "dd_words";
+    let Some(conn) = schema(S).await else { return };
+    let words = "SELECT word FROM pg_get_keywords()";
+    let sets = conn.execute(words, Some(S), 5_000).await.unwrap();
+    let mut wrong = Vec::new();
+    for row in &sets[0].rows {
+        let word = shown(row).remove(0).to_string();
+        let quoted = Dialect::Postgres.quote_ident(&word);
+        let ident = Dialect::Postgres.ident(&word);
+        let sql = format!("SELECT {ident} FROM (SELECT 42 AS {quoted}) t");
+        let answer = conn.execute(&sql, Some(S), 10).await;
+        let column =
+            answer.is_ok_and(|sets| sets[0].rows.first().is_some_and(|r| shown(r)[0] == "42"));
+        let sql = format!("CREATE TEMP TABLE {ident} (a int); DROP TABLE {ident}");
+        let table = conn.execute(&sql, Some(S), 10).await.is_ok();
+        if !(column && table) {
+            wrong.push(word);
+        }
+    }
+    assert!(sets[0].rows.len() > 300);
+    assert!(wrong.is_empty(), "{wrong:?}");
+    drop_schema(&conn, S).await;
+}
+
+#[tokio::test]
 async fn foreign_keys_and_referenced_row() {
     const S: &str = "dd_fk";
     let Some(conn) = schema(S).await else { return };

@@ -1,6 +1,6 @@
 //! Contents of the editor tabs: SQL editor, data viewer and structure.
 
-use iced::keyboard::{Key, key};
+use iced::keyboard::{Key, Modifiers, key};
 use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{
     button, center, column, container, pane_grid, pick_list, responsive, row, rule, scrollable,
@@ -9,19 +9,20 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{
-    Action, ActivePane, App, ConnState, ConnStatus, CopyTarget, CountState, DataTab, DbChoice,
-    Load, Message, QueryState, Sort, SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind,
-    loaded_before, outdated_reason,
+    Action, ActivePane, App, CompletionMessage, ConnState, ConnStatus, CopyTarget, CountState,
+    DataTab, DbChoice, Load, Message, OpenCompletion, QueryState, Sort, SqlPane, SqlTab,
+    StructureTab, StructureView, Tab, TabKind, loaded_before, outdated_reason,
 };
 use crate::ui::anim::{self, Motion};
+use crate::ui::caret_popup::{Popup, caret_popup};
 use crate::ui::driver_icon::driver_icon;
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
 use crate::ui::pane_click::pane_click;
 use crate::ui::place::one_line;
 use crate::ui::results::result_grid;
-use crate::ui::text_width::shorten_middle;
-use crate::ui::{format, row_graph, style};
+use crate::ui::text_width::{shorten_middle, text_width};
+use crate::ui::{completion, format, row_graph, style};
 use crate::worker::TabId;
 use datadam_core::domain::{ColumnInfo, IndexInfo, TableKind};
 use datadam_core::domain::{ConnId, ConnectionMode, Dialect, DriverKind};
@@ -268,7 +269,7 @@ fn sql_tab<'a>(
 
     let split = pane_grid(&t.split, move |_pane, kind, _maximized| {
         let body: Element<'a, Message> = match kind {
-            SqlPane::Editor => editor(id, dialect, t),
+            SqlPane::Editor => editor(app, id, dialect, t),
             SqlPane::Results => {
                 let database = t.database.as_deref();
                 let results = query_results(app, id, &t.query, database, t.query.sort, false, None);
@@ -301,8 +302,37 @@ fn sql_tab<'a>(
         .into()
 }
 
+/// The keys that are for the list with suggestions, and not for the editor.
+fn completion_key(list: Option<&OpenCompletion>, press: &KeyPress) -> Option<CompletionMessage> {
+    let modifiers = press.modifiers;
+    let Key::Named(key) = &press.key else {
+        return (press.key == Key::Character(" ".into()) && modifiers == Modifiers::CTRL)
+            .then_some(CompletionMessage::Ask);
+    };
+    match key {
+        key::Named::Space if modifiers == Modifiers::CTRL => return Some(CompletionMessage::Ask),
+        // On macOS the other one often switches the keyboard layout.
+        key::Named::Escape if modifiers == Modifiers::ALT => return Some(CompletionMessage::Ask),
+        _ => {}
+    }
+    let list = list.filter(|c| c.has_items() && modifiers.is_empty())?;
+    match key {
+        key::Named::ArrowDown => Some(CompletionMessage::Move { down: true }),
+        key::Named::ArrowUp => Some(CompletionMessage::Move { down: false }),
+        key::Named::PageDown => Some(CompletionMessage::Page { down: true }),
+        key::Named::PageUp => Some(CompletionMessage::Page { down: false }),
+        key::Named::Tab => Some(CompletionMessage::Insert),
+        key::Named::Enter if list.takes_enter() => Some(CompletionMessage::Insert),
+        _ => None,
+    }
+}
+
 /// What a key does in the SQL editor.
-fn editor_binding(id: TabId, press: KeyPress) -> Option<Binding<Message>> {
+fn editor_binding(
+    id: TabId,
+    list: Option<&OpenCompletion>,
+    press: KeyPress,
+) -> Option<Binding<Message>> {
     // Ctrl+Enter runs the statement, Ctrl+Shift+Enter the whole script.
     if press.key == Key::Named(key::Named::Enter) && press.modifiers.command() {
         return Some(Binding::Custom(Message::Run {
@@ -312,6 +342,13 @@ fn editor_binding(id: TabId, press: KeyPress) -> Option<Binding<Message>> {
     }
     // iced asks for every key press, also while the editor has no focus.
     let focused = matches!(press.status, text_editor::Status::Focused { .. });
+    if focused && let Some(message) = completion_key(list, &press) {
+        return Some(Binding::Custom(Message::Completion(id, message)));
+    }
+    if focused && list.is_some() && press.key == Key::Named(key::Named::Escape) {
+        // The app closes the list; the editor would lose its focus.
+        return None;
+    }
     if focused && press.modifiers.command() && !press.modifiers.alt() {
         let shift = press.modifiers.shift();
         let redo = match press.key.to_latin(press.physical_key) {
@@ -337,17 +374,24 @@ pub fn editor_id(tab: TabId) -> iced::widget::Id {
     iced::widget::Id::from(format!("sql-editor-{tab}"))
 }
 
-fn editor(id: TabId, dialect: Dialect, t: &SqlTab) -> Element<'_, Message> {
-    text_editor(&t.editor)
+fn editor<'a>(app: &'a App, id: TabId, dialect: Dialect, t: &'a SqlTab) -> Element<'a, Message> {
+    let list = app.completion.as_ref().filter(|c| c.tab == id);
+    let editor = text_editor(&t.editor)
         .id(editor_id(id))
         .placeholder("-- Type your SQL here. Ctrl+Enter runs the statement under the cursor.")
         .on_action(move |action| Message::Editor(id, action))
-        .key_binding(move |press: KeyPress| editor_binding(id, press))
+        .key_binding(move |press: KeyPress| editor_binding(id, list, press))
         .font(style::MONO)
         .size(style::size::BODY)
         .height(Fill)
-        .highlight_with::<SqlHighlighter>(dialect, highlight::format)
-        .into()
+        .highlight_with::<SqlHighlighter>(dialect, highlight::format);
+    let popup = list.map(|list| Popup {
+        content: completion::view(list, app.motion).map(move |m| Message::Completion(id, m)),
+        back: text_width(&list.found.typed, style::size::BODY, style::MONO),
+        max_height: completion::MAX_HEIGHT,
+        shown: app.motion.progress(Some(list.opened), 100),
+    });
+    caret_popup(editor, popup)
 }
 
 // ---------------------------------------------------------------------------
@@ -939,7 +983,7 @@ mod tests {
 
     #[test]
     fn tab_in_the_editor_indents_four_spaces() {
-        let binding = editor_binding(1, press(key::Named::Tab, Modifiers::empty()));
+        let binding = editor_binding(1, None, press(key::Named::Tab, Modifiers::empty()));
         let Some(Binding::Sequence(steps)) = binding else {
             panic!("not a sequence: {binding:?}");
         };
@@ -950,13 +994,13 @@ mod tests {
     /// iced asks the binding for every key press, also without focus.
     #[test]
     fn tab_is_left_to_the_app_when_the_editor_has_no_focus() {
-        let binding = editor_binding(1, unfocused(key::Named::Tab, Modifiers::empty()));
+        let binding = editor_binding(1, None, unfocused(key::Named::Tab, Modifiers::empty()));
         assert!(binding.is_none(), "{binding:?}");
     }
 
     #[test]
     fn shift_tab_is_left_to_the_app() {
-        let binding = editor_binding(1, press(key::Named::Tab, Modifiers::SHIFT));
+        let binding = editor_binding(1, None, press(key::Named::Tab, Modifiers::SHIFT));
         assert!(binding.is_none(), "{binding:?}");
     }
 }

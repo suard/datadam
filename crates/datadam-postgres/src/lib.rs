@@ -17,7 +17,8 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use datadam_core::domain::{
     Cell, ConnectionConfig, Dialect, DriverKind, EditValue, ForeignKey, PeekRow, ReferringRows,
-    ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableProps, TableRelations, TableStructure,
+    ResultSet, RowEdit, RowKey, ServerInfo, TableColumn, TableInfo, TableProps, TableRelations,
+    TableStructure,
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::{Connector, Database, Session};
@@ -237,6 +238,10 @@ impl Database for PgDatabase {
 
     async fn foreign_keys(&self, database: &str) -> Result<Vec<ForeignKey>, DbError> {
         catalog::foreign_keys(&*self.client().await?, database).await
+    }
+
+    async fn columns(&self, database: &str) -> Result<Vec<TableColumn>, DbError> {
+        catalog::table_columns(&*self.client().await?, database).await
     }
 
     async fn fetch_referenced(

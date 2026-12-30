@@ -14,7 +14,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use datadam_core::domain::{Cell, ColumnOrigin, EditValue, ForeignKey, RowEdit, RowKey, TableKind};
+use datadam_core::domain::{
+    Cell, ColumnOrigin, Dialect, EditValue, ForeignKey, RowEdit, RowKey, TableKind,
+};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::error::DbError;
 use datadam_core::ports::{Connector, Database};
@@ -267,6 +269,88 @@ async fn read_only_session_refuses_writes() {
     rw.execute("DROP DATABASE datadam_ro", None, 10)
         .await
         .expect("cleanup");
+}
+
+#[tokio::test]
+async fn columns_of_all_tables() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    conn.execute(
+        "DROP DATABASE IF EXISTS datadam_columns;
+         CREATE DATABASE datadam_columns;
+         USE datadam_columns;
+         CREATE TABLE `odd ``name` (`b c` INT NOT NULL COMMENT 'it''s', a VARCHAR(5),
+             twice INT AS (`b c` * 2), PRIMARY KEY (`b c`));
+         CREATE TABLE pair (y INT, x INT, z INT, PRIMARY KEY (x, y));
+         CREATE VIEW v AS SELECT a AS `Größe` FROM `odd ``name`;",
+        None,
+        10,
+    )
+    .await
+    .expect("setup");
+    let columns = conn.columns("datadam_columns").await.expect("columns");
+    let of = |table: &str| -> Vec<_> {
+        let own = columns.iter().filter(|c| c.table == table);
+        own.map(|c| (c.name.as_str(), c.primary, c.nullable))
+            .collect()
+    };
+    assert_eq!(
+        of("odd `name"),
+        [
+            ("b c", true, false),
+            ("a", false, true),
+            ("twice", false, true)
+        ]
+    );
+    assert_eq!(
+        of("pair"),
+        [("y", true, false), ("x", true, false), ("z", false, true)]
+    );
+    assert_eq!(of("v"), [("Größe", false, true)]);
+    let first = columns.iter().find(|c| c.name == "b c").unwrap();
+    assert_eq!(first.comment, "it's");
+    assert!(first.column_type.starts_with("int"), "{first:?}");
+    assert!(conn.columns("datadam_none").await.unwrap().is_empty());
+    conn.execute("DROP DATABASE datadam_columns", None, 10)
+        .await
+        .expect("cleanup");
+}
+
+/// Every word this server knows works as a name, the way we write it.
+#[tokio::test]
+async fn names_are_quoted_when_the_server_needs_it() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let words = "SELECT WORD FROM information_schema.KEYWORDS";
+    let sets = conn.execute(words, None, 5_000).await.expect("keywords");
+    let mut wrong = Vec::new();
+    let mut tried = 0;
+    for row in &sets[0].rows {
+        let Cell::Text(word) = &row[0] else { continue };
+        // MariaDB lists its operators too.
+        if !word.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        tried += 1;
+        let quoted = Dialect::MySql.quote_ident(word);
+        let ident = Dialect::MySql.ident(word);
+        let sql = format!("SELECT {ident} FROM (SELECT 42 AS {quoted}) t");
+        let answer = conn.execute(&sql, None, 10).await;
+        let fits = answer.is_ok_and(
+            |sets| matches!(sets[0].rows.first().map(|r| &r[0]), Some(Cell::Text(v)) if v == "42"),
+        );
+        if !fits {
+            wrong.push(word.clone());
+        }
+    }
+    assert!(tried > 300, "{tried}");
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 //! The SQL editor: running SQL under the connection's mode.
 
+use super::completion::Typed;
 use super::*;
 
 /// Decides which SQL to run (like DBeaver):
@@ -41,7 +42,9 @@ impl App {
             ..
         }) = self.tab_mut(tab)
         {
+            let typed = Typed::by(&action);
             s.history.perform(&mut s.editor, action);
+            self.follow_typing(tab, typed);
         }
         Task::none()
     }
@@ -58,6 +61,7 @@ impl App {
                 s.history.undo(&mut s.editor);
             }
         }
+        self.completion = None;
         Task::none()
     }
 
@@ -69,6 +73,8 @@ impl App {
         {
             s.database = choice.0;
         }
+        self.completion = None;
+        self.load_names(tab);
         Task::none()
     }
 
@@ -107,6 +113,7 @@ impl App {
     }
 
     pub(super) fn run_sql(&mut self, tab: TabId, script: bool) -> Task<Message> {
+        self.completion = None;
         let Some(conn) = self.tab(tab).map(|t| t.conn) else {
             return Task::none();
         };

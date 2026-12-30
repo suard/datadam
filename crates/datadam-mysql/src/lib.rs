@@ -19,7 +19,8 @@ use mysql_async::{
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect,
     DriverKind, EditValue, ForeignKey, IndexInfo, PeekRow, ReferringRows, ResultSet, RowEdit,
-    RowKey, ServerInfo, TableInfo, TableKind, TableProps, TableRelations, TableStructure,
+    RowKey, ServerInfo, TableColumn, TableInfo, TableKind, TableProps, TableRelations,
+    TableStructure,
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::{Connector, Database, Session};
@@ -401,6 +402,32 @@ impl MySqlConnection {
         Ok(keys)
     }
 
+    async fn columns_raw(&self, database: &str) -> Result<Vec<TableColumn>> {
+        let mut conn = self.pool.get_conn().await?;
+        let rows: Vec<(String, String, String, String, String, String)> = conn
+            .exec(
+                "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, \
+                        COLUMN_COMMENT \
+                 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? \
+                 ORDER BY TABLE_NAME, ORDINAL_POSITION",
+                (database,),
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(table, name, column_type, nullable, key, comment)| TableColumn {
+                    table,
+                    name,
+                    column_type,
+                    nullable: nullable == "YES",
+                    primary: key == "PRI",
+                    comment,
+                },
+            )
+            .collect())
+    }
+
     async fn apply_edit_raw(&self, edit: &RowEdit) -> Result<u64> {
         if let RowEdit::Update { set, .. } = edit
             && set.is_empty()
@@ -528,6 +555,10 @@ impl Database for MySqlConnection {
 
     async fn foreign_keys(&self, database: &str) -> Result<Vec<ForeignKey>, DbError> {
         self.foreign_keys_raw(database).await.map_err(db_error)
+    }
+
+    async fn columns(&self, database: &str) -> Result<Vec<TableColumn>, DbError> {
+        self.columns_raw(database).await.map_err(db_error)
     }
 
     async fn fetch_referenced(

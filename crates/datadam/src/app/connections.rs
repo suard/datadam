@@ -259,6 +259,7 @@ impl App {
         let state = self.conns.entry(conn).or_default();
         state.pending.clear();
         state.fks.forget_loading();
+        state.schemas.forget_loading();
         if let Some(peek) = self.fk_peek.as_mut().filter(|p| p.conn == conn) {
             peek.fail_loading(reason);
         }

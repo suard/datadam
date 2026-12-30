@@ -116,6 +116,11 @@ page, put it in Applications, and do step 3 as well.
   row limit.
   - `Ctrl+Enter`: the selection, or else the statement under the cursor (like DBeaver)
   - `Ctrl+Shift+Enter`: the whole script; each statement gets its own result tab
+  - **Suggestions while you type**: tables, columns, functions and keywords that fit the place in
+    the query, from the real schema. After `JOIN` the tables with a foreign key to yours come
+    first, and after `ON` the whole condition. It also knows aliases, subqueries and `WITH`.
+    `Tab` or `Enter` inserts, the arrow keys choose, `Escape` closes the list, and `Ctrl+Space`
+    or `Alt+Escape` opens it anywhere.
   - `Cmd/Ctrl+Z` undoes, word by word; `Cmd/Ctrl+Shift+Z` or `Cmd/Ctrl+Y` does it again
   - **Transactions per tab**: every SQL tab has its own database session. In *Manual commit*
     (the default, toggle in the toolbar) the first run that changes data opens a
@@ -448,7 +453,6 @@ crate, a dependency or a new kind of I/O.
 - [ ] Resizable columns in the result grid.
 - [ ] Import (CSV, SQL).
 - [ ] SSH tunnel.
-- [ ] Autocomplete in the editor (table and column names from the navigator).
 - [ ] Query history, and keeping open tabs between sessions.
 - [ ] More navigator nodes: routines, triggers, events, users.
 - [ ] Extra drivers: SQLite.
