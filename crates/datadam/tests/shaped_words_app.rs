@@ -45,7 +45,8 @@ fn is_kept(word: &str) -> bool {
 }
 
 /// Finding the font of an emoji is slow, so it is not done for each one in
-/// view. What was scrolled past does not stay in memory.
+/// view. What was scrolled past does not stay in memory, and neither does what
+/// was shaped before a font was added.
 #[test]
 fn a_shaped_word_is_kept_only_while_it_is_in_use() {
     let mut window = window();
@@ -57,8 +58,16 @@ fn a_shaped_word_is_kept_only_while_it_is_in_use() {
     assert!(window.visible(EMOJI).is_some(), "scrolled to the emoji");
     assert!(is_kept(EMOJI), "the next one is not shaped again");
 
+    let frame = || Message::Frame(std::time::Instant::now());
+    let font = style::FONTS[0].to_vec();
+    font_system().write().unwrap().load_font(font.into());
+    let _ = window.app.update(frame());
+    assert!(!is_kept(EMOJI), "the new font may have it");
+    assert!(window.visible(EMOJI).is_some());
+    assert!(is_kept(EMOJI), "shaped with the new font");
+
     for _ in 0..50 {
-        let _ = window.app.update(Message::Frame(std::time::Instant::now()));
+        let _ = window.app.update(frame());
     }
     assert!(!is_kept(EMOJI), "long after it was last shaped");
 }
