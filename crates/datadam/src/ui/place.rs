@@ -5,7 +5,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{button, container, responsive, row, space, text, tooltip};
 use iced::{Alignment, Element, Fill, Font, Theme};
 
-use crate::app::{Action, App, Message, SqlTab, Tab, TabKind};
+use crate::app::{Action, App, Message, PendingRun, SqlTab, Tab, TabKind};
 use crate::ui::anim;
 use crate::ui::driver_icon::{self, driver_icon};
 use crate::ui::navigator::explained;
@@ -19,6 +19,10 @@ const SIDE: f32 = 8.0;
 const GAP: f32 = 8.0;
 /// The least room between the path and the server.
 const MIDDLE: f32 = 16.0;
+/// The name is not shorter than this while something else can give way.
+const NAME_LEAST: f32 = 70.0;
+/// With less room than this a text would be little more than dots.
+const SEEN: f32 = 36.0;
 
 /// A tab is not wider than this for its title and the connection's name.
 const TITLE_WIDTH: f32 = 200.0;
@@ -45,18 +49,24 @@ pub struct Named {
     server: Option<String>,
 }
 
-/// Where a run in an SQL tab goes when no database is chosen. PostgreSQL has
-/// its database in the bar already.
-fn session_place(config: &ConnectionConfig, tab: &SqlTab) -> Option<String> {
+/// Where a run in an SQL tab goes when no database is chosen.
+enum SessionPlace {
+    In(String),
+    NoDatabase,
+    Unknown,
+}
+
+/// `None` for PostgreSQL, which has its database with the server.
+fn session_place(config: &ConnectionConfig, tab: &SqlTab) -> Option<SessionPlace> {
     if config.driver.dialect() != Dialect::MySql {
         return None;
     }
     let database = match &tab.session_database {
         SessionDatabase::FromSettings => config.default_schema().filter(|d| !d.is_empty()),
         SessionDatabase::In(database) => database.clone(),
-        SessionDatabase::Unknown => return Some("database unknown".into()),
+        SessionDatabase::Unknown => return Some(SessionPlace::Unknown),
     };
-    Some(database.unwrap_or_else(|| "no database".into()))
+    Some(database.map_or(SessionPlace::NoDatabase, SessionPlace::In))
 }
 
 impl App {
@@ -69,7 +79,14 @@ impl App {
             .collect();
         match &tab.kind {
             TabKind::Sql(s) => {
-                path.extend(s.database.clone().or_else(|| session_place(config?, s)));
+                let session = || {
+                    Some(match session_place(config?, s)? {
+                        SessionPlace::In(database) => database,
+                        SessionPlace::NoDatabase => "no database".into(),
+                        SessionPlace::Unknown => "database unknown".into(),
+                    })
+                };
+                path.extend(s.database.clone().or_else(session));
             }
             TabKind::Data(d) => path.extend([d.database.clone(), d.table.clone()]),
             TabKind::Structure(s) => path.extend([s.database.clone(), s.table.clone()]),
@@ -94,7 +111,42 @@ impl App {
     /// A tab outside the tab bar, where there can be tabs of several
     /// connections.
     pub fn tab_label(&self, tab: &Tab) -> String {
-        format!("{} · {}", tab.title, self.conn_name(tab.conn))
+        self.label(&tab.title, tab.conn)
+    }
+
+    /// The same for what is or was in a tab with this title.
+    pub(crate) fn label(&self, title: &str, conn: ConnId) -> String {
+        let mut label = format!("{title} · {}", self.conn_name(conn));
+        // Without a name nothing else tells two databases on one server apart.
+        if let Some(config) = self.config.get(conn).filter(|c| !c.has_name())
+            && let Some(database) = config.server_database()
+        {
+            label += &format!(" ({database})");
+        }
+        label
+    }
+
+    /// Where a run goes that waits for an answer, as the bar has it. The name
+    /// of the connection follows.
+    pub(super) fn run_target(&self, run: &PendingRun) -> String {
+        if let Some(chosen) = &run.database {
+            return match self.dialect(run.conn) {
+                Dialect::MySql => format!("Database {chosen} on"),
+                Dialect::Postgres => format!("Schema {chosen} on"),
+            };
+        }
+        let session = self.config.get(run.conn).and_then(|config| {
+            let TabKind::Sql(tab) = &self.tab(run.tab)?.kind else {
+                return None;
+            };
+            session_place(config, tab)
+        });
+        match session {
+            Some(SessionPlace::In(database)) => format!("Database {database} on"),
+            Some(SessionPlace::NoDatabase) => "No database on".into(),
+            Some(SessionPlace::Unknown) => "Database unknown on".into(),
+            None => "On".into(),
+        }
     }
 
     pub(super) fn named(&self, conn: ConnId) -> Named {
@@ -138,28 +190,46 @@ fn bar_content<'a>(app: &App, place: &Place, width: f32) -> Element<'a, Message>
     const SMALL: f32 = style::size::SMALL;
     let name = one_line(&place.connection);
     let path: String = place.path.iter().map(|p| format!("› {p} ")).collect();
-    let path = one_line(path.trim_end());
-    let server = one_line(&place.server);
+    let mut path = one_line(path.trim_end());
+    let mut server = one_line(&place.server);
     let mode = mode_text(place.mode);
+    // Its mark can come from another font than the one it is measured in.
+    let mode_width = mode.map(|m| text_width(m, SIZE, style::BOLD) + SIZE / 2.0);
+    let name_width = text_width(&name, SIZE, style::BOLD);
 
-    let gap = |shown: bool| if shown { GAP } else { 0.0 };
-    let mut room = width - driver_icon::WIDTH - GAP - MIDDLE;
-    room -= gap(!path.is_empty());
-    if let Some(mode) = mode {
-        // Its mark can come from another font than the one it is measured in.
-        room -= text_width(mode, SIZE, style::BOLD) + SIZE / 2.0 + gap(!server.is_empty());
-    }
-    let wanted = [
-        text_width(&name, SIZE, style::BOLD),
-        text_width(&path, SIZE, style::SANS),
-        text_width(&server, SMALL, style::MONO),
-    ];
-    let rooms = share(room, wanted);
+    // What has only room for some dots is left out, so that the name and the
+    // mode get it: first the path, then the server, then the icon.
+    let mut icon = true;
+    let mut left_out = false;
+    let rooms = loop {
+        let mut room = width - MIDDLE;
+        let gap = |shown: bool| if shown { GAP } else { 0.0 };
+        room -= if icon { driver_icon::WIDTH + GAP } else { 0.0 };
+        room -= gap(!path.is_empty());
+        room -= mode_width.map_or(0.0, |width| width + gap(!server.is_empty()));
+        let path_width = text_width(&path, SIZE, style::SANS);
+        let server_width = text_width(&server, SMALL, style::MONO);
+        let rooms = share(room, [name_width, path_width, server_width]);
+        if rooms[1] < path_width.min(SEEN) {
+            path.clear();
+            left_out = true;
+        } else if rooms[2] < server_width.min(SEEN) {
+            server.clear();
+            left_out = true;
+        } else if icon && rooms[0] < name_width.min(NAME_LEAST) {
+            icon = false;
+        } else {
+            break rooms;
+        }
+    };
     let (name, name_cut) = shorten(&name, rooms[0], SIZE, style::BOLD);
     let (path, path_cut) = shorten(&path, rooms[1], SIZE, style::SANS);
     let (server, server_cut) = shorten(&server, rooms[2], SMALL, style::MONO);
 
-    let mut content = row![driver_icon(place.driver), line(name, SIZE, style::BOLD)]
+    let icon = icon.then(|| driver_icon(place.driver));
+    let mut content = row![]
+        .push(icon)
+        .push(line(name, SIZE, style::BOLD))
         .spacing(GAP)
         .align_y(Alignment::Center);
     if !path.is_empty() {
@@ -174,7 +244,7 @@ fn bar_content<'a>(app: &App, place: &Place, width: f32) -> Element<'a, Message>
         content = content.push(line(mode.to_string(), SIZE, style::BOLD));
     }
     let content = container(content).center_y(Fill);
-    if name_cut || path_cut || server_cut {
+    if name_cut || path_cut || server_cut || left_out {
         explained(app, content, full(place), tooltip::Position::Bottom)
     } else {
         content.into()
@@ -214,9 +284,10 @@ fn share(room: f32, wanted: [f32; 3]) -> [f32; 3] {
     for (part, least) in [
         (PATH, 100.0),
         (SERVER, 70.0),
-        (NAME, 70.0),
+        (NAME, NAME_LEAST),
         (PATH, 0.0),
         (SERVER, 0.0),
+        (NAME, 0.0),
     ] {
         let gives = over.min(rooms[part] - least).max(0.0);
         rooms[part] -= gives;
@@ -363,7 +434,7 @@ mod tests {
         assert_eq!(share(400.0, wanted), [200.0, 100.0, 100.0]);
         assert_eq!(share(300.0, wanted), [130.0, 100.0, 70.0]);
         assert_eq!(share(100.0, wanted), [70.0, 0.0, 30.0]);
-        assert_eq!(share(10.0, wanted)[0], 70.0);
+        assert_eq!(share(10.0, wanted), [10.0, 0.0, 0.0]);
         // A short one never gets more than it needs.
         assert_eq!(share(100.0, [40.0, 30.0, 90.0]), [40.0, 0.0, 60.0]);
     }

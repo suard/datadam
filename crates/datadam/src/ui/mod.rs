@@ -340,7 +340,18 @@ fn confirm_run<'a>(app: &'a App, run: &'a PendingRun) -> Element<'a, Message> {
     let room = WIDTH - 2.0 * QUESTION_PADDING;
     let mut content = column![
         text(title).size(style::size::TITLE).font(style::BOLD),
-        place::on_connection(vec![text("On")], app.named(run.conn), "", room),
+        place::on_connection(
+            vec![place::limited(
+                &app.run_target(run),
+                2,
+                room,
+                style::size::BODY,
+                style::SANS,
+            )],
+            app.named(run.conn),
+            "",
+            room,
+        ),
     ]
     .spacing(10);
     if unbounded {
@@ -354,8 +365,9 @@ fn confirm_run<'a>(app: &'a App, run: &'a PendingRun) -> Element<'a, Message> {
             .push(caution_note(note))
             .push(statement_list(&run.unbounded));
     }
-    // A cautious connection lists the writing statements unless they are all in the list above already. On a
-    // normal connection `writes` holds only the unbounded ones.
+    // A cautious connection lists the writing statements unless they are all in
+    // the list above already. On a normal connection `writes` holds only the
+    // unbounded ones.
     if app.mode(run.conn) == ConnectionMode::Cautious {
         content = content.push(caution_note("You are about to change data.".into()));
         if run.writes.len() > run.unbounded.len() {

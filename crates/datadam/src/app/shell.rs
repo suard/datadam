@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// The largest part of the width for the navigator. In the smallest window the
+/// tabs then keep 200 points.
+const NAVIGATOR_MAX: f32 = 0.75;
+
 impl App {
     pub(super) fn on_frame(&mut self) -> Task<Message> {
         self.expire_toasts();
@@ -120,7 +124,15 @@ impl App {
     }
 
     pub(super) fn resize_panes(&mut self, e: pane_grid::ResizeEvent) -> Task<Message> {
-        self.panes.resize(e.split, e.ratio);
+        // The bar above a tab needs room for the name and the mode.
+        let beside = matches!(self.panes.layout(),
+            pane_grid::Node::Split { id, .. } if *id == e.split);
+        let ratio = if beside {
+            e.ratio.min(NAVIGATOR_MAX)
+        } else {
+            e.ratio
+        };
+        self.panes.resize(e.split, ratio);
         Task::none()
     }
 

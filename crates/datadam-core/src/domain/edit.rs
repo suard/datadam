@@ -47,20 +47,23 @@ impl RowEdit {
     /// Past-tense summary for the log and toasts.
     pub fn describe(&self) -> String {
         match self {
-            RowEdit::Update {
-                database,
-                table,
-                key,
-                ..
-            } => format!("Updated {database}.{table} row {}", key.label()),
-            RowEdit::Insert {
-                database, table, ..
-            } => format!("Added a row to {database}.{table}"),
-            RowEdit::Delete {
-                database,
-                table,
-                key,
-            } => format!("Deleted {database}.{table} row {}", key.label()),
+            RowEdit::Update { key, .. } => format!("Updated row {}", key.label()),
+            RowEdit::Insert { .. } => "Added a row".into(),
+            RowEdit::Delete { key, .. } => format!("Deleted row {}", key.label()),
         }
+    }
+
+    /// The database (or schema) and the table that it changes.
+    pub fn table(&self) -> (&str, &str) {
+        let (RowEdit::Update {
+            database, table, ..
+        }
+        | RowEdit::Insert {
+            database, table, ..
+        }
+        | RowEdit::Delete {
+            database, table, ..
+        }) = self;
+        (database, table)
     }
 }
