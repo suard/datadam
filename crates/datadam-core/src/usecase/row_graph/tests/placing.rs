@@ -14,20 +14,27 @@ const SIZES: Sizes = Sizes {
     margin: 40.0,
 };
 
+/// Of the block with the tables without rows.
+const TEXT_HEIGHT: f32 = 27.0;
+
 fn near(a: f32, b: f32) -> bool {
     (a - b).abs() < 0.05
 }
 
 /// What holds for every drawing.
 fn check(graph: &RowGraph) -> Layout {
-    let layout = layout(graph, &SIZES);
+    let layout = layout(graph, &SIZES, |_| TEXT_HEIGHT);
     let blocks = graph.blocks();
     assert_eq!(layout.blocks.len(), blocks.len());
     assert_eq!(layout.links.len(), graph.links().len());
     let rect = |id| layout.blocks[blocks.iter().position(|b| b.id == id).unwrap()];
 
     for (i, (a, block)) in layout.blocks.iter().zip(blocks).enumerate() {
-        assert_eq!((a.width, a.height), (SIZES.width, SIZES.block(block)));
+        let height = match block.content {
+            Content::Empty(_) => TEXT_HEIGHT,
+            _ => SIZES.block(block),
+        };
+        assert_eq!((a.width, a.height), (SIZES.width, height));
         assert!(a.x >= SIZES.margin - 0.05 && a.y >= SIZES.margin - 0.05);
         assert!(a.right() <= layout.width - SIZES.margin + 0.05);
         assert!(a.bottom() <= layout.height - SIZES.margin + 0.05);
@@ -116,6 +123,36 @@ fn line_of_a_row_to_itself_is_a_loop() {
     let curve = check(&graph).links[own];
     assert!(curve.from.y < curve.to.y);
     assert!(curve.middle.x > curve.from.x);
+}
+
+#[test]
+fn line_within_the_last_column_has_room_for_its_names() {
+    // A line of the order that refers to a product, both opened from a list.
+    let shop = Shop::default()
+        .table("orders", "id", "id", &["1"])
+        .table("item", "id", "id order_id product_id", &["7 1 9"])
+        .table("product", "id", "id order_id", &["9 1"])
+        .key("item", "order_id", "orders", "id")
+        .key("item", "product_id", "product", "id")
+        .key("product", "order_id", "orders", "id");
+    let mut graph = shop.open("orders", "1");
+    let products = id(&graph, "[product]");
+    graph.toggle_line(products, 0);
+    shop.settle(&mut graph);
+    // Without the items that refer to it.
+    let product = id(&graph, "product 9");
+    graph.toggle(product);
+    let items = id(&graph, "[item]");
+    graph.toggle_line(items, 0);
+    shop.settle(&mut graph);
+    let layout = check(&graph);
+    let item = id(&graph, "item 7");
+    let link = |l: &Link| l.from.block == item && l.to.block == product;
+    let curve = layout.links[graph.links().iter().position(link).unwrap()];
+    let right = layout.blocks.iter().map(Rect::right).fold(0.0, f32::max);
+    assert!(curve.middle.x > right, "it goes around the last column");
+    let names = SIZES.column_gap / 2.0;
+    assert!(curve.middle.x + names + SIZES.margin <= layout.width);
 }
 
 #[test]

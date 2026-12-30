@@ -32,6 +32,12 @@ pub struct ConnState {
     pub tables_loaded: HashMap<String, Instant>,
     /// Foreign keys per database, loaded when a result needs them.
     pub fks: FkCache,
+    /// Primary and foreign keys per table (database, name), for the drawings
+    /// of related rows.
+    pub relations: HashMap<(String, String), TableRelations>,
+    /// Goes up when `fks` and `relations` are cleared, and never starts again.
+    /// An answer to what was asked in an earlier round is not kept.
+    pub round: u64,
     /// Requests waiting for the connection to be established.
     pub(super) pending: Vec<Request>,
 }
@@ -53,6 +59,13 @@ impl ConnState {
         matches!(self.status, ConnStatus::Connecting)
             || matches!(self.databases, Load::Loading)
             || self.tables.values().any(|t| matches!(t, Load::Loading))
+    }
+
+    /// Forgets the keys of tables, also those that are still on their way.
+    pub(super) fn forget_keys(&mut self) {
+        self.fks.clear();
+        self.relations.clear();
+        self.round += 1;
     }
 
     pub(super) fn set_status(&mut self, status: ConnStatus, at: Instant) {
@@ -323,6 +336,7 @@ pub enum TabKind {
     Sql(SqlTab),
     Data(DataTab),
     Structure(StructureTab),
+    Relations(Box<RelationsTab>),
 }
 
 impl TabKind {
@@ -330,7 +344,7 @@ impl TabKind {
         match self {
             TabKind::Sql(s) => Some(&mut s.query),
             TabKind::Data(d) => Some(&mut d.query),
-            TabKind::Structure(_) => None,
+            TabKind::Structure(_) | TabKind::Relations(_) => None,
         }
     }
 
@@ -338,14 +352,15 @@ impl TabKind {
         match self {
             TabKind::Sql(s) => Some(&s.query),
             TabKind::Data(d) => Some(&d.query),
-            TabKind::Structure(_) => None,
+            TabKind::Structure(_) | TabKind::Relations(_) => None,
         }
     }
 
-    /// Waiting for the worker: a query, or the structure.
+    /// Waiting for the worker: a query, the structure or related rows.
     pub fn is_busy(&self) -> bool {
         match self {
             TabKind::Structure(s) => s.is_loading(),
+            TabKind::Relations(r) => r.is_loading(),
             _ => self.query().is_some_and(|q| q.running),
         }
     }
@@ -380,7 +395,13 @@ pub enum Menu {
     Conn(ConnId),
     Db(ConnId, String),
     Table(ConnId, String, String),
-    Cell { tab: TabId, row: usize, col: usize },
+    Cell {
+        tab: TabId,
+        row: usize,
+        col: usize,
+    },
+    /// A value in the drawing of related rows, as it is copied.
+    Value(String),
 }
 
 pub struct PasswordPrompt {
@@ -465,6 +486,8 @@ pub enum ActivePane {
     Editor,
     /// The result grid of the active tab.
     Grid,
+    /// The drawing of related rows of the active tab.
+    Drawing,
 }
 
 /// Something that would drop open transactions, waiting for "Roll back".

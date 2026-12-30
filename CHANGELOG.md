@@ -4,6 +4,11 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## Unreleased
+
+- Right-click a row in the data viewer and choose Show relations to see it in one picture with the rows it refers to and the rows that refer to it.
+- Click a row or a line in that picture to look further. Arrow keys and Enter work too.
+
 ## 0.2.1
 
 Deleting a connection is safer, and Datadam finds new versions sooner.

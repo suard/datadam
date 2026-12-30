@@ -36,7 +36,7 @@ impl App {
                 let state = self.conns.entry(id).or_default();
                 state.databases = Load::Loading;
                 state.tables.clear();
-                state.fks.clear();
+                state.forget_keys();
                 self.dispatch(id, Request::ListDatabases(id));
                 // Grids on screen keep their links.
                 let tabs: Vec<TabId> = self
@@ -167,6 +167,7 @@ impl App {
                 };
                 self.dispatch(conn, req);
             }
+            Action::ShowRelations(tab, row) => self.show_relations(tab, row),
             Action::EditRow(tab, row) | Action::DuplicateRow(tab, row) => {
                 let duplicate = matches!(action, Action::DuplicateRow(..));
                 let Some(key) = self.data_tab(tab).and_then(|d| d.row_key(row)) else {

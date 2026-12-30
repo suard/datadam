@@ -78,7 +78,8 @@ impl App {
     }
 
     /// The panes Tab moves through, in order: the navigator, the SQL editor
-    /// (SQL tab) and the result grid (when the active tab shows rows).
+    /// (SQL tab), the drawing (tab with related rows) and the result grid (when
+    /// the active tab shows rows).
     pub fn pane_order(&self) -> Vec<ActivePane> {
         let mut order = vec![ActivePane::Navigator];
         let Some(tab) = self.active_tab.and_then(|id| self.tab(id)) else {
@@ -86,6 +87,9 @@ impl App {
         };
         if matches!(tab.kind, TabKind::Sql(_)) {
             order.push(ActivePane::Editor);
+        }
+        if matches!(tab.kind, TabKind::Relations(_)) {
+            order.push(ActivePane::Drawing);
         }
         if tab
             .kind
@@ -99,10 +103,14 @@ impl App {
     }
 
     /// Where the keyboard works: the navigator when the pane last chosen is
-    /// not there (anymore) in the active tab.
+    /// not there (anymore) in the active tab. The grid takes over from a
+    /// drawing: that was opened from one, and "Open table" leads to one.
     pub fn active_pane(&self) -> ActivePane {
-        if self.pane_order().contains(&self.pane) {
+        let order = self.pane_order();
+        if order.contains(&self.pane) {
             self.pane
+        } else if self.pane == ActivePane::Drawing && order.contains(&ActivePane::Grid) {
+            ActivePane::Grid
         } else {
             ActivePane::Navigator
         }
@@ -137,6 +145,7 @@ impl App {
         match key {
             key::Named::Tab => self.move_pane(shift),
             _ if self.active_pane() == ActivePane::Grid => self.grid_key(key, shift),
+            _ if self.active_pane() == ActivePane::Drawing => self.drawing_key(key),
             _ if self.active_pane() == ActivePane::Navigator => self.navigator_key(key),
             _ => Task::none(),
         }

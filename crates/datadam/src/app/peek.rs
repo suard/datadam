@@ -124,9 +124,17 @@ impl App {
 
     /// Asks for the foreign keys of databases not known (or asked for) yet.
     pub(super) fn load_fks(&mut self, conn: ConnId, databases: impl IntoIterator<Item = String>) {
-        let wanted = self.conns.entry(conn).or_default().fks.request(databases);
-        for database in wanted {
-            self.dispatch(conn, Request::ForeignKeys { conn, database });
+        let state = self.conns.entry(conn).or_default();
+        let round = state.round;
+        for database in state.fks.request(databases) {
+            self.dispatch(
+                conn,
+                Request::ForeignKeys {
+                    conn,
+                    round,
+                    database,
+                },
+            );
         }
     }
 

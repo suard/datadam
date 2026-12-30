@@ -210,7 +210,7 @@ impl App {
                 q.scroll = GridScroll::default();
                 return reset_grid_scroll(tab);
             }
-            TabKind::Structure(_) => {}
+            TabKind::Structure(_) | TabKind::Relations(_) => {}
         }
         Task::none()
     }

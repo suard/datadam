@@ -65,10 +65,17 @@ fn orders_tab(app: &mut App, id: ConnId) -> u64 {
 }
 
 fn shop_fks(app: &mut App, id: ConnId) {
-    let _ = app.update(Message::Worker(Response::ForeignKeys(
-        id,
-        "shop".into(),
-        Ok(vec![ForeignKey {
+    let asked = app.conns[&id].round;
+    late_shop_fks(app, id, asked);
+}
+
+/// The answer to what was asked in an earlier round.
+fn late_shop_fks(app: &mut App, id: ConnId, asked: u64) {
+    let _ = app.update(Message::Worker(Response::ForeignKeys {
+        conn: id,
+        round: asked,
+        database: "shop".into(),
+        result: Ok(vec![ForeignKey {
             name: "fk_customer".into(),
             table: "orders".into(),
             columns: vec!["customer_id".into()],
@@ -76,7 +83,7 @@ fn shop_fks(app: &mut App, id: ConnId) {
             ref_table: "customer".into(),
             ref_columns: vec!["id".into()],
         }]),
-    )));
+    }));
 }
 
 #[test]
@@ -167,4 +174,26 @@ fn open_table_stays_visible_for_a_wide_row() {
         .visible_bounds()
         .expect("button visible");
     assert!(bounds.height > 10.0, "{bounds:?}");
+}
+
+#[test]
+fn late_foreign_keys_do_not_refill_a_cache_that_was_cleared() {
+    for disconnect in [true, false] {
+        let mut app = app();
+        let id = add_conn(&mut app);
+        connected(&mut app, id);
+        let tab = orders_tab(&mut app, id);
+        let asked = app.conns[&id].round;
+        if disconnect {
+            let _ = app.update(Message::Worker(Response::Disconnected(id)));
+        } else {
+            let _ = app.update(Message::Do(Action::RefreshDatabases(id)));
+        }
+        late_shop_fks(&mut app, id, asked);
+        assert!(app.links(tab)[1].is_none(), "disconnect: {disconnect}");
+        // After a refresh the new answer is still to come.
+        assert_eq!(app.conns[&id].fks.is_loading("shop"), !disconnect);
+        shop_fks(&mut app, id);
+        assert!(app.links(tab)[1].is_some());
+    }
 }

@@ -87,16 +87,28 @@ impl App {
             Response::UpdateCleanedUp => self.update_cleaned_up(),
             // Can quit the app: see `on_response`.
             Response::UpdateRelaunched(_) => {}
-            Response::ForeignKeys(conn, database, result) => {
+            Response::ForeignKeys {
+                conn,
+                round,
+                database,
+                result,
+            } => {
                 if let Err(e) = &result {
                     self.log(format!("Loading foreign keys of {database} failed: {e}"));
                 }
-                self.conns
-                    .entry(conn)
-                    .or_default()
-                    .fks
-                    .loaded(database, result);
+                if let Some(state) = self.conns.get_mut(&conn)
+                    && state.round == round
+                {
+                    state.fks.loaded(database, result);
+                }
             }
+            Response::RowLookup {
+                conn,
+                tab,
+                round,
+                lookup,
+                answer,
+            } => self.row_lookup_answered(conn, tab, round, lookup, answer),
             Response::Referenced(id, result) => {
                 if let Some(peek) = &mut self.fk_peek {
                     peek.loaded(id, result);
@@ -187,11 +199,16 @@ impl App {
                 ) {
                     self.fail_waiting(id, "The connection was closed; connect again");
                 }
+                self.fail_row_lookups(id, "Disconnected");
                 self.end_transactions_of(id);
                 let name = self.conn_name(id);
                 self.log(format!("Disconnected from {name}"));
                 self.toast(ToastKind::Info, "Disconnected", name);
-                self.conns.insert(id, ConnState::default());
+                let state = self.conns.entry(id).or_default();
+                *state = ConnState {
+                    round: state.round + 1,
+                    ..ConnState::default()
+                };
                 self.expanded.retain(|n| match n {
                     Node::Conn(c) | Node::Db(c, _) | Node::Table(c, ..) => *c != id,
                 });

@@ -14,6 +14,7 @@ use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode};
 use datadam_core::domain::{Progress, Release, Version};
 use datadam_core::error::{DbError, UpdateError};
 use datadam_core::ports::{Connector, Database, Installer, ReleaseSource, SecretStore, Session};
+use datadam_core::usecase::row_graph::{Answer, Lookup, LookupError, Wanted};
 use datadam_core::usecase::run::check_table_select;
 use datadam_core::usecase::update;
 
@@ -97,9 +98,11 @@ pub enum Request {
         table: String,
         key: RowKey,
     },
-    /// Loads the foreign keys of a database.
+    /// Loads the foreign keys of a database. `round` comes back in the answer,
+    /// which says whether that is still wanted.
     ForeignKeys {
         conn: ConnId,
+        round: u64,
         database: String,
     },
     /// Loads the row a foreign key value refers to (`peek` identifies the request).
@@ -109,6 +112,13 @@ pub enum Request {
         database: String,
         table: String,
         key: RowKey,
+    },
+    /// Looks up something for the drawing of related rows in a tab.
+    RowLookup {
+        conn: ConnId,
+        tab: TabId,
+        round: u64,
+        lookup: Lookup,
     },
     /// Saves a row edit from the row editor.
     ApplyEdit {
@@ -162,8 +172,20 @@ pub enum Response {
     },
     SessionClosed(TabId),
     RowFetched(TabId, Result<Vec<Cell>, String>),
-    ForeignKeys(ConnId, String, Result<Vec<ForeignKey>, String>),
+    ForeignKeys {
+        conn: ConnId,
+        round: u64,
+        database: String,
+        result: Result<Vec<ForeignKey>, String>,
+    },
     Referenced(u64, Result<Option<PeekRow>, String>),
+    RowLookup {
+        conn: ConnId,
+        tab: TabId,
+        round: u64,
+        lookup: Lookup,
+        answer: Answer,
+    },
     EditDone {
         tab: TabId,
         edit: RowEdit,
@@ -443,6 +465,50 @@ async fn close_sessions(sessions: &SessionMap, which: impl Fn(TabId, ConnId) -> 
     join_all(closing).await;
 }
 
+async fn row_lookup(db: Result<Arc<dyn Database>, String>, lookup: &Lookup) -> Answer {
+    let failed = |e| match e {
+        DbError::TimedOut(_) => LookupError::TimedOut,
+        e => LookupError::Failed(err(e)),
+    };
+    let db = db.map_err(LookupError::Failed);
+    let limit_of_time = lookup.time_limit;
+    match &lookup.wanted {
+        Wanted::Relations { database, table } => Answer::Relations(match db {
+            Ok(db) => {
+                let found = db.table_relations(database, table, limit_of_time).await;
+                found.map_err(failed)
+            }
+            Err(e) => Err(e),
+        }),
+        Wanted::Row {
+            database,
+            table,
+            key,
+        } => Answer::Row(match db {
+            Ok(db) => {
+                let limit = Some(limit_of_time);
+                let found = db.fetch_referenced(database, table, key, limit).await;
+                found.map_err(failed)
+            }
+            Err(e) => Err(e),
+        }),
+        Wanted::Referring {
+            database,
+            table,
+            key,
+            limit,
+        } => Answer::Referring(match db {
+            Ok(db) => {
+                let found = db
+                    .fetch_referring(database, table, key, *limit, limit_of_time)
+                    .await;
+                found.map_err(failed)
+            }
+            Err(e) => Err(e),
+        }),
+    }
+}
+
 async fn handle(req: Request, env: Env) -> Response {
     let Env {
         conns,
@@ -714,12 +780,21 @@ async fn handle(req: Request, env: Env) -> Response {
             };
             Response::RowFetched(tab, result)
         }
-        Request::ForeignKeys { conn, database } => {
+        Request::ForeignKeys {
+            conn,
+            round,
+            database,
+        } => {
             let result = match get(&conns, conn) {
                 Ok(c) => c.foreign_keys(&database).await.map_err(err),
                 Err(e) => Err(e),
             };
-            Response::ForeignKeys(conn, database, result)
+            Response::ForeignKeys {
+                conn,
+                round,
+                database,
+                result,
+            }
         }
         Request::FetchReferenced {
             conn,
@@ -736,6 +811,21 @@ async fn handle(req: Request, env: Env) -> Response {
                 Err(e) => Err(e),
             };
             Response::Referenced(peek, result)
+        }
+        Request::RowLookup {
+            conn,
+            tab,
+            round,
+            lookup,
+        } => {
+            let answer = row_lookup(get(&conns, conn), &lookup).await;
+            Response::RowLookup {
+                conn,
+                tab,
+                round,
+                lookup,
+                answer,
+            }
         }
         Request::ApplyEdit { conn, tab, edit } => {
             let result = match get(&conns, conn) {
