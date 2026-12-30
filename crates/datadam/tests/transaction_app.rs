@@ -4,6 +4,7 @@
 use datadam::app::{Action, App, Message, SqlTab, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind, ServerInfo};
+use datadam_core::error::DbError;
 use datadam_core::usecase::transaction::CommitMode;
 
 /// A connected app in `mode` with a SQL tab holding `sql`.
@@ -189,7 +190,7 @@ fn a_lost_session_ends_the_transaction() {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: "UPDATE t SET a = 1 WHERE id = 1".into(),
-        result: Err("connection lost".into()),
+        result: Err(DbError::Query("connection lost".into())),
         lost_session: true,
         in_transaction: None,
         session_database: None,
@@ -270,7 +271,11 @@ fn run_done(app: &mut App, tab: u64, sql: &str, ok: bool, in_transaction: Option
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: sql.into(),
-        result: if ok { Ok(vec![]) } else { Err("failed".into()) },
+        result: if ok {
+            Ok(vec![])
+        } else {
+            Err(DbError::Query("failed".into()))
+        },
         lost_session: false,
         in_transaction,
         session_database: None,

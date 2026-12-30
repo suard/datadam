@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use datadam_core::error::ExportError;
+use datadam_core::error::{DbError, ExportError};
 
 use super::*;
 use crate::ui::format::thousands;
@@ -172,14 +172,15 @@ impl App {
         text: Result<(String, usize), String>,
     ) -> Task<Message> {
         // The user copied something else in the meantime.
-        if number != self.copies {
-            self.log(format!(
-                "Not on the clipboard: {what}. Something else was copied later."
-            ));
+        if number < self.on_clipboard {
+            let what = format!("{what}. Something else was copied later.");
+            self.log(format!("Not on the clipboard: {what}"));
+            self.toast(ToastKind::Info, "Not on the clipboard", what);
             return Task::none();
         }
         match text {
             Ok((text, chars)) => {
+                self.on_clipboard = number;
                 if let Some(target) = target {
                     self.copied = Some((target, self.motion.now));
                     self.animate(1500);
@@ -197,8 +198,35 @@ impl App {
 
     /// What a widget copied is the newest copy too.
     pub(super) fn copied_in_field(&mut self) -> Task<Message> {
-        self.copies += 1;
+        self.copied_elsewhere();
         Task::none()
+    }
+
+    /// A copy that is on the clipboard at once.
+    pub(super) fn copied_elsewhere(&mut self) {
+        self.copies += 1;
+        self.on_clipboard = self.copies;
+    }
+
+    /// Whether a tab that could get all rows has to finish something first.
+    pub(super) fn busy_with_rows(&self, tab: TabId) -> bool {
+        let query = self.tab(tab).and_then(|t| t.kind.query());
+        query.is_some_and(|q| q.unread().is_some() && !matches!(q.doing, Doing::Rest))
+            && self.can_ask_again(tab) == Err(NotAgain::Busy)
+    }
+
+    pub(super) fn say_busy(&mut self, tab: TabId) {
+        let Some(q) = self.tab(tab).and_then(|t| t.kind.query()) else {
+            return;
+        };
+        let doing = match q.doing {
+            Doing::Export(_) => "An export of its rows is not done yet.",
+            Doing::More => "It is still loading more rows.",
+            Doing::Rest => "The other rows are still coming in.",
+            Doing::Run => "What it runs is not done yet.",
+        };
+        let body = format!("{doing} Try again after that.");
+        self.toast(ToastKind::Info, "The tab is busy", body);
     }
 
     /// Why an export or a copy of all rows of a tab has only those that are
@@ -214,10 +242,8 @@ impl App {
         let why = match self.can_ask_again(tab) {
             _ if q.results.len() > 1 => "run this statement alone to get them",
             Ok(_) if q.unread().is_some() => return None,
-            Err(
-                why @ (NotAgain::InTransaction | NotAgain::NotConnected | NotAgain::OtherSettings),
-            ) => why.to_get_them(),
-            _ => NotAgain::OnlyOnce.to_get_them(),
+            Ok(_) => NotAgain::OnlyOnce.to_get_them(),
+            Err(why) => why.to_get_them(),
         };
         Some(format!("There are more, but {why}."))
     }
@@ -281,13 +307,13 @@ impl App {
         // While the user chose a file the tab can have gone on.
         let query = self.tab(tab).and_then(|t| t.kind.query());
         let same = query
-            .and_then(QueryState::unread)
+            .and_then(|q| q.ran.as_ref())
             .is_some_and(|ran| ran.sql == job.sql && ran.database == job.database);
         let again = match self.can_ask_again(tab) {
-            Ok(again) if same => Ok(again),
-            Ok(_) => Err("The tab shows another result now.".to_string()),
-            Err(NotAgain::Busy) => Err("The tab is busy.".into()),
-            Err(why) => Err(format!("To get all rows, {}.", why.to_get_them())),
+            Err(NotAgain::Busy) => Err("The tab is busy.".to_string()),
+            _ if !same => Err("The tab shows another result now.".into()),
+            Ok(again) => Ok(again),
+            Err(why) => Err(format!("There are more rows, but {}.", why.to_get_them())),
         };
         let Again { conn, not_on_new } = match again {
             Ok(again) => again,
@@ -311,7 +337,7 @@ impl App {
     pub(super) fn exported(
         &mut self,
         tab: TabId,
-        result: Result<Exported, String>,
+        result: Result<Exported, DbError>,
     ) -> Task<Message> {
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
             q.running = false;
@@ -342,17 +368,15 @@ impl App {
                 self.toast(ToastKind::Success, "Exported", body);
                 Task::none()
             }
-            Err(e) if copy.is_some() => {
-                // The next copy takes the loaded rows, and says so.
-                let query = self.tab_mut(tab).and_then(|t| t.kind.query_mut());
-                if let Some(ran) = query.and_then(|q| q.ran.as_mut()) {
-                    ran.give_up();
+            Err(e) => {
+                self.remember_refusal(tab, &e);
+                if copy.is_none() {
+                    return self.export_saved(Err(e.to_string()));
                 }
                 self.log(format!("Copy failed: {e}"));
-                self.toast(ToastKind::Error, "Copy failed", e);
+                self.toast(ToastKind::Error, "Copy failed", e.to_string());
                 Task::none()
             }
-            Err(e) => self.export_saved(Err(e)),
         }
     }
 
@@ -380,7 +404,12 @@ impl App {
             return;
         };
         // The first rows of a run are not its result yet.
-        if !rs.has_rows() || t.kind.query().is_some_and(|q| q.running) {
+        let running = t.kind.query().is_some_and(|q| q.running);
+        if rs.has_rows() && (running || self.busy_with_rows(tab)) {
+            self.say_busy(tab);
+            return;
+        }
+        if !rs.has_rows() {
             return;
         }
         let dialect = self.dialect(t.conn);

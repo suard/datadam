@@ -10,8 +10,8 @@ use datadam_core::domain::sql::{self, TokenKind, TxEffect};
 use datadam_core::domain::{
     Cell, ColumnMeta, ColumnOrigin, Dialect, DriverKind, FirstRows, ResultSet, ServerError,
 };
-use datadam_core::error::DbError;
-use datadam_core::ports::{CHANGES_SOMETHING, IN_TRANSACTION, PART, RowSink};
+use datadam_core::error::{DbError, OnlyOnce};
+use datadam_core::ports::{IN_TRANSACTION, PART, RowSink};
 use futures_util::StreamExt;
 use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::{Column, SimpleQueryMessage, SimpleQueryRow};
@@ -266,7 +266,7 @@ pub async fn again<T>(
     let ended = client.batch("ROLLBACK").await;
     match result {
         Err(DbError::Query(e)) if e.code.as_deref() == Some(READ_ONLY_TRANSACTION) => {
-            Err(DbError::Other(CHANGES_SOMETHING.into()))
+            Err(DbError::OnlyOnce(OnlyOnce::ChangesSomething))
         }
         result => {
             ended?;

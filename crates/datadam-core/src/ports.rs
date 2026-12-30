@@ -159,7 +159,7 @@ pub trait Session: Send + Sync {
     /// must not do anything a second time, also when that does not show in its
     /// text (a view can call a function that writes). So it has a read-only
     /// transaction of its own, in which the server refuses that: the error is
-    /// then [`CHANGES_SOMETHING`]. It leaves the session as it was. In a
+    /// then [`crate::error::OnlyOnce`]. It leaves the session as it was. In a
     /// transaction that is open already it does not run: [`IN_TRANSACTION`].
     async fn run_again(
         &self,

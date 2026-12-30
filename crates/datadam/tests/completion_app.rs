@@ -331,6 +331,15 @@ fn enter_inserts_from_a_list_that_was_asked_for() {
     assert!(desk.is_open());
     desk.press(key::Named::Enter);
     assert_eq!(desk.text(), "SELECT * FROM cust wh\n");
+    // Also when the list for the next one is there at once.
+    let sql = "SELECT * FROM customers WHERE customers";
+    let mut desk = Desk::new(sql);
+    desk.press_with(key::Named::Space, Modifiers::CTRL);
+    assert!(desk.is_open());
+    desk.types(".");
+    assert_eq!(desk.labels().first(), Some(&"id"));
+    desk.press(key::Named::Enter);
+    assert_eq!(desk.text(), format!("{sql}.\n"));
 }
 
 #[test]

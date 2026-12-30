@@ -2,7 +2,7 @@
 
 use super::completion::Typed;
 use super::*;
-use datadam_core::domain::ServerError;
+use datadam_core::error::{DbError, OnlyOnce};
 
 /// Decides which SQL to run (like DBeaver):
 /// selection > statement under the cursor > everything (for a script).
@@ -51,6 +51,10 @@ pub enum NotAgain {
     OtherSettings,
     /// It could do something a second time.
     OnlyOnce,
+    /// The server refused to run it again for that.
+    ChangesSomething,
+    /// The session that its rows came from is gone.
+    SessionClosed,
     /// The transaction of the tab is open: a mistake would undo what is in it.
     InTransaction,
 }
@@ -63,6 +67,12 @@ impl NotAgain {
             Self::NotConnected => "connect first",
             Self::OtherSettings => {
                 "run the query again first: the connection has other settings now"
+            }
+            Self::ChangesSomething => {
+                "the query changes something, so it can't run again to get them"
+            }
+            Self::SessionClosed => {
+                "the session they came from was closed: run the query again to get them"
             }
             Self::NothingRan | Self::Busy | Self::OnlyOnce => {
                 "the query can't run again to get them"
@@ -176,7 +186,7 @@ impl App {
                 self.handle_response(Response::QueryDone {
                     tab,
                     sql,
-                    result: Err(e.into()),
+                    result: Err(DbError::Other(e)),
                     lost_session: false,
                     in_transaction: None,
                     session_database: None,
@@ -299,6 +309,15 @@ impl App {
         });
     }
 
+    /// When this error says that the query never runs again, the next copy or
+    /// export takes the loaded rows, and says why.
+    pub(super) fn remember_refusal(&mut self, tab: TabId, error: &DbError) {
+        let query = self.tab_mut(tab).and_then(|t| t.kind.query_mut());
+        if let (DbError::OnlyOnce(why), Some(ran)) = (error, query.and_then(|q| q.ran.as_mut())) {
+            ran.refuse(why.clone());
+        }
+    }
+
     /// Whether the query of a tab can run again where it ran, or why not. The
     /// one place that decides this. Never connects for it.
     pub fn can_ask_again(&self, tab: TabId) -> Result<Again, NotAgain> {
@@ -309,6 +328,11 @@ impl App {
         let ran = s.query.ran.as_ref().ok_or(NotAgain::NothingRan)?;
         if s.query.running || s.ending.is_some() {
             return Err(NotAgain::Busy);
+        }
+        match ran.refused() {
+            Some(OnlyOnce::ChangesSomething) => return Err(NotAgain::ChangesSomething),
+            Some(OnlyOnce::SessionClosed(_)) => return Err(NotAgain::SessionClosed),
+            None => {}
         }
         if !self.conns.get(&t.conn).is_some_and(ConnState::is_connected) {
             return Err(NotAgain::NotConnected);
@@ -356,7 +380,7 @@ impl App {
     }
 
     /// The answer to [`Self::load_more_rows`].
-    pub(super) fn more_rows(&mut self, tab: TabId, result: Result<Vec<ResultSet>, ServerError>) {
+    pub(super) fn more_rows(&mut self, tab: TabId, result: Result<Vec<ResultSet>, DbError>) {
         let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) else {
             return;
         };
@@ -373,10 +397,11 @@ impl App {
             Err(e) => {
                 // What is there stays, and it is not asked again and again.
                 if let Some(ran) = &mut q.ran {
-                    ran.give_up();
+                    ran.stop_growing();
                 }
+                self.remember_refusal(tab, &e);
                 self.log(format!("Could not load more rows: {e}"));
-                self.toast(ToastKind::Error, "Could not load more rows", e.message);
+                self.toast(ToastKind::Error, "Could not load more rows", e.to_string());
                 return;
             }
         };
@@ -593,7 +618,7 @@ mod tests {
         app.tabs[0].kind.query().unwrap()
     }
 
-    fn done(tab: TabId, result: Result<Vec<ResultSet>, ServerError>) -> Message {
+    fn done(tab: TabId, result: Result<Vec<ResultSet>, DbError>) -> Message {
         Message::Worker(Response::QueryDone {
             tab,
             sql: "SELECT 1".into(),
@@ -643,7 +668,7 @@ mod tests {
         let (mut app, tab, first) = running();
         offer(&first, FirstRows::COUNT);
         let _ = app.update(Message::Frame(Instant::now()));
-        let _ = app.update(done(tab, Err("gone".into())));
+        let _ = app.update(done(tab, Err(DbError::Query("gone".into()))));
         let q = query(&app);
         assert!(!q.running && q.results.is_empty() && q.error.is_some());
         // Rows that come after the end are for nobody.
@@ -710,7 +735,7 @@ mod tests {
     fn a_failure_to_get_more_keeps_what_is_there() {
         let (mut app, tab) = first_page();
         scroll_to_row(&mut app, 900);
-        let _ = app.update(done(tab, Err("gone".into())));
+        let _ = app.update(done(tab, Err(DbError::Query("gone".into()))));
         scroll_to_row(&mut app, 901);
         let q = query(&app);
         assert!(!q.running && q.error.is_none(), "it does not go on trying");
@@ -769,12 +794,138 @@ mod tests {
         let _ = app.update(Message::Worker(Response::Exported {
             tab,
             sql: sql.into(),
-            result: Err("it changes something".into()),
+            result: Err(DbError::OnlyOnce(OnlyOnce::ChangesSomething)),
             lost_session: false,
             in_transaction: None,
         }));
         assert_eq!(app.toasts.last().unwrap().title, "Copy failed");
         let why = app.only_loaded(tab).expect("a reason");
-        assert!(why.contains("can't run again"), "{why}");
+        let said =
+            "There are more, but the query changes something, so it can't run again to get them.";
+        assert_eq!(why, said);
+    }
+
+    /// An export of all rows that failed, to the clipboard or to a file.
+    fn failed_export(app: &mut App, tab: TabId, copy: bool, error: DbError) {
+        if copy {
+            let _ = app.update(Message::CopyResult(tab));
+        } else {
+            let ran = query(app).unread().expect("more rows").clone();
+            let job = ExportJob {
+                sql: ran.sql,
+                database: ran.database,
+                format: export::Format::Csv,
+                options: export::Options {
+                    header: true,
+                    null: "",
+                    table: String::new(),
+                    dialect: Dialect::MySql,
+                },
+                path: Some("t.csv".into()),
+                written: Arc::default(),
+            };
+            let job = Some(Box::new(job));
+            let _ = app.update(Message::ExportTo { tab, job });
+        }
+        assert!(matches!(query(app).doing, Doing::Export(_)));
+        let _ = app.update(Message::Worker(Response::Exported {
+            tab,
+            sql: "SELECT id FROM groot".into(),
+            result: Err(error),
+            lost_session: false,
+            in_transaction: None,
+        }));
+    }
+
+    /// Whatever found out: a copy, an export or scrolling.
+    #[test]
+    fn only_a_query_that_never_runs_again_leaves_it_at_the_loaded_rows() {
+        let closed = || OnlyOnce::SessionClosed(SESSION_CLOSED.into());
+        let gone = "There are more, but the session they came from was closed: run the query \
+                    again to get them.";
+        let changes = "There are more, but the query changes something, so it can't run again \
+                       to get them.";
+        for (error, reason) in [
+            (DbError::OnlyOnce(closed()), Some(gone)),
+            (DbError::OnlyOnce(OnlyOnce::ChangesSomething), Some(changes)),
+            (DbError::Other("t.csv: the disk is full".into()), None),
+            (DbError::Query("deadlock".into()), None),
+            (DbError::Unreachable("broken pipe".into()), None),
+        ] {
+            for by in ["copy", "file", "scroll"] {
+                let sql = "SELECT id FROM groot";
+                let (mut app, tab) = first_rows_of(DriverKind::MariaDb, None, sql);
+                if by == "scroll" {
+                    scroll_to_row(&mut app, 900);
+                    let _ = app.update(done(tab, Err(error.clone())));
+                    assert_eq!(app.about_more(tab), "", "it does not go on trying");
+                } else {
+                    failed_export(&mut app, tab, by == "copy", error.clone());
+                    let more = app.about_more(tab);
+                    assert_eq!(more.is_empty(), reason.is_some(), "{by}: {error:?}");
+                }
+                let said = &app.toasts.last().unwrap().body;
+                assert_eq!(*said, error.to_string());
+                assert_eq!(app.only_loaded(tab).as_deref(), reason, "{by}: {error:?}");
+                let _ = app.update(Message::OpenExport(tab));
+                let whole = app.export_dialog.as_ref().unwrap().whole;
+                assert_eq!(whole, reason.is_none(), "{by}: {error:?}");
+                app.export_dialog = None;
+                let _ = app.update(Message::CopyResult(tab));
+                assert_eq!(query(&app).running, reason.is_none(), "{by}: {error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_could_not_be_exported_is_said_in_a_whole_sentence() {
+        let sql = "SELECT id FROM groot";
+        let asked = || {
+            let (mut app, tab) = first_rows_of(DriverKind::MariaDb, None, sql);
+            let _ = app.update(Message::OpenExport(tab));
+            (app, tab)
+        };
+        let said = |mut app: App| {
+            let _ = app.update(Message::Export(ExportMessage::Copy));
+            let toast = app.toasts.pop().unwrap();
+            assert_eq!(toast.title, "Nothing was exported");
+            toast.body
+        };
+        let (mut app, _) = asked();
+        app.tabs[0].kind.query_mut().unwrap().loaded_with += 1;
+        assert_eq!(
+            said(app),
+            "There are more rows, but run the query again first: the connection has other \
+             settings now."
+        );
+        // While the user chose a file, scrolling found out that it writes.
+        let (mut app, tab) = asked();
+        let ran = query(&app).unread().unwrap().clone();
+        let options = app.export_dialog.take().unwrap().options();
+        scroll_to_row(&mut app, 900);
+        let changes = DbError::OnlyOnce(OnlyOnce::ChangesSomething);
+        let _ = app.update(done(tab, Err(changes)));
+        let mut job = ExportJob {
+            sql: ran.sql,
+            database: ran.database,
+            format: export::Format::Csv,
+            options,
+            path: Some("t.csv".into()),
+            written: Arc::default(),
+        };
+        let to = |job: &ExportJob| Message::ExportTo {
+            tab,
+            job: Some(Box::new(job.clone())),
+        };
+        let _ = app.update(to(&job));
+        assert_eq!(
+            app.toasts.last().unwrap().body,
+            "There are more rows, but the query changes something, so it can't run again to \
+             get them."
+        );
+        job.sql = "SELECT 2".into();
+        let _ = app.update(to(&job));
+        let body = &app.toasts.last().unwrap().body;
+        assert_eq!(body, "The tab shows another result now.");
     }
 }

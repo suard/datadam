@@ -77,7 +77,7 @@ fn answer(app: &mut App, tab: u64, result: Result<Vec<ResultSet>, String>) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: "SELECT 1".into(),
-        result: result.map_err(Into::into),
+        result: result.map_err(DbError::Other),
         lost_session: false,
         in_transaction: None,
         session_database: None,
@@ -674,7 +674,11 @@ fn every_message_about_a_transaction_names_the_connection() {
         Response::QueryDone {
             tab,
             sql: sql.into(),
-            result: if ok { Ok(vec![]) } else { Err("gone".into()) },
+            result: if ok {
+                Ok(vec![])
+            } else {
+                Err(DbError::Query("gone".into()))
+            },
             lost_session: lost,
             in_transaction: open,
             session_database: None,

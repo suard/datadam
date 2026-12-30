@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datadam_core::domain::{
-    Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Schema, ServerError,
-    ServerInfo, TableInfo, TableProps, TableStructure,
+    Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Schema, ServerInfo,
+    TableInfo, TableProps, TableStructure,
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sql};
 use datadam_core::domain::{Progress, Release, Version};
-use datadam_core::error::{DbError, SecretError, UpdateError};
+use datadam_core::error::{DbError, OnlyOnce, SecretError, UpdateError};
 use datadam_core::ports::{
     Connector, Database, ExportFiles, Installer, ReleaseSource, SecretStore, Session,
 };
@@ -213,7 +213,7 @@ pub enum Response {
     QueryDone {
         tab: TabId,
         sql: String,
-        result: Result<Vec<ResultSet>, ServerError>,
+        result: Result<Vec<ResultSet>, DbError>,
         /// The tab's session dropped (and with it any open transaction); the
         /// next run opens a new one.
         lost_session: bool,
@@ -227,7 +227,7 @@ pub enum Response {
     Exported {
         tab: TabId,
         sql: String,
-        result: Result<Exported, String>,
+        result: Result<Exported, DbError>,
         /// These two are as in `QueryDone`.
         lost_session: bool,
         in_transaction: Option<bool>,
@@ -444,14 +444,6 @@ fn err(e: DbError) -> String {
     e.to_string()
 }
 
-/// An error of the user's own SQL, with all that the server said.
-fn refused(e: DbError) -> ServerError {
-    match e {
-        DbError::Query(e) => e,
-        e => e.to_string().into(),
-    }
-}
-
 fn get(conns: &ConnMap, id: ConnId) -> Result<Arc<dyn Database>, String> {
     conns
         .lock()
@@ -492,7 +484,7 @@ async fn session(
     }
     let db = get(conns, conn).map_err(DbError::Unreachable)?;
     if let Some(reason) = not_on_new {
-        return Err(DbError::Other(reason));
+        return Err(DbError::OnlyOnce(OnlyOnce::SessionClosed(reason)));
     }
     let s = db.open_session().await?;
     // The tab may have closed, or the connection gone, while it opened.
@@ -677,7 +669,9 @@ async fn after_run<T>(
 /// one that was gone before.
 fn say_closed(e: DbError, reason: Option<String>) -> DbError {
     match (e, reason) {
-        (DbError::Unreachable(_), Some(reason)) => DbError::Other(reason),
+        (DbError::Unreachable(_), Some(reason)) => {
+            DbError::OnlyOnce(OnlyOnce::SessionClosed(reason))
+        }
         (e, _) => e,
     }
 }
@@ -877,7 +871,7 @@ async fn handle(req: Request, env: Env) -> Response {
             Response::QueryDone {
                 tab,
                 sql,
-                result: result.map_err(refused),
+                result,
                 lost_session,
                 in_transaction,
                 session_database,
@@ -899,7 +893,7 @@ async fn handle(req: Request, env: Env) -> Response {
             Response::Exported {
                 tab,
                 sql: job.sql,
-                result: result.map_err(err),
+                result,
                 lost_session,
                 in_transaction,
             }
@@ -954,12 +948,12 @@ async fn handle(req: Request, env: Env) -> Response {
                     let sql = c.select_table_sql(&database, &table, &filter, &order_by, limit);
                     let result =
                         match check_table_select(c.server_info().flavor.dialect(), &sql, mode) {
-                            Ok(()) => c.execute(&sql, None, limit).await.map_err(refused),
-                            Err(e) => Err(e.into()),
+                            Ok(()) => c.execute(&sql, None, limit).await,
+                            Err(e) => Err(DbError::Other(e)),
                         };
                     (sql, result)
                 }
-                Err(e) => (String::new(), Err(e.into())),
+                Err(e) => (String::new(), Err(DbError::Other(e))),
             };
             Response::QueryDone {
                 tab,
@@ -1723,13 +1717,13 @@ mod tests {
     }
 
     /// The error of a run, and whether the session was lost.
-    fn outcome(response: Response) -> (Option<String>, bool) {
+    fn outcome(response: Response) -> (Option<DbError>, bool) {
         match response {
             Response::QueryDone {
                 result,
                 lost_session,
                 ..
-            } => (result.err().map(|e| e.message), lost_session),
+            } => (result.err(), lost_session),
             Response::Exported {
                 result,
                 lost_session,
@@ -1756,7 +1750,7 @@ mod tests {
         *db.in_transaction.lock().unwrap() = true;
         for request in again(cfg.id, Some("closed")) {
             let (error, _) = outcome(worker.run(request).await);
-            assert_eq!(error.as_deref(), Some(IN_TRANSACTION));
+            assert_eq!(error, Some(DbError::Other(IN_TRANSACTION.into())));
         }
         assert_eq!(*db.executed.lock().unwrap(), ran);
     }
@@ -1780,7 +1774,8 @@ mod tests {
                 for lost in [lost_while_running, false] {
                     let request = again(cfg.id, Some("closed")).into_iter().nth(i).unwrap();
                     let (error, lost_session) = outcome(worker.run(request).await);
-                    assert_eq!(error.as_deref(), Some("closed"));
+                    let closed = OnlyOnce::SessionClosed("closed".into());
+                    assert_eq!(error, Some(DbError::OnlyOnce(closed)));
                     assert_eq!(lost_session, lost);
                 }
                 assert_eq!(*db.sessions.lock().unwrap(), 1);

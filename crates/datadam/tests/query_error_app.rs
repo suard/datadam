@@ -5,6 +5,7 @@ mod window;
 use datadam::app::{Action, App, Message, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{ConnectionConfig, DriverKind, ServerError};
+use datadam_core::error::DbError;
 use window::Window;
 
 const SQL: &str = "SELECT * FROM item WHERE YEAR(item.created) == YEAR(NOW())";
@@ -26,7 +27,7 @@ fn failed(driver: DriverKind, sql: &str, e: ServerError) -> Window {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: sql.into(),
-        result: Err(e),
+        result: Err(DbError::Query(e)),
         lost_session: false,
         in_transaction: Some(false),
         session_database: None,
