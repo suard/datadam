@@ -569,6 +569,98 @@ async fn sessions_say_which_database_they_are_in() {
         .unwrap();
 }
 
+/// What the user's next statement sees of the one before is the same as after
+/// the check of the session, which every run has had for longer.
+#[tokio::test]
+async fn asking_for_the_database_leaves_no_trace_in_the_session() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    conn.execute(
+        "DROP DATABASE IF EXISTS datadam_trace; CREATE DATABASE datadam_trace;
+         CREATE TABLE datadam_trace.t (id INT AUTO_INCREMENT PRIMARY KEY, s TEXT);
+         INSERT INTO datadam_trace.t (s) VALUES ('a'), ('b'), ('c'), ('d');",
+        None,
+        1,
+    )
+    .await
+    .expect("setup");
+    let s = conn.open_session().await.expect("session");
+    let run = async |sql: &str| {
+        let sets = s.execute(sql, Some("datadam_trace"), 100).await;
+        let sets = sets.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let last = sets.last().unwrap();
+        let rows = last.rows.iter();
+        rows.map(|r| r.iter().map(Cell::to_clipboard).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let read = async |sql: &str| {
+        // Not through `run`: that chooses the database first.
+        let sets = s.execute(sql, None, 100).await.unwrap();
+        let rows = sets[0].rows.iter();
+        rows.map(|r| r.iter().map(Cell::to_clipboard).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    for statement in [
+        "SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 1",
+        "SELECT id FROM t LIMIT 3",
+        "UPDATE t SET s = CONCAT(s, 'x') WHERE id < 3",
+        "INSERT INTO t (id, s) VALUES (LAST_INSERT_ID(77), 'e') ON DUPLICATE KEY UPDATE s = 'f'",
+        "SELECT CAST('zz' AS SIGNED)",
+        "DROP TABLE IF EXISTS not_there",
+    ] {
+        for question in [
+            "SELECT FOUND_ROWS()",
+            "SELECT ROW_COUNT()",
+            "SELECT LAST_INSERT_ID()",
+            "SELECT @@warning_count, @@error_count",
+            "SHOW WARNINGS",
+            "SHOW SESSION STATUS LIKE 'Last_query_cost'",
+        ] {
+            run(statement).await;
+            s.in_transaction().await.unwrap();
+            let without = read(question).await;
+            run(statement).await;
+            s.in_transaction().await.unwrap();
+            let now = s.current_database().await.unwrap();
+            assert_eq!(now.as_deref(), Some("datadam_trace"));
+            let with = read(question).await;
+            assert_eq!(with, without, "{question} after {statement}");
+        }
+    }
+    s.close().await.unwrap();
+    conn.execute("DROP DATABASE datadam_trace", None, 1)
+        .await
+        .unwrap();
+}
+
+/// The answer comes from another connection, so it must be about this one.
+#[tokio::test]
+async fn each_session_says_its_own_database() {
+    let Some(mut cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    cfg.mode = ConnectionMode::ReadOnly;
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let a = conn.open_session().await.expect("session");
+    let b = conn.open_session().await.expect("session");
+    a.execute("USE mysql", None, 1).await.unwrap();
+    b.execute("USE information_schema", None, 1).await.unwrap();
+    let (a_now, b_now) = tokio::join!(a.current_database(), b.current_database());
+    assert_eq!(a_now.unwrap().as_deref(), Some("mysql"));
+    assert_eq!(b_now.unwrap().as_deref(), Some("information_schema"));
+
+    // The server ended it: not "in no database".
+    let id = b.execute("SELECT CONNECTION_ID()", None, 1).await.unwrap();
+    let id = id[0].rows[0][0].to_clipboard();
+    conn.execute(&format!("KILL {id}"), None, 1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    b.current_database().await.expect_err("a killed session");
+}
+
 /// A session of a read-only connection is read-only too.
 #[tokio::test]
 async fn read_only_sessions_refuse_writes() {

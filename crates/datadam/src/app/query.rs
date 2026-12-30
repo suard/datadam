@@ -141,6 +141,7 @@ impl App {
                     result: Err(e),
                     lost_session: false,
                     in_transaction: None,
+                    session_database: None,
                 });
             }
             RunDecision::Confirm { writes, unbounded } => {

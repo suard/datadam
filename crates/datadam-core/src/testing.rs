@@ -168,6 +168,8 @@ pub struct FakeDatabase {
     /// What sessions answer to `current_database`. They don't follow what is
     /// run: a test sets it.
     pub current_database: Arc<Mutex<Result<Option<String>, DbError>>>,
+    /// How often that was asked.
+    pub database_questions: Arc<Mutex<usize>>,
     /// When set, closing never ends, as with a server that stopped answering.
     pub close_hangs: Arc<AtomicBool>,
     /// The answers of `table_relations`.
@@ -207,6 +209,7 @@ impl FakeDatabase {
             probe_error: Arc::default(),
             in_transaction: Arc::default(),
             current_database: Arc::new(Mutex::new(Ok(None))),
+            database_questions: Arc::default(),
             close_hangs: Arc::default(),
             relations: Arc::default(),
             referenced: Arc::default(),
@@ -357,6 +360,7 @@ impl Database for FakeDatabase {
             probe_error: self.probe_error.clone(),
             in_transaction: self.in_transaction.clone(),
             current_database: self.current_database.clone(),
+            database_questions: self.database_questions.clone(),
             close_hangs: self.close_hangs.clone(),
         }))
     }
@@ -371,6 +375,7 @@ struct FakeSession {
     probe_error: Arc<Mutex<Option<DbError>>>,
     in_transaction: Arc<Mutex<bool>>,
     current_database: Arc<Mutex<Result<Option<String>, DbError>>>,
+    database_questions: Arc<Mutex<usize>>,
     close_hangs: Arc<AtomicBool>,
 }
 
@@ -441,6 +446,7 @@ impl Session for FakeSession {
     }
 
     async fn current_database(&self) -> Result<Option<String>, DbError> {
+        *self.database_questions.lock().unwrap() += 1;
         self.current_database.lock().unwrap().clone()
     }
 

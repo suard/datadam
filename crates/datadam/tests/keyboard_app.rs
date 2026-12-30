@@ -52,6 +52,7 @@ fn finish(app: &mut App, tab: u64, rs: ResultSet) {
         result: Ok(vec![rs]),
         lost_session: false,
         in_transaction: None,
+        session_database: None,
     }));
 }
 

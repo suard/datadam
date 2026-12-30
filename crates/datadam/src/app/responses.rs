@@ -255,8 +255,9 @@ impl App {
                 commit,
                 result,
                 in_transaction,
+                lost_session,
             } => {
-                self.transaction_ended(tab, commit, result, in_transaction);
+                self.transaction_ended(tab, commit, result, in_transaction, lost_session);
             }
             Response::SessionClosed(_) => {}
             Response::Disconnected(id) => {
@@ -436,6 +437,7 @@ impl App {
                 result,
                 lost_session,
                 in_transaction,
+                session_database,
             } => {
                 self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
                 let now = self.motion.now;
@@ -447,6 +449,9 @@ impl App {
                     return;
                 };
                 t.unseen = !active;
+                if let (TabKind::Sql(s), Some(now)) = (&mut t.kind, session_database) {
+                    s.session_database = now;
+                }
                 // A data tab in view shows its new rows itself (e.g. after a
                 // sort click), so a success toast would only be noise.
                 let quiet = active && matches!(t.kind, TabKind::Data(_));

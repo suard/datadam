@@ -61,6 +61,7 @@ fn app() -> (App, ConnId, u64) {
         result: Ok(vec![rows]),
         lost_session: false,
         in_transaction: None,
+        session_database: None,
     }));
     (app, conn, tab)
 }

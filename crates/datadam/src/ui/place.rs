@@ -5,13 +5,14 @@ use iced::widget::text::Wrapping;
 use iced::widget::{button, container, responsive, row, space, text, tooltip};
 use iced::{Alignment, Element, Fill, Font, Theme};
 
-use crate::app::{Action, App, Message, Tab, TabKind};
+use crate::app::{Action, App, Message, SqlTab, Tab, TabKind};
 use crate::ui::anim;
 use crate::ui::driver_icon::{self, driver_icon};
 use crate::ui::navigator::explained;
 use crate::ui::style;
 use crate::ui::text_width::{shorten, shorten_lines, text_width};
-use datadam_core::domain::{ConnId, ConnectionMode, DriverKind};
+use crate::worker::SessionDatabase;
+use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind};
 
 const BAR_HEIGHT: f32 = 28.0;
 const SIDE: f32 = 8.0;
@@ -44,6 +45,20 @@ pub struct Named {
     server: Option<String>,
 }
 
+/// Where a run in an SQL tab goes when no database is chosen. PostgreSQL has
+/// its database in the bar already.
+fn session_place(config: &ConnectionConfig, tab: &SqlTab) -> Option<String> {
+    if config.driver.dialect() != Dialect::MySql {
+        return None;
+    }
+    let database = match &tab.session_database {
+        SessionDatabase::FromSettings => config.default_schema().filter(|d| !d.is_empty()),
+        SessionDatabase::In(database) => database.clone(),
+        SessionDatabase::Unknown => return Some("database unknown".into()),
+    };
+    Some(database.unwrap_or_else(|| "no database".into()))
+}
+
 impl App {
     pub fn place(&self, tab: &Tab) -> Place {
         let config = self.config.get(tab.conn);
@@ -53,7 +68,9 @@ impl App {
             .into_iter()
             .collect();
         match &tab.kind {
-            TabKind::Sql(s) => path.extend(s.database.clone()),
+            TabKind::Sql(s) => {
+                path.extend(s.database.clone().or_else(|| session_place(config?, s)));
+            }
             TabKind::Data(d) => path.extend([d.database.clone(), d.table.clone()]),
             TabKind::Structure(s) => path.extend([s.database.clone(), s.table.clone()]),
             TabKind::Relations(r) => {

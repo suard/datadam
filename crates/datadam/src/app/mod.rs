@@ -41,7 +41,7 @@ use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::results::{result_to_tsv, row_to_tsv};
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
-use crate::worker::{Request, Response, TabId, Worker};
+use crate::worker::{Request, Response, SessionDatabase, TabId, Worker};
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::sql;

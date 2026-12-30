@@ -30,6 +30,11 @@ type TableRow = (String, String, Option<String>, Option<u64>, Option<String>);
 /// Both servers share one dialect.
 const SQL: Dialect = Dialect::MySql;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The answer about a session's database is only shown, so a run never waits
+/// long for it.
+const DATABASE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Which server this is: behind a proxy two connections can be on two.
+const SERVER: &str = "CONCAT_WS('/', @@hostname, @@port, @@server_id)";
 const BINARY_CHARSET: u16 = 63;
 const MAX_CELL_CHARS: usize = 10_000;
 
@@ -556,7 +561,14 @@ impl Database for MySqlConnection {
     }
 
     async fn open_session(&self) -> Result<Arc<dyn Session>, DbError> {
-        let conn = tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(self.opts.clone()))
+        let open = async {
+            let mut conn = Conn::new(self.opts.clone()).await?;
+            // Now, before there is anything that a query could disturb.
+            let asked = format!("SELECT CONNECTION_ID(), {SERVER}");
+            let on_server = conn.query_first(asked).await?;
+            Ok::<_, mysql_async::Error>((conn, on_server))
+        };
+        let (conn, on_server) = tokio::time::timeout(CONNECT_TIMEOUT, open)
             .await
             .map_err(|_| {
                 DbError::Unreachable(format!(
@@ -567,6 +579,8 @@ impl Database for MySqlConnection {
             .map_err(|e| db_error(e.into()))?;
         Ok(Arc::new(MySqlSession {
             conn: tokio::sync::Mutex::new(Some(conn)),
+            pool: self.pool.clone(),
+            on_server,
         }))
     }
 }
@@ -798,6 +812,10 @@ async fn run_sql(
 /// resets it between runs.
 pub struct MySqlSession {
     conn: tokio::sync::Mutex<Option<Conn>>,
+    /// To ask about this session without using it.
+    pool: Pool,
+    /// The id of this connection, and the [`SERVER`] it is on.
+    on_server: Option<(u64, String)>,
 }
 
 impl MySqlSession {
@@ -854,11 +872,28 @@ impl Session for MySqlSession {
     }
 
     async fn current_database(&self) -> Result<Option<String>, DbError> {
-        self.with_conn(async |c| {
-            let row: Option<Option<String>> = c.query_first("SELECT DATABASE()").await?;
-            Ok(row.flatten())
-        })
-        .await
+        // Not `SELECT DATABASE()`: on this connection a SELECT changes what
+        // the user's next statement gets from FOUND_ROWS() and ROW_COUNT().
+        let guard = self.conn.lock().await;
+        if guard.is_none() {
+            return Err(DbError::Unreachable("The session is closed".into()));
+        }
+        let unknown = || DbError::Other("The server does not show this session".into());
+        let (id, server) = self.on_server.as_ref().ok_or_else(unknown)?;
+        let ask = async {
+            let mut other = self.pool.get_conn().await?;
+            let sql =
+                format!("SELECT {SERVER}, DB FROM information_schema.PROCESSLIST WHERE ID = {id}");
+            other.query_first(sql).await
+        };
+        let row: Option<(String, Option<String>)> = tokio::time::timeout(DATABASE_TIMEOUT, ask)
+            .await
+            .map_err(|_| DbError::TimedOut("No answer about the session".into()))?
+            .map_err(|e: mysql_async::Error| db_error(e.into()))?;
+        match row {
+            Some((on, database)) if on == *server => Ok(database),
+            _ => Err(unknown()),
+        }
     }
 
     async fn close(&self) -> Result<(), DbError> {

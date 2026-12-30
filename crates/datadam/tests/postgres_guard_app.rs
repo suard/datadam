@@ -62,6 +62,7 @@ fn done(app: &mut App, tab: u64, sql: &str, result: ResultSet, in_transaction: b
         result: Ok(vec![result]),
         lost_session: false,
         in_transaction: Some(in_transaction),
+        session_database: None,
     }));
 }
 
