@@ -1,6 +1,6 @@
 # Nothing heavy on the UI thread
 
-Status: draft, waiting for the human's approval. The human chose approach B. Decisions marked
+Status: complete, waiting for the human's approval. The human chose approach B. Decisions marked
 **(call)** are the writer's proposal.
 
 ## Why
@@ -21,6 +21,7 @@ work that grows with the data, two small file writes, and a rule that nothing en
 ## Non-goals
 
 - Faster queries, sorts or exports. They may take as long; the window keeps working meanwhile.
+- A highlighter of our own that colours in the background. The human: "something we might do later".
 - Showing rows while a query still runs, or a limit above 1,000,000 rows.
 - Debug builds within the budget. They are 3 to 25 times slower.
 - Changing the look, apart from the busy states below.
@@ -118,6 +119,12 @@ Sort, copy and export are requests to the worker with a cheap clone of the `Rows
 
 There is no cancel button for these **(call)**.
 
+**Quitting** (also a restart for an update, and a macOS logout) finishes a running export first; picked
+by the human. The window stays open with "Finishing export…". The worker writes to a temporary file in
+the same folder and renames it when it is complete, so there is never half a file under the chosen
+name. If the export fails, quitting stops and the error is shown **(call)**. A sort or a copy is
+dropped, and may not keep the process alive after the window closed.
+
 ### 4. SQL before a run
 
 Run sends the text, the cursor, the selection, the mode and the dialect to the worker, which picks the
@@ -147,6 +154,17 @@ and never within `\r\n`, then puts the cursor at the start (or after a paste by 
 - Clippy forbids `Content::with_text` in the app.
 - The row editor stays in its loading state until all fields are filled. A value is never saved from
   a field that is not complete.
+
+**SQL preview of the row editor** (picked by the human): a value longer than 200 characters is cut
+there, with its real length behind it: `'Lorem ipsum… (10,485,760 characters)'`. The table, the columns
+and the values of the key are never cut, and the whole value is in its field. What is saved is never
+made from the preview. The preview, and which fields changed, are worked out when a field changes, not
+per frame, and without copying the values that did not change.
+
+**Colours** (picked by the human): a SQL text above a certain size is shown without syntax colours,
+because iced colours everything up to the line in view in one go. The builder sets that size by
+measuring: the largest at which colouring the whole text fits the budget. At or below it nothing
+changes. Text that gets smaller again gets its colours back.
 
 ### 6. Only what is in view
 
@@ -206,8 +224,8 @@ exception for the two files and covers heavy calculations too.
   columns, 1,000 × 1,000, 10,000 tables, 5,000 databases, 5 MB of SQL, a row with a 10 MB value.
 - **Compile-fail.** A doc test shows that going through all rows without a token does not compile.
 - **Behaviour.** Sort clicked again during a sort, and a new result during a sort. Two copies that
-  finish in the other order. Two saves that arrive in the other order. Quit right after a save. The
-  mode set to read-only during the analysis. A tab closed during each kind of job.
+  finish in the other order. Two saves that arrive in the other order. Quit right after a save, and during an export that works or fails. The
+  mode set to read-only, or a Disconnect, during the analysis. A tab closed during each kind of job.
 - Existing tests keep their meaning. Only how they make rows and wait for answers may change.
 
 ## Order
