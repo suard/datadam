@@ -617,6 +617,7 @@ fn query_results<'a>(
     // The grid fades in and rises a few pixels.
     let scroll = q.scroll;
     let selection = app.selection_block(id);
+    let font = app.grid_font();
     let grid = container(responsive(move |size| {
         result_grid(
             id,
@@ -626,6 +627,7 @@ fn query_results<'a>(
             editable,
             selection.clone(),
             &links,
+            font,
             size.width,
         )
     }))

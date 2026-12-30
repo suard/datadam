@@ -162,6 +162,8 @@ pub struct App {
     pub selected: Option<Node>,
     pub menu: Option<OpenMenu>,
     pub theme: ThemeChoice,
+    /// Whether the rows of a result are in the monospaced font.
+    pub mono_grid: bool,
     pub pointer: Pointer,
     /// The time for animations, and whether they are on.
     pub motion: Motion,
@@ -252,6 +254,7 @@ impl App {
             selected: None,
             menu: None,
             theme: ThemeChoice::System,
+            mono_grid: false,
             pointer: Pointer::default(),
             motion: Motion::new(true),
             animate_until: Instant::now(),
@@ -337,6 +340,7 @@ impl App {
                 | Message::CopySelection
                 | Message::PeekCell { .. }
                 | Message::ToggleAnimations
+                | Message::ToggleMonoGrid
                 | Message::SetTheme(_)
                 | Message::CloseRequested
                 | Message::QuitRequested(_)
@@ -386,6 +390,7 @@ impl App {
             Message::Frame(_) => self.on_frame(),
             Message::DismissToast(id) => self.dismiss_toast(id),
             Message::ToggleAnimations => self.toggle_animations(),
+            Message::ToggleMonoGrid => self.toggle_mono_grid(),
             Message::CloseRequested => self.request_quit(),
             Message::QuitRequested(logout) => self.system_quit(logout),
             Message::Exit => self.exit(),
