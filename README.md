@@ -50,7 +50,10 @@ version of Datadam, and nothing about your databases.
   `Applications` in your home folder.
 - Updating works only in `Datadam.app`, not in a program you built with `cargo`.
 - Settings are in `settings.json`, beside `connections.json` in
-  `~/Library/Application Support/dev.datadam.datadam/`. An update keeps both files.
+  `~/Library/Application Support/dev.datadam.datadam/`. An update keeps both files. A value in
+  `settings.json` that means nothing gets its default, and Datadam names it when it starts. When the
+  whole file can't be read, Datadam says so and starts with the defaults; the file is kept as
+  `settings-unreadable-<time>.json` once you change a setting.
 - **An older Datadam that you built yourself can lose your connections.** Builds of the source
   from before 28 December 2026 that cannot read `connections.json` start with an empty list and
   overwrite the file at the next save. Copy the file first. Every released version keeps a file it
@@ -165,13 +168,16 @@ page, put it in Applications, and do step 3 as well.
   the order: two triangles when the column is not sorted.
 - **Tables load without a flash**: when you sort, filter or refresh, the rows stay in view until
   the new ones are there. A refresh stays at the same row, and every tab keeps its place.
+- **Tabs** that do not fit scroll with the mouse wheel, or with the thin scrollbar above them. The
+  active one comes into view when you go to it.
 - **Structure** per table: columns, indexes, DDL (`SHOW CREATE TABLE`; for PostgreSQL
   rebuilt from the catalog) and **Info**: the estimated row count (with a button to count
   exactly), data and index size, next auto increment, engine, collation and dates, as far as
   the server keeps them. The data viewer shows the estimate next to the number of loaded rows.
 - **Result grid** with virtual scrolling, NULL display, BLOB preview and copying
   (cell, row or everything as TSV). Numbers are at the right and other values at the left; the
-  row numbers stay in view when you scroll to the right.
+  row numbers stay in view when you scroll to the right. A value that is cut off in its cell shows in
+  full in a popup under the mouse.
 - **Select cells like a spreadsheet**: click, drag or Shift+click a block; click a row number
   for the whole row; Cmd/Ctrl+A selects everything, Esc clears it. Cmd/Ctrl+C copies the
   selection as TSV (pastes into Excel or Numbers).
