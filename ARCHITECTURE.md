@@ -47,18 +47,16 @@ first, and an update to this file.
    only turns the outcome into UI state.
 5. **`App::update` is the only place UI state changes.** Message handlers live
    in `crates/datadam/src/app/`, one module per topic. I/O never runs in
-   `update`: it goes to the worker and comes back as a message. The exception
-   is saving the two small local files: `save_config` writes
-   `connections.json` and `follow_update` writes `settings.json` directly.
-   Before the window opens `main.rs` calls `before_start`, which installs a
-   version that waits, and `Start::load`, which reads what the app starts
-   with. Both may block. `crates/datadam/clippy.toml` refuses the usual
-   blocking calls in the app; an `#[allow]` there says why.
+   `update`: it goes to the worker and comes back as a message. Quitting, and
+   restarting for an update, wait until the files that are being saved are on
+   disk (`app/leaving.rs`). Before the window opens `main.rs` calls
+   `before_start`, which installs a version that waits, and `Start::load`, which
+   reads what the app starts with. Both may block. `crates/datadam/clippy.toml`
+   refuses the usual blocking calls in the app; an `#[allow]` there says why.
 6. **Only `main.rs` picks the adapters.** The worker receives them as
    `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
-   holds no port, except the two stores it saves through (see 5).
-   `DriverConnector` in the worker picks a database adapter by the connection's
-   `DriverKind`, but only `main.rs` fills it.
+   holds no port. `DriverConnector` in the worker picks a database adapter by the
+   connection's `DriverKind`, but only `main.rs` fills it.
 7. **Errors are typed at the core boundary.** Adapters may use `anyhow`
    inside but return `DbError`, `SecretError`, `ConfigError` or `UpdateError`
    through a port.

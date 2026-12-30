@@ -93,9 +93,30 @@ impl App {
     }
 
     pub(super) fn save_config(&mut self) {
-        if let Err(e) = self.config_store.save(&self.config) {
-            self.log(format!("Saving failed: {e:#}"));
-        }
+        let config = self.config.clone();
+        self.save(|number| Request::SaveConfig { number, config });
+    }
+
+    /// Asks the worker to save a file; quitting waits for the answer.
+    pub(super) fn save(&mut self, request: impl FnOnce(u64) -> Request) {
+        self.save_number += 1;
+        self.saves_out += 1;
+        let request = request(self.save_number);
+        self.send(request);
+    }
+
+    pub(super) fn saved(&mut self, what: Saved, result: Result<(), String>) {
+        self.saves_out = self.saves_out.saturating_sub(1);
+        let Err(e) = result else {
+            return;
+        };
+        let (line, title) = match what {
+            Saved::Config => ("Saving failed", "Connections not saved"),
+            Saved::Settings => ("Saving the settings failed", "Settings not saved"),
+        };
+        self.log(format!("{line}: {e}"));
+        self.toast(ToastKind::Error, title, e);
+        self.animate(900);
     }
 
     /// Queues a request for the worker; it runs when `update` returns.

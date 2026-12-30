@@ -11,10 +11,11 @@ use datadam::app::{Action, App, ConnStatus, Load, Menu, Message, PendingDiscard,
 use datadam::ui::connection_dialog::{DialogMessage, TestState};
 use datadam::ui::row_editor::Status;
 use datadam::worker::{NoPassword, Response};
+use datadam_core::domain::AppConfig;
 use datadam_core::domain::{Cell, ColumnInfo, ColumnMeta, IndexInfo, ResultSet, TableStructure};
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, DriverKind};
-use datadam_core::error::SecretError;
-use datadam_core::ports::Ports;
+use datadam_core::error::{ConfigError, SecretError};
+use datadam_core::ports::{ConfigStore, Ports};
 use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryConfig, MemorySecrets};
 use iced::Task;
 use iced_test::futures::futures::StreamExt;
@@ -1761,4 +1762,60 @@ async fn a_refresh_that_fails_leaves_the_rows_as_they_were() {
     s.refresh(tab).await;
     s.answer("typed").await;
     assert!(s.rows_can_change(tab).await);
+}
+
+// Saving the connections
+
+#[tokio::test]
+async fn saving_a_connection_does_not_write_in_update() {
+    let mut s = setup();
+    s.edit(&[DialogMessage::Name("Shop 2".into())]).await;
+    *s.config.saved.lock().unwrap() = AppConfig::default();
+    let task = s.app.update(Message::Dialog(DialogMessage::Save));
+    assert!(s.config.saved.lock().unwrap().connections.is_empty());
+    s.settle(task).await;
+    assert_eq!(s.saved().name, "Shop 2");
+}
+
+/// Connections that can't be written.
+struct Unwritable;
+
+impl ConfigStore for Unwritable {
+    fn load(&self) -> AppConfig {
+        AppConfig::default()
+    }
+
+    fn save(&self, _: &AppConfig) -> Result<(), ConfigError> {
+        Err(ConfigError::Write("disk full".into()))
+    }
+
+    fn location(&self) -> Option<String> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn a_failed_save_shows_a_toast() {
+    let mut s = setup();
+    s.app = app_with(Ports {
+        config: Arc::new(Unwritable),
+        ..datadam_core::testing::ports()
+    });
+    s.app.motion.enabled = false;
+    s.send(Message::Do(Action::NewConnection(DriverKind::MariaDb)))
+        .await;
+    s.send(Message::Dialog(DialogMessage::Host("db.example".into())))
+        .await;
+    s.save().await;
+    let toast = s.app.toasts.last().unwrap();
+    assert_eq!(toast.title, "Connections not saved");
+    assert_eq!(toast.body, "disk full");
+    assert_eq!(s.app.log.last().unwrap(), "Saving failed: disk full");
+    // It does not stop the quitting.
+    let task = s.app.update(Message::CloseRequested);
+    let mut actions = task::into_stream(task).expect("quitting");
+    assert!(matches!(
+        actions.next().await,
+        Some(RuntimeAction::Output(Message::Exit))
+    ));
 }

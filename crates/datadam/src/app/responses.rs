@@ -208,7 +208,7 @@ impl App {
             return self.update_relaunched(result);
         }
         self.handle_response(resp);
-        Task::none()
+        self.go_on_leaving()
     }
 
     pub(super) fn handle_response(&mut self, resp: Response) {
@@ -217,6 +217,7 @@ impl App {
             Response::UpdatePrepared(result) => self.update_prepared(result),
             Response::UpdateInstalled(result) => self.update_installed(result),
             Response::UpdateCleanedUp => self.update_cleaned_up(),
+            Response::Saved { what, result } => self.saved(what, result),
             // Can quit the app: see `on_response`.
             Response::UpdateRelaunched(_) => {}
             Response::ForeignKeys {

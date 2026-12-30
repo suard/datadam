@@ -6,7 +6,6 @@ use crate::version;
 use crate::worker::{First, Start};
 use datadam_core::domain::{Release, Version};
 use datadam_core::error::UpdateError;
-use datadam_core::ports::SettingsStore;
 use datadam_core::usecase::update::{Job, Next, Say, State, Updater};
 
 #[derive(Debug, Clone)]
@@ -48,7 +47,6 @@ pub struct Updates {
     /// The tabs whose open transaction the user agreed to lose in a restart,
     /// as long as nothing else runs in them.
     pub(super) agreed: Vec<TabId>,
-    store: Arc<dyn SettingsStore>,
 }
 
 impl From<First> for UpdateMessage {
@@ -68,7 +66,7 @@ fn unix_now() -> u64 {
 }
 
 impl Updates {
-    pub(super) fn new(start: &Start, store: Arc<dyn SettingsStore>) -> Self {
+    pub(super) fn new(start: &Start) -> Self {
         Self {
             updater: Updater::new(version(), start.blocked.clone(), start.settings.clone()),
             notes: false,
@@ -76,7 +74,6 @@ impl Updates {
             relaunched: false,
             starting: false,
             agreed: Vec::new(),
-            store,
         }
     }
 
@@ -287,10 +284,9 @@ impl App {
     }
 
     fn follow_update(&mut self, next: Next) {
-        if next.save
-            && let Err(e) = self.updates.store.save(self.updates.updater.settings())
-        {
-            self.log(format!("Saving the settings failed: {e}"));
+        if next.save {
+            let settings = self.updates.updater.settings().clone();
+            self.save(|number| Request::SaveSettings { number, settings });
         }
         match next.say {
             Some(Say::UpToDate) => self.toast(
@@ -317,7 +313,10 @@ impl App {
             Some(Job::Install) => self.send(Request::InstallUpdate),
             Some(Job::Relaunch) if !self.updates.relaunching => {
                 self.updates.relaunching = true;
-                self.send(Request::RelaunchUpdate);
+                // For a restart there is no task to run: the request is
+                // queued, here or once nothing is out.
+                let task = self.leave(Leaving::Relaunch);
+                self.tasks.push(task);
             }
             Some(Job::CleanUp) => self.send(Request::CleanUpUpdate { staged_too: true }),
             Some(Job::Relaunch) | None => {}

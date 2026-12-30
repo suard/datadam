@@ -609,20 +609,16 @@ fn the_help_menu_checks_and_shows_the_version() {
     assert!(greyed_out(&s.app, CHECK));
 }
 
-#[test]
-fn the_help_menu_changes_the_settings() {
+#[tokio::test]
+async fn the_help_menu_changes_the_settings() {
     let mut s = setup();
     help(&mut s.app);
-    for message in click(&s.app, "Update automatically") {
-        let _ = s.app.update(message);
-    }
+    press(&mut s.app, "Update automatically").await;
     assert!(s.app.menu.is_none());
     assert_eq!(*s.settings.saved.lock().unwrap(), auto());
     help(&mut s.app);
     assert!(is_checked(&s.app, "Update automatically"));
-    for message in click(&s.app, "Check automatically") {
-        let _ = s.app.update(message);
-    }
+    press(&mut s.app, "Check automatically").await;
     let saved = s.settings.saved.lock().unwrap().clone();
     assert!(!saved.check_updates && saved.auto_update);
     help(&mut s.app);
@@ -1118,6 +1114,32 @@ async fn a_second_restart_click_does_not_start_two_copies() {
     assert!(calls(&s).is_empty());
     assert!(settle(&mut s.app, first).await);
     assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+}
+
+#[tokio::test]
+async fn a_restart_waits_for_a_save() {
+    let mut s = installed();
+    let save = update(&mut s.app, UpdateMessage::SetCheck(false));
+    let restart = update(&mut s.app, UpdateMessage::Restart);
+    assert!(!settle(&mut s.app, restart).await);
+    assert!(calls(&s).is_empty(), "the settings are not saved yet");
+    assert!(click(&s.app, "Restart now").is_empty());
+    assert!(settle(&mut s.app, save).await);
+    assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+    assert!(!s.settings.saved.lock().unwrap().check_updates);
+}
+
+/// Quitting while a restart waits for a save quits, and starts nothing.
+#[tokio::test]
+async fn quitting_takes_the_place_of_a_restart_that_waits() {
+    let mut s = installed();
+    let save = update(&mut s.app, UpdateMessage::SetCheck(false));
+    let restart = update(&mut s.app, UpdateMessage::Restart);
+    let quit = s.app.update(Message::CloseRequested);
+    assert!(!settle(&mut s.app, restart).await);
+    assert!(!settle(&mut s.app, quit).await);
+    assert!(settle(&mut s.app, save).await);
+    assert!(calls(&s).is_empty());
 }
 
 // Before the window opens

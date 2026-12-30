@@ -40,8 +40,7 @@ fn main() -> iced::Result {
         // application has launched.
         let first = Task::done(Message::Update(first.clone().into()));
         let worker = Worker::new(ports.clone());
-        let stores = (ports.config.clone(), ports.settings.clone());
-        (App::new(worker, start.clone(), stores), first)
+        (App::new(worker, start.clone()), first)
     };
     iced::application(boot, App::update, App::view)
         .title(App::title)

@@ -18,6 +18,8 @@ disallowed-methods = [
     { path = "std::fs::File::options", reason = "Reading or writing a file blocks: ask the worker" },
     { path = "std::thread::sleep", reason = "Sleeping freezes the window: waiting is the worker's job" },
     { path = "std::thread::spawn", reason = "The app starts no threads: give the work to the worker" },
+    { path = "std::thread::Builder::spawn", reason = "The app starts no threads: give the work to the worker" },
+    { path = "std::thread::scope", reason = "The app starts no threads: give the work to the worker" },
     { path = "tokio::task::spawn_blocking", reason = "The app starts no threads: give the work to the worker" },
     { path = "std::process::Command::output", reason = "Waiting for a program blocks: that is the worker's job" },
     { path = "std::process::Command::status", reason = "Waiting for a program blocks: that is the worker's job" },

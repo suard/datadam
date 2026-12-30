@@ -358,8 +358,7 @@ mod tests {
     fn app() -> App {
         let ports = datadam_core::testing::ports();
         let start = Start::load(&ports);
-        let stores = (ports.config.clone(), ports.settings.clone());
-        App::new(Worker::new(ports), start, stores)
+        App::new(Worker::new(ports), start)
     }
 
     #[test]

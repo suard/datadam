@@ -15,6 +15,7 @@
 //! - `history`: the back and forward buttons of the mouse
 //! - `peek`: foreign keys and the peek window; `exporting`: the export dialog
 //! - `updates`: updating Datadam itself
+//! - `leaving`: what quitting and restarting wait for
 //! - `responses`: worker responses; `actions`: menu and button actions
 //!
 //! The topic modules share the imports below through `use super::*`.
@@ -41,7 +42,7 @@ use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::results::row_to_tsv;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
-use crate::worker::{Request, Response, SessionDatabase, Start, TabId, Worker};
+use crate::worker::{Request, Response, Saved, SessionDatabase, Start, TabId, Worker};
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::sql;
@@ -52,7 +53,6 @@ use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
     TableRelations, TableStructure,
 };
-use datadam_core::ports::{ConfigStore, SettingsStore};
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::paging::{MAX_ROWS, Ran, goes_on};
@@ -71,6 +71,7 @@ mod exporting;
 mod grid;
 mod history;
 mod keys;
+mod leaving;
 mod message;
 mod navigator;
 mod peek;
@@ -85,6 +86,7 @@ pub mod updates;
 
 use grid::{TakeAt, reset_grid_scroll};
 use keys::shortcut;
+use leaving::Leaving;
 use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
 
@@ -107,8 +109,6 @@ pub const TOAST_EXIT_MS: u64 = 250;
 
 pub struct App {
     worker: Worker,
-    /// Where the saved connections are kept.
-    config_store: Arc<dyn ConfigStore>,
     /// Worker tasks queued during the current `update`.
     tasks: Vec<Task<Message>>,
     pub config: AppConfig,
@@ -151,6 +151,12 @@ pub struct App {
     logout: Option<Logout>,
     /// Quitting has been agreed to and is under way.
     quitting: bool,
+    /// How this Datadam is about to end, while that waits.
+    leaving: Option<Leaving>,
+    /// The number of the last save of the connections or the settings.
+    save_number: u64,
+    /// The saves that were asked for and not answered yet.
+    saves_out: usize,
     /// Shift/Cmd state, for Shift+click in the result grid.
     modifiers: keyboard::Modifiers,
     /// Whether the first `update` came: what macOS needs once the application
@@ -208,13 +214,7 @@ fn digits(text: String) -> String {
 }
 
 impl App {
-    /// `stores` are where the app saves the connections and the settings.
-    pub fn new(
-        worker: Worker,
-        start: Start,
-        stores: (Arc<dyn ConfigStore>, Arc<dyn SettingsStore>),
-    ) -> Self {
-        let (config_store, settings_store) = stores;
+    pub fn new(worker: Worker, start: Start) -> Self {
         let panes = pane_grid::State::with_configuration(Configuration::Split {
             axis: Axis::Vertical,
             ratio: 0.22,
@@ -226,13 +226,12 @@ impl App {
                 b: Box::new(Configuration::Pane(MainPane::Log)),
             }),
         });
-        let updates = Updates::new(&start, settings_store);
+        let updates = Updates::new(&start);
         let mut app = Self {
             updates,
             worker,
             tasks: Vec::new(),
             config: start.config,
-            config_store,
             conns: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
@@ -257,6 +256,9 @@ impl App {
             discards_asked: 0,
             logout: None,
             quitting: false,
+            leaving: None,
+            save_number: 0,
+            saves_out: 0,
             modifiers: keyboard::Modifiers::default(),
             log: Vec::new(),
             panes,

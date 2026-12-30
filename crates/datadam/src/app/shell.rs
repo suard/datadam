@@ -328,18 +328,12 @@ impl App {
         }
     }
 
-    /// Disconnects everything and installs a version that waits, then quits.
-    /// Nothing that fails here stops the quitting.
+    /// Quits, once what has to finish first has done so.
     pub(super) fn quit(&mut self) -> Task<Message> {
         self.quitting = true;
-        let install = self.finish_updates();
-        let ids: Vec<ConnId> = self.conns.keys().copied().collect();
-        let closing = ids
-            .into_iter()
-            .map(Request::Disconnect)
-            .chain(install)
-            .map(|req| Task::future(self.worker.run(req)).discard());
-        Task::batch(closing).chain(Task::done(Message::Exit))
+        // A download must not go on to an install while quitting waits.
+        self.updates.updater.cancel();
+        self.leave(Leaving::Quit)
     }
 
     /// The end. For a logout macOS ends the app itself: that is how it knows

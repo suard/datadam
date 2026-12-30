@@ -260,6 +260,23 @@ async fn quitting_twice_quits_once() {
 }
 
 #[tokio::test]
+async fn quitting_waits_for_a_save() {
+    use datadam::app::updates::UpdateMessage;
+    let mut s = setup();
+    s.stage().await;
+    let save = s
+        .app
+        .update(Message::Update(UpdateMessage::SetCheck(false)));
+    let quit = s.app.update(s.logout());
+    assert!(!s.settle(quit).await);
+    assert_eq!(s.answers(), [], "the settings are not saved yet");
+    assert_eq!(s.installs(), 0);
+    s.settle(save).await;
+    assert_eq!(s.installs(), 1);
+    assert_eq!(s.answers(), [true]);
+}
+
+#[tokio::test]
 async fn the_question_to_quit_is_above_everything_else() {
     let mut s = setup_with_transaction();
     let _ = s

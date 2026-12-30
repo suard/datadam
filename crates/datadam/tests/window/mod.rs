@@ -21,8 +21,7 @@ use iced_test::selector::{Candidate, Selector};
 /// The app as `main.rs` makes it, with these adapters.
 pub fn app_with(ports: Ports) -> App {
     let start = Start::load(&ports);
-    let stores = (ports.config.clone(), ports.settings.clone());
-    App::new(Worker::new(ports), start, stores)
+    App::new(Worker::new(ports), start)
 }
 
 /// A window that keeps the widget state (hover, focus) between events, as the

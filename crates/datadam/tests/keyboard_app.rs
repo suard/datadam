@@ -7,6 +7,9 @@ use datadam_core::domain::{Cell, ColumnMeta, ResultSet, ServerInfo};
 use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
 use iced::keyboard::key::Named;
 
+mod window;
+use window::app_with;
+
 fn app() -> App {
     app_with(datadam_core::testing::ports())
 }
@@ -243,9 +246,6 @@ fn moving_below_the_viewport_scrolls() {
 
 use datadam::app::Node;
 use datadam_core::domain::{TableInfo, TableKind};
-
-mod window;
-use window::app_with;
 
 fn table(name: &str) -> TableInfo {
     TableInfo {

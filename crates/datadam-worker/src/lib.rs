@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datadam_core::domain::{
-    Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Schema, ServerError,
-    ServerInfo, TableInfo, TableProps, TableStructure,
+    AppConfig, Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Schema,
+    ServerError, ServerInfo, Settings, TableInfo, TableProps, TableStructure,
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sql};
 use datadam_core::domain::{Progress, Release, Version};
@@ -27,10 +27,14 @@ use datadam_core::usecase::update;
 
 use futures_util::future::join_all;
 
+use saving::Saving;
+
 mod connector;
+mod saving;
 mod start;
 
 pub use connector::DriverConnector;
+pub use saving::Saved;
 pub use start::{First, Start, before_start};
 
 /// The version of this program.
@@ -170,6 +174,17 @@ pub enum Request {
     InstallUpdate,
     /// Starts the version that is now on disk.
     RelaunchUpdate,
+    /// Writes the saved connections. `number` goes up with every save: an
+    /// older one never replaces a newer one.
+    SaveConfig {
+        number: u64,
+        config: AppConfig,
+    },
+    /// Writes the settings; `number` is as in `SaveConfig`.
+    SaveSettings {
+        number: u64,
+        settings: Settings,
+    },
     /// Removes what updating left behind. A version that waits stays, unless
     /// `staged_too`.
     CleanUpUpdate {
@@ -285,6 +300,10 @@ pub enum Response {
     UpdateInstalled(Result<Version, UpdateError>),
     UpdateRelaunched(Result<(), UpdateError>),
     UpdateCleanedUp,
+    Saved {
+        what: Saved,
+        result: Result<(), String>,
+    },
 }
 
 /// Where the session of a SQL tab on MySQL or MariaDB is.
@@ -341,6 +360,7 @@ pub struct Worker {
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
     exports: Arc<dyn ExportFiles>,
+    saving: Saving,
     /// Held by the job that uses the update folder: one at a time, in order.
     installing: Arc<tokio::sync::Mutex<()>>,
 }
@@ -355,6 +375,7 @@ struct Env {
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
     exports: Arc<dyn ExportFiles>,
+    saving: Saving,
     /// Held by the job that uses the update folder: one at a time, in order.
     installing: Arc<tokio::sync::Mutex<()>>,
 }
@@ -369,6 +390,7 @@ impl Worker {
             releases: ports.releases,
             installer: ports.installer,
             exports: ports.exports,
+            saving: Saving::new(ports.config, ports.settings),
             installing: Arc::default(),
         }
     }
@@ -384,6 +406,7 @@ impl Worker {
                 releases: self.releases.clone(),
                 installer: self.installer.clone(),
                 exports: self.exports.clone(),
+                saving: self.saving.clone(),
                 installing: self.installing.clone(),
             },
         )
@@ -687,9 +710,18 @@ async fn handle(req: Request, env: Env) -> Response {
         releases,
         installer,
         exports,
+        saving,
         installing,
     } = env;
     match req {
+        Request::SaveConfig { number, config } => Response::Saved {
+            what: Saved::Config,
+            result: saving.config(number, config).await,
+        },
+        Request::SaveSettings { number, settings } => Response::Saved {
+            what: Saved::Settings,
+            result: saving.settings(number, settings).await,
+        },
         Request::CheckUpdate => {
             Response::UpdateChecked(downloading(move || releases.latest()).await)
         }
