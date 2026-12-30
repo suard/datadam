@@ -401,9 +401,11 @@ mod tests {
 
         /// Until someone was asked for this item.
         fn wait_for_question(&self, account: &str) {
-            wait_until("no question", || {
-                self.state().reads.iter().any(|read| read == account)
-            });
+            let asked = happens(|| self.state().reads.iter().any(|read| read == account));
+            if !asked {
+                self.release();
+            }
+            assert!(asked, "no question for {account}");
         }
 
         fn release(&self) {
@@ -521,12 +523,16 @@ mod tests {
 
     const LOST: Result<Option<String>, SecretError> = Err(SecretError::Lost);
 
-    fn wait_until(what: &str, done: impl Fn() -> bool) {
+    /// Whether it happened within a reasonable time.
+    fn happens(done: impl Fn() -> bool) -> bool {
         let start = Instant::now();
         while !done() {
-            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            if start.elapsed() > Duration::from_secs(20) {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
+        true
     }
 
     /// Reads `ids` at the same time, and calls `answer` when they all wait for
@@ -538,12 +544,14 @@ mod tests {
     ) -> Vec<Result<Option<String>, SecretError>> {
         std::thread::scope(|scope| {
             let threads: Vec<_> = ids.map(|id| scope.spawn(move || store.get(id))).collect();
-            wait_until("not one shared question", || {
+            let shared = happens(|| {
                 let state = lock(&store.key);
                 // One more for the state itself.
                 state.question.as_ref().map(Arc::strong_count) == Some(threads.len() + 1)
             });
+            // Also when it fails, or the threads would wait forever.
             answer();
+            assert!(shared, "not one shared question");
             threads.into_iter().map(|t| t.join().unwrap()).collect()
         })
     }
