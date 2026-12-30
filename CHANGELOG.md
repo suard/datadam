@@ -4,6 +4,23 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.6.0
+
+The SQL editor helps you write, and big results are there at once.
+
+- Suggestions while you type: tables, columns, functions and keywords that fit, with whole joins from your foreign keys. Tab inserts. Enter does too once you chose one with the arrow keys; otherwise it is a new line. Ctrl+Space opens the list. (by Tim Fennis)
+- Undo and redo in the SQL editor, word by word. (by Tim Fennis)
+- The first 1,000 rows of a query show at once, and more come while you scroll. For that the query runs again, so Datadam only does it when that is sure to change nothing, and never by itself in an open transaction. (by Tim Fennis)
+- Copy all and Export take all rows of a query, also those that are not loaded yet. When the query can't run again, they take the loaded rows and say so. (by Tim Fennis)
+- Copying and exporting a big result is fast, and you can go on working. A file you replace stays as it was when the export fails. (by Tim Fennis)
+- When the server refuses your SQL, Datadam marks where the mistake is, and gives a tip for common ones. (by Tim Fennis)
+- An open menu in the menu bar follows the mouse, and the Left and Right keys. (by Tim Fennis)
+- An icon at the right of each column header shows how it is sorted. (by Tim Fennis)
+- A font with letters of one width for the rows of a result, in the View menu. (by Tim Fennis)
+- Already since 0.5.0: a script adds Datadam to the application menu on Linux. (by Tim Fennis)
+
+Thanks to Tim Fennis for all of this, and for faster tests and a faster check of every change.
+
 ## 0.5.0
 
 You always see which connection you are on, and Datadam no longer ends up on another server.

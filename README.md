@@ -125,8 +125,9 @@ page, put it in Applications, and do step 3 as well.
   - **Suggestions while you type**: tables, columns, functions and keywords that fit the place in
     the query, from the real schema. After `JOIN` the tables with a foreign key to yours come
     first, and after `ON` the whole condition. It also knows aliases, subqueries and `WITH`.
-    `Tab` or `Enter` inserts, the arrow keys choose, `Escape` closes the list, and `Ctrl+Space`
-    or `Alt+Escape` opens it anywhere.
+    `Tab` or a click inserts, the arrow keys choose, and `Escape` closes the list. `Enter` inserts
+    once you chose with the arrow keys, or opened the list yourself with `Ctrl+Space` or
+    `Alt+Escape`, which works anywhere; otherwise it is a new line.
   - `Cmd/Ctrl+Z` undoes, word by word; `Cmd/Ctrl+Shift+Z` or `Cmd/Ctrl+Y` does it again
   - **Transactions per tab**: every SQL tab has its own database session. In *Manual commit*
     (the default, toggle in the toolbar) the first run that changes data opens a
@@ -165,7 +166,9 @@ page, put it in Applications, and do step 3 as well.
   selection as TSV (pastes into Excel or Numbers).
 - **Export** the selection or all rows as CSV, TSV, Markdown, JSON, SQL `INSERT` statements or an
   HTML table, with a preview: copy it, or save it via the system save dialog. When not all rows of a
-  query are loaded, the export runs it again and writes every row, up to your own `LIMIT`. A table
+  query are loaded, the export runs it again and writes every row, up to your own `LIMIT`. *Copy all*
+  in the menu of a result does the same. When the query can't run again, both take the loaded rows
+  and say that there are more. A file you replace stays as it was until the export is complete. A table
   tab, a selection and a result that is loaded whole are exported as loaded, with long values cut at
   10,000 characters.
 - **Follow foreign keys**: values of a foreign key column get a `↗`. Click it (or
