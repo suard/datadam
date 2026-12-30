@@ -1052,6 +1052,35 @@ async fn an_older_save_does_not_hide_that_the_newer_one_failed() {
 }
 
 #[tokio::test]
+async fn two_connections_that_are_refused_together_are_both_told() {
+    let mut s = setup();
+    s.refuse_saves(true);
+    let both = [s.shop, s.blog()];
+    let mut saving = Vec::new();
+    for conn in both {
+        s.send(Message::Do(Action::EditConnection(conn))).await;
+        let typed = DialogMessage::Password("typed".into());
+        s.send(Message::Dialog(typed)).await;
+        saving.push(s.save_later());
+    }
+    for answer in saving {
+        s.settle(answer).await;
+    }
+
+    let told = s.app.toasts.iter().filter(|t| t.title == NOT_SAVED);
+    assert_eq!(told.count(), 2);
+    let log = s.app.log.iter().filter(|l| l.contains("not saved"));
+    let log: Vec<&str> = log.map(String::as_str).collect();
+    let line =
+        |name| format!("Password for {name} not saved: Keychain error: The user denied access");
+    assert_eq!(log, [line("Shop"), line("Blog")]);
+    for conn in both {
+        s.send(Message::Do(Action::EditConnection(conn))).await;
+        assert!(s.app.dialog.is_some() && !s.shows(SAVED));
+    }
+}
+
+#[tokio::test]
 async fn a_failed_removal_says_that_the_password_was_not_removed() {
     // Saving is turned off, or the connection is deleted.
     for delete in [false, true] {
