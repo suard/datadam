@@ -1194,7 +1194,7 @@ async fn time_limit_covers_waiting_for_a_lock() {
         let waits = conn
             .execute(
                 "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
-                 WHERE STATE LIKE 'Waiting for table metadata lock%'",
+                 WHERE DB = 'datadam_lock' AND STATE LIKE 'Waiting for table metadata lock%'",
                 None,
                 1,
             )
