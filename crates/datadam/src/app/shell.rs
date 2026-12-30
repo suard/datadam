@@ -167,7 +167,7 @@ impl App {
         }
     }
 
-    /// The font of the rows of a result.
+    /// The font of a result.
     pub(crate) fn grid_font(&self) -> Font {
         if self.mono_grid {
             style::MONO

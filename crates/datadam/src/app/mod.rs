@@ -168,7 +168,7 @@ pub struct App {
     pub selected: Option<Node>,
     pub menu: Option<OpenMenu>,
     pub theme: ThemeChoice,
-    /// Whether the rows of a result are in the monospaced font.
+    /// Whether a result is in the monospaced font.
     pub mono_grid: bool,
     pub pointer: Pointer,
     /// The time for animations, and whether they are on.

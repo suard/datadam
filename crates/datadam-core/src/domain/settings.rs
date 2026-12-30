@@ -19,7 +19,7 @@ pub struct Settings {
 #[serde(default)]
 pub struct ViewSettings {
     pub theme: ThemeChoice,
-    /// The rows of a result are in the monospaced font.
+    /// A result is in the monospaced font.
     pub mono_grid: bool,
     pub animations: bool,
 }
