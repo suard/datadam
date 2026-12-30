@@ -124,12 +124,16 @@ Run sends the text, the cursor, the selection, the mode and the dialect to the w
 statement and analyses it. The answer has the decision (`decide_run`) and what the transaction rules
 need, so `begins_before` and `after_run` don't parse the script again on the UI thread.
 
-- This happens before anything is sent or connected. The tab counts as running meanwhile.
+- This happens before anything is sent or connected. The tab is "analysing" meanwhile, a state of its
+  own **(call)**: Run is disabled, and the old result, selection and error stay on screen. They only
+  go when the run starts, as now, so nothing changes when there is nothing to run or the user says no.
 - The analysis is of the text as it was at the click, and exactly that text is run.
 - If the mode, the dialect or the settings of the connection changed before the answer, the analysis
-  is done again with the new ones. If the tab was closed, nothing runs.
+  is done again with the new ones. After closing the tab, a Disconnect, deleting the connection or
+  quitting, the answer is dropped: nothing runs, and nothing connects again.
 
-`last_sql` and errors on screen are cut to what fits on their line before they are drawn.
+`last_sql` is cut to its line before it is drawn. The box with the error of a query keeps its look and
+its lines, up to 4,000 characters; beyond that it ends with an "…" **(call)**.
 
 ### 5. Text in editors
 
@@ -183,6 +187,8 @@ exception for the two files and covers heavy calculations too.
 
 ## Limits
 
+- Reading the whole text out of an editor (Run, and Save in the row editor) stays on the UI thread. It
+  is a plain copy: 0.55 ms for 1 MB. A second copy of the text to avoid it is not worth it **(call)**.
 - Rust can't prove that code is fast. A new kind of slow loop over other data is only caught by a test
   that has that data.
 - Putting a finished text on the clipboard happens in iced, on the UI thread. That is not measured. Try
