@@ -198,9 +198,9 @@ mod tests {
 
             let place = store.save(&dark()).unwrap().expect("where it is");
             assert_eq!(std::fs::read_to_string(place).unwrap(), text);
-            assert_eq!(store.load().settings, dark());
             // Only once.
-            assert_eq!(store.save(&Settings::default()), Ok(None));
+            assert_eq!(store.save(&dark()), Ok(None));
+            assert_eq!(store.load().settings, dark());
             assert_eq!(kept(&dir), [text]);
         }
     }
