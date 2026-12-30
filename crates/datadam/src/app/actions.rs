@@ -210,7 +210,7 @@ impl App {
     pub(super) fn delete_connection(&mut self, id: ConnId) {
         let name = self.conn_name(id);
         self.send(Request::Disconnect(id));
-        self.send(Request::SavePassword(id, None));
+        self.change_password(id, None);
         self.config.remove(id);
         self.conns.remove(&id);
         self.lost_passwords.remove(&id);

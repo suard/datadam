@@ -71,6 +71,48 @@ impl App {
         self.fail_waiting(id, &reason);
     }
 
+    /// A password was saved or removed, or not. When the same connection's
+    /// password was changed again since, or removed because it was deleted,
+    /// only that answer counts.
+    pub(super) fn password_answered(
+        &mut self,
+        number: u64,
+        asked_as: String,
+        response: Response,
+    ) -> Task<Message> {
+        let (Response::PasswordSaved(id, _) | Response::PasswordRemoved(id, _)) = response else {
+            return Task::none();
+        };
+        if self.password_changes.get(&id) != Some(&number) {
+            return Task::none();
+        }
+        let name = self.config.get(id).map_or(asked_as, |c| c.display_name());
+        match response {
+            Response::PasswordSaved(_, Err(e)) => {
+                self.set_password_lost(id, true);
+                self.log(format!("Password for {name} not saved: {e}"));
+                self.toast(
+                    ToastKind::Error,
+                    "Password not saved",
+                    format!("{e}. It is kept for this session only."),
+                );
+            }
+            // What is stored is still there and can be used.
+            Response::PasswordRemoved(_, Err(e)) => {
+                self.log(format!(
+                    "The saved password of {name} could not be removed: {e}"
+                ));
+                self.toast(
+                    ToastKind::Error,
+                    "The saved password could not be removed",
+                    format!("{name}: {e}"),
+                );
+            }
+            _ => self.set_password_lost(id, false),
+        }
+        Task::none()
+    }
+
     fn refuse_dialect(&mut self, id: ConnId, info: &ServerInfo) {
         let name = self.conn_name(id);
         let set_to = self.config.get(id).map_or("", |c| c.driver.label());
@@ -186,16 +228,8 @@ impl App {
                     format!("{}: {reason}", self.conn_name(id))
                 });
             }
-            Response::PasswordSaved(id, Ok(())) => self.set_password_lost(id, false),
-            Response::PasswordSaved(id, Err(e)) => {
-                let name = self.conn_name(id);
-                self.log(format!("Password for {name} not saved: {e}"));
-                self.toast(
-                    ToastKind::Error,
-                    "Password not saved",
-                    format!("{e}. It is kept for this session only."),
-                );
-            }
+            // These need more than the answer: see `password_answered`.
+            Response::PasswordSaved(..) | Response::PasswordRemoved(..) => {}
             Response::Connected(id, Err(e)) => {
                 let name = self.conn_name(id);
                 self.log(format!("Connecting to {name} failed: {e}"));

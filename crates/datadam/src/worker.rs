@@ -145,6 +145,7 @@ pub enum Response {
     /// The keychain could not provide the password: the app has to ask for it.
     NeedPassword(ConnId, SecretError),
     PasswordSaved(ConnId, Result<(), String>),
+    PasswordRemoved(ConnId, Result<(), String>),
     Disconnected(ConnId),
     TestResult(Result<ServerInfo, String>),
     Databases(ConnId, Result<Vec<String>, String>),
@@ -600,15 +601,13 @@ async fn handle(req: Request, env: Env) -> Response {
             Response::TestResult(result)
         }
         Request::SavePassword(id, password) => {
-            let result = blocking(move || {
-                match password {
-                    Some(p) if !p.is_empty() => secrets.set(id, &p),
-                    _ => secrets.delete(id),
+            blocking(move || match password {
+                Some(p) if !p.is_empty() => {
+                    Response::PasswordSaved(id, secrets.set(id, &p).map_err(|e| e.to_string()))
                 }
-                .map_err(|e| e.to_string())
+                _ => Response::PasswordRemoved(id, secrets.delete(id).map_err(|e| e.to_string())),
             })
-            .await;
-            Response::PasswordSaved(id, result)
+            .await
         }
         Request::ListDatabases(id) => {
             let result = match get(&conns, id) {
@@ -1153,9 +1152,13 @@ mod tests {
         let db = Arc::new(FakeDatabase::default());
         let (worker, _, secrets) = worker(&db);
         secrets.set(7, "old").unwrap();
-        worker
+        let resp = worker
             .run(Request::SavePassword(7, Some(String::new())))
             .await;
+        assert!(
+            matches!(resp, Response::PasswordRemoved(7, Ok(()))),
+            "{resp:?}"
+        );
         assert_eq!(secrets.get(7).unwrap(), None);
     }
 

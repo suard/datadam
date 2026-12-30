@@ -61,6 +61,14 @@ pub struct MemorySecrets {
     pub passwords: Mutex<HashMap<ConnId, String>>,
     /// Connections whose password can't be opened, until another is saved.
     pub lost: Mutex<HashSet<ConnId>>,
+    /// While set, saving a password fails with it.
+    pub set_error: Mutex<Option<SecretError>>,
+    /// While set, removing a password fails with it.
+    pub delete_error: Mutex<Option<SecretError>>,
+}
+
+fn fail_with(error: &Mutex<Option<SecretError>>) -> Result<(), SecretError> {
+    error.lock().unwrap().clone().map_or(Ok(()), Err)
 }
 
 impl SecretStore for MemorySecrets {
@@ -72,12 +80,14 @@ impl SecretStore for MemorySecrets {
     }
 
     fn set(&self, id: ConnId, password: &str) -> Result<(), SecretError> {
+        fail_with(&self.set_error)?;
         self.passwords.lock().unwrap().insert(id, password.into());
         self.lost.lock().unwrap().remove(&id);
         Ok(())
     }
 
     fn delete(&self, id: ConnId) -> Result<(), SecretError> {
+        fail_with(&self.delete_error)?;
         self.passwords.lock().unwrap().remove(&id);
         self.lost.lock().unwrap().remove(&id);
         Ok(())
