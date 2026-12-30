@@ -98,11 +98,14 @@ fn a_value_wider_than_its_cell_has_a_popup() {
     assert!(has_popup(&mut window(&[ids], false), ids));
 }
 
-/// Few characters, but wide ones: each takes the room of two.
+/// Few characters, but wide ones. They are in the font of the app, as another
+/// font may not be there.
 #[test]
 fn a_short_value_of_wide_characters_has_a_popup_when_it_is_cut_off() {
-    let wide = "日本語".repeat(10);
-    assert!(has_popup(&mut window(&[&wide], false), &wide));
+    let wide = "W".repeat(40);
+    let mut window = window(&[&wide], false);
+    window.app.mono_grid = false;
+    assert!(has_popup(&mut window, &wide));
 }
 
 #[test]
