@@ -4,6 +4,20 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.4.0
+
+After an update, macOS asks for your keychain password once, not once for each saved connection.
+
+- This time macOS still asks once for each saved password, when you first use it. After that, once per update.
+- Choose Always Allow when macOS asks. Otherwise it asks again.
+- Saved passwords are now encrypted in a file, and the key to it is in your keychain.
+- If you go back to an older version, you have to type passwords again that you used in this one.
+- When a saved password is missing or can't be opened, Datadam asks for it. It no longer tries an empty one.
+- A database account without a password: leave the question empty once, and Datadam remembers that.
+- When a password could not be saved, the settings no longer say that it was, and you can save it again.
+- When two connections need a password at once, the second question no longer replaces the first.
+- Escape always closes the window on top, and what you typed in the one below stays.
+
 ## 0.3.0
 
 See how a row hangs together with rows in other tables, in one picture.
