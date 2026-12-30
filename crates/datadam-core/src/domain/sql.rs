@@ -922,11 +922,16 @@ pub fn unbounded_writes(dialect: Dialect, sql: &str) -> Vec<&str> {
     split_statements(dialect, sql)
         .into_iter()
         .map(|r| &sql[r])
-        .filter(|s| match dialect {
-            Dialect::MySql => is_unbounded_write_mysql(s),
-            Dialect::Postgres => is_unbounded_write_postgres(s),
-        })
+        .filter(|s| is_unbounded_write(dialect, s))
         .collect()
+}
+
+/// Whether a single statement is one of the [`unbounded_writes`].
+pub fn is_unbounded_write(dialect: Dialect, statement: &str) -> bool {
+    match dialect {
+        Dialect::MySql => is_unbounded_write_mysql(statement),
+        Dialect::Postgres => is_unbounded_write_postgres(statement),
+    }
 }
 
 fn is_unbounded_write_postgres(statement: &str) -> bool {

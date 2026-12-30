@@ -12,11 +12,13 @@ use datadam::ui::connection_dialog::{DialogMessage, TestState};
 use datadam::ui::row_editor::Status;
 use datadam::worker::{NoPassword, Response};
 use datadam_core::domain::AppConfig;
-use datadam_core::domain::{Cell, ColumnInfo, ColumnMeta, IndexInfo, ResultSet, TableStructure};
+use datadam_core::domain::{
+    Cell, ColumnInfo, ColumnMeta, Dialect, IndexInfo, ResultSet, TableStructure,
+};
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::error::{ConfigError, SecretError};
 use datadam_core::ports::{ConfigStore, Ports};
-use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryConfig, MemorySecrets};
+use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryConfig, MemorySecrets, script};
 use iced::Task;
 use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::{Action as RuntimeAction, task};
@@ -211,7 +213,7 @@ async fn a_first_write_that_still_runs_asks_too() {
     let paste = iced::widget::text_editor::Action::Edit(paste);
     s.send(Message::Editor(tab, paste)).await;
     // The server has not answered yet.
-    let _running = s.app.update(Message::Run { tab, script: true });
+    let _running = window::run_sql(&mut s.app, tab, true);
     assert!(!s.in_transaction(tab));
     s.delete().await;
     assert!(s.app.confirm_discard.is_some());
@@ -448,7 +450,7 @@ fn run_while_connecting(s: &mut Setup, sql: &str) -> (u64, Task<Message>) {
         sql: sql.into(),
     }));
     let tab = s.app.active_tab.unwrap();
-    let run = s.app.update(Message::Run { tab, script: true });
+    let run = window::run_sql(&mut s.app, tab, true);
     (tab, Task::batch([connecting, run]))
 }
 
@@ -873,7 +875,7 @@ async fn a_row_that_cannot_be_fetched_during_another_question_says_so() {
     };
     s.send(Message::Worker(Response::QueryDone {
         tab,
-        sql: String::new(),
+        sql: script(Dialect::MySql, ""),
         result: Ok(vec![rows]),
         lost_session: false,
         in_transaction: None,
@@ -1516,7 +1518,7 @@ fn one_row() -> ResultSet {
 fn rows_answer(tab: u64, result: Result<Vec<ResultSet>, String>) -> Message {
     Message::Worker(Response::QueryDone {
         tab,
-        sql: String::new(),
+        sql: script(Dialect::MySql, ""),
         result: result.map_err(Into::into),
         lost_session: false,
         in_transaction: None,

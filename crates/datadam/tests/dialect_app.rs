@@ -8,7 +8,7 @@ use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet
 use datadam_core::domain::{ColumnInfo, IndexInfo, TableStructure};
 use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind};
 use datadam_core::ports::Database;
-use datadam_core::testing::FakeDatabase;
+use datadam_core::testing::{FakeDatabase, script};
 
 mod window;
 use window::app_with;
@@ -49,7 +49,7 @@ fn orders_tab(app: &mut App, id: ConnId) -> u64 {
     };
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: String::new(),
+        sql: script(Dialect::MySql, ""),
         result: Ok(vec![ResultSet {
             columns: vec![col("id"), col("customer")],
             rows: vec![vec![Cell::Text("1".into()), Cell::Text(r"O'B\".into())]].into(),

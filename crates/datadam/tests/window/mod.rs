@@ -53,6 +53,20 @@ pub async fn run(task: Task<Message>) -> Done {
     done
 }
 
+/// Has the app run the SQL of a tab, until the worker has read it. The task is
+/// what follows: nothing goes to a server before that is run.
+pub fn run_sql(app: &mut App, tab: u64, script: bool) -> Task<Message> {
+    let task = app.update(Message::Run { tab, script });
+    let answers = answers(task);
+    Task::batch(answers.into_iter().map(|answer| app.update(answer)))
+}
+
+/// The answers to what the app asked the worker, which it did not get yet.
+#[allow(clippy::disallowed_methods, reason = "a test waits for the worker")]
+pub fn answers(task: Task<Message>) -> Vec<Message> {
+    block_on(run(task)).messages
+}
+
 /// A window that keeps the widget state (hover, focus) between events, as the
 /// real one does, and handles every message.
 pub struct Window {

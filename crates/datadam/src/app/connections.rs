@@ -148,6 +148,17 @@ impl App {
         self.tasks.push(task);
     }
 
+    /// Disconnects. What still has to be read before it runs does not run any
+    /// more: that would connect again.
+    pub(super) fn disconnect(&mut self, id: ConnId) {
+        for tab in self.tabs.iter_mut().filter(|t| t.conn == id) {
+            if let TabKind::Sql(s) = &mut tab.kind {
+                s.analysing = None;
+            }
+        }
+        self.send(Request::Disconnect(id));
+    }
+
     /// Sends a request for a connection; connects first if needed.
     pub(super) fn dispatch(&mut self, conn: ConnId, req: Request) {
         let state = self.conns.entry(conn).or_default();
@@ -313,6 +324,12 @@ impl App {
             {
                 d.structure = Load::Failed(err.to_string());
             }
+            // What is still being read waits for the connection as well.
+            if let TabKind::Sql(s) = &mut tab.kind
+                && s.analysing.take().is_some()
+            {
+                s.query.start();
+            }
             match &mut tab.kind {
                 TabKind::Sql(SqlTab { query, .. }) | TabKind::Data(DataTab { query, .. })
                     if query.running =>
@@ -419,7 +436,7 @@ impl App {
         self.log(format!("Connection {name} saved"));
         self.toast(ToastKind::Success, "Connection saved", name);
         if disconnects {
-            self.send(Request::Disconnect(id));
+            self.disconnect(id);
         }
     }
 }

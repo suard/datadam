@@ -2,8 +2,11 @@
 
 use datadam::app::{Action, App, Message, TabKind};
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet, ServerInfo};
+use datadam_core::domain::{
+    Cell, ColumnMeta, ColumnOrigin, Dialect, ForeignKey, ResultSet, ServerInfo,
+};
 use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
+use datadam_core::testing::script;
 
 mod window;
 use window::app_with;
@@ -50,7 +53,7 @@ fn load(app: &mut App, tab: u64) {
         session_database: None,
         goes_on: true,
         tab,
-        sql: "SELECT".into(),
+        sql: script(Dialect::MySql, "SELECT"),
         result: Ok(vec![ResultSet {
             columns: vec![column],
             rows: vec![vec![Cell::Text("7".into())]].into(),

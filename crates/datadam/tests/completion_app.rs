@@ -7,9 +7,10 @@ use std::sync::Arc;
 use datadam::app::{Action, CompletionMessage, DbChoice, Menu, Message, TabKind};
 use datadam::worker::{Response, SessionDatabase};
 use datadam_core::domain::{
-    ConnId, ConnectionConfig, DriverKind, ForeignKey, ResultSet, Schema, ServerInfo, TableColumn,
-    TableInfo, TableKind,
+    ConnId, ConnectionConfig, Dialect, DriverKind, ForeignKey, ResultSet, Schema, ServerInfo,
+    TableColumn, TableInfo, TableKind,
 };
+use datadam_core::testing::script;
 use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::widget::text_editor;
 use iced::{Event, Point, Theme, mouse};
@@ -506,7 +507,7 @@ fn without_a_connection_there_is_still_sql_and_nothing_connects() {
 fn ran(desk: &mut Desk, sql: &str, in_transaction: Option<bool>) {
     desk.answer(Response::QueryDone {
         tab: desk.tab,
-        sql: sql.into(),
+        sql: script(Dialect::MySql, sql),
         result: Ok(vec![ResultSet::default()]),
         lost_session: false,
         in_transaction,
@@ -553,7 +554,7 @@ fn names_follow_the_database_of_the_session() {
     let _ = desk.window.app.update(none);
     desk.answer(Response::QueryDone {
         tab: desk.tab,
-        sql: "USE stock".into(),
+        sql: script(Dialect::MySql, "USE stock"),
         result: Ok(vec![ResultSet::default()]),
         lost_session: false,
         in_transaction: None,

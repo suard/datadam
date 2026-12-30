@@ -4,8 +4,11 @@
 use datadam::app::{Action, App, Message};
 use datadam::ui::fk_peek::PeekState;
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet, ServerInfo};
+use datadam_core::domain::{
+    Cell, ColumnMeta, ColumnOrigin, Dialect, ForeignKey, ResultSet, ServerInfo,
+};
 use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
+use datadam_core::testing::script;
 
 mod window;
 use window::app_with;
@@ -52,7 +55,7 @@ fn orders_tab(app: &mut App, id: ConnId) -> u64 {
     };
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "SELECT * FROM `shop`.`orders`".into(),
+        sql: script(Dialect::MySql, "SELECT * FROM `shop`.`orders`"),
         result: Ok(vec![ResultSet {
             columns: vec![col("id"), col("customer_id")],
             rows: vec![vec![Cell::Text("1".into()), Cell::Text("7".into())]].into(),

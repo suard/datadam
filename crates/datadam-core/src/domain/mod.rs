@@ -14,6 +14,7 @@ pub mod relations;
 mod reserved;
 mod rows;
 pub mod schema;
+mod script;
 pub mod sql;
 pub mod update;
 
@@ -26,4 +27,6 @@ pub use model::*;
 pub use relations::*;
 pub use rows::{OffUi, Rows, Sort, off_ui};
 pub use schema::{Schema, SchemaTable, TableColumn};
+pub use script::Script;
+pub(crate) use script::StatementFacts;
 pub use update::{Blocked, InvalidVersion, Progress, Release, Settings, Version};

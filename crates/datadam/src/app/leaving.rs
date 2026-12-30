@@ -58,6 +58,12 @@ impl App {
                 self.updates.relaunching = false;
             }
         }
+        // Nothing starts to run any more.
+        for tab in &mut self.tabs {
+            if let TabKind::Sql(s) = &mut tab.kind {
+                s.analysing = None;
+            }
+        }
         self.leaving = Some(how);
         self.go_on_leaving()
     }
@@ -78,7 +84,8 @@ impl App {
         }
     }
 
-    /// Whether nothing should start any more that leaving would wait for.
+    /// Whether nothing should start any more that leaving would wait for, or
+    /// that would reach a server.
     pub(super) fn is_leaving(&self) -> bool {
         self.quitting || self.leaving.is_some() || self.exports.skipped()
     }

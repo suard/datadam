@@ -29,7 +29,7 @@ impl App {
             }
             Action::Disconnect(id) => {
                 if !self.ask_before_discard(PendingDiscard::Disconnect(id)) {
-                    self.send(Request::Disconnect(id));
+                    self.disconnect(id);
                 }
             }
             Action::RefreshDatabases(id) => {
@@ -78,6 +78,7 @@ impl App {
                         database,
                         split,
                         query: QueryState::default(),
+                        analysing: None,
                         commit_mode: CommitMode::default(),
                         tx: Transaction::default(),
                         began: false,
@@ -184,7 +185,7 @@ impl App {
     /// back what is open).
     pub(super) fn delete_connection(&mut self, id: ConnId) {
         let name = self.conn_name(id);
-        self.send(Request::Disconnect(id));
+        self.disconnect(id);
         self.change_password(id, None);
         self.config.remove(id);
         self.conns.remove(&id);

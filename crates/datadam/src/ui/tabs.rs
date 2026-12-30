@@ -122,7 +122,7 @@ fn copy_button<'a>(
 /// The commit mode switch, and while a transaction is open its size with
 /// Commit and Rollback.
 fn transaction_controls<'a>(id: TabId, t: &'a SqlTab, motion: Motion) -> Element<'a, Message> {
-    let busy = t.query.running || t.ending.is_some();
+    let busy = t.query.running || t.is_analysing() || t.ending.is_some();
     if t.tx.open {
         let (label, hint) = match t.tx.statements {
             0 => (
@@ -189,10 +189,11 @@ fn sql_tab<'a>(
     t: &'a SqlTab,
     conn: Option<&'a ConnState>,
 ) -> Element<'a, Message> {
-    let running = t.query.running;
-    // Loading more rows is not something the user asked for.
-    let busy = running && !matches!(t.query.doing, Doing::More);
     let motion = app.motion;
+    let running = t.query.running || t.is_analysing();
+    // Loading more rows is not something the user asked for.
+    let busy = (t.query.running && !matches!(t.query.doing, Doing::More))
+        || t.analysis_takes_long(motion.now);
 
     let databases: Vec<DbChoice> = std::iter::once(DbChoice(None))
         .chain(

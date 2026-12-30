@@ -154,6 +154,7 @@ pub struct QueryState {
     pub results: Vec<Arc<ResultSet>>,
     pub selected: usize,
     pub error: Option<Failure>,
+    /// The first line of what ran last.
     pub last_sql: String,
     pub scroll: GridScroll,
     /// When the last run finished (flash, count-up, fade-in, shake).
@@ -192,8 +193,9 @@ impl GridSelection {
     }
 }
 
-/// Before this a sort is not shown to be busy: that would only flicker.
-const SORT_TAKES_LONG: Duration = Duration::from_millis(150);
+/// Before this a sort or an analysis is not shown to be busy: that would only
+/// flicker.
+const TAKES_LONG: Duration = Duration::from_millis(150);
 
 /// Next step when a column header is clicked: ascending → descending → off.
 pub(super) fn next_sort(current: Option<Sort>, column: usize) -> Option<Sort> {
@@ -349,7 +351,7 @@ impl QueryState {
     /// Whether the rows have not followed the header for so long that it has to
     /// show that.
     pub fn sort_takes_long(&self, now: Instant) -> bool {
-        let long = |out| now.saturating_duration_since(out) >= SORT_TAKES_LONG;
+        let long = |out| now.saturating_duration_since(out) >= TAKES_LONG;
         self.sort != self.applied && self.sort_out.is_some_and(long)
     }
 
@@ -365,6 +367,31 @@ pub enum SqlPane {
     Results,
 }
 
+/// What decides whether SQL may run, and how it is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RunRules {
+    pub mode: ConnectionMode,
+    pub dialect: Dialect,
+    /// [`App::settings_number`].
+    pub settings: u64,
+}
+
+/// What the user asked to run, as it was at that moment, while the worker reads
+/// it. Nothing was sent to a server yet, or connected.
+pub(super) struct Analysing {
+    /// Only the answer with this number counts.
+    pub number: u64,
+    pub pick: Arc<Pick>,
+    /// With what the worker reads it.
+    pub rules: RunRules,
+    pub database: Option<String>,
+    /// A commit or rollback was on its way: then a run did not start.
+    pub ending: bool,
+    pub since: Instant,
+    /// The answer, while the question about it waits for another one.
+    pub found: Option<(Arc<Script>, RunDecision)>,
+}
+
 pub struct SqlTab {
     pub editor: text_editor::Content,
     /// What was edited in `editor`, to undo it.
@@ -373,6 +400,8 @@ pub struct SqlTab {
     /// Split between the editor (top) and the results (bottom).
     pub split: pane_grid::State<SqlPane>,
     pub query: QueryState,
+    /// What will run next, when it may.
+    pub(super) analysing: Option<Analysing>,
     pub commit_mode: CommitMode,
     /// The transaction on the tab's session.
     pub tx: Transaction,
@@ -384,6 +413,19 @@ pub struct SqlTab {
     pub session_database: SessionDatabase,
     /// Tables were changed since their names were last loaded.
     pub(super) tables_changed: bool,
+}
+
+impl SqlTab {
+    /// The worker reads what the user asked to run. No other run can start.
+    pub fn is_analysing(&self) -> bool {
+        self.analysing.is_some()
+    }
+
+    /// Whether that takes so long that the tab has to show it.
+    pub fn analysis_takes_long(&self, now: Instant) -> bool {
+        let long = |a: &Analysing| now.saturating_duration_since(a.since) >= TAKES_LONG;
+        self.analysing.as_ref().is_some_and(long)
+    }
 }
 
 pub struct DataTab {
@@ -515,9 +557,11 @@ impl TabKind {
         }
     }
 
-    /// Waiting for the worker: also for a sort.
+    /// Waiting for the worker: also for a sort, or for SQL to be read.
     pub fn is_busy(&self) -> bool {
-        self.is_loading() || self.query().is_some_and(|q| q.sort_out.is_some())
+        self.is_loading()
+            || self.query().is_some_and(|q| q.sort_out.is_some())
+            || matches!(self, TabKind::Sql(s) if s.is_analysing())
     }
 
     /// Waiting for the server: a query, the structure or related rows.
@@ -679,7 +723,7 @@ pub struct PendingRun {
     pub tab: TabId,
     pub conn: ConnId,
     pub database: Option<String>,
-    pub sql: String,
+    pub sql: Arc<Script>,
     /// The statements that write, for the confirmation.
     pub writes: Vec<String>,
     /// The `UPDATE` and `DELETE` statements without a `WHERE`.

@@ -41,23 +41,24 @@ use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
 use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
-use crate::worker::{Request, Response, Saved, SessionDatabase, Start, TabId, TextOf, Worker};
+use crate::worker::{
+    Analysis, Pick, Request, Response, Saved, SessionDatabase, Start, TabId, TextOf, Worker,
+};
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
-use datadam_core::domain::sql;
 use datadam_core::domain::{
     AppConfig, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, FirstRows,
 };
 use datadam_core::domain::{
-    ColumnInfo, ColumnMeta, ResultSet, RowKey, Rows, ServerInfo, Sort, TableInfo, TableProps,
-    TableRelations, TableStructure,
+    ColumnInfo, ColumnMeta, ResultSet, RowKey, Rows, Script, ServerInfo, Sort, TableInfo,
+    TableProps, TableRelations, TableStructure,
 };
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::paging::{MAX_ROWS, Ran};
 use datadam_core::usecase::passwords::{self, KeychainChange};
 use datadam_core::usecase::rows;
-use datadam_core::usecase::run::{RunDecision, decide_run};
+use datadam_core::usecase::run::RunDecision;
 use datadam_core::usecase::schema_cache::SchemaCache;
 use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, TxNotice};
 
@@ -141,6 +142,8 @@ pub struct App {
     /// How many times a connection got settings that need a new session.
     settings_changes: HashMap<ConnId, u64>,
     pub confirm_run: Option<PendingRun>,
+    /// The number of the last analysis of SQL that was asked for.
+    analyses: u64,
     /// Closing a tab, disconnecting or quiting would roll back open
     /// transactions: waiting for the user's go-ahead.
     pub confirm_discard: Option<PendingDiscard>,
@@ -255,6 +258,7 @@ impl App {
             password_changes: HashMap::new(),
             settings_changes: HashMap::new(),
             confirm_run: None,
+            analyses: 0,
             confirm_discard: None,
             discards_asked: 0,
             logout: None,
@@ -497,6 +501,7 @@ impl App {
             Message::Update(msg) => self.update_message(msg),
         };
 
+        self.ask_about_runs();
         self.refuse_prompts();
         let worker = Task::batch(std::mem::take(&mut self.tasks));
         Task::batch([task, worker])
@@ -505,10 +510,44 @@ impl App {
 
 /// `s` on one line, cut to about `max` characters.
 pub fn one_line(s: &str, max: usize) -> String {
-    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > max {
-        format!("{}…", flat.chars().take(max).collect::<String>())
-    } else {
-        flat
+    let mut line = String::new();
+    let mut left = max;
+    let mut space = false;
+    // It can be a script of megabytes: only its start is read.
+    for c in s.trim_start().chars() {
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        let space = std::mem::take(&mut space).then_some(' ');
+        for c in space.into_iter().chain([c]) {
+            if left == 0 {
+                line.push('…');
+                return line;
+            }
+            left -= 1;
+            line.push(c);
+        }
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_line;
+
+    #[test]
+    fn a_text_on_one_line_is_cut_at_its_length() {
+        for (text, max, expect) in [
+            ("", 3, ""),
+            (" a\n\tb ", 3, "a b"),
+            ("a  bc", 3, "a b…"),
+            ("ab cd", 2, "ab…"),
+            ("ab cd", 3, "ab …"),
+            ("ééé", 3, "ééé"),
+            ("ab  ", 2, "ab"),
+        ] {
+            assert_eq!(one_line(text, max), expect, "{text:?}");
+        }
     }
 }

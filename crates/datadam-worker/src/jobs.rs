@@ -1,16 +1,20 @@
 //! Work that takes longer the more rows a result has: sorting it, making text
-//! of it, writing it to a file and comparing it. The app asks for it and goes on
-//! meanwhile. What goes through all rows needs an [`OffUi`], and only [`run`]
-//! gives one.
+//! of it, writing it to a file and comparing it. And reading SQL, which takes
+//! longer the more text there is. The app asks for it and goes on meanwhile. What
+//! goes through all of it needs an [`OffUi`], and only [`run`] and [`read_own`]
+//! give one.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use datadam_core::domain::export::{Block, Format, Options, export, export_to, row_to_tsv};
-use datadam_core::domain::{Cell, OffUi, ResultSet, Rows, Sort, off_ui};
+use datadam_core::domain::{
+    Cell, ConnectionMode, Dialect, OffUi, ResultSet, Rows, Script, Sort, off_ui, sql,
+};
 use datadam_core::error::ExportError;
 use datadam_core::ports::ExportFiles;
+use datadam_core::usecase::run::{RunDecision, decide_run};
 
 /// What to make text of. Shares the rows, so it is of what the user chose,
 /// whatever the tab shows by the time the text is there.
@@ -31,6 +35,20 @@ pub enum TextOf {
         line_break: bool,
     },
 }
+
+/// The text of a SQL editor when the user asked to run it, and which part.
+#[derive(Debug, Clone)]
+pub struct Pick {
+    pub text: String,
+    /// A byte offset in `text`.
+    pub cursor: usize,
+    pub selection: Option<String>,
+    /// All of it, whatever is selected.
+    pub whole: bool,
+}
+
+/// What there is to run, and whether that may. `None`: nothing.
+pub type Analysis = Option<(Arc<Script>, RunDecision)>;
 
 /// Runs `job` on a thread of its own, called `name`, that dies with the process:
 /// the runtime would wait for it, and keep a Datadam that was quit alive. `None`
@@ -61,6 +79,47 @@ pub(crate) async fn run<T: Send + 'static>(
 
 pub(crate) async fn sort(rows: Rows, sort: Sort) -> Result<Rows, String> {
     run("sort", move |off| rows.sorted(sort, off)).await
+}
+
+/// Picks the SQL to run, reads it and decides about it. What is read is exactly
+/// what is run.
+pub(crate) async fn analyse(
+    pick: Arc<Pick>,
+    dialect: Dialect,
+    mode: ConnectionMode,
+) -> Result<Analysis, String> {
+    run("analysis", move |off| {
+        let script = Script::analyse(dialect, sql_to_run(dialect, &pick)?, off);
+        if script.is_empty() {
+            return None;
+        }
+        let decision = decide_run(&script, mode, off);
+        Some((Arc::new(script), decision))
+    })
+    .await
+}
+
+/// Decides which SQL to run (like DBeaver):
+/// selection > statement under the cursor > everything (for a script).
+fn sql_to_run(dialect: Dialect, pick: &Pick) -> Option<&str> {
+    let selection = pick.selection.as_deref().filter(|s| !s.trim().is_empty());
+    let picked = match selection {
+        _ if pick.whole => &pick.text,
+        Some(selection) => selection,
+        None => &pick.text[sql::statement_at(dialect, &pick.text, pick.cursor)?],
+    };
+    // Run nothing if there are only comments or whitespace. Trimmed, a comment
+    // can be something else: MySQL wants a space after the dashes.
+    if sql::split_statements(dialect, picked).is_empty() {
+        return None;
+    }
+    Some(picked.trim())
+}
+
+/// Reads SQL that Datadam wrote itself around a filter that was typed: that is
+/// short, so it needs no thread.
+pub(crate) fn read_own(dialect: Dialect, sql: &str) -> Arc<Script> {
+    Arc::new(off_ui(|off| Script::analyse(dialect, sql, off)))
 }
 
 /// The text and its number of characters.
@@ -143,7 +202,7 @@ mod tests {
     use std::sync::mpsc::TryRecvError;
     use std::time::{Duration, Instant};
 
-    use datadam_core::domain::{Bin, ColumnMeta, Dialect, FirstRows, Schema};
+    use datadam_core::domain::{Bin, ColumnMeta, FirstRows, Schema};
     use datadam_core::ports::Ports;
     use datadam_core::testing::{MemoryExports, ports, with_off_ui};
 
@@ -404,5 +463,97 @@ mod tests {
         );
         drop(first.take().unwrap());
         assert!(freed.try_recv().is_ok());
+    }
+
+    fn pick(text: &str) -> Pick {
+        Pick {
+            text: text.into(),
+            cursor: 0,
+            selection: None,
+            whole: false,
+        }
+    }
+
+    #[test]
+    fn the_selection_wins_from_the_statement_at_the_cursor() {
+        let text = "SELECT 1;\nDELETE FROM t ;\n-- done\n";
+        let mut pick = pick(text);
+        assert_eq!(sql_to_run(Dialect::MySql, &pick), Some("SELECT 1"));
+        pick.cursor = text.len();
+        assert_eq!(sql_to_run(Dialect::MySql, &pick), Some("DELETE FROM t"));
+        pick.selection = Some(" \n".into());
+        assert_eq!(sql_to_run(Dialect::MySql, &pick), Some("DELETE FROM t"));
+        pick.selection = Some(" FROM t; ".into());
+        assert_eq!(sql_to_run(Dialect::MySql, &pick), Some("FROM t;"));
+        pick.selection = Some("-- done".into());
+        assert_eq!(sql_to_run(Dialect::MySql, &pick), None);
+        pick.whole = true;
+        assert_eq!(sql_to_run(Dialect::MySql, &pick), Some(text.trim()));
+    }
+
+    #[test]
+    fn a_comment_does_not_run() {
+        // Without the space MySQL would see no comment.
+        for text in ["", " \n", "-- ", "/* a */;"] {
+            for whole in [true, false] {
+                let pick = Pick {
+                    whole,
+                    ..pick(text)
+                };
+                assert_eq!(sql_to_run(Dialect::MySql, &pick), None, "{text:?}");
+            }
+        }
+    }
+
+    async fn analysed(pick: Pick, dialect: Dialect, mode: ConnectionMode) -> Analysis {
+        let request = Request::Analyse {
+            tab: 3,
+            number: 7,
+            pick: Arc::new(pick),
+            dialect,
+            mode,
+        };
+        let Response::Analysed {
+            tab: 3,
+            number: 7,
+            found,
+        } = answer(request).await
+        else {
+            panic!("another answer");
+        };
+        found.unwrap()
+    }
+
+    /// In MySQL this is one string.
+    #[tokio::test]
+    async fn an_analysis_is_of_what_runs_in_its_dialect_and_mode() {
+        let mut pick = pick(r"SELECT 'a\'; DELETE FROM t; --'");
+        pick.whole = true;
+        for (dialect, mode, expect) in [
+            (Dialect::MySql, ConnectionMode::ReadOnly, RunDecision::Run),
+            (
+                Dialect::Postgres,
+                ConnectionMode::ReadOnly,
+                RunDecision::Refuse {
+                    statement: "DELETE FROM t".into(),
+                },
+            ),
+            (
+                Dialect::Postgres,
+                ConnectionMode::Cautious,
+                RunDecision::Confirm {
+                    writes: vec!["DELETE FROM t".into()],
+                    unbounded: vec!["DELETE FROM t".into()],
+                },
+            ),
+        ] {
+            let found = analysed(pick.clone(), dialect, mode).await;
+            let (script, decision) = found.expect("something to run");
+            assert_eq!(script.text(), pick.text);
+            assert_eq!(decision, expect);
+        }
+        pick.text = "-- a".into();
+        let found = analysed(pick, Dialect::MySql, ConnectionMode::Normal).await;
+        assert!(found.is_none());
     }
 }

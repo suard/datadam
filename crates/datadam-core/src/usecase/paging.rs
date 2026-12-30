@@ -2,8 +2,9 @@
 //! the user gets near their end. For that the query runs again.
 
 use std::borrow::Borrow;
+use std::sync::Arc;
 
-use crate::domain::{Dialect, OffUi, ResultSet, Rows, sql};
+use crate::domain::{OffUi, ResultSet, Rows, Script};
 
 /// The rows of a query to begin with. Scrolling gets more.
 pub const FIRST_ROWS: usize = 1_000;
@@ -17,7 +18,7 @@ pub const MAX_ROWS: usize = 1_000_000;
 /// What was run, to ask for more of its rows.
 #[derive(Debug, Clone)]
 pub struct Ran {
-    pub sql: String,
+    pub sql: Arc<Script>,
     pub database: Option<String>,
     /// How many rows were asked for.
     pub rows: usize,
@@ -26,11 +27,11 @@ pub struct Ran {
 }
 
 impl Ran {
-    pub fn new(dialect: Dialect, sql: &str, database: Option<String>) -> Self {
-        let again = sql::can_read_again(dialect, sql);
-        let single = sql::split_statements(dialect, sql).len() == 1;
+    pub fn new(script: &Arc<Script>, database: Option<String>) -> Self {
+        let again = script.can_read_again();
+        let single = script.statements().len() == 1;
         Self {
-            sql: sql.into(),
+            sql: script.clone(),
             database,
             rows: if again || !single {
                 FIRST_ROWS
@@ -75,11 +76,11 @@ pub fn goes_on(old: &Rows, new: &[ResultSet], off: &OffUi) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::Cell;
-    use crate::testing::with_off_ui;
+    use crate::domain::{Cell, Dialect};
+    use crate::testing::{script, with_off_ui};
 
     fn ran(sql: &str) -> Ran {
-        Ran::new(Dialect::MySql, sql, None)
+        Ran::new(&script(Dialect::MySql, sql), None)
     }
 
     fn set(rows: &[&str], truncated: bool) -> ResultSet {
@@ -113,8 +114,9 @@ mod tests {
     #[test]
     fn the_dialect_decides_what_only_reads() {
         let sql = "SELECT nextval('s')";
-        assert!(Ran::new(Dialect::MySql, sql, None).more().is_some());
-        assert!(Ran::new(Dialect::Postgres, sql, None).more().is_none());
+        let ran = |dialect| Ran::new(&script(dialect, sql), None);
+        assert!(ran(Dialect::MySql).more().is_some());
+        assert!(ran(Dialect::Postgres).more().is_none());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Background worker: it owns the ports, and all database I/O runs as async
 //! tasks on the tokio runtime, so the UI thread never blocks. Work on many rows
-//! is in `jobs`. The UI sends [`Request`]s and gets a [`Response`] back as a
+//! or on SQL of any length is in `jobs`. The UI sends [`Request`]s and gets a [`Response`] back as a
 //! message.
 //!
 //! What has to happen before the window opens is in [`Start`] and
@@ -16,9 +16,9 @@ use std::time::Duration;
 use datadam_core::domain::export::{Block, Format, Options};
 use datadam_core::domain::{
     AppConfig, Bin, Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Rows, Schema,
-    ServerError, ServerInfo, Settings, Sort, TableInfo, TableProps, TableStructure,
+    Script, ServerError, ServerInfo, Settings, Sort, TableInfo, TableProps, TableStructure,
 };
-use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sql};
+use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect};
 use datadam_core::domain::{Progress, Release, Version};
 use datadam_core::error::{DbError, SecretError, UpdateError};
 use datadam_core::ports::{
@@ -41,7 +41,7 @@ mod saving;
 mod start;
 
 pub use connector::DriverConnector;
-pub use jobs::TextOf;
+pub use jobs::{Analysis, Pick, TextOf};
 pub use saving::Saved;
 pub use start::{First, Start, before_start};
 
@@ -111,13 +111,23 @@ pub enum Request {
         copy: Option<u64>,
         not_on_new: Option<String>,
     },
+    /// Reads the SQL that the user asked to run and decides whether it may run on
+    /// a connection in `mode`. Sends nothing to a server. `number` comes back in
+    /// the answer.
+    Analyse {
+        tab: TabId,
+        number: u64,
+        pick: Arc<Pick>,
+        dialect: Dialect,
+        mode: ConnectionMode,
+    },
     /// Runs SQL from a SQL tab on that tab's own session (opened on first
     /// use); with `begin` a transaction is started first.
     Execute {
         conn: ConnId,
         tab: TabId,
         database: Option<String>,
-        sql: String,
+        sql: Arc<Script>,
         max_rows: usize,
         begin: bool,
         /// Why this may not run on a new session: that starts in another
@@ -273,9 +283,16 @@ pub enum Response {
     Structure(TabId, Result<TableStructure, String>),
     TableProps(TabId, Result<Box<TableProps>, String>),
     RowCount(TabId, Result<u64, String>),
+    /// The answer to `Analyse`. An error says why the SQL could not be read:
+    /// then it must not run.
+    Analysed {
+        tab: TabId,
+        number: u64,
+        found: Result<Analysis, String>,
+    },
     QueryDone {
         tab: TabId,
-        sql: String,
+        sql: Arc<Script>,
         result: Result<Vec<ResultSet>, ServerError>,
         /// The tab's session dropped (and with it any open transaction); the
         /// next run opens a new one.
@@ -307,7 +324,7 @@ pub enum Response {
     /// The answer to `ExportAll`.
     Exported {
         tab: TabId,
-        sql: String,
+        sql: Arc<Script>,
         /// As in the request.
         copy: Option<u64>,
         result: Result<Exported, String>,
@@ -672,7 +689,7 @@ async fn session_database(
     sessions: &SessionMap,
     (conn, tab): (ConnId, TabId),
     chosen: Option<&str>,
-    sql: &str,
+    sql: &Script,
     ok: bool,
 ) -> Option<SessionDatabase> {
     let open = sessions.lock().unwrap().open.get(&tab).cloned();
@@ -688,7 +705,7 @@ async fn session_database(
             Ok(database) => SessionDatabase::In(database),
             Err(_) => SessionDatabase::Unknown,
         },
-        Some(chosen) if ok && !sql::may_change_database(sql) => {
+        Some(chosen) if ok && !sql.may_change_database() => {
             SessionDatabase::In(Some(chosen.into()))
         }
         // A run that failed may not even have come there.
@@ -950,6 +967,17 @@ async fn handle(req: Request, env: Env) -> Response {
             };
             Response::RowCount(tab, result)
         }
+        Request::Analyse {
+            tab,
+            number,
+            pick,
+            dialect,
+            mode,
+        } => Response::Analysed {
+            tab,
+            number,
+            found: jobs::analyse(pick, dialect, mode).await,
+        },
         Request::Execute {
             conn,
             tab,
@@ -967,7 +995,9 @@ async fn handle(req: Request, env: Env) -> Response {
                 if begin {
                     s.begin().await?;
                 }
-                let sets = s.run(&sql, database.as_deref(), max_rows, &first).await?;
+                let sets = s
+                    .run(sql.text(), database.as_deref(), max_rows, &first)
+                    .await?;
                 Ok(for_app(sets, &bin))
             }
             .await;
@@ -1106,18 +1136,19 @@ async fn handle(req: Request, env: Env) -> Response {
         } => {
             let (sql, result) = match get(&conns, conn) {
                 Ok(c) => {
+                    let dialect = c.server_info().flavor.dialect();
                     let sql = c.select_table_sql(&database, &table, &filter, &order_by, limit);
-                    let result =
-                        match check_table_select(c.server_info().flavor.dialect(), &sql, mode) {
-                            Ok(()) => {
-                                let sets = c.execute(&sql, None, limit).await;
-                                sets.map(|sets| for_app(sets, &bin)).map_err(refused)
-                            }
-                            Err(e) => Err(e.into()),
-                        };
-                    (sql, result)
+                    let result = match check_table_select(dialect, &sql, mode) {
+                        Ok(()) => {
+                            let sets = c.execute(&sql, None, limit).await;
+                            sets.map(|sets| for_app(sets, &bin)).map_err(refused)
+                        }
+                        Err(e) => Err(e.into()),
+                    };
+                    (jobs::read_own(dialect, &sql), result)
                 }
-                Err(e) => (String::new(), Err(e.into())),
+                // There is no SQL, so it does not matter whose it is.
+                Err(e) => (jobs::read_own(Dialect::MySql, ""), Err(e.into())),
             };
             Response::QueryDone {
                 tab,
@@ -1225,7 +1256,7 @@ mod tests {
     use super::*;
     use datadam_core::domain::{Blocked, DriverKind, TableColumn, TableKind};
     use datadam_core::testing::{
-        FakeConnector, FakeDatabase, FakeInstaller, MemoryExports, MemorySecrets,
+        FakeConnector, FakeDatabase, FakeInstaller, MemoryExports, MemorySecrets, script,
     };
     use std::path::Path;
     use std::sync::atomic::Ordering;
@@ -1461,7 +1492,7 @@ mod tests {
                 conn: cfg.id,
                 tab,
                 database: None,
-                sql: "SELECT 1".into(),
+                sql: script(Dialect::MySql, "SELECT 1"),
                 max_rows: 10,
                 begin: false,
                 not_on_new: None,
@@ -1641,7 +1672,7 @@ mod tests {
             conn,
             tab,
             database: None,
-            sql: sql.into(),
+            sql: script(Dialect::MySql, sql),
             max_rows: 10,
             begin,
             not_on_new: None,
@@ -1963,7 +1994,7 @@ mod tests {
         connect(&worker, &cfg).await;
         let path = std::path::PathBuf::from("t.json");
         let job = ExportJob {
-            sql: "SELECT 1".into(),
+            sql: script(Dialect::MySql, "SELECT 1"),
             database: None,
             format: Format::Json,
             options: Options {

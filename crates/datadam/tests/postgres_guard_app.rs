@@ -9,11 +9,11 @@ use datadam::app::{
 };
 use datadam::worker::Response;
 use datadam_core::domain::{
-    Cell, ColumnMeta, ConnId, ConnectionConfig, ConnectionMode, DriverKind, ResultSet,
+    Cell, ColumnMeta, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, ResultSet,
     TableStructure,
 };
 use datadam_core::ports::Database;
-use datadam_core::testing::FakeDatabase;
+use datadam_core::testing::{FakeDatabase, script};
 use datadam_core::usecase::transaction::Transaction;
 use iced::{Point, Rectangle, Size};
 use window::{Window, app_with};
@@ -51,14 +51,14 @@ fn sql_tab(app: &App, tab: u64) -> &SqlTab {
 }
 
 fn run(app: &mut App, tab: u64, script: bool) {
-    let _ = app.update(Message::Run { tab, script });
+    let _ = window::run_sql(app, tab, script);
 }
 
 /// The server answers the run of `sql`.
 fn done(app: &mut App, tab: u64, sql: &str, result: ResultSet, in_transaction: bool) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: sql.into(),
+        sql: script(Dialect::Postgres, sql),
         result: Ok(vec![result]),
         lost_session: false,
         in_transaction: Some(in_transaction),
@@ -98,7 +98,10 @@ fn the_statement_under_the_cursor_ends_where_postgres_ends_it() {
         &format!("{first}; DELETE FROM u WHERE b = 1; --'"),
     );
     run(&mut app, tab, false);
-    assert_eq!(app.confirm_run.as_ref().expect("asks first").sql, first);
+    assert_eq!(
+        app.confirm_run.as_ref().expect("asks first").sql.text(),
+        first
+    );
 }
 
 /// `sql_to_run`: without a space after the dashes MySQL sees no comment.

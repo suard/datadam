@@ -4,27 +4,15 @@ use super::completion::Typed;
 use super::*;
 use datadam_core::domain::ServerError;
 
-/// Decides which SQL to run (like DBeaver):
-/// selection > statement under the cursor > everything (for a script).
-pub(super) fn sql_to_run(
-    dialect: Dialect,
-    editor: &text_editor::Content,
-    script: bool,
-) -> Option<String> {
-    let text = editor.text();
-    let picked = if script {
-        text
-    } else if let Some(selection) = editor.selection().filter(|s| !s.trim().is_empty()) {
-        selection
-    } else {
-        let range = sql::statement_at(dialect, &text, cursor_offset(editor))?;
-        text[range].to_string()
-    };
-    // Run nothing if there are only comments or whitespace.
-    if sql::split_statements(dialect, &picked).is_empty() {
-        return None;
+/// What the user asks to run: all of it (`script`), or what is selected or at the
+/// cursor. The worker picks that out of the text.
+fn pick(editor: &text_editor::Content, script: bool) -> Pick {
+    Pick {
+        text: editor.text(),
+        cursor: cursor_offset(editor),
+        selection: (!script).then(|| editor.selection()).flatten(),
+        whole: script,
     }
-    Some(picked.trim().to_string())
 }
 
 /// Byte offset of the editor cursor in `editor.text()`.
@@ -102,31 +90,160 @@ impl App {
         Task::none()
     }
 
+    /// Has the worker read what the user asked to run, before anything is sent or
+    /// connected. [`Self::go_on_with_run`] does the rest.
     pub(super) fn run_sql(&mut self, tab: TabId, script: bool) -> Task<Message> {
         self.completion = None;
-        let Some(conn) = self.tab(tab).map(|t| t.conn) else {
-            return Task::none();
-        };
-        let dialect = self.dialect(conn);
-        let Some(t) = self.tab_mut(tab) else {
-            return Task::none();
-        };
-        let TabKind::Sql(s) = &mut t.kind else {
-            return Task::none();
-        };
-        if s.query.running {
+        let since = self.motion.now;
+        if self.is_leaving() {
             return Task::none();
         }
-        let Some(sql) = sql_to_run(dialect, &s.editor, script) else {
+        let Some(TabKind::Sql(s)) = self.tab(tab).map(|t| &t.kind) else {
             return Task::none();
         };
-        let database = s.database.clone();
-        match decide_run(dialect, self.mode(conn), &sql) {
+        if s.query.running || s.is_analysing() {
+            return Task::none();
+        }
+        let pick = Arc::new(pick(&s.editor, script));
+        let (database, ending) = (s.database.clone(), s.ending.is_some());
+        self.analyse(tab, pick, database, ending, since);
+        Task::none()
+    }
+
+    /// Asks the worker to read `pick` by the rules of this moment. The others are
+    /// as in [`Analysing`].
+    fn analyse(
+        &mut self,
+        tab: TabId,
+        pick: Arc<Pick>,
+        database: Option<String>,
+        ending: bool,
+        since: Instant,
+    ) {
+        let Some(conn) = self.tab(tab).map(|t| t.conn) else {
+            return;
+        };
+        let rules = self.run_rules(conn);
+        self.analyses += 1;
+        let number = self.analyses;
+        let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+            return;
+        };
+        s.analysing = Some(Analysing {
+            number,
+            pick: pick.clone(),
+            rules,
+            database,
+            ending,
+            since,
+            found: None,
+        });
+        self.send(Request::Analyse {
+            tab,
+            number,
+            pick,
+            dialect: rules.dialect,
+            mode: rules.mode,
+        });
+    }
+
+    fn run_rules(&self, conn: ConnId) -> RunRules {
+        RunRules {
+            mode: self.mode(conn),
+            dialect: self.dialect(conn),
+            settings: self.settings_number(conn),
+        }
+    }
+
+    /// The answer to [`Self::analyse`].
+    pub(super) fn analysed(&mut self, tab: TabId, number: u64, found: Result<Analysis, String>) {
+        let Some(t) = self.tab(tab) else {
+            return;
+        };
+        let rules = self.run_rules(t.conn);
+        let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+            return;
+        };
+        let Some(asked) = s.analysing.as_mut().filter(|a| a.number == number) else {
+            return;
+        };
+        if asked.rules != rules {
+            self.analyse_again(tab);
+            return;
+        }
+        match found {
+            Ok(Some(found)) => {
+                asked.found = Some(found);
+                self.go_on_with_run(tab);
+            }
+            Ok(None) => s.analysing = None,
+            Err(e) => {
+                s.analysing = None;
+                self.log(format!("Nothing was run: {e}"));
+                self.toast(ToastKind::Error, "Nothing was run", e);
+            }
+        }
+    }
+
+    /// The connection got another mode or other settings: what was found by the
+    /// old ones says nothing.
+    fn analyse_again(&mut self, tab: TabId) {
+        if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind)
+            && let Some(asked) = s.analysing.take()
+        {
+            self.analyse(tab, asked.pick, asked.database, asked.ending, asked.since);
+        }
+    }
+
+    /// Refuses what was read, asks about it or runs it. Only one question is
+    /// asked at a time: a click that was meant for another must not land on this
+    /// one. Until then it waits, and can still be found to break new rules.
+    fn go_on_with_run(&mut self, tab: TabId) {
+        let Some(t) = self.tab(tab) else {
+            return;
+        };
+        let TabKind::Sql(s) = &t.kind else {
+            return;
+        };
+        let Some((asked, (_, decision))) = s
+            .analysing
+            .as_ref()
+            .and_then(|a| Some((a, a.found.as_ref()?)))
+        else {
+            return;
+        };
+        let conn = t.conn;
+        if asked.rules != self.run_rules(conn) {
+            self.analyse_again(tab);
+            return;
+        }
+        // To run now would ask for the password again, and forget what is typed.
+        let password = self
+            .password_prompt
+            .as_ref()
+            .is_some_and(|p| p.conn == conn);
+        let asks = matches!(decision, RunDecision::Confirm { .. });
+        // Agreeing to lose transactions must not lose one that starts now.
+        let discards = self.confirm_discard.is_some();
+        if password || discards || (asks && self.modal_open()) {
+            return;
+        }
+        let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+            return;
+        };
+        let Some(Analysing {
+            database,
+            ending,
+            found: Some((sql, decision)),
+            ..
+        }) = s.analysing.take()
+        else {
+            return;
+        };
+        match decision {
             RunDecision::Refuse { statement } => {
                 // Refuse the whole run: nothing is sent to the server.
-                if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) {
-                    s.query.start();
-                }
+                s.query.start();
                 let e = format!(
                     "Connection is read only; nothing was run. This statement may change data: {}",
                     one_line(&statement, 120)
@@ -151,11 +268,32 @@ impl App {
                     unbounded,
                     asked: self.motion.now,
                 });
+                // They would be above the question.
+                self.menu = None;
+                self.fk_peek = None;
+                self.completion = None;
                 self.animate(300);
             }
+            RunDecision::Run if ending => {}
             RunDecision::Run => self.start_run(tab, conn, database, sql),
         }
-        Task::none()
+    }
+
+    /// Goes on with what waits for another question to be answered.
+    pub(super) fn ask_about_runs(&mut self) {
+        if self.modal_open() {
+            return;
+        }
+        let waiting = self.tabs.iter().filter_map(|t| match &t.kind {
+            TabKind::Sql(s) => {
+                let asked = s.analysing.as_ref().filter(|a| a.found.is_some())?;
+                Some((asked.number, t.id))
+            }
+            _ => None,
+        });
+        if let Some((_, tab)) = waiting.min() {
+            self.go_on_with_run(tab);
+        }
     }
 
     pub(super) fn start_run(
@@ -163,9 +301,12 @@ impl App {
         tab: TabId,
         conn: ConnId,
         database: Option<String>,
-        sql: String,
+        sql: Arc<Script>,
     ) {
-        let (dialect, mode) = (self.dialect(conn), self.mode(conn));
+        if self.is_leaving() {
+            return;
+        }
+        let mode = self.mode(conn);
         let not_on_new = match database {
             Some(_) => None,
             None => self.elsewhere_on_new_session(tab),
@@ -181,10 +322,10 @@ impl App {
         s.query.asked_with = settings;
         let first = Arc::new(FirstRows::default());
         s.query.first = Some(first.clone());
-        let ran = Ran::new(dialect, &sql, database.clone());
+        let ran = Ran::new(&sql, database.clone());
         let max_rows = ran.rows;
         s.query.ran = Some(ran);
-        let begin = s.tx.begins_before(dialect, s.commit_mode, mode, &sql);
+        let begin = s.tx.begins_before(s.commit_mode, mode, &sql);
         s.began = begin;
         // It may end the transaction the user agreed to lose and open another.
         self.updates.agreed.retain(|agreed| *agreed != tab);
@@ -267,6 +408,7 @@ impl App {
             return None;
         };
         let same = !s.query.running
+            && !s.is_analysing()
             && s.ending.is_none()
             && self.conns.get(&t.conn).is_some_and(ConnState::is_connected)
             && !s.query.shows_other_than(self.settings_number(t.conn));
@@ -350,6 +492,7 @@ impl App {
 mod tests {
     use super::*;
     use datadam_core::domain::Cell;
+    use datadam_core::testing::script;
     use datadam_core::usecase::paging::FIRST_ROWS;
 
     fn cells(rows: usize) -> Vec<Vec<Cell>> {
@@ -388,7 +531,8 @@ mod tests {
                 sql: String::new(),
             }));
             let tab = app.active_tab.unwrap();
-            app.start_run(tab, conn, None, "SELECT nextval('s')".into());
+            let sql = script(driver.dialect(), "SELECT nextval('s')");
+            app.start_run(tab, conn, None, sql);
             let page = ResultSet {
                 truncated: true,
                 ..set(FIRST_ROWS)
@@ -415,7 +559,7 @@ mod tests {
             sql: "SELECT 1".into(),
         }));
         let tab = app.active_tab.unwrap();
-        app.start_run(tab, conn, None, "SELECT 1".into());
+        app.start_run(tab, conn, None, script(Dialect::MySql, "SELECT 1"));
         let first = query(&app).first.clone().expect("a run");
         (app, tab, first)
     }
@@ -427,7 +571,7 @@ mod tests {
     fn done(tab: TabId, result: Result<Vec<ResultSet>, ServerError>) -> Message {
         Message::Worker(Response::QueryDone {
             tab,
-            sql: "SELECT 1".into(),
+            sql: script(Dialect::MySql, "SELECT 1"),
             result,
             lost_session: false,
             in_transaction: None,
@@ -567,7 +711,7 @@ mod tests {
         assert!(q.running && q.shows_rows() && matches!(q.doing, Doing::Export(_)));
         let _ = app.update(Message::Worker(Response::Exported {
             tab,
-            sql: "SELECT 1".into(),
+            sql: script(Dialect::MySql, "SELECT 1"),
             copy: Some(1),
             result: Ok(Exported {
                 rows: 5000,

@@ -3,8 +3,11 @@
 
 use datadam::app::{Action, ActivePane, App, GridSelection, Message, Node};
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ResultSet, ServerInfo, TableInfo, TableKind};
+use datadam_core::domain::{
+    Cell, ColumnMeta, Dialect, ResultSet, ServerInfo, TableInfo, TableKind,
+};
 use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
+use datadam_core::testing::script;
 use iced::keyboard::key::Named;
 
 mod window;
@@ -52,7 +55,7 @@ fn result(rows: usize) -> ResultSet {
 fn finish(app: &mut App, tab: u64, rs: ResultSet) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "SELECT 1".into(),
+        sql: script(Dialect::MySql, "SELECT 1"),
         result: Ok(vec![rs]),
         lost_session: false,
         in_transaction: None,

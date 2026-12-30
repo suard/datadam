@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
     AppConfig, Blocked, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, FirstRows, ForeignKey,
-    OffUi, PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, Schema,
+    OffUi, PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, Schema, Script,
     ServerInfo, Settings, TableColumn, TableInfo, TableProps, TableRelations, TableStructure,
     Version, off_ui,
 };
@@ -25,6 +25,11 @@ use crate::ports::{
 /// Runs `job` with an [`OffUi`], for a test that looks at all rows.
 pub fn with_off_ui<T>(job: impl FnOnce(&OffUi) -> T) -> T {
     off_ui(job)
+}
+
+/// SQL as the worker reads it.
+pub fn script(dialect: Dialect, sql: &str) -> Arc<Script> {
+    Arc::new(with_off_ui(|off| Script::analyse(dialect, sql, off)))
 }
 
 /// Fakes for every port: no saved connections, no saved passwords, no server

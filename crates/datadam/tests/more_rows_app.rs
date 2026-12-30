@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use datadam::app::{Action, App, Message, QueryState, TabKind};
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
+use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet};
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase};
+use datadam_core::testing::{FakeConnector, FakeDatabase, script};
 use window::{Window, app_with};
 
 /// A part of a result, with these numbers.
@@ -63,7 +63,7 @@ async fn more_rows_are_compared_with_those_in_view() {
         // The first 1,000, of which one is selected.
         let page = Message::Worker(Response::QueryDone {
             tab,
-            sql: "SELECT id FROM t".into(),
+            sql: script(Dialect::MySql, "SELECT id FROM t"),
             result: Ok(vec![part(first..first + 1_000)]),
             lost_session: false,
             in_transaction: None,

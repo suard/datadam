@@ -200,7 +200,7 @@ impl App {
         // It can be something else after a Disconnect.
         state.set_status(ConnStatus::Connecting, now);
         self.not_connected(id, reason);
-        self.send(Request::Disconnect(id));
+        self.disconnect(id);
     }
 
     pub(super) fn on_response(&mut self, resp: Response) -> Task<Message> {
@@ -479,6 +479,7 @@ impl App {
                 let label = self.edit_label(conn, &edit);
                 self.edit_done(&label, tab, &edit, result);
             }
+            Response::Analysed { tab, number, found } => self.analysed(tab, number, found),
             Response::ExportedLoaded(result) => self.exported_loaded(result),
             Response::Exported {
                 tab,
@@ -544,7 +545,7 @@ impl App {
                 };
                 query.running = false;
                 query.first = None;
-                query.last_sql = sql;
+                query.last_sql = sql.first_line().to_string();
                 // The user may be looking at the first rows already: they stay
                 // where they are, with the others below them.
                 let first = matches!(std::mem::take(&mut query.doing), Doing::Rest);
@@ -586,7 +587,7 @@ impl App {
                         )
                     }
                     Err(e) => {
-                        let failure = Failure::new(dialect, query.last_sql.clone(), e);
+                        let failure = Failure::new(dialect, sql.text().to_string(), e);
                         let log_line = format!("[{label}] {}", failure.full_text());
                         let summary = failure.summary();
                         query.error = Some(failure);

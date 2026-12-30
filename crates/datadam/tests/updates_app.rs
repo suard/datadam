@@ -17,7 +17,7 @@ use datadam_core::domain::{
 use datadam_core::error::{ExportError, UpdateError};
 use datadam_core::ports::{Installer, Ports, ReleaseSource};
 use datadam_core::testing::{
-    FakeInstaller, FakeReleases, InstallerCall, MemoryExports, MemorySettings,
+    FakeInstaller, FakeReleases, InstallerCall, MemoryExports, MemorySettings, script,
 };
 use datadam_core::usecase::update::State;
 use iced::{Point, Task};
@@ -238,12 +238,12 @@ fn open_transaction(app: &mut App) -> u64 {
 
 /// Runs a write in this SQL tab, which leaves a transaction open.
 fn write_in(app: &mut App, tab: u64) {
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(app, tab, true);
     let _ = answer(
         app,
         Response::QueryDone {
             tab,
-            sql: WRITE.into(),
+            sql: script(Dialect::MySql, WRITE),
             result: Ok(vec![]),
             lost_session: false,
             in_transaction: Some(true),

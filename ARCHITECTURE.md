@@ -61,13 +61,21 @@ first, and an update to this file.
    Nor does `update` or `view` go through all rows of a result: there can be a
    million. What does, such as `Rows::iter`, `Rows::sorted` and `export`, needs an
    `&OffUi`, so in `update` and `view` it does not compile. `off_ui` makes one:
-   for the jobs of the worker (`jobs.rs`), and for each part of an export of all
+   for the jobs of the worker (`jobs.rs`), which also read SQL, and for each part of an export of all
    rows (`usecase/export_all.rs` in the core, which the worker runs).
    `clippy.toml` refuses `off_ui` in the app. Do not add a way around it, nor a
    loop with `Rows::row` over all rows. Freeing many rows takes long too, and the
    last one to use them is often the app. So the worker gives rows and the names
    of a database a `Bin` (`free_on`) before they leave it: that sends the data to
    a thread that frees it.
+   Nor does `update` split or judge the SQL that the user runs: a script can be
+   megabytes long. Run sends the text to the worker (`Request::Analyse`), which
+   picks what runs and gives back a `Script`: the text, and per statement what the
+   guards need to know. `Script::analyse` and `decide_run` need an `&OffUi`. Until
+   the answer is there nothing is sent or connected. When the mode, the dialect or
+   the settings of the connection changed meanwhile, the answer says nothing and
+   the text is read again (`App::analysed`). Only a `Script` can be executed, so
+   what runs is the text that was judged.
 6. **Only `main.rs` picks the adapters.** The worker receives them as
    `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
    holds no port. `DriverConnector` in the worker picks a database adapter by the
@@ -99,7 +107,8 @@ first, and an update to this file.
 | change how macOS asks Datadam to quit | `platform.rs` in `crates/datadam/src/`; what then happens is in `app/shell.rs` |
 | change how many rows a query loads, and when more | `usecase/paging.rs` in `datadam-core` |
 | add a setting | a field with a default on `Settings` in `domain/update.rs`; an older `settings.json` lacks it |
-| change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect` |
+| change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect`; `domain/script.rs` keeps the answers per statement |
+| change what is refused or asked before a run | `usecase/run.rs` in `datadam-core`; when that is decided, and what can happen meanwhile, is in `app/query.rs` |
 | change what the SQL editor suggests | `usecase/complete/` in `datadam-core`; the popup is `app/completion.rs` and `ui/completion.rs` in `crates/datadam/src/` |
 | add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector` (`datadam-worker`), and an icon of our own in `ui/driver_icon.rs` |
 

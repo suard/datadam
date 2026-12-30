@@ -4,8 +4,9 @@
 use datadam::app::{Action, App, Menu, Message, QueryState};
 use datadam::worker::Response;
 use datadam_core::domain::{
-    Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet, ServerInfo, Sort,
+    Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet, ServerInfo, Sort,
 };
+use datadam_core::testing::script;
 use iced::Point;
 
 mod window;
@@ -59,7 +60,7 @@ impl Desk {
         };
         let _ = self.app.update(Message::Worker(Response::QueryDone {
             tab: self.tab,
-            sql: "SELECT 1".into(),
+            sql: script(Dialect::MySql, "SELECT 1"),
             result: Ok(vec![set]),
             lost_session: false,
             in_transaction: None,
@@ -159,7 +160,7 @@ async fn a_new_run_during_a_sort_forgets_it() {
     let mut desk = Desk::new();
     let old = desk.click(0).await;
     let tab = desk.tab;
-    let _ = desk.app.update(Message::Run { tab, script: false });
+    let _ = window::run_sql(&mut desk.app, tab, false);
     assert!(desk.query().running);
     assert_eq!(desk.query().sort, None);
     assert!(desk.answer(old).await.messages.is_empty());

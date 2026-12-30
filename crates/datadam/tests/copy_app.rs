@@ -9,7 +9,7 @@ use datadam::worker::Response;
 use datadam_core::domain::export::{Format, Options};
 use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet};
 use datadam_core::ports::{Database, Ports};
-use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryExports};
+use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryExports, script};
 use datadam_core::usecase::export_all::ExportJob;
 use iced::Task;
 
@@ -41,7 +41,7 @@ fn app() -> (App, u64) {
     let text = |s: &str| Cell::Text(s.into());
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: String::new(),
+        sql: script(Dialect::MySql, ""),
         result: Ok(vec![ResultSet {
             columns: vec![col("id"), col("name")],
             rows: vec![vec![text("2"), Cell::Null], vec![text("1"), text("a\tb")]].into(),
@@ -280,7 +280,7 @@ async fn an_export_to_a_file_cancels_no_copy() {
     let copy = app.update(Message::CopySelection);
     let path = std::path::PathBuf::from("t.csv");
     let job = ExportJob {
-        sql: SELECT.into(),
+        sql: script(Dialect::MySql, SELECT),
         database: None,
         format: Format::Csv,
         options: Options {

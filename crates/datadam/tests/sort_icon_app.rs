@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use datadam::app::{Action, Message, TabKind};
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
+use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet};
+use datadam_core::testing::script;
 use iced::{Color, Point, Rectangle, Size, Theme};
 use window::{Window, app_with};
 
@@ -40,7 +41,7 @@ fn window() -> (Window, u64) {
     };
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "SELECT 1".into(),
+        sql: script(Dialect::MySql, "SELECT 1"),
         result: Ok(vec![result]),
         lost_session: false,
         in_transaction: Some(false),

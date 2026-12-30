@@ -3,8 +3,8 @@
 //! with Commit or Rollback. Reads alone never start one: with InnoDB a
 //! transaction pins a snapshot, so later reads would show stale data.
 
-use crate::domain::sql::{self, TxEffect};
-use crate::domain::{ConnectionMode, Dialect};
+use crate::domain::sql::TxEffect;
+use crate::domain::{ConnectionMode, Dialect, Script, StatementFacts};
 
 /// Whether a SQL tab commits every statement or waits for the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,11 +41,9 @@ pub enum TxNotice {
 /// A finished run of a SQL tab.
 #[derive(Clone, Copy, Debug)]
 pub struct RunOutcome<'a> {
-    /// Whose SQL `script` is.
-    pub dialect: Dialect,
     /// The tab asked for `START TRANSACTION` before the script.
     pub began: bool,
-    pub script: &'a str,
+    pub script: &'a Script,
     /// The whole script ran; a failed run stopped at some statement.
     pub ok: bool,
     /// Whether the server says a transaction is open after the run, if it
@@ -62,26 +60,19 @@ impl Transaction {
     /// begins with DDL that commits anyway or a statement that must run
     /// outside a transaction gets none. PostgreSQL's DDL commits nothing and
     /// does get one, and so does its `SET TRANSACTION`, which needs one.
-    pub fn begins_before(
-        &self,
-        dialect: Dialect,
-        commit: CommitMode,
-        mode: ConnectionMode,
-        script: &str,
-    ) -> bool {
+    pub fn begins_before(&self, commit: CommitMode, mode: ConnectionMode, script: &Script) -> bool {
         if commit != CommitMode::Manual || !mode.allows_writes() || self.open {
             return false;
         }
-        for range in sql::split_statements(dialect, script) {
-            let stmt = &script[range];
-            if sql::needs_transaction(dialect, stmt) {
+        for stmt in script.statements() {
+            if stmt.needs_transaction {
                 return true;
             }
-            if sql::configures_transactions(dialect, stmt) {
+            if stmt.configures_transactions {
                 return false;
             }
-            match sql::transaction_effect(dialect, stmt) {
-                TxEffect::None if sql::changes_data(dialect, stmt) => return true,
+            match stmt.transaction_effect {
+                TxEffect::None if stmt.changes_data => return true,
                 TxEffect::None => {}
                 _ => return false,
             }
@@ -96,7 +87,7 @@ impl Transaction {
             self.start();
         }
         let mut notice = if run.ok {
-            self.follow_script(run.dialect, run.script)
+            self.follow_script(run.script)
         } else {
             None
         };
@@ -107,9 +98,8 @@ impl Transaction {
                 // off, or the user's BEGIN before the failing statement.
                 self.open = true;
                 self.statements = if run.ok {
-                    statements(run.dialect, run.script)
-                        .filter(|s| sql::changes_data(run.dialect, s))
-                        .count()
+                    let statements = run.script.statements();
+                    statements.iter().filter(|s| s.changes_data).count()
                 } else {
                     0
                 };
@@ -120,7 +110,7 @@ impl Transaction {
                     notice = if run.ok {
                         (was_open || run.began).then_some(TxNotice::Ended)
                     } else {
-                        ended_by_failed_run(run.dialect, run.script, was_open)
+                        ended_by_failed_run(run.script, was_open)
                     };
                 }
                 self.end();
@@ -160,53 +150,47 @@ impl Transaction {
     }
 
     /// Follows a script that ran in full, statement by statement.
-    fn follow_script(&mut self, dialect: Dialect, script: &str) -> Option<TxNotice> {
-        let mut notice = None;
-        for stmt in statements(dialect, script) {
-            match sql::transaction_effect(dialect, stmt) {
+    fn follow_script(&mut self, script: &Script) -> Option<TxNotice> {
+        let mut committed_by = None;
+        for stmt in script.statements() {
+            match stmt.transaction_effect {
                 // PostgreSQL only warns about a second BEGIN.
-                TxEffect::Begin if self.open && dialect == Dialect::Postgres => {}
+                TxEffect::Begin if self.open && script.dialect() == Dialect::Postgres => {}
                 TxEffect::Begin => {
                     // Starting a transaction commits the one that is open.
                     if self.open {
-                        notice = Some(implicit(stmt));
+                        committed_by = Some(stmt);
                     }
                     self.start();
                 }
                 TxEffect::Commit | TxEffect::Rollback => self.end(),
                 TxEffect::ImplicitCommit => {
                     if self.open {
-                        notice = Some(implicit(stmt));
+                        committed_by = Some(stmt);
                     }
                     self.end();
                 }
                 // Refused inside a transaction, so none was open.
                 TxEffect::Standalone => {}
                 TxEffect::None => {
-                    if self.open && sql::changes_data(dialect, stmt) {
+                    if self.open && stmt.changes_data {
                         self.statements += 1;
                     }
                 }
             }
         }
-        notice
+        committed_by.map(|stmt| implicit(script, stmt))
     }
-}
-
-fn statements(dialect: Dialect, script: &str) -> impl Iterator<Item = &str> {
-    sql::split_statements(dialect, script)
-        .into_iter()
-        .map(|r| &script[r])
 }
 
 /// Why a failed run ended a transaction that was open before it: DDL in the
 /// script commits even when it fails; a COMMIT or ROLLBACK of the user's
 /// needs no word; otherwise the server rolled it back.
-fn ended_by_failed_run(dialect: Dialect, script: &str, was_open: bool) -> Option<TxNotice> {
+fn ended_by_failed_run(script: &Script, was_open: bool) -> Option<TxNotice> {
     let mut ended_by_user = false;
-    for stmt in statements(dialect, script) {
-        match sql::transaction_effect(dialect, stmt) {
-            TxEffect::ImplicitCommit => return was_open.then(|| implicit(stmt)),
+    for stmt in script.statements() {
+        match stmt.transaction_effect {
+            TxEffect::ImplicitCommit => return was_open.then(|| implicit(script, stmt)),
             TxEffect::Commit | TxEffect::Rollback => ended_by_user = true,
             _ => {}
         }
@@ -214,9 +198,9 @@ fn ended_by_failed_run(dialect: Dialect, script: &str, was_open: bool) -> Option
     (was_open && !ended_by_user).then_some(TxNotice::RolledBack)
 }
 
-fn implicit(statement: &str) -> TxNotice {
+fn implicit(script: &Script, statement: &StatementFacts) -> TxNotice {
     TxNotice::ImplicitCommit {
-        statement: statement.to_string(),
+        statement: script.statement(statement).to_string(),
     }
 }
 
@@ -228,8 +212,13 @@ mod tests {
     impl Transaction {
         // The MySQL tests from before there were dialects call this.
         fn needs_begin(&self, commit: CommitMode, mode: ConnectionMode, script: &str) -> bool {
-            self.begins_before(Dialect::MySql, commit, mode, script)
+            self.begins_before(commit, mode, read(Dialect::MySql, script))
         }
+    }
+
+    /// A script for as long as the tests run: a [`RunOutcome`] only borrows it.
+    pub fn read(dialect: Dialect, sql: &str) -> &'static Script {
+        Box::leak(Box::new(crate::testing::script(dialect, sql)))
     }
 
     fn closed() -> Transaction {
@@ -244,31 +233,28 @@ mod tests {
     }
 
     /// A run whose transaction state the server did not report.
-    fn ran(began: bool, script: &str) -> RunOutcome<'_> {
+    fn ran(began: bool, script: &str) -> RunOutcome<'static> {
         RunOutcome {
-            dialect: Dialect::MySql,
             began,
-            script,
+            script: read(Dialect::MySql, script),
             ok: true,
             in_transaction: None,
         }
     }
 
-    fn failed(began: bool, script: &str, in_transaction: Option<bool>) -> RunOutcome<'_> {
+    fn failed(began: bool, script: &str, in_transaction: Option<bool>) -> RunOutcome<'static> {
         RunOutcome {
-            dialect: Dialect::MySql,
             began,
-            script,
+            script: read(Dialect::MySql, script),
             ok: false,
             in_transaction,
         }
     }
 
-    fn reported(began: bool, script: &str, in_transaction: bool) -> RunOutcome<'_> {
+    fn reported(began: bool, script: &str, in_transaction: bool) -> RunOutcome<'static> {
         RunOutcome {
-            dialect: Dialect::MySql,
             began,
-            script,
+            script: read(Dialect::MySql, script),
             ok: true,
             in_transaction: Some(in_transaction),
         }
@@ -502,14 +488,14 @@ mod tests {
 
 #[cfg(test)]
 mod postgres_tests {
+    use super::tests::read;
     use super::*;
 
     fn begins(script: &str) -> bool {
         Transaction::default().begins_before(
-            Dialect::Postgres,
             CommitMode::Manual,
             ConnectionMode::Normal,
-            script,
+            read(Dialect::Postgres, script),
         )
     }
 
@@ -520,11 +506,10 @@ mod postgres_tests {
         }
     }
 
-    fn ran(script: &str, ok: bool, in_transaction: bool) -> RunOutcome<'_> {
+    fn ran(script: &str, ok: bool, in_transaction: bool) -> RunOutcome<'static> {
         RunOutcome {
-            dialect: Dialect::Postgres,
             began: false,
-            script,
+            script: read(Dialect::Postgres, script),
             ok,
             in_transaction: Some(in_transaction),
         }
@@ -563,10 +548,9 @@ mod postgres_tests {
             assert!(!begins(script), "{script:?}");
         }
         let auto = Transaction::default().begins_before(
-            Dialect::Postgres,
             CommitMode::Auto,
             ConnectionMode::Normal,
-            "SET TRANSACTION READ WRITE",
+            read(Dialect::Postgres, "SET TRANSACTION READ WRITE"),
         );
         assert!(!auto);
     }

@@ -12,6 +12,7 @@ use datadam::ui::row_editor::{Mode, RowEditor, RowEditorMessage, Status};
 use datadam::worker::{NoPassword, Response};
 use datadam_core::domain::{Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey};
 use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind};
+use datadam_core::testing::script;
 use iced::{Event, Point, keyboard};
 use iced_test::simulator::typewrite;
 use window::{Window, app_with};
@@ -57,7 +58,7 @@ fn app() -> (App, ConnId, u64) {
     };
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "SELECT 1".into(),
+        sql: script(Dialect::MySql, "SELECT 1"),
         result: Ok(vec![rows]),
         lost_session: false,
         in_transaction: None,
@@ -120,7 +121,7 @@ fn escape_closes_what_is_drawn_on_top() {
         tab,
         conn,
         database: None,
-        sql: "UPDATE t SET a = 1 WHERE id = 1".into(),
+        sql: script(Dialect::MySql, "UPDATE t SET a = 1 WHERE id = 1"),
         writes: vec!["UPDATE t SET a = 1 WHERE id = 1".into()],
         unbounded: vec![],
         asked: Instant::now(),

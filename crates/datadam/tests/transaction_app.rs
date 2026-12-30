@@ -3,7 +3,8 @@
 
 use datadam::app::{Action, App, Message, SqlTab, TabKind};
 use datadam::worker::Response;
-use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind, ServerInfo};
+use datadam_core::domain::{ConnectionConfig, ConnectionMode, Dialect, DriverKind, ServerInfo};
+use datadam_core::testing::script;
 use datadam_core::usecase::transaction::CommitMode;
 
 mod window;
@@ -51,10 +52,10 @@ fn conn(app: &App, tab: u64) -> u64 {
 
 /// Runs the whole editor and feeds back a successful result for `sql`.
 fn run_ok(app: &mut App, tab: u64, sql: &str) {
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(app, tab, true);
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: sql.into(),
+        sql: script(Dialect::MySql, sql),
         result: Ok(vec![]),
         lost_session: false,
         in_transaction: None,
@@ -90,11 +91,11 @@ fn a_new_tab_is_in_manual_commit_mode() {
 #[test]
 fn a_write_in_manual_mode_opens_a_transaction() {
     let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut app, tab, true);
     assert!(sql(&app, tab).began, "asks the worker to begin first");
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "UPDATE t SET a = 1 WHERE id = 1".into(),
+        sql: script(Dialect::MySql, "UPDATE t SET a = 1 WHERE id = 1"),
         result: Ok(vec![]),
         lost_session: false,
         in_transaction: None,
@@ -110,7 +111,7 @@ fn a_write_in_manual_mode_opens_a_transaction() {
 #[test]
 fn a_read_opens_nothing() {
     let (mut app, tab) = sql_tab("SELECT * FROM t");
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut app, tab, true);
     assert!(!sql(&app, tab).began);
 }
 
@@ -133,7 +134,7 @@ fn the_mode_does_not_change_while_a_transaction_is_open() {
 #[test]
 fn a_read_only_connection_opens_nothing() {
     let (mut app, tab) = sql_tab_with_mode("SELECT 1", ConnectionMode::ReadOnly);
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut app, tab, true);
     assert!(!sql(&app, tab).began);
 }
 
@@ -190,10 +191,10 @@ fn ddl_reports_the_implicit_commit() {
 #[test]
 fn a_lost_session_ends_the_transaction() {
     let (mut app, tab) = open_transaction();
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut app, tab, true);
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "UPDATE t SET a = 1 WHERE id = 1".into(),
+        sql: script(Dialect::MySql, "UPDATE t SET a = 1 WHERE id = 1"),
         result: Err("connection lost".into()),
         lost_session: true,
         in_transaction: None,
@@ -275,7 +276,7 @@ fn the_toolbar_shows_the_mode_and_the_open_transaction() {
 fn run_done(app: &mut App, tab: u64, sql: &str, ok: bool, in_transaction: Option<bool>) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: sql.into(),
+        sql: script(Dialect::MySql, sql),
         result: if ok { Ok(vec![]) } else { Err("failed".into()) },
         lost_session: false,
         in_transaction,
@@ -287,7 +288,7 @@ fn run_done(app: &mut App, tab: u64, sql: &str, ok: bool, in_transaction: Option
 #[test]
 fn closing_a_tab_during_its_first_write_asks_first() {
     let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut app, tab, true);
     let _ = app.update(Message::Do(Action::CloseTab(tab)));
     assert!(app.confirm_discard.is_some());
 }
@@ -297,7 +298,7 @@ fn the_server_rolling_back_after_an_error_is_reported() {
     let (mut app, tab) = open_transaction();
     let w = "UPDATE t SET a = 2 WHERE id = 2";
     set_editor(&mut app, tab, w);
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut app, tab, true);
     // A deadlock: InnoDB rolled back the whole transaction.
     run_done(&mut app, tab, w, false, Some(false));
     assert!(!sql(&app, tab).tx.open);
@@ -311,7 +312,7 @@ fn the_server_rolling_back_after_an_error_is_reported() {
 #[test]
 fn a_session_that_could_not_open_leaves_no_transaction() {
     let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut app, tab, true);
     run_done(
         &mut app,
         tab,
@@ -329,7 +330,7 @@ fn a_users_begin_in_auto_mode_shows_the_transaction() {
     let script = "BEGIN; UPDATE t SET a = 1 WHERE id = 1; UPDATE nope SET a = 1";
     let (mut app, tab) = sql_tab(script);
     let _ = app.update(Message::ToggleCommitMode(tab));
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut app, tab, true);
     assert!(!sql(&app, tab).began);
     run_done(&mut app, tab, script, false, Some(true));
     assert!(sql(&app, tab).tx.open);
@@ -359,7 +360,7 @@ fn a_failed_commit_the_server_rolled_back_ends_the_transaction() {
 #[test]
 fn the_mode_does_not_change_while_a_run_is_in_flight() {
     let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut app, tab, true);
     let _ = app.update(Message::ToggleCommitMode(tab));
     assert_eq!(sql(&app, tab).commit_mode, CommitMode::Manual);
 }

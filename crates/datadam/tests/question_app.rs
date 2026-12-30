@@ -6,7 +6,10 @@ mod window;
 use datadam::app::{Action, App, Message, PendingDiscard, TabKind};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::worker::Response;
-use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, DriverKind, ServerInfo};
+use datadam_core::domain::{
+    ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, ServerInfo,
+};
+use datadam_core::testing::script;
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Modifiers};
 use iced::{Event, Rectangle, Theme};
@@ -41,7 +44,7 @@ fn open_transaction(app: &mut App, conn: ConnId) -> u64 {
         sql: sql.into(),
     }));
     let tab = app.active_tab.unwrap();
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(app, tab, true);
     finish(app, tab, sql, true);
     tab
 }
@@ -50,7 +53,7 @@ fn open_transaction(app: &mut App, conn: ConnId) -> u64 {
 fn finish(app: &mut App, tab: u64, sql: &str, in_transaction: bool) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: sql.into(),
+        sql: script(Dialect::MySql, sql),
         result: Ok(vec![]),
         lost_session: false,
         in_transaction: Some(in_transaction),
@@ -96,7 +99,7 @@ fn an_orange_warning_is_readable() {
         sql: sql.into(),
     }));
     let tab = run.active_tab.unwrap();
-    let _ = run.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut run, tab, true);
 
     for (app, warning) in [
         (

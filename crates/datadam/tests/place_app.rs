@@ -13,12 +13,12 @@ use datadam::worker::Response;
 use datadam_core::domain::ConnectionMode::{self, Cautious, Normal, ReadOnly};
 use datadam_core::domain::DriverKind::{self, MariaDb, MySql, Postgres};
 use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ConnId, ConnectionConfig, IndexInfo, ResultSet, RowEdit,
+    Cell, ColumnInfo, ColumnMeta, ConnId, ConnectionConfig, Dialect, IndexInfo, ResultSet, RowEdit,
     TableStructure,
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase};
+use datadam_core::testing::{FakeConnector, FakeDatabase, script};
 use iced::{Event, Rectangle, Size, Theme, mouse};
 use window::{Window, app_with};
 
@@ -76,7 +76,7 @@ fn open_sql(app: &mut App, conn: ConnId, database: Option<&str>, sql: &str) -> u
 fn answer(app: &mut App, tab: u64, result: Result<Vec<ResultSet>, String>) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "SELECT 1".into(),
+        sql: script(Dialect::MySql, "SELECT 1"),
         result: result.map_err(Into::into),
         lost_session: false,
         in_transaction: None,
@@ -302,7 +302,7 @@ fn delete_row(app: &mut App, tab: u64) {
 }
 
 fn run(app: &mut App, tab: u64) {
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(app, tab, true);
     assert!(app.confirm_run.is_some());
 }
 
@@ -395,13 +395,13 @@ async fn a_changed_connection_shows_at_once() {
 fn transaction(app: &mut App, conn: ConnId) -> u64 {
     let sql = "UPDATE t SET a = 1 WHERE id = 1";
     let tab = open_sql(app, conn, None, sql);
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(app, tab, true);
     if app.confirm_run.is_some() {
         let _ = app.update(Message::ConfirmRun);
     }
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: sql.into(),
+        sql: script(Dialect::MySql, sql),
         result: Ok(vec![]),
         lost_session: false,
         in_transaction: Some(true),
@@ -675,7 +675,7 @@ fn every_message_about_a_transaction_names_the_connection() {
     fn run(tab: u64, sql: &str, ok: bool, lost: bool, open: Option<bool>) -> Response {
         Response::QueryDone {
             tab,
-            sql: sql.into(),
+            sql: script(Dialect::MySql, sql),
             result: if ok { Ok(vec![]) } else { Err("gone".into()) },
             lost_session: lost,
             in_transaction: open,
@@ -952,7 +952,7 @@ fn long_names_keep_the_connection_and_the_buttons() {
                 tab,
                 conn,
                 database: None,
-                sql: "DELETE FROM t".into(),
+                sql: script(Dialect::MySql, "DELETE FROM t"),
                 writes: statements(9),
                 unbounded: statements(7),
                 asked: Instant::now(),
@@ -1590,13 +1590,12 @@ fn sql_results_from_before_other_settings_say_so() {
     for mode in MODES {
         let (mut app, conn) = with(Postgres, "Shop", mode);
         let tab = open_sql(&mut app, conn, None, "select * from klant");
-        let run = Message::Run { tab, script: false };
         let port = |port: &str| vec![DialogMessage::Port(port.into())];
         // Nothing there yet.
         change(&mut app, conn, port("32841"));
         let (mut app, old) = says_old(app);
         assert!(!old);
-        let _ = app.update(run.clone());
+        let _ = window::run_sql(&mut app, tab, false);
         answer(&mut app, tab, Ok(vec![one_row()]));
         // A new name is no other server.
         change(&mut app, conn, vec![DialogMessage::Name("Shop".into())]);
@@ -1607,14 +1606,14 @@ fn sql_results_from_before_other_settings_say_so() {
         let (mut app, old) = says_old(app);
         assert!(old);
         // It is only said: the rows stay, and another run goes on.
-        let _ = app.update(run.clone());
+        let _ = window::run_sql(&mut app, tab, false);
         assert!(app.tab(tab).unwrap().kind.is_busy());
         answer(&mut app, tab, Ok(vec![one_row()]));
         let (mut app, old) = says_old(app);
         assert!(!old);
 
         // The answer to what was asked before the change.
-        let _ = app.update(run);
+        let _ = window::run_sql(&mut app, tab, false);
         change(&mut app, conn, port("32841"));
         answer(&mut app, tab, Ok(vec![one_row()]));
         assert!(says_old(app).1);

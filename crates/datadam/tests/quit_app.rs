@@ -17,7 +17,7 @@ use datadam_core::error::ExportError;
 use datadam_core::ports::Ports;
 use datadam_core::testing::{
     FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, InstallerCall, MemoryExports,
-    MemorySettings,
+    MemorySettings, script,
 };
 use datadam_core::usecase::export_all::ExportJob;
 use iced::Task;
@@ -98,10 +98,10 @@ fn setup_with_transaction() -> Setup {
     let mut s = setup();
     let _ = s.app.update(Message::ToggleCommitMode(s.tab));
     let tab = s.tab;
-    let _ = s.app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut s.app, tab, true);
     let _ = s.app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "UPDATE t SET a = 1".into(),
+        sql: script(Dialect::MySql, "UPDATE t SET a = 1"),
         result: Ok(vec![]),
         lost_session: false,
         in_transaction: Some(true),
@@ -438,7 +438,7 @@ impl Setup {
         Message::ExportTo {
             tab: self.tab,
             job: Some(Box::new(ExportJob {
-                sql: SELECT.into(),
+                sql: script(Dialect::MySql, SELECT),
                 database: None,
                 format: Format::Csv,
                 options: csv(),
@@ -673,7 +673,7 @@ async fn a_failed_copy_does_not_stop_quitting() {
     let _ = s.app.update(Message::CloseRequested);
     let failed = Response::Exported {
         tab: s.tab,
-        sql: SELECT.into(),
+        sql: script(Dialect::MySql, SELECT),
         copy: Some(1),
         result: Err("gone".into()),
         lost_session: false,

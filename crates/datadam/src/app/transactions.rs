@@ -39,7 +39,7 @@ impl App {
     pub(super) fn discard_confirmed(&mut self) -> Task<Message> {
         match self.confirm_discard.take() {
             Some(PendingDiscard::CloseTab(id)) => self.close_tab(id),
-            Some(PendingDiscard::Disconnect(id)) => self.send(Request::Disconnect(id)),
+            Some(PendingDiscard::Disconnect(id)) => self.disconnect(id),
             Some(PendingDiscard::Delete(id)) => self.delete_connection(id),
             Some(PendingDiscard::Save(_)) => self.save_agreed(),
             Some(PendingDiscard::Quit) => return self.quit(),
@@ -58,6 +58,7 @@ impl App {
         if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind)
             && !s.tx.open
             && !s.query.running
+            && !s.is_analysing()
         {
             s.commit_mode = match s.commit_mode {
                 CommitMode::Auto => CommitMode::Manual,
@@ -71,7 +72,8 @@ impl App {
         let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
             return Task::none();
         };
-        if !s.tx.open || s.query.running || s.ending.is_some() {
+        // What was asked to run before this belongs in the transaction.
+        if !s.tx.open || s.query.running || s.is_analysing() || s.ending.is_some() {
             return Task::none();
         }
         s.ending = Some(commit);
@@ -137,7 +139,7 @@ impl App {
     pub(super) fn follow_transaction(
         &mut self,
         tab: TabId,
-        script: &str,
+        script: &Script,
         ok: bool,
         lost: bool,
         in_transaction: Option<bool>,
@@ -145,7 +147,7 @@ impl App {
         let Some(t) = self.tab(tab) else {
             return;
         };
-        let (dialect, label) = (self.dialect(t.conn), self.tab_label(t));
+        let label = self.tab_label(t);
         let Some(t) = self.tab_mut(tab) else {
             return;
         };
@@ -159,14 +161,13 @@ impl App {
             None
         } else {
             s.tx.after_run(RunOutcome {
-                dialect,
                 began,
                 script,
                 ok,
                 in_transaction,
             })
         };
-        s.tables_changed |= sql::changes_tables(dialect, script);
+        s.tables_changed |= script.changes_tables();
         self.reload_changed_names(tab);
         if lost && was_open {
             self.log(format!(
@@ -219,6 +220,7 @@ impl App {
                 s.tx.end();
                 s.began = false;
                 s.ending = None;
+                s.analysing = None;
                 s.session_database = SessionDatabase::FromSettings;
             }
         }

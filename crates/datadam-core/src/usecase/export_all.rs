@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::domain::export::{Exporter, Format, Options};
-use crate::domain::{ResultSet, off_ui};
+use crate::domain::{ResultSet, Script, off_ui};
 use crate::error::{DbError, ExportError};
 use crate::ports::{ExportFile, ExportFiles, RowSink, Session};
 
 #[derive(Debug, Clone)]
 pub struct ExportJob {
-    pub sql: String,
+    pub sql: Arc<Script>,
     pub database: Option<String>,
     pub format: Format,
     pub options: Options,
@@ -83,7 +83,7 @@ pub async fn export_all(
         written: &job.written,
     };
     session
-        .read_all(&job.sql, job.database.as_deref(), &mut sink)
+        .read_all(job.sql.text(), job.database.as_deref(), &mut sink)
         .await?;
     let Sink {
         exporter, mut to, ..
@@ -112,7 +112,7 @@ mod tests {
     use super::*;
     use crate::domain::{Cell, ColumnMeta, Dialect};
     use crate::ports::Database;
-    use crate::testing::{FakeDatabase, MemoryExports};
+    use crate::testing::{FakeDatabase, MemoryExports, script};
 
     /// The fakes never wait.
     fn now<T>(future: impl Future<Output = T>) -> T {
@@ -124,7 +124,7 @@ mod tests {
 
     fn job(path: Option<&str>) -> ExportJob {
         ExportJob {
-            sql: "SELECT id FROM t".into(),
+            sql: script(Dialect::MySql, "SELECT id FROM t"),
             database: None,
             format: Format::Csv,
             options: Options {
