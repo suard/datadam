@@ -243,15 +243,11 @@ impl Pixels {
 fn headless() -> iced::Renderer {
     // Loads the fonts of the app.
     let settings = datadam::ui::style::settings();
+    let (font, size) = (settings.default_font, settings.default_text_size);
     drop(iced_test::Simulator::<()>::with_size(
         settings,
         Size::new(1.0, 1.0),
         "",
     ));
-    block_on(<iced::Renderer as Headless>::new(
-        iced::Font::DEFAULT,
-        14.0.into(),
-        None,
-    ))
-    .expect("a headless renderer")
+    block_on(<iced::Renderer as Headless>::new(font, size, None)).expect("a headless renderer")
 }
