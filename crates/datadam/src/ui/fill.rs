@@ -16,7 +16,7 @@ const PIECE_LINES: usize = 64;
 /// The most bytes that go in within one `update`.
 pub const PER_UPDATE: usize = 256 * 1024;
 /// The most lines that go in within one `update`.
-pub const LINES_PER_UPDATE: usize = 8 * 1024;
+pub const LINES_PER_UPDATE: usize = 4 * 1024;
 /// The most bytes that go into an editor that was never laid out. It has no
 /// height then, and iced lays out every line of it.
 pub const AT_ONCE: usize = 4 * 1024;
@@ -33,8 +33,9 @@ pub struct Fill {
     /// Where the offsets of `then` are, once they are in the editor.
     position: Option<Position>,
     selection: Option<Position>,
-    /// The editor has to be laid out first. Another one each time.
-    waits: Option<Id>,
+    id: Id,
+    /// The editor has to be laid out first.
+    waits: bool,
 }
 
 /// Where the cursor goes when all is in.
@@ -43,7 +44,6 @@ pub enum Then {
     Start,
     /// Behind the text.
     Stay,
-    At(Cursor),
     /// At these bytes of the text that goes in.
     Offsets {
         position: usize,
@@ -89,7 +89,7 @@ pub fn refill(content: &mut Content, text: Arc<String>, then: Then) -> (Content,
 
 fn start_new(content: &mut Content, text: Arc<String>, then: Then) -> Option<Fill> {
     let mut fill = start(content, text, then, AT_ONCE, LINES_AT_ONCE)?;
-    fill.waits = Some(Id::unique());
+    fill.waits = true;
     Some(fill)
 }
 
@@ -106,7 +106,8 @@ fn start(
         then,
         position: None,
         selection: None,
-        waits: None,
+        id: Id::unique(),
+        waits: false,
     };
     // First what was selected goes, so that the cursor is where the text starts.
     let selected = content.cursor().selection.is_some();
@@ -123,7 +124,7 @@ fn start(
 impl Fill {
     /// Says whether it is complete.
     pub fn go_on(&mut self, content: &mut Content) -> bool {
-        self.waits = None;
+        self.waits = false;
         self.put(content, PER_UPDATE, LINES_PER_UPDATE)
     }
 
@@ -132,9 +133,14 @@ impl Fill {
         &self.text[self.done..]
     }
 
-    /// Set while the editor has to be laid out before it goes on.
-    pub fn waits(&self) -> Option<&Id> {
-        self.waits.as_ref()
+    /// Another one for each text.
+    pub fn id(&self) -> &Id {
+        &self.id
+    }
+
+    /// Whether the editor has to be laid out before it goes on.
+    pub fn waits(&self) -> bool {
+        self.waits
     }
 
     fn put(&mut self, content: &mut Content, mut bytes: usize, mut lines: usize) -> bool {
@@ -164,22 +170,22 @@ impl Fill {
     }
 
     fn next_piece(&self, bytes: usize) -> usize {
-        let rest = self.rest();
-        let mut end = cut(rest, bytes.min(PIECE));
-        // A piece ends where the cursor will go: then the editor tells where that is.
+        let mut rest = self.rest();
+        // A piece ends where the cursor will go, also between "\r" and "\n": then the
+        // editor tells where that is, and has a line there as the user saw it.
         if let Then::Offsets {
             position,
             selection,
         } = self.then
         {
             for at in [Some(position), selection].into_iter().flatten() {
-                let at = at.saturating_sub(self.done);
-                if at > 0 && at < end && cut(rest, at) == at {
-                    end = at;
+                let at = rest.floor_char_boundary(at.saturating_sub(self.done));
+                if at > 0 {
+                    rest = &rest[..at];
                 }
             }
         }
-        end
+        cut(rest, bytes.min(PIECE))
     }
 
     fn find_offsets(&mut self, content: &Content) {
@@ -198,10 +204,6 @@ impl Fill {
         match self.then {
             Then::Stay => {}
             Then::Start => move_to(content, Position { line: 0, column: 0 }),
-            Then::At(cursor) => content.move_to(Cursor {
-                position: within(content, cursor.position),
-                selection: cursor.selection.map(|at| within(content, at)),
-            }),
             Then::Offsets { .. } => content.move_to(Cursor {
                 position: self.position.unwrap_or(content.cursor().position),
                 selection: self.selection,
@@ -210,17 +212,21 @@ impl Fill {
     }
 }
 
-/// `editor`, which sends `go_on` once it is laid out when its fill waits for that.
+/// `editor`. When its fill waits until it is laid out, it then sends `go_on` with the
+/// id of that fill.
 pub fn filling<'a, Message: Clone + 'a>(
     editor: impl Into<Element<'a, Message>>,
     fill: Option<&Fill>,
-    go_on: Message,
+    go_on: impl Fn(Id) -> Message,
 ) -> Element<'a, Message> {
-    let waits = fill.and_then(Fill::waits);
+    let waits = fill.filter(|fill| fill.waits()).map(Fill::id);
     // Always there: an editor that gets another place in the tree loses its focus.
     let editor = sensor(editor).key(waits.cloned());
     match waits {
-        Some(_) => editor.on_show(move |_| go_on.clone()).into(),
+        Some(id) => {
+            let go_on = go_on(id.clone());
+            editor.on_show(move |_| go_on.clone()).into()
+        }
         None => editor.into(),
     }
 }
@@ -236,16 +242,6 @@ fn move_to(content: &mut Content, position: Position) {
     });
 }
 
-/// The nearest position that is there: iced panics on others.
-fn within(content: &Content, position: Position) -> Position {
-    let line = position.line.min(content.line_count().saturating_sub(1));
-    let text = content.line(line).map(|l| l.text).unwrap_or_default();
-    Position {
-        line,
-        column: text.floor_char_boundary(position.column),
-    }
-}
-
 /// How many lines end in `text`. Too many when some end with two characters.
 pub fn endings(text: &str) -> usize {
     let count = |ending: u8| text.bytes().filter(|b| *b == ending).count();
@@ -258,6 +254,8 @@ fn cut(text: &str, most: usize) -> usize {
     let bytes = text.as_bytes();
     let end = text.floor_char_boundary(most);
     let mut at = 0;
+    // Until where "\n\r" is known to be one line ending.
+    let mut pairs = 0;
     for _ in 0..PIECE_LINES {
         let Some(found) = bytes[at..end]
             .iter()
@@ -268,12 +266,29 @@ fn cut(text: &str, most: usize) -> usize {
         at += found;
         // The editor reads "\r\n" and "\n\r" as one line ending.
         let two = matches!(bytes.get(at + 1), Some(b'\n' | b'\r')) && bytes[at] != bytes[at + 1];
+        if two && bytes[at] == b'\n' && at >= pairs {
+            let taking_turns = taking_turns(&bytes[at..]);
+            if taking_turns % 2 == 1 {
+                // "\n" and then "\r\n", which it would read as "\n\r" and "\n".
+                return at + 1;
+            }
+            pairs = at + taking_turns;
+        }
         if two && at + 1 == end {
             return at;
         }
         at += if two { 2 } else { 1 };
     }
     at
+}
+
+/// How many "\n" and "\r" take turns at the start, as far as it looks.
+fn taking_turns(bytes: &[u8]) -> usize {
+    const FAR: usize = 4 * 1024;
+    let next = |two: &&[u8]| matches!(two, [b'\n', b'\r'] | [b'\r', b'\n']);
+    let count = 1 + bytes.windows(2).take(FAR).take_while(next).count();
+    // Too many to tell: as the editor reads it.
+    if count > FAR { FAR } else { count }
 }
 
 #[cfg(test)]
@@ -354,7 +369,9 @@ mod tests {
             ("a\r\nb", 2, 1),
             ("a\r\nb", 3, 3),
             ("a\n\rb", 2, 1),
-            ("\n\r\n", 2, 2),
+            // "\n" and "\r\n", but "\n\r" twice.
+            ("\n\r\n", 3, 1),
+            ("\n\r\n\r", 4, 4),
             ("\r\r\n", 1, 1),
             ("\r\r\n", 2, 1),
             ("aé", 2, 1),
@@ -393,13 +410,13 @@ mod tests {
         assert_eq!(content.text().len(), AT_ONCE);
         let (mut content, fill) = filled(&"x".repeat(AT_ONCE + 1));
         let mut fill = fill.expect("more than fits");
-        assert!(fill.waits().is_some());
+        assert!(fill.waits());
         assert_eq!(content.text().len(), AT_ONCE);
         assert!(fill.go_on(&mut content));
         assert_eq!(content.text().len(), AT_ONCE + 1);
 
         let (content, fill) = filled(&"a\n".repeat(LINES_AT_ONCE + 1));
-        assert!(fill.is_some_and(|fill| fill.waits().is_some()));
+        assert!(fill.is_some_and(|fill| fill.waits()));
         assert_eq!(content.line_count(), LINES_AT_ONCE + 1);
     }
 
@@ -433,21 +450,6 @@ mod tests {
             fill_up(&mut content, fill);
             assert_eq!(content.cursor().position, at(position));
             assert_eq!(content.cursor().selection, Some(at(selection)));
-        }
-    }
-
-    #[test]
-    fn a_cursor_that_is_not_there_goes_to_the_nearest_place() {
-        for (line, column, expect) in [(0, 1, (0, 0)), (0, 9, (0, 2)), (7, 7, (1, 1))] {
-            let mut content = Content::new();
-            let cursor = Cursor {
-                position: Position { line, column },
-                selection: None,
-            };
-            let text = Arc::new("é\na".to_string());
-            assert!(fill(&mut content, text, Then::At(cursor)).is_none());
-            let Position { line, column } = content.cursor().position;
-            assert_eq!((line, column), expect);
         }
     }
 }

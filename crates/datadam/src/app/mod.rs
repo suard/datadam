@@ -481,7 +481,7 @@ impl App {
             Message::UndoEdit { tab, redo } => self.undo_edit(tab, redo),
             Message::Completion(tab, msg) => self.completion_message(tab, msg),
             Message::Ddl(tab, action) => self.ddl_action(tab, action),
-            Message::GoOnFilling(target) => self.go_on_filling(target),
+            Message::GoOnFilling(target, id) => self.go_on_filling(target, &id),
             Message::Run { tab, script } => self.run_sql(tab, script),
             Message::RunActive { script } => match self.active_tab {
                 Some(tab) if !self.modal_open() => self.run_sql(tab, script),

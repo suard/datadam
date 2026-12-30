@@ -160,8 +160,9 @@ pub enum Message {
     /// The list with suggestions in a tab's SQL editor.
     Completion(TabId, CompletionMessage),
     Ddl(TabId, text_editor::Action),
-    /// More of a large text can go into this editor.
-    GoOnFilling(FillTarget),
+    /// More of the text with this id can go into the editor. It may have got another
+    /// text meanwhile.
+    GoOnFilling(FillTarget, iced::advanced::widget::Id),
     Run {
         tab: TabId,
         script: bool,

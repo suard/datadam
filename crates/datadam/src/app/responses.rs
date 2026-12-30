@@ -448,6 +448,7 @@ impl App {
                 let active = self.active_tab == Some(tab);
                 let label = self.tab(tab).map(|t| self.tab_label(t));
                 let mut failed = None;
+                let mut old = None;
                 if let Some(t) = self.tab_mut(tab)
                     && let TabKind::Data(d) = &mut t.kind
                 {
@@ -464,7 +465,9 @@ impl App {
                     s.loaded = Some(now);
                     s.structure = match result {
                         Ok(v) => {
-                            (s.ddl, s.ddl_fill) = filled(&v.ddl);
+                            let (ddl, fill) = filled(&v.ddl);
+                            old = Some(std::mem::replace(&mut s.ddl, ddl));
+                            s.ddl_fill = fill;
                             s.ddl_colours = Colours::of_new(&v.ddl);
                             Load::Ready(v)
                         }
@@ -473,6 +476,9 @@ impl App {
                             Load::Failed(e)
                         }
                     };
+                }
+                if let Some(old) = old {
+                    self.worker.free(old);
                 }
                 if let (Some(label), Some(e)) = (label, failed) {
                     self.toast(ToastKind::Error, format!("Loading {label} failed"), e);

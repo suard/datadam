@@ -65,27 +65,36 @@ impl App {
                 _ => None,
             },
         };
-        if fill.is_some_and(|fill| fill.waits().is_none()) {
-            self.tasks.push(Task::done(Message::GoOnFilling(target)));
+        if let Some(fill) = fill.filter(|fill| !fill.waits()) {
+            let go_on = Message::GoOnFilling(target, fill.id().clone());
+            self.tasks.push(Task::done(go_on));
         }
     }
 
-    pub(super) fn go_on_filling(&mut self, target: FillTarget) -> Task<Message> {
+    pub(super) fn go_on_filling(&mut self, target: FillTarget, id: &Id) -> Task<Message> {
         match target {
             FillTarget::Sql(tab) => {
                 if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind)
                     && let Some(fill) = &mut s.fill
-                    && s.history.go_on(&mut s.editor, fill)
                 {
-                    s.fill = None;
+                    if fill.id() != id {
+                        return Task::none();
+                    }
+                    if fill.go_on(&mut s.editor) {
+                        s.fill = None;
+                    }
                 }
             }
             FillTarget::Ddl(tab) => {
                 if let Some(TabKind::Structure(s)) = self.tab_mut(tab).map(|t| &mut t.kind)
                     && let Some(fill) = &mut s.ddl_fill
-                    && fill.go_on(&mut s.ddl)
                 {
-                    s.ddl_fill = None;
+                    if fill.id() != id {
+                        return Task::none();
+                    }
+                    if fill.go_on(&mut s.ddl) {
+                        s.ddl_fill = None;
+                    }
                 }
             }
         }

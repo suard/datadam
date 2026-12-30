@@ -51,7 +51,7 @@ pub enum ExportMessage {
     /// Selecting or scrolling in the preview (edits are ignored).
     Preview(text_editor::Action),
     /// The rest of the preview can go in.
-    GoOnFilling,
+    GoOnFilling(iced::advanced::widget::Id),
     Copy,
     Save,
     Cancel,
@@ -165,8 +165,10 @@ impl ExportDialog {
                 }
                 return ExportAction::None;
             }
-            ExportMessage::GoOnFilling => {
-                self.fill_preview();
+            ExportMessage::GoOnFilling(id) => {
+                if self.fill.as_ref().is_some_and(|fill| *fill.id() == id) {
+                    self.fill_preview();
+                }
                 return ExportAction::None;
             }
             ExportMessage::Copy | ExportMessage::Save if self.runs_again() => {
@@ -437,11 +439,18 @@ mod tests {
         assert!(d.preview.text().len() <= fill::AT_ONCE);
         d.update(ExportMessage::Preview(text_editor::Action::SelectAll), &rs);
         assert_eq!(d.preview.selection(), None, "the rest goes to the cursor");
-        d.update(ExportMessage::GoOnFilling, &rs);
+        let id = d.fill.as_ref().unwrap().id().clone();
+        d.update(ExportMessage::GoOnFilling(id.clone()), &rs);
         assert!(d.preview.text().len() > 8_000);
         assert_eq!(d.preview.cursor().position.line, 0);
         let whole = d.preview.text();
-        d.update(ExportMessage::GoOnFilling, &rs);
+        d.update(ExportMessage::GoOnFilling(id.clone()), &rs);
         assert_eq!(d.preview.text(), whole, "nothing was left");
+        d.refresh_preview(&rs);
+        d.update(ExportMessage::GoOnFilling(id), &rs);
+        assert!(
+            d.preview.text().len() <= fill::AT_ONCE,
+            "it was for another"
+        );
     }
 }

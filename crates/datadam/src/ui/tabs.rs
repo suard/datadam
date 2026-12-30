@@ -397,7 +397,7 @@ fn editor<'a>(app: &'a App, id: TabId, dialect: Dialect, t: &'a SqlTab) -> Eleme
         max_height: completion::MAX_HEIGHT,
         shown: app.motion.progress(Some(list.opened), 100),
     });
-    let go_on = Message::GoOnFilling(FillTarget::Sql(id));
+    let go_on = move |fill| Message::GoOnFilling(FillTarget::Sql(id), fill);
     filling(caret_popup(editor, popup), t.fill.as_deref(), go_on)
 }
 
@@ -849,7 +849,7 @@ fn structure_tab<'a>(
                         highlight::format,
                     ),
                 t.ddl_fill.as_ref(),
-                Message::GoOnFilling(FillTarget::Ddl(id)),
+                move |fill| Message::GoOnFilling(FillTarget::Ddl(id), fill),
             ),
         ]
         .spacing(6)

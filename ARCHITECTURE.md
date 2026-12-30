@@ -68,12 +68,12 @@ first, and an update to this file.
    last one to use them is often the app. So the worker gives rows and the names
    of a database a `Bin` (`free_on`) before they leave it: that sends the data to
    a thread that frees it.
-   `Worker::free` does the same for the app, which uses it for an editor with a large
-   text.
+   `Worker::free` does the same for the app, which uses it for a closed tab and for an
+   editor that another one replaces.
    Large text goes into an editor in pieces, and only through `ui/fill.rs`:
    `clippy.toml` refuses `Content::with_text`. A new editor gets a few kB until it was
    laid out, since iced lays out all of it the first time. The rest follows with
-   `Message::GoOnFilling`. While a `Fill` is there the editor only scrolls, and its SQL
+   `Message::GoOnFilling`, which names the text it is for. While a `Fill` is there the editor only scrolls, and its SQL
    does not run. Whoever needs the whole text then takes it from the state
    (`EditHistory::text`, or the structure for the DDL), not from the editor. An edit
    that would move many lines starts from an empty editor (`EditHistory::takes_long`).

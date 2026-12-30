@@ -17,14 +17,12 @@ const MAX_MOVED: usize = 500_000;
 
 /// What was edited in one text editor. Only sees what goes through
 /// [`EditHistory::perform`]. Large text follows in the editor in pieces: while a
-/// [`Fill`] goes on, only [`EditHistory::go_on`] and scrolling are allowed.
+/// [`Fill`] goes on, only [`Fill::go_on`] and scrolling are allowed.
 pub struct EditHistory {
     /// The text as it is now, to see what the next edit changes. All of it, also
     /// while the editor does not have all.
     text: String,
     colours: Colours,
-    /// The last step ends where the cursor is once the text is in the editor.
-    ends_later: bool,
     /// The editor that a large edit put aside, for a thread that frees it.
     pub old: Option<Content>,
     /// [`MAX_MOVED`], or less in a test.
@@ -35,14 +33,19 @@ pub struct EditHistory {
     open: bool,
 }
 
-/// One change: at `at`, `removed` made way for `inserted`.
+/// One change: at `at`, `removed` made way for `inserted`. All places are in bytes:
+/// an editor that starts over can read the line endings before them differently.
 struct Step {
     at: usize,
     removed: String,
     inserted: String,
     kind: Kind,
-    before: Cursor,
-    after: Cursor,
+    /// Where the caret was in the old text.
+    before: usize,
+    /// What was removed was selected.
+    selected: bool,
+    /// Where the caret is in the new text.
+    after: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,7 +62,6 @@ impl EditHistory {
         Self {
             colours: Colours::of_new(&text),
             text,
-            ends_later: false,
             old: None,
             max_moved: MAX_MOVED,
             done: VecDeque::new(),
@@ -76,15 +78,6 @@ impl EditHistory {
         self.colours
     }
 
-    /// Goes on with what an edit left. Says whether the editor has all now.
-    pub fn go_on(&mut self, content: &mut Content, fill: &mut Fill) -> bool {
-        let complete = fill.go_on(content);
-        if complete && std::mem::take(&mut self.ends_later) {
-            self.end_step(content);
-        }
-        complete
-    }
-
     /// Performs an action on the editor, and remembers what it changed. Gives
     /// what is not in the editor yet.
     pub fn perform(&mut self, content: &mut Content, action: Action) -> Option<Fill> {
@@ -95,11 +88,13 @@ impl EditHistory {
             return None;
         };
         let kind = kind(edit);
-        if let Some(with) = inserts(edit)
-            && self.takes_long_in(content, &with)
+        let with = inserts(edit);
+        if let Some(with) = &with
+            && self.takes_long_in(content, with)
         {
-            return self.perform_anew(content, &with, kind);
+            return self.perform_anew(content, with, kind);
         }
+        let len = with.map(|with| with.len());
         let before = content.cursor();
         let fill = match action {
             Action::Edit(Edit::Paste(text)) => fill(content, text, Then::Stay),
@@ -115,21 +110,30 @@ impl EditHistory {
             text.insert_str(caret, fill.rest());
             caret += fill.rest().len();
         }
-        let (from, to) = changed(&self.text, &text, caret);
+        let start = len.map(|len| caret.saturating_sub(len));
+        let (from, to) = changed(&self.text, &text, caret, start);
         if from.is_empty() && to.is_empty() {
             return fill;
         }
+        let selected = before.selection.is_some();
         let step = Step {
             at: from.start,
+            before: if selected {
+                from.end
+            } else if before.position == after.position {
+                // It took what was behind it.
+                caret
+            } else {
+                (caret + self.text.len()).saturating_sub(text.len())
+            },
+            selected,
+            after: caret,
             removed: self.text[from].to_string(),
             inserted: text[to].to_string(),
             kind,
-            before,
-            after,
         };
         self.text = text;
         self.colours = self.colours.of_edited(&self.text);
-        self.ends_later = fill.is_some();
         self.remember(step);
         fill
     }
@@ -159,12 +163,11 @@ impl EditHistory {
 
     /// Like [`EditHistory::perform`], but with the text in an empty editor.
     fn perform_anew(&mut self, content: &mut Content, with: &str, kind: Kind) -> Option<Fill> {
-        let before = content.cursor();
+        let selected = content.cursor().selection.is_some();
         let (start, end) = take_selection(content);
         let from = offset_of(content, start, self.text.len());
         let to = offset_of(content, end, self.text.len());
-        // What is the same at the start did not change: see `changed`.
-        let removed = &self.text[from..to];
+        let removed = self.text[from..to].to_string();
         if removed == with {
             content.move_to(Cursor {
                 position: end,
@@ -172,29 +175,30 @@ impl EditHistory {
             });
             return None;
         }
+        // What is the same at the start did not change: see `changed`.
         let pairs = removed.chars().zip(with.chars());
         let same = pairs.take_while(|(a, b)| a == b);
-        let same: usize = same.map(|(c, _)| c.len_utf8()).sum();
+        let mut same: usize = same.map(|(c, _)| c.len_utf8()).sum();
+        let was_in_ending = in_ending(&self.text, from + same);
+        self.text.replace_range(from..to, with);
+        if same > 0 && (was_in_ending || in_ending(&self.text, from + same)) {
+            same -= 1;
+        }
         let step = Step {
             at: from + same,
             removed: removed[same..].to_string(),
             inserted: with[same..].to_string(),
             kind,
-            before,
-            after: before,
+            before: to,
+            selected,
+            after: from + with.len(),
         };
-        self.text.replace_range(from..to, with);
         self.remember(step);
         let caret = Then::Offsets {
             position: from + with.len(),
             selection: None,
         };
-        let fill = self.start_anew(content, caret);
-        self.ends_later = fill.is_some();
-        if fill.is_none() {
-            self.end_step(content);
-        }
-        fill
+        self.start_anew(content, caret)
     }
 
     /// Has the whole text go into an empty editor.
@@ -203,12 +207,6 @@ impl EditHistory {
         let (old, fill) = refill(content, self.text.clone().into(), then);
         self.old = Some(old);
         fill
-    }
-
-    fn end_step(&mut self, content: &Content) {
-        if let Some(step) = self.done.back_mut() {
-            step.after = content.cursor();
-        }
     }
 
     fn remember(&mut self, mut step: Step) {
@@ -246,21 +244,23 @@ impl EditHistory {
         caret: usize,
     ) -> Option<Fill> {
         let before = content.cursor();
+        let selected = before.selection.is_some();
+        let before = offset_of(content, before.position, self.text.len());
         let removed = self.text[range.clone()].to_string();
-        let caret = Then::Offsets {
+        let then = Then::Offsets {
             position: caret - range.start,
             selection: None,
         };
-        let fill = self.replace(content, range.clone(), with, caret);
-        self.ends_later = fill.is_some();
+        let fill = self.replace(content, range.clone(), with, then);
         self.undone.clear();
         self.push(Step {
             at: range.start,
             removed,
             inserted: with.to_string(),
             kind: Kind::Whole,
-            before,
-            after: content.cursor(),
+            before: if selected { range.end } else { before },
+            selected,
+            after: caret,
         });
         fill
     }
@@ -269,15 +269,7 @@ impl EditHistory {
     pub fn undo(&mut self, content: &mut Content) -> Option<Fill> {
         let step = self.done.pop_back()?;
         let range = step.at..step.at + step.inserted.len();
-        let then = match step.before.selection {
-            // What was selected, also when that was by word or by line: of those
-            // the cursor only knows where they were clicked.
-            Some(_) => Then::Offsets {
-                position: step.removed.len(),
-                selection: Some(0),
-            },
-            None => Then::At(step.before),
-        };
+        let then = step.caret(step.before, step.selected);
         let fill = self.replace(content, range, &step.removed, then);
         self.undone.push(step);
         fill
@@ -287,7 +279,8 @@ impl EditHistory {
     pub fn redo(&mut self, content: &mut Content) -> Option<Fill> {
         let step = self.undone.pop()?;
         let range = step.at..step.at + step.removed.len();
-        let fill = self.replace(content, range, &step.inserted, Then::At(step.after));
+        let then = step.caret(step.after, false);
+        let fill = self.replace(content, range, &step.inserted, then);
         self.done.push_back(step);
         fill
     }
@@ -314,6 +307,10 @@ impl EditHistory {
             position_of(content, range.end, self.text.len())
         };
         self.text.replace_range(range.clone(), with);
+        let (Some(start), Some(end)) = (start, end) else {
+            // Within what the editor has as one line ending: it can't go there.
+            return self.start_anew(content, then.after(range.start));
+        };
         self.colours = self.colours.of_edited(&self.text);
         // As an edit, so that the editor keeps its scroll position.
         content.move_to(Cursor {
@@ -338,6 +335,14 @@ impl EditHistory {
 }
 
 impl Step {
+    /// The caret at this place of the text, for the part of it that goes in.
+    fn caret(&self, at: usize, selected: bool) -> Then {
+        Then::Offsets {
+            position: at.saturating_sub(self.at),
+            selection: selected.then_some(0),
+        }
+    }
+
     /// Makes `next` a part of this step, or gives it back: a word is a step,
     /// with the white space that was typed or erased after it.
     fn join(&mut self, next: Step) -> Option<Step> {
@@ -393,8 +398,14 @@ fn kind(edit: &Edit) -> Kind {
 }
 
 /// The part of `old` that changed, and what it became in `new`. With `ll` for
-/// `l` it could be either letter: then it is the one before the `caret`.
-fn changed(old: &str, new: &str, caret: usize) -> (Range<usize>, Range<usize>) {
+/// `l` it could be either letter: then it is the one before the `caret`. `start` is
+/// where the edit put its text, when that is known.
+fn changed(
+    old: &str,
+    new: &str,
+    caret: usize,
+    start: Option<usize>,
+) -> (Range<usize>, Range<usize>) {
     let same = |a: &u8, b: &u8| a == b;
     let count =
         |pairs: &mut dyn Iterator<Item = (u8, u8)>| pairs.take_while(|(a, b)| same(a, b)).count();
@@ -409,7 +420,19 @@ fn changed(old: &str, new: &str, caret: usize) -> (Range<usize>, Range<usize>) {
     while !new.is_char_boundary(head) || !old.is_char_boundary(head) {
         head -= 1;
     }
+    // Undo puts the caret where a step starts, so not within a line ending.
+    let changes = head < old.len().max(new.len()) - tail;
+    let more = start.is_some_and(|start| head > start);
+    if changes && more && (in_ending(old, head) || in_ending(new, head)) {
+        head -= 1;
+    }
     (head..old.len() - tail, head..new.len() - tail)
+}
+
+/// Whether this is between the two characters of one line ending.
+fn in_ending(text: &str, at: usize) -> bool {
+    let two = text.as_bytes().get(at.wrapping_sub(1)..=at);
+    matches!(two, Some(b"\r\n" | b"\n\r"))
 }
 
 /// What the edit puts in the place of the selection. `None` for one that does
@@ -464,8 +487,9 @@ pub(super) fn offset_of(content: &Content, position: Position, len: usize) -> us
     start + position.column.min(line.text.len())
 }
 
-/// The position of a byte offset in `content.text()`, which has `len` bytes.
-fn position_of(content: &Content, offset: usize, len: usize) -> Position {
+/// The position of a byte offset in `content.text()`, which has `len` bytes. `None`
+/// within a line ending.
+fn position_of(content: &Content, offset: usize, len: usize) -> Option<Position> {
     let last = content.line_count().saturating_sub(1);
     // Where the line starts. From the nearest end.
     let (mut line, mut start);
@@ -485,11 +509,8 @@ fn position_of(content: &Content, offset: usize, len: usize) -> Position {
             start = start.saturating_sub(line_size(content, line));
         }
     }
-    let text = content.line(line).map(|l| l.text).unwrap_or_default();
-    Position {
-        line,
-        column: offset.saturating_sub(start).min(text.len()),
-    }
+    let column = offset.saturating_sub(start);
+    (column <= content.line(line)?.text.len()).then_some(Position { line, column })
 }
 
 /// How many bytes a line takes in `content.text()`, which has no ending for the
@@ -548,7 +569,7 @@ mod tests {
             let Some(mut fill) = fill else { return };
             loop {
                 self.updates += 1;
-                if self.history.go_on(&mut self.content, &mut fill) {
+                if fill.go_on(&mut self.content) {
                     return;
                 }
             }
@@ -809,37 +830,102 @@ mod tests {
         assert_eq!(e.redo(), "é COUNT() FROM");
         assert_eq!(at(&e), start + 6);
     }
+
+    /// The text, and the bytes where the caret is and where the selection starts.
+    fn state(e: &Editor) -> (String, usize, usize) {
+        let cursor = e.content.cursor();
+        let text = e.content.text();
+        let at = |position| offset_of(&e.content, position, text.len());
+        let caret = at(cursor.position);
+        let anchor = at(cursor.selection.unwrap_or(cursor.position));
+        (text, caret, anchor)
+    }
+
+    /// What the last step did, and whether more can join it.
+    fn steps(e: &Editor) -> String {
+        let last = e.history.done.back().map(|s| {
+            let caret = (s.before, s.selected, s.after);
+            format!("{} {:?} {:?} {caret:?}", s.at, s.removed, s.inserted)
+        });
+        format!("{} {} {last:?}", e.history.done.len(), e.history.open)
+    }
+
+    fn lines(e: &Editor) -> Vec<(String, &'static str)> {
+        let lines = e.content.lines();
+        lines
+            .map(|l| (l.text.to_string(), ending(l.ending)))
+            .collect()
+    }
+
+    /// Whether "\r" alone or "\n\r" is next to another ending, with only empty lines
+    /// between them and "\n" and "\r" taking turns. The text does not say then where
+    /// one ending stops. With "\n" and "\r\n" only this never happens.
+    fn has_unclear_endings(e: &Editor) -> bool {
+        let lines = lines(e);
+        let taking_turns = lines.chunk_by(|(_, a), (text, b)| {
+            text.is_empty() && a.chars().next_back() != b.chars().next()
+        });
+        taking_turns.into_iter().any(|row| {
+            let other = row.iter().any(|(_, ending)| *ending != row[0].1);
+            other && row.iter().any(|(_, e)| matches!(*e, "\r" | "\n\r"))
+        })
+    }
+
     /// An edit that starts from an empty editor leaves the same text, cursor and
     /// selection as one in the editor, and so does taking it back.
     #[test]
     fn an_edit_in_an_empty_editor_gives_the_same() {
+        let pastes = [
+            "p\nq\nr\ns",
+            "x\r\ny\r\n",
+            "\r\n\r\n",
+            "x\ry\r",
+            "x\ny\n",
+            "\n\n",
+            "x\n\ry\n\r",
+        ];
         let mut random = random();
-        let state = |e: &Editor| {
-            let cursor = e.content.cursor();
-            let anchor = cursor.selection.unwrap_or(cursor.position);
-            (e.content.text(), cursor.position, anchor)
-        };
-        let mut anew = 0;
-        for start in ["", "SELECT 1;\nSELECT 'é';\n", "a\nb\n\nc"] {
-            for _ in 0..25 {
+        let (mut anew, mut acts, mut unclear) = (0, 0, 0);
+        let starts = [
+            "",
+            "SELECT 1;\nSELECT 'é';\n",
+            "a\nb\n\nc",
+            "a\r\nb\r\n\r\n\r\nc\r\n",
+            "a\rb\r\rc\r",
+            "a\n\rb\n\r\n\rc",
+            "a\r\n\nb\n\r\nc\n",
+        ];
+        for start in starts {
+            for _ in 0..60 {
                 let (mut a, mut b) = (Editor::new(start), Editor::anew(start));
                 for _ in 0..60 {
                     let action = match any_action(&mut random) {
                         // cosmic-text goes to a column from before the last edit.
                         Action::Move(Motion::Up) => Action::Move(Motion::WordRight),
                         Action::Select(Motion::Up) => Action::SelectAll,
-                        // See `mixed_line_endings_in_an_empty_editor_keep_the_text`.
-                        Action::Edit(Edit::Paste(text)) if text.contains('\r') => {
-                            Action::Edit(Edit::Paste(Arc::new("p\nq\nr\ns".into())))
+                        Action::Edit(Edit::Paste(text)) if text.contains(['\r', '\n']) => {
+                            let text = pastes[random(pastes.len())];
+                            Action::Edit(Edit::Paste(Arc::new(text.into())))
                         }
                         action => action,
                     };
+                    let before = state(&a);
                     a.act(action.clone());
                     b.act(action.clone());
-                    assert_eq!(state(&a), state(&b), "{action:?}");
+                    acts += 1;
+                    assert_eq!(state(&a), state(&b), "{action:?} in {before:?}");
                     assert_eq!(b.history.text, b.content.text());
-                    assert!(a.kept());
+                    assert_eq!(steps(&a), steps(&b), "{action:?} in {before:?}");
                     anew += usize::from(!b.kept());
+                    if lines(&a) != lines(&b) {
+                        // The caret was right, but from here on the same keys could
+                        // do something else. Undo goes on.
+                        assert!(has_unclear_endings(&a), "{:?} {:?}", lines(&a), lines(&b));
+                        unclear += 1;
+                        break;
+                    }
+                    let (a, b) = (a.content.cursor(), b.content.cursor());
+                    assert_eq!(a.position, b.position, "{action:?} in {before:?}");
                 }
                 while !a.history.done.is_empty() {
                     a.undo();
@@ -854,33 +940,48 @@ mod tests {
                 }
             }
         }
-        assert!(anew > 100, "{anew}");
+        assert!(anew > 500 && acts > 10_000, "{anew} {acts} {unclear}");
     }
 
-    /// The editor reads "\n\r\n" as "\n\r" and "\n" when it goes in as a whole. So
-    /// a cursor between "\n" and "\r\n" cannot come back, but the text does.
+    /// The caret is where the next key and Ctrl+Enter do something.
     #[test]
-    fn mixed_line_endings_in_an_empty_editor_keep_the_text() {
-        let mut random = random();
-        for _ in 0..50 {
-            let mut e = Editor::anew("a\r\nb\n\r\n\r\nc");
-            let mut texts = vec![e.content.text()];
-            for _ in 0..60 {
-                e.act(any_action(&mut random));
-                assert_eq!(e.history.text, e.content.text());
-                texts.push(e.content.text());
-            }
-            while !e.history.done.is_empty() {
-                let text = e.undo();
-                assert_eq!(e.history.text, text);
-                assert!(texts.contains(&text), "{text:?}");
-            }
-            assert_eq!(e.content.text(), texts[0]);
-            while !e.history.undone.is_empty() {
-                e.redo();
-            }
-            assert_eq!(e.content.text(), *texts.last().unwrap());
+    fn a_large_edit_before_an_empty_line_keeps_the_caret() {
+        let text = "SELECT 1;\r\n\r\n".repeat(5_000);
+        let (mut a, mut b) = (Editor::new(&text), Editor::new(&text));
+        a.history.max_moved = usize::MAX;
+        for e in [&mut a, &mut b] {
+            e.act(Action::Move(Motion::DocumentStart));
+            e.act(Action::Move(Motion::End));
+            e.act(Action::Move(Motion::Right));
+            assert_eq!(e.content.cursor().position, Position { line: 1, column: 0 });
+            e.paste(&"p\n".repeat(100));
         }
+        assert!(a.kept() && !b.kept());
+        let caret = |line| Position { line, column: 0 };
+        for e in [&mut a, &mut b] {
+            assert_eq!(e.content.cursor().position, caret(101));
+            assert!(e.undo() == text);
+            assert_eq!(e.content.cursor().position, caret(1));
+            e.redo();
+            assert_eq!(e.content.cursor().position, caret(101));
+            e.act(Action::Select(Motion::Down));
+            e.act(Action::Select(Motion::Down));
+            e.paste(&"q\n".repeat(200));
+            assert_eq!(e.content.cursor().position, caret(301));
+            e.undo();
+            let selected = Cursor {
+                position: caret(103),
+                selection: Some(caret(101)),
+            };
+            let cursor = e.content.cursor();
+            assert_eq!(cursor.position, selected.position);
+            assert_eq!(cursor.selection, selected.selection);
+            e.redo();
+            e.typed("X");
+            assert!(e.content.text().contains("q\nX"));
+        }
+        assert!(state(&a) == state(&b));
+        assert!(lines(&a) == lines(&b));
     }
 
     #[test]
@@ -995,6 +1096,7 @@ mod tests {
         e.typed("x");
         assert_eq!(e.history.colours(), Colours::Off);
     }
+
     #[test]
     fn offsets_and_positions_are_the_same_from_both_ends() {
         for text in ["", "a", "\n", "ab\r\né\n\nlonger line\r\nx", "a\n\n\n\nb\n"] {
@@ -1003,13 +1105,15 @@ mod tests {
             let mut start = 0;
             for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
                 let here = position_of(&e.content, at, text.len());
-                if c != '\n' || !text[..at].ends_with('\r') {
+                if c == '\n' && text[..at].ends_with('\r') {
+                    assert!(here.is_none(), "{at} in {text:?}");
+                } else {
                     let expected = Position {
                         line,
                         column: at - start,
                     };
-                    assert_eq!(here, expected, "{at} in {text:?}");
-                    assert_eq!(offset_of(&e.content, here, text.len()), at);
+                    assert_eq!(here, Some(expected), "{at} in {text:?}");
+                    assert_eq!(offset_of(&e.content, expected, text.len()), at);
                 }
                 if c == '\n' {
                     (line, start) = (line + 1, at + 1);

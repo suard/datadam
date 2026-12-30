@@ -627,6 +627,57 @@ fn a_large_ddl_goes_in_once_it_is_shown_and_is_copied_whole() {
     assert!(text(&window, tab) == ddl);
 }
 
+/// It would go into an editor that was never laid out, which takes long.
+#[test]
+fn a_late_piece_does_not_go_into_a_newer_text() {
+    let (mut app, id) = tree();
+    let _ = app.update(Message::Do(Action::OpenStructure {
+        conn: id,
+        database: "a".into(),
+        table: "t1".into(),
+    }));
+    let tab = app.active_tab.unwrap();
+    let structure = |ddl: &str| {
+        let structure = TableStructure {
+            columns: Vec::new(),
+            indexes: Vec::new(),
+            ddl: ddl.into(),
+        };
+        Message::Worker(Response::Structure(tab, Ok(structure)))
+    };
+    let _ = app.update(structure(&LINE.repeat(60_000)));
+    let mut window = Window::new(app, (1280.0, 800.0));
+    window.tell(Message::StructureView(tab, StructureView::Ddl));
+    assert!(window.go_on_filling());
+    let late = window::answers(iced::Task::batch(std::mem::take(&mut window.tasks)));
+    assert!(late.iter().any(|m| matches!(m, Message::GoOnFilling(..))));
+    let newer = "ALTER TABLE t;\n".repeat(30_000);
+    window.tell(structure(&newer));
+    for message in late {
+        window.tell(message);
+    }
+    assert!(text(&window, tab).len() <= datadam::ui::fill::AT_ONCE);
+    window.fill_up();
+    assert!(text(&window, tab) == newer);
+
+    // The same for SQL that was replaced as a whole.
+    let (mut window, tab) = editor_with(&LINE.repeat(30_000));
+    assert!(window.go_on_filling());
+    let late = window::answers(iced::Task::batch(std::mem::take(&mut window.tasks)));
+    for message in &late {
+        window.tell(message.clone());
+    }
+    window.fill_up();
+    act(&mut window, tab, text_editor::Action::SelectAll);
+    paste(&mut window, tab, &newer);
+    for message in late {
+        window.tell(message);
+    }
+    assert!(text(&window, tab).len() <= datadam::ui::fill::AT_ONCE);
+    window.fill_up();
+    assert!(text(&window, tab) == newer);
+}
+
 /// How many pixels of the text have a colour. The text starts at the top.
 fn coloured(window: &mut Window) -> usize {
     window.fill_up();

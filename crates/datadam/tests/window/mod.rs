@@ -154,7 +154,7 @@ impl Window {
     /// Has one `update` put more text in an editor, as after the next frame. Says
     /// whether there was one.
     pub fn go_on_filling(&mut self) -> bool {
-        let fills = |m: &Message| matches!(m, Message::GoOnFilling(_));
+        let fills = |m: &Message| matches!(m, Message::GoOnFilling(..));
         let before = self.sent.len();
         let redraw = window::Event::RedrawRequested(std::time::Instant::now());
         self.send(vec![Event::Window(redraw)]);

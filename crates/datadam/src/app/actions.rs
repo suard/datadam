@@ -193,7 +193,10 @@ impl App {
         self.config.remove(id);
         self.conns.remove(&id);
         self.lost_passwords.remove(&id);
-        self.tabs.retain(|t| t.conn != id);
+        // To free a large text takes long.
+        for tab in self.tabs.extract_if(.., |t| t.conn == id) {
+            self.worker.free(tab);
+        }
         if self.active_tab.is_some_and(|a| self.tab(a).is_none()) {
             self.active_tab = self.tabs.last().map(|t| t.id);
         }
@@ -209,7 +212,8 @@ impl App {
         }
         self.fk_peek = None;
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
-            self.tabs.remove(pos);
+            // To free a large text takes long.
+            self.worker.free(self.tabs.remove(pos));
             if self.active_tab == Some(id) {
                 self.active_tab = self
                     .tabs
