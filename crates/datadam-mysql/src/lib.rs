@@ -570,9 +570,22 @@ impl Database for MySqlConnection {
     async fn open_session(&self) -> Result<Arc<dyn Session>, DbError> {
         let open = async {
             let mut conn = Conn::new(self.opts.clone()).await?;
-            // Now, before there is anything that a query could disturb.
+            // Now, before there is anything that a query could disturb. It is
+            // only for the bar: a server that does not answer it can still run
+            // SQL.
             let asked = format!("SELECT CONNECTION_ID(), {SERVER}");
-            let on_server = conn.query_first(asked).await?;
+            let answer = conn.query_first::<Row, _>(asked);
+            let on_server = match tokio::time::timeout(DATABASE_TIMEOUT, answer).await {
+                Ok(Ok(row)) => row.and_then(|row| mysql_async::from_row_opt(row).ok()),
+                Ok(Err(mysql_async::Error::Server(_))) => None,
+                Ok(Err(e)) => return Err(e),
+                // An answer that comes later would be taken for that of the
+                // user's SQL.
+                Err(_) => {
+                    conn = Conn::new(self.opts.clone()).await?;
+                    None
+                }
+            };
             Ok::<_, mysql_async::Error>((conn, on_server))
         };
         let (conn, on_server) = tokio::time::timeout(CONNECT_TIMEOUT, open)
