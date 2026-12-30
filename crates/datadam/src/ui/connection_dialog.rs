@@ -30,6 +30,9 @@ pub struct ConnectionDialog {
     password_text: String,
     /// Whether the password was kept in the keychain when the dialog opened.
     was_saving: bool,
+    /// Whether that password can't be opened anymore. It then counts as not
+    /// saved, but a test still asks for it, so it never tests without one.
+    pub password_lost: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +70,8 @@ pub struct SavedDialog {
     pub cfg: ConnectionConfig,
     /// The new password, if there is one in the field.
     pub typed: Option<String>,
-    /// Whether the password was kept in the keychain when the dialog opened.
+    /// Whether there was a saved password when the dialog opened. One that
+    /// can't be opened anymore does not count.
     pub was_saving: bool,
 }
 
@@ -79,12 +83,13 @@ pub fn name_input_id() -> iced::widget::Id {
 }
 
 impl ConnectionDialog {
-    pub fn new(cfg: ConnectionConfig, is_new: bool) -> Self {
+    pub fn new(cfg: ConnectionConfig, is_new: bool, password_lost: bool) -> Self {
         Self {
             port_text: cfg.port.to_string(),
             database_text: cfg.database.clone().unwrap_or_default(),
             password_text: String::new(),
             was_saving: cfg.save_password,
+            password_lost,
             cfg,
             is_new,
             test: TestState::Idle,
@@ -94,6 +99,10 @@ impl ConnectionDialog {
 
     fn typed_password(&self) -> Option<String> {
         (!self.password_text.is_empty()).then(|| self.password_text.clone())
+    }
+
+    fn has_saved_password(&self) -> bool {
+        self.was_saving && !self.password_lost
     }
 
     /// What leaving the database empty means.
@@ -164,7 +173,7 @@ impl ConnectionDialog {
                     return DialogAction::Save(Box::new(SavedDialog {
                         cfg,
                         typed: self.typed_password(),
-                        was_saving: self.was_saving,
+                        was_saving: self.has_saved_password(),
                     }));
                 }
                 Err(e) => self.test = TestState::Failed(e),
@@ -240,7 +249,7 @@ impl ConnectionDialog {
 
         let password_hint = if !self.cfg.save_password {
             "Not saved: asked when connecting"
-        } else if self.is_new || !self.was_saving {
+        } else if self.is_new || !self.has_saved_password() {
             ""
         } else {
             "Saved in keychain — leave empty to keep"
@@ -445,7 +454,7 @@ mod tests {
             )
             .expect("a headless renderer");
             Self {
-                dialog: ConnectionDialog::new(cfg, true),
+                dialog: ConnectionDialog::new(cfg, true, false),
                 cache: Cache::default(),
                 renderer,
                 actions: Vec::new(),
@@ -604,7 +613,7 @@ mod tests {
         to: DriverKind,
         edit: fn(&mut ConnectionDialog),
     ) -> (String, String) {
-        let mut d = ConnectionDialog::new(ConnectionConfig::new(from), true);
+        let mut d = ConnectionDialog::new(ConnectionConfig::new(from), true, false);
         edit(&mut d);
         d.update(DialogMessage::Driver(to));
         (d.port_text.clone(), d.cfg.user.clone())
@@ -654,7 +663,8 @@ mod tests {
 
     #[test]
     fn the_database_field_says_what_leaving_it_empty_means() {
-        let hint = |kind| ConnectionDialog::new(ConnectionConfig::new(kind), true).database_hint();
+        let hint =
+            |kind| ConnectionDialog::new(ConnectionConfig::new(kind), true, false).database_hint();
         assert_eq!(hint(DriverKind::MySql), "(optional)");
         assert_eq!(hint(DriverKind::MariaDb), "(optional)");
         assert_eq!(hint(DriverKind::Postgres), "(same as user)");
@@ -663,7 +673,7 @@ mod tests {
     #[test]
     fn the_dialog_shows_the_database_hint() {
         let shows = |kind, hint: &str| {
-            let dialog = ConnectionDialog::new(ConnectionConfig::new(kind), true);
+            let dialog = ConnectionDialog::new(ConnectionConfig::new(kind), true, false);
             let view = dialog.view(Motion::new(false));
             iced_test::Simulator::with_size(style::settings(), SIZE, view)
                 .find(hint)
@@ -677,7 +687,7 @@ mod tests {
     #[test]
     fn a_test_uses_the_saved_password_unless_another_is_typed() {
         let cfg = ConnectionConfig::new(DriverKind::MySql);
-        let mut d = ConnectionDialog::new(cfg, false);
+        let mut d = ConnectionDialog::new(cfg, false, false);
         let mut test = |typed: &[&str]| {
             for text in typed {
                 d.update(DialogMessage::Password((*text).into()));
@@ -694,7 +704,7 @@ mod tests {
 
     #[test]
     fn an_empty_database_is_left_out() {
-        let mut d = ConnectionDialog::new(ConnectionConfig::new(DriverKind::Postgres), true);
+        let mut d = ConnectionDialog::new(ConnectionConfig::new(DriverKind::Postgres), true, false);
         d.update(DialogMessage::Database(" ".into()));
         assert_eq!(d.build().unwrap().database, None);
     }

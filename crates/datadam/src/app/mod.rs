@@ -52,6 +52,7 @@ use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
     TableRelations, TableStructure,
 };
+use datadam_core::error::SecretError;
 use datadam_core::ports::{ConfigStore, Ports};
 use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::passwords::{self, KeychainChange};
@@ -127,6 +128,12 @@ pub struct App {
     pub deleting: bool,
     /// Asks for a connection's password when the keychain can't provide it.
     pub password_prompt: Option<PasswordPrompt>,
+    /// Connections that need a password while that of another is being asked
+    /// for: told at the end of the current `update`.
+    refused_prompts: Vec<ConnId>,
+    /// Connections whose saved password can't be opened anymore, until another
+    /// is saved.
+    lost_passwords: HashSet<ConnId>,
     pub confirm_run: Option<PendingRun>,
     /// Closing a tab, disconnecting or quiting would roll back open
     /// transactions: waiting for the user's go-ahead.
@@ -220,6 +227,8 @@ impl App {
             deleting: false,
             launched: false,
             password_prompt: None,
+            refused_prompts: Vec::new(),
+            lost_passwords: HashSet::new(),
             confirm_run: None,
             confirm_discard: None,
             discards_asked: 0,
@@ -417,6 +426,7 @@ impl App {
             Message::Update(msg) => self.update_message(msg),
         };
 
+        self.refuse_prompts();
         let worker = Task::batch(std::mem::take(&mut self.tasks));
         Task::batch([task, worker])
     }

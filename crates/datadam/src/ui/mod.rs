@@ -1038,6 +1038,7 @@ mod tests {
         let dialog = connection_dialog::ConnectionDialog::new(
             datadam_core::domain::ConnectionConfig::new(DriverKind::MySql),
             true,
+            false,
         );
         let below = modal(
             dialog.view(anim::Motion::new(false)).map(Message::Dialog),

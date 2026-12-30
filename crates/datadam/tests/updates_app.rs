@@ -416,7 +416,7 @@ fn a_long_text_leaves_room_for_its_buttons() {
 #[test]
 fn whats_new_unfolds_the_notes() {
     let mut s = available();
-    let keychain = "After an update macOS may ask for your keychain password again.";
+    let keychain = "After an update macOS may ask for your keychain password once.";
     assert!(!shows(&s.app, "Exports are twice as fast"));
     for message in click(&s.app, "What's new") {
         let _ = s.app.update(message);
@@ -440,7 +440,7 @@ fn long_notes_leave_room_for_the_work() {
     let _ = update(&mut s.app, UpdateMessage::ToggleNotes);
     let mut ui = simulator(&s.app);
     let below = ui
-        .find("After an update macOS may ask for your keychain password again.")
+        .find("After an update macOS may ask for your keychain password once.")
         .unwrap();
     assert!(below.bounds().y < 300.0, "{:?}", below.bounds());
 }

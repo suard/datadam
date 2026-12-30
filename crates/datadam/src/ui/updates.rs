@@ -43,7 +43,7 @@ pub fn strip(app: &App) -> Element<'_, Message> {
                     .max_height(NOTES_HEIGHT),
             )
             .push(
-                text("After an update macOS may ask for your keychain password again.")
+                text("After an update macOS may ask for your keychain password once.")
                     .size(style::size::SMALL)
                     .style(style::notice_small_print),
             );

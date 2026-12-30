@@ -213,6 +213,7 @@ impl App {
         self.send(Request::SavePassword(id, None));
         self.config.remove(id);
         self.conns.remove(&id);
+        self.lost_passwords.remove(&id);
         self.tabs.retain(|t| t.conn != id);
         if self.active_tab.is_some_and(|a| self.tab(a).is_none()) {
             self.active_tab = self.tabs.last().map(|t| t.id);
