@@ -137,7 +137,8 @@ page, put it in Applications, and do step 3 as well.
   except PostgreSQL types with a time zone. You can always type the value by hand as well.
 - **Sort by clicking a column header**: ascending, descending, then off. In the data viewer
   this sets `ORDER BY` and reloads, so it holds beyond the row limit; in SQL results it sorts
-  the fetched rows (numbers by value, `NULL` first).
+  the fetched rows (numbers by value, `NULL` first). The icon at the right of each header shows
+  the order: two triangles when the column is not sorted.
 - **Structure** per table: columns, indexes, DDL (`SHOW CREATE TABLE`; for PostgreSQL
   rebuilt from the catalog) and **Info**: the estimated row count (with a button to count
   exactly), data and index size, next auto increment, engine, collation and dates, as far as

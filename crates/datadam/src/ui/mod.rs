@@ -17,6 +17,7 @@ pub mod results;
 pub mod row_editor;
 pub mod row_graph;
 pub mod scroll_at;
+pub mod sort_icon;
 pub mod style;
 pub mod tabs;
 pub mod text_width;
