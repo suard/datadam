@@ -32,13 +32,6 @@ impl OpenCompletion {
         !self.found.items.is_empty()
     }
 
-    /// Whether Enter inserts the chosen line. Not while that is just the first
-    /// one, of a list that came by itself: then Enter ends the line, as it does
-    /// without a list.
-    pub fn takes_enter(&self) -> bool {
-        self.picked || self.forced
-    }
-
     fn choose(&mut self, at: usize) {
         self.chosen = at;
         self.picked = true;

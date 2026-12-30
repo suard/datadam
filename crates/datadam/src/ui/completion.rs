@@ -27,10 +27,7 @@ pub fn view(list: &OpenCompletion, motion: Motion) -> Element<'_, CompletionMess
         .enumerate()
         .skip(first)
         .take(VISIBLE_ROWS)
-        .map(|(i, item)| {
-            let chosen = (i == list.chosen).then(|| list.takes_enter());
-            line(i, item, chosen)
-        });
+        .map(|(i, item)| line(i, item, i == list.chosen));
     let mut content = column![].width(WIDTH);
     if list.has_items() {
         let lines = container(column(lines)).padding(4);
@@ -69,22 +66,11 @@ fn footer(list: &OpenCompletion, motion: Motion) -> Element<'_, CompletionMessag
             .into(),
     };
     let mut footer = row![container(about).width(Fill).clip(true)];
-    let keys: &[_] = if !list.has_items() {
-        &[]
-    } else if list.takes_enter() {
-        &[("Enter or Tab", "insert")]
-    } else {
-        &[
-            ("Tab", "insert"),
-            ("Arrows", "choose"),
-            ("Enter", "new line"),
-        ]
-    };
-    for (key, does) in keys {
-        let key = small(key.to_string()).font(style::BOLD);
+    if list.has_items() {
+        let keys = small("Enter or Tab".to_string()).font(style::BOLD);
         footer = footer
-            .push(key.style(style::weak_text))
-            .push(small(does.to_string()).style(style::weak_text));
+            .push(keys.style(style::weak_text))
+            .push(small("insert".to_string()).style(style::weak_text));
     }
     footer
         .spacing(6)
@@ -116,8 +102,7 @@ fn scroll_bar<'a>(first: usize, len: usize) -> Element<'a, CompletionMessage> {
     .into()
 }
 
-/// `chosen`: whether Enter inserts it too, or only Tab.
-fn line(at: usize, item: &Suggestion, chosen: Option<bool>) -> Element<'_, CompletionMessage> {
+fn line(at: usize, item: &Suggestion, chosen: bool) -> Element<'_, CompletionMessage> {
     let mut spans = Vec::new();
     let mut end = 0;
     for part in &item.matched {
@@ -148,15 +133,11 @@ fn line(at: usize, item: &Suggestion, chosen: Option<bool>) -> Element<'_, Compl
         .width(Fill)
         .style(move |theme, status| {
             let alpha = match status {
-                _ if chosen == Some(true) => 1.0,
+                _ if chosen => 1.0,
                 button::Status::Hovered | button::Status::Pressed => 0.4,
                 _ => 0.0,
             };
-            let mut look = style::selected_row(alpha)(theme);
-            if chosen == Some(false) {
-                let color = theme.extended_palette().primary.weak.color;
-                look.border = look.border.color(color).width(1);
-            }
+            let look = style::selected_row(alpha)(theme);
             button::Style {
                 background: look.background,
                 border: look.border,

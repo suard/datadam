@@ -130,9 +130,9 @@ page, put it in Applications, and do step 3 as well.
   - **Suggestions while you type**: tables, columns, functions and keywords that fit the place in
     the query, from the real schema. After `JOIN` the tables with a foreign key to yours come
     first, and after `ON` the whole condition. It also knows aliases, subqueries and `WITH`.
-    `Tab` or a click inserts, the arrow keys choose, and `Escape` closes the list. `Enter` inserts
-    once you chose with the arrow keys, or opened the list yourself with `Ctrl+Space` or
-    `Alt+Escape`, which works anywhere; otherwise it is a new line.
+    The first one is chosen at once: `Enter`, `Tab` or a click inserts, and the arrow keys choose
+    another. `Escape` closes the list, so that `Enter` is a new line again. `Ctrl+Space` or
+    `Alt+Escape` opens it anywhere.
   - `Cmd/Ctrl+Z` undoes, word by word; `Cmd/Ctrl+Shift+Z` or `Cmd/Ctrl+Y` does it again
   - **Transactions per tab**: every SQL tab has its own database session. In *Manual commit*
     (the default, toggle in the toolbar) the first run that changes data opens a
