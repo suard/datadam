@@ -18,7 +18,7 @@ use datadam_core::domain::calls::known_functions;
 use datadam_core::domain::failure::explain;
 use datadam_core::domain::{
     Cell, ColumnOrigin, Dialect, EditValue, FirstRows, ForeignKey, ResultSet, RowEdit, RowKey,
-    TableKind,
+    ServerError, TableKind,
 };
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::error::{DbError, ExportError};
@@ -26,6 +26,7 @@ use datadam_core::ports::{
     CHANGES_SOMETHING, Connector, Database, IN_TRANSACTION, RowSink, Session,
 };
 use datadam_mysql::MySqlConnector;
+use mysql_async::prelude::Queryable;
 
 fn config() -> Option<ConnectionConfig> {
     let port = std::env::var("DATADAM_TEST_PORT").ok()?.parse().ok()?;
@@ -1700,6 +1701,73 @@ async fn a_stored_function_never_sees_the_limit() {
     drop_with_functions(name, [session, other]).await;
 }
 
+/// All rows are all rows, also when the user or the server has a limit for
+/// each query: the grid does not follow that one either.
+#[tokio::test]
+async fn all_rows_come_whatever_the_limit_of_the_session_is() {
+    let name = "datadam_all_rows";
+    let Some([session, other]) = with_functions(name).await else {
+        return;
+    };
+    let set = "SET sql_select_limit = 20";
+    session.execute(set, None, 1).await.unwrap();
+    for (sql, expect) in [
+        ("SELECT id FROM groot ORDER BY id", 30),
+        ("SELECT id FROM groot -- all", 30),
+        ("SELECT id FROM groot; ", 30),
+        ("SELECT id FROM groot UNION ALL SELECT id FROM groot", 60),
+        ("WITH x AS (SELECT id FROM groot) SELECT id FROM x", 30),
+        ("SELECT n FROM telt", 30),
+        // Those of the user stay.
+        ("SELECT id FROM groot LIMIT 25", 25),
+        ("SELECT id FROM groot LIMIT 4, 7", 7),
+        ("SELECT id FROM groot LIMIT 25 OFFSET 28", 2),
+        ("(SELECT id FROM groot LIMIT 5)", 5),
+    ] {
+        let mut all = All(0);
+        session.read_all(sql, None, &mut all).await.unwrap();
+        assert_eq!(all.0, expect, "{sql}");
+        let sets = session.run_again(sql, None, 100).await.unwrap();
+        assert_eq!(sets[0].rows.len(), expect, "the grid: {sql}");
+        let kept = value(&session, "SELECT @@sql_select_limit").await;
+        assert_eq!(kept, "20", "{sql}");
+    }
+    drop_with_functions(name, [session, other]).await;
+}
+
+/// With `NO_BACKSLASH_ESCAPES` all of `'\'' -- '` is one string, and else its
+/// end is a comment: a `LIMIT` before that would then be in the string.
+#[tokio::test]
+async fn a_limit_never_gets_into_a_string() {
+    struct Text(String);
+    impl RowSink for Text {
+        fn rows(&mut self, part: &ResultSet) -> Result<(), ExportError> {
+            for row in &part.rows {
+                self.0 += &row[0].to_clipboard();
+            }
+            Ok(())
+        }
+    }
+    let name = "datadam_backslash";
+    let Some([session, other]) = with_functions(name).await else {
+        return;
+    };
+    let sql = r"SELECT '\'' -- '";
+    let set = "SET sql_mode = 'NO_BACKSLASH_ESCAPES'";
+    session.execute(set, None, 1).await.unwrap();
+    for before in ["DO 1", "SELECT 1", "SELECT wrong"] {
+        let failed = session.execute(before, None, 1).await.is_err();
+        assert_eq!(failed, before.contains("wrong"));
+        assert_eq!(value(&session, sql).await, r"\' -- ", "{before}");
+    }
+    let sets = session.run_again(sql, None, 3).await.unwrap();
+    assert_eq!(sets[0].rows[0][0].to_clipboard(), r"\' -- ");
+    let mut text = Text(String::new());
+    session.read_all(sql, None, &mut text).await.unwrap();
+    assert_eq!(text.0, r"\' -- ");
+    drop_with_functions(name, [session, other]).await;
+}
+
 #[tokio::test]
 async fn an_unknown_function_runs_for_all_rows_once() {
     let name = "datadam_unknown";
@@ -1804,6 +1872,15 @@ async fn an_error_does_not_show_the_limit() {
     let Some([session, other]) = with_functions(name).await else {
         return;
     };
+    let cfg = config().unwrap();
+    let opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname(cfg.host)
+        .tcp_port(cfg.port)
+        .user(Some(cfg.user))
+        .pass(Some(cfg.password))
+        .db_name(Some(name))
+        .prefer_socket(false);
+    let mut raw = mysql_async::Conn::new(opts).await.unwrap();
     let long = "id + ".repeat(30);
     for sql in [
         "SELECT id FROM groot WHERE id == 'x' ORDER BY id LIMIT 5000",
@@ -1825,14 +1902,18 @@ async fn an_error_does_not_show_the_limit() {
         let Err(DbError::Query(found)) = session.execute(sql, None, 1000).await else {
             panic!("no error: {sql}");
         };
-        // This one sends it as it is.
-        let raw = session.read_all(sql, None, &mut All(0)).await;
-        let expect = match raw {
-            Err(DbError::Query(raw)) => raw,
-            // The first statement went well there.
+        // What the server says of the text as it is.
+        let expect = match raw.query_drop(sql).await {
+            Err(mysql_async::Error::Server(e)) => ServerError {
+                message: e.message,
+                code: Some(e.code.to_string()),
+                ..ServerError::default()
+            },
             other => panic!("{sql}: {other:?}"),
         };
         assert_eq!(found, expect, "{sql}");
+        let all = session.read_all(sql, None, &mut All(0)).await;
+        assert_eq!(all, Err(DbError::Query(expect.clone())), "{sql}");
         let explained = explain(Dialect::MySql, sql, &found);
         assert_eq!(explained, explain(Dialect::MySql, sql, &expect));
         if sql.contains("==") {
@@ -1841,5 +1922,6 @@ async fn an_error_does_not_show_the_limit() {
             assert!(explained.tip.is_some(), "{sql}");
         }
     }
+    raw.disconnect().await.unwrap();
     drop_with_functions(name, [session, other]).await;
 }
