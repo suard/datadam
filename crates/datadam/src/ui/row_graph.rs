@@ -19,7 +19,7 @@ use crate::ui::pane_click::pane_click;
 use crate::ui::results::{cell_text, hover_text};
 use crate::ui::scroll_at::scroll_at;
 use crate::ui::style;
-use crate::ui::text_width::{measure, shorten, shorten_lines, text_width};
+use crate::ui::text_width::{measure, shorten, shorten_lines, text_width, width_within};
 use crate::worker::TabId;
 use datadam_core::domain::{Cell, ConnId, Dialect};
 use datadam_core::usecase::row_graph::{
@@ -422,7 +422,10 @@ impl Looks {
         for (n, (_, cell)) in list.line(i).enumerate() {
             let wanted = match cell {
                 Cell::Null => text_width("NULL", TEXT, style::ITALIC),
-                Cell::Text(s) => width(s.lines().next().unwrap_or("")),
+                Cell::Text(s) => {
+                    let first = s.lines().next().unwrap_or("");
+                    width_within(first, room, TEXT, style::SANS)
+                }
                 Cell::Binary { len, .. } => width(&format!("[BLOB {len} bytes]")),
             };
             if n > 0 {
@@ -477,7 +480,7 @@ fn names_width(block: &Block) -> f32 {
         Part::Field(i) => row.field(i),
         _ => None,
     });
-    let widths = shown.map(|f| text_width(&f.column.name, TEXT, name_font(f.kind)));
+    let widths = shown.map(|f| width_within(&f.column.name, NAME, TEXT, name_font(f.kind)));
     (widths.fold(0.0, f32::max) + NAME_GAP).min(NAME)
 }
 
@@ -559,5 +562,102 @@ impl Lines {
             });
             frame.fill(&head, color);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::text_width::LOOKED_UP;
+    use datadam_core::domain::{
+        ColumnMeta, ForeignKey, IncomingKey, ReferringRows, TableRelations,
+    };
+    use datadam_core::usecase::row_graph::{Answer, RowGraph, Wanted};
+
+    /// An order with 50 lines on the screen, all with values this long.
+    fn graph(length: usize) -> RowGraph {
+        let columns = |names: [&str; 3]| -> Vec<ColumnMeta> {
+            let column = |name: &str| ColumnMeta {
+                name: name.into(),
+                type_name: "TEXT".into(),
+                origin: None,
+            };
+            names.map(column).into()
+        };
+        let long = || Cell::Text("wide ".repeat(length / 5));
+        let id = |i: usize| Cell::Text(i.to_string());
+        let order = vec![id(1), long(), long()];
+        let names = columns(["id", "note", "address"]);
+        let mut graph = RowGraph::open("shop".into(), "orders".into(), names, order.clone());
+        let key = ForeignKey {
+            name: "fk".into(),
+            table: "order_line".into(),
+            columns: vec!["order_id".into()],
+            ref_database: "shop".into(),
+            ref_table: "orders".into(),
+            ref_columns: vec!["id".into()],
+        };
+        loop {
+            let lookups = graph.next_lookups();
+            if lookups.is_empty() {
+                break;
+            }
+            for lookup in lookups {
+                let answer = match &lookup.wanted {
+                    Wanted::Relations { table, .. } => Answer::Relations(Ok(TableRelations {
+                        primary_key: vec!["id".into()],
+                        outgoing: vec![],
+                        incoming: if table == "orders" {
+                            vec![IncomingKey {
+                                database: "shop".into(),
+                                key: key.clone(),
+                            }]
+                        } else {
+                            vec![]
+                        },
+                    })),
+                    Wanted::Row { .. } => {
+                        let names = columns(["id", "note", "address"]);
+                        Answer::Row(Ok(Some((names, order.clone()))))
+                    }
+                    Wanted::Referring { .. } => Answer::Referring(Ok(ReferringRows {
+                        columns: columns(["id", "order_id", "product"]),
+                        rows: (0..50).map(|i| vec![id(i), id(1), long()]).collect(),
+                        truncated: false,
+                    })),
+                };
+                graph.answer(lookup.id, answer);
+            }
+        }
+        let list = graph.blocks()[1].id;
+        for _ in 0..9 {
+            graph.show_more(list);
+        }
+        graph
+    }
+
+    /// Drawn again on every frame, so a long value may not cost more than one
+    /// that is just too wide.
+    #[test]
+    fn only_what_fits_of_a_long_value_is_measured() {
+        let looked_up = |length| {
+            let graph = graph(length);
+            let lines = |b: &Block| b.parts().len();
+            assert_eq!(graph.blocks().iter().map(lines).max(), Some(50));
+            let looks = Looks {
+                tab: 1,
+                motion: Motion::new(false),
+                names_index: false,
+                focus: None,
+            };
+            let before = LOOKED_UP.get();
+            for block in graph.blocks() {
+                looks.block(block, &Rect::default());
+            }
+            LOOKED_UP.get() - before
+        };
+        let short = looked_up(200);
+        assert!(short > 50 * 20, "{short}");
+        assert_eq!(looked_up(10_000), short);
     }
 }

@@ -17,6 +17,12 @@ thread_local! {
     static WIDTHS: RefCell<HashMap<(char, Font), f32>> = RefCell::default();
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many characters were asked for so far.
+    pub(crate) static LOOKED_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// With an "…" in it a text is shaped in another way, that moves some letters
 /// apart. It can be this much wider than its characters by themselves.
 const SHAPED: f32 = 1.02;
@@ -26,7 +32,22 @@ pub fn text_width(s: &str, size: f32, font: Font) -> f32 {
     s.chars().map(|c| char_width(c, font)).sum::<f32>() * size
 }
 
+/// The same for a text that may be far wider than `room`: it stops measuring
+/// there, with a width that is just over it.
+pub fn width_within(s: &str, room: f32, size: f32, font: Font) -> f32 {
+    let mut width = 0.0;
+    for c in s.chars() {
+        width += char_width(c, font) * size;
+        if width > room {
+            break;
+        }
+    }
+    width
+}
+
 fn char_width(c: char, font: Font) -> f32 {
+    #[cfg(test)]
+    LOOKED_UP.set(LOOKED_UP.get() + 1);
     WIDTHS.with_borrow_mut(|widths| {
         *widths.entry((c, font)).or_insert_with(|| {
             let width = |s: &str| measure(s, MEASURED, font, f32::INFINITY).width;
