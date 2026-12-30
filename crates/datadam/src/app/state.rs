@@ -127,11 +127,13 @@ impl Failure {
     }
 }
 
-/// What a run is for. All but the first keep the rows on the screen.
+/// What a run is for. All but the first two keep the rows on the screen.
 #[derive(Debug, Default, Clone)]
 pub enum Doing {
     #[default]
     Run,
+    /// The rows of a table that shows none yet.
+    Load,
     /// Its first rows are there already.
     Rest,
     /// The same query again, for more rows.
@@ -143,9 +145,9 @@ pub enum Doing {
     Export(Arc<AtomicU64>),
 }
 
-/// How long a reload goes on before the tab shows that it runs. Most are done
+/// How long the rows of a table load before the tab shows that. Most are there
 /// sooner, and then that would only flicker.
-const QUIET_RELOAD: Duration = Duration::from_millis(250);
+const QUIET_LOAD: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub struct QueryState {
@@ -236,15 +238,15 @@ impl QueryState {
 
     /// Whether there are rows to see, also while a run goes on.
     pub fn shows_rows(&self) -> bool {
-        !self.running || !matches!(self.doing, Doing::Run)
+        !self.running || !matches!(self.doing, Doing::Run | Doing::Load)
     }
 
     /// Whether the tab shows that a run goes on.
     pub fn shows_busy(&self, now: Instant) -> bool {
-        let quiet = matches!(self.doing, Doing::Reload { .. })
+        let quiet = matches!(self.doing, Doing::Load | Doing::Reload { .. })
             && self
                 .started
-                .is_some_and(|s| now.saturating_duration_since(s) < QUIET_RELOAD);
+                .is_some_and(|s| now.saturating_duration_since(s) < QUIET_LOAD);
         self.running && !quiet
     }
 
@@ -455,10 +457,16 @@ impl DataTab {
         self.key_columns().is_ok()
     }
 
+    /// Whether it is not known yet if rows can be changed.
+    pub fn awaits_key(&self) -> bool {
+        matches!(self.structure, Load::Idle | Load::Loading)
+            || (self.query.running && self.query.selected_result().is_none())
+    }
+
     /// What a load now does: rows that are shown stay until the new ones come.
     pub(super) fn next_load(&self) -> Doing {
         if self.query.error.is_some() || self.query.selected_result().is_none() {
-            return Doing::Run;
+            return Doing::Load;
         }
         Doing::Reload {
             same: self.order_by == self.loaded_order_by

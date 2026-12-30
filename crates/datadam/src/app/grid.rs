@@ -18,6 +18,23 @@ pub(super) fn reset_grid_scroll(tab: TabId) -> Task<Message> {
     ])
 }
 
+/// Puts the grid where it was in this tab. Tabs take over the widgets of the
+/// one that was in view before, and those are where that one was.
+pub(super) fn restore_grid_scroll(tab: TabId, scroll: GridScroll) -> Task<Message> {
+    let body = AbsoluteOffset {
+        x: Some(scroll.x),
+        y: Some(scroll.y),
+    };
+    let header = AbsoluteOffset {
+        x: Some(scroll.x),
+        y: None,
+    };
+    Task::batch([
+        operation::scroll_to(grid_body_id(tab), body),
+        operation::scroll_to(grid_header_id(tab), header),
+    ])
+}
+
 /// Goes to this height, at the same columns.
 pub(super) fn scroll_grid_to(tab: TabId, y: f32) -> Task<Message> {
     let to = AbsoluteOffset {

@@ -21,7 +21,7 @@ use crate::ui::navigator::tip;
 use crate::ui::pane_click::pane_click;
 use crate::ui::place::one_line;
 use crate::ui::query_error;
-use crate::ui::results::result_grid;
+use crate::ui::results::{ROW_HEIGHT, result_grid};
 use crate::ui::text_width::{shorten_middle, text_width};
 use crate::ui::{completion, format, row_graph, style};
 use crate::worker::TabId;
@@ -412,12 +412,21 @@ fn data_sort(t: &DataTab) -> Option<Sort> {
 }
 
 /// "+ Add row", or why rows of this table can't be edited.
-fn edit_controls<'a>(app: &App, id: TabId, busy: bool) -> Element<'a, Message> {
-    match app.rows_editable(id) {
-        Ok(_) => tooltip(
+fn edit_controls<'a>(app: &App, id: TabId, t: &DataTab, busy: bool) -> Element<'a, Message> {
+    let writes = app
+        .tab(id)
+        .is_some_and(|tab| app.mode(tab.conn).allows_writes());
+    let editable = match app.rows_editable(id) {
+        Ok(()) => Ok(!busy),
+        // Most tables have a key: the button has its place already.
+        Err(_) if writes && t.awaits_key() => Ok(false),
+        Err(reason) => Err(reason),
+    };
+    match editable {
+        Ok(now) => tooltip(
             button(text("+ Add row"))
                 .style(style::secondary)
-                .on_press_maybe((!busy).then_some(Message::Do(Action::AddRow(id)))),
+                .on_press_maybe(now.then_some(Message::Do(Action::AddRow(id)))),
             tip("Double-click a row to edit it; right-click for more"),
             tooltip::Position::Bottom,
         )
@@ -520,16 +529,18 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
     let filters = if outdated.is_some() && writes {
         filters
     } else {
-        filters.push(edit_controls(app, id, busy))
+        filters.push(edit_controls(app, id, t, busy))
     };
 
     let mut content = column![filters]
         .push(outdated)
         .push(anim::progress_line(busy, app.motion))
         .spacing(6);
-    if !t.query.last_sql.is_empty() {
+    let sql = t.query.last_sql.as_str();
+    if !sql.is_empty() || t.query.running {
+        // The line is there before the SQL is.
         content = content.push(
-            text(&t.query.last_sql)
+            text(if sql.is_empty() { " " } else { sql })
                 .size(style::size::SMALL)
                 .font(style::MONO)
                 .style(style::weak_text),
@@ -557,6 +568,21 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
 // Results (shared by the SQL editor and the data viewer)
 // ---------------------------------------------------------------------------
 
+/// The line above a grid.
+const RESULT_BAR: f32 = 28.0;
+
+/// The place of a grid that is about to come, so that nothing moves then.
+fn empty_grid<'a>() -> Element<'a, Message> {
+    let header = container(space()).width(Fill).height(ROW_HEIGHT);
+    column![
+        space().height(RESULT_BAR),
+        header.style(style::grid_header),
+        space().height(Fill),
+    ]
+    .spacing(4)
+    .into()
+}
+
 fn query_results<'a>(
     app: &'a App,
     id: TabId,
@@ -574,6 +600,9 @@ fn query_results<'a>(
         let target = database
             .map(|d| format!("on {d}"))
             .unwrap_or_else(|| "without a default database".into());
+        if !q.shows_busy(motion.now) {
+            return empty_grid();
+        }
         return center(
             column![
                 anim::spinner(36.0, motion),
@@ -617,7 +646,7 @@ fn query_results<'a>(
     };
 
     let with_grid = move |bar: iced::widget::Row<'a, Message>| -> Element<'a, Message> {
-        let bar = container(bar.height(28))
+        let bar = container(bar.height(RESULT_BAR))
             .padding([0, 6])
             .width(Fill)
             .style(style::flash(flash));

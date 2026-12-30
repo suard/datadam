@@ -1,5 +1,5 @@
-//! Sorting or refreshing an open table: its rows stay in view until the new
-//! ones are there.
+//! Opening, sorting and refreshing a table, and going to another one: only what
+//! has to change on the screen does.
 
 mod window;
 
@@ -35,7 +35,18 @@ fn window() -> (Window, TabId) {
         table: "orders".into(),
     }));
     let tab = app.active_tab.unwrap();
-    let structure = TableStructure {
+    let _ = app.update(Message::Worker(Response::Structure(tab, Ok(structure()))));
+    let _ = app.update(answer(tab, Ok(rows("old"))));
+    // That was a while ago: its animation is over.
+    let open = app.tabs.iter_mut().find(|t| t.id == tab);
+    if let Some(TabKind::Data(d)) = open.map(|t| &mut t.kind) {
+        d.query.finished = None;
+    }
+    (Window::new(app, (1200.0, 700.0)), tab)
+}
+
+fn structure() -> TableStructure {
+    TableStructure {
         columns: vec![ColumnInfo {
             name: "column 0".into(),
             column_type: "int".into(),
@@ -53,15 +64,7 @@ fn window() -> (Window, TabId) {
             index_type: "BTREE".into(),
         }],
         ddl: String::new(),
-    };
-    let _ = app.update(Message::Worker(Response::Structure(tab, Ok(structure))));
-    let _ = app.update(answer(tab, Ok(rows("old"))));
-    // That was a while ago: its animation is over.
-    let open = app.tabs.iter_mut().find(|t| t.id == tab);
-    if let Some(TabKind::Data(d)) = open.map(|t| &mut t.kind) {
-        d.query.finished = None;
     }
-    (Window::new(app, (1200.0, 700.0)), tab)
 }
 
 fn rows(value: &str) -> ResultSet {
@@ -309,5 +312,82 @@ fn without_rows_the_tab_shows_that_it_loads() {
     let _ = window.app.update(reload());
     let _ = window.app.update(answer(tab, Err("no such column".into())));
     let _ = window.app.update(reload());
+    wait(&mut window, 1000);
     assert!(window.shows(WORKING));
+}
+
+fn open(window: &mut Window, table: &str) -> TabId {
+    let conn = window.app.tabs[0].conn;
+    let open = window.app.update(Message::Do(Action::OpenData {
+        conn,
+        database: "shop".into(),
+        table: table.into(),
+    }));
+    // Only what it does to the widgets: there is no server.
+    drop(open);
+    window.app.active_tab.unwrap()
+}
+
+#[test]
+fn a_table_opens_without_a_flash() {
+    let (mut window, _) = window();
+    let labels = ["WHERE", "⟳ Refresh", "+ Add row"];
+    let before = labels.map(|l| window.visible(l).unwrap_or_else(|| panic!("no {l}")));
+
+    let tab = open(&mut window, "customers");
+    assert!(!window.shows(WORKING), "most are there at once");
+    assert_eq!(labels.map(|l| window.visible(l)), before.map(Some));
+
+    let _ = window.app.update(answer(tab, Ok(rows("new"))));
+    assert_eq!(labels.map(|l| window.visible(l)), before.map(Some));
+    let _ = window
+        .app
+        .update(Message::Worker(Response::Structure(tab, Ok(structure()))));
+    let everything = |window: &mut Window| window.pixels(&Theme::Light, 1.0);
+    let log = window.visible("Log").expect("the log");
+    let right = Rectangle::new(
+        Point::new(log.x, 90.0),
+        Size::new(window.size.width - log.x, window.size.height - 90.0),
+    );
+    let at_once = everything(&mut window).part(right);
+    wait(&mut window, 5000);
+    assert!(at_once == everything(&mut window).part(right));
+    assert_eq!(labels.map(|l| window.visible(l)), before.map(Some));
+}
+
+#[test]
+fn a_table_that_takes_long_to_open_shows_that() {
+    let (mut window, _) = window();
+    open(&mut window, "customers");
+    wait(&mut window, 1000);
+    assert!(window.shows(WORKING));
+}
+
+#[test]
+fn every_table_is_where_it_was_when_you_come_back() {
+    let (mut window, first) = window();
+    let to = AbsoluteOffset {
+        x: 300.0,
+        y: 1200.0,
+    };
+    block_on(window.finish(operation::scroll_to(grid_body_id(first), to)));
+    follow_scroll(&mut window);
+    let second = open(&mut window, "customers");
+    let task = window.app.update(answer(second, Ok(rows("new"))));
+    block_on(window.finish(task));
+    follow_scroll(&mut window);
+    assert!(window.visible("new value 0 0").is_some());
+
+    for _ in 0..2 {
+        for (tab, cell, header) in [
+            (first, "old value 52 5", "column 5"),
+            (second, "new value 0 1", "column 1"),
+        ] {
+            let task = window.app.update(Message::Do(Action::ActivateTab(tab)));
+            block_on(window.finish(task));
+            let cell = window.visible(cell).expect("the rows, in the first frame");
+            assert_eq!(window.visible(header).expect("its header").x, cell.x);
+            follow_scroll(&mut window);
+        }
+    }
 }

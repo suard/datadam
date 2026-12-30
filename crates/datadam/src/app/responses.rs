@@ -551,7 +551,9 @@ impl App {
                 if let Some(y) = reloaded {
                     query.scroll.y = y;
                 } else if !seen {
-                    query.finished = Some(now);
+                    // The rows of a table just appear: opening one is no news.
+                    let opened = matches!(doing, Doing::Load) && result.is_ok();
+                    query.finished = (!opened).then_some(now);
                     query.scroll = GridScroll::default();
                 }
                 let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
@@ -611,7 +613,10 @@ impl App {
                     self.menu = None;
                 }
                 self.log(log_line);
-                if !(quiet && toast.0 == ToastKind::Success) {
+                if quiet && toast.0 == ToastKind::Success {
+                    // The rows are the news, not the line about them.
+                    self.log_at = None;
+                } else {
                     self.toast(toast.0, toast.1, toast.2);
                 }
                 self.animate(1200);
