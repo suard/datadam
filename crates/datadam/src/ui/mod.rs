@@ -37,10 +37,11 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Point, Vector};
 
 use crate::app::{
-    Action, ActivePane, App, MainPane, Menu, Message, OpenMenu, PendingDiscard, PendingRun,
-    TOAST_EXIT_MS, ThemeChoice, Toast,
+    Action, ActivePane, App, FillTarget, MainPane, Menu, Message, OpenMenu, PendingDiscard,
+    PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
 };
 use crate::ui::driver_icon::driver_icon;
+use crate::ui::row_editor::RowEditorMessage;
 use datadam_core::domain::{ConnectionMode, DriverKind};
 
 const MENU_BAR_HEIGHT: f32 = 32.0;
@@ -90,7 +91,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
             on.unwrap_or_default(),
             app.pointer.bounds().height,
         );
-        layers = layers.push(modal(view.map(Message::RowEditor), shown));
+        let view = view.map(|message| match message {
+            RowEditorMessage::GoOnFilling(i, id) => {
+                Message::GoOnFilling(FillTarget::RowField(i), id)
+            }
+            message => Message::RowEditor(message),
+        });
+        layers = layers.push(modal(view, shown));
         if let Some(picker) = editor.picker_view() {
             let shown = app.motion.progress(editor.picker_opened, 260);
             layers = layers.push(modal(picker.map(Message::RowEditor), shown));

@@ -3,16 +3,24 @@
 //! Editing and duplicating start by fetching the row again by its primary
 //! key, untruncated, so a long value is never written back cut short.
 
+use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::time::Instant;
 
+use iced::advanced::text::editor::{LineEnding, Position};
+use iced::advanced::widget::Id;
+use iced::widget::text_editor::{Action, Content, Edit};
 use iced::widget::{
     button, checkbox, column, container, row, rule, scrollable, space, text, text_editor,
     text_input, tooltip,
 };
 use iced::{Alignment, Element, Fill, Length};
 
+use crate::app::edit_history::{EditHistory, MAX_MOVED, inserts, lines_moved_in};
 use crate::ui::anim::{self, Motion};
 use crate::ui::date_picker::{self, DatePicker, PickerMessage};
+use crate::ui::fill::{self, AT_ONCE, Fill as Filling, PER_UPDATE, Room, Then, filling};
+use crate::ui::format::thousands;
 use crate::ui::navigator::tip;
 use crate::ui::place::{self, Named};
 use crate::ui::style;
@@ -22,16 +30,44 @@ use datadam_core::usecase::rows::{FieldInput, build_edit};
 
 pub use datadam_core::usecase::rows::{FieldSpec, InputKind, Mode};
 
+/// The most characters of a value that the preview shows.
+const SHOWN: usize = 200;
+
 struct Field {
     /// Single-line value, or `None` when the multi-line editor holds it.
     line: Option<String>,
-    editor: Option<text_editor::Content>,
+    editor: Option<Content>,
+    /// What is not in the editor yet. Until it is, the field keeps its value.
+    fill: Option<Filling>,
     null: bool,
     /// The loaded value (edit mode): `None` = NULL. Binary cells show this label.
-    original: Option<String>,
+    original: Option<Arc<String>>,
+    /// The text in the editor was edited.
+    edited: bool,
+    /// How many characters the text has.
+    chars: usize,
+    /// The text as the preview shows it.
+    shown: String,
+    /// The value is another than the loaded one.
+    changed: bool,
 }
 
 impl Field {
+    fn blank(long_text: bool) -> Self {
+        Self {
+            line: (!long_text).then(String::new),
+            editor: long_text.then(Content::new),
+            fill: None,
+            null: false,
+            original: None,
+            edited: false,
+            chars: 0,
+            shown: String::new(),
+            changed: false,
+        }
+    }
+
+    /// All of it: only to save.
     fn text(&self) -> String {
         match (&self.line, &self.editor) {
             (Some(s), _) => s.clone(),
@@ -48,19 +84,175 @@ impl Field {
         }
     }
 
-    fn original_value(&self) -> EditValue {
-        match &self.original {
-            None => EditValue::Null,
-            Some(s) => EditValue::Text(s.clone()),
+    fn shown_value(&self) -> EditValue {
+        if self.null {
+            EditValue::Null
+        } else {
+            EditValue::Text(self.shown.clone())
         }
     }
 
-    fn input(&self) -> FieldInput {
-        FieldInput {
-            value: self.value(),
-            original: self.original_value(),
+    fn set_line(&mut self, value: String) {
+        self.line = Some(value);
+        self.null = false;
+    }
+
+    /// Performs an edit in the multi-line editor. Gives the editor that another one
+    /// replaced, if any: to free it can take long.
+    fn edit(&mut self, action: Action) -> Option<Content> {
+        let content = self.editor.as_mut()?;
+        self.edited = true;
+        self.null = false;
+        let anew = match &action {
+            Action::Edit(edit) => {
+                inserts(edit).filter(|with| lines_moved_in(content, with) > MAX_MOVED)
+            }
+            _ => None,
+        };
+        if let Some(with) = anew {
+            let old = if all_selected(content) {
+                let with = match &action {
+                    Action::Edit(Edit::Paste(text)) => text.clone(),
+                    _ => Arc::new(with.into_owned()),
+                };
+                let (old, fill) = fill::refill(content, with, Then::Stay);
+                self.fill = fill;
+                Some(old)
+            } else {
+                let mut history = EditHistory::new(content.text());
+                self.fill = history.perform(content, action);
+                history.old
+            };
+            self.chars = chars_in(content, 0..=content.line_count());
+            return old;
+        }
+        // Counts only the lines that can change, and one at each side.
+        let cursor = content.cursor();
+        let (a, b) = (cursor.position, cursor.selection.unwrap_or(cursor.position));
+        let from = a.line.min(b.line).saturating_sub(1);
+        let to = a.line.max(b.line) + 1;
+        let (lines, before) = (content.line_count(), chars_in(content, from..=to));
+        match action {
+            Action::Edit(Edit::Paste(text)) => {
+                self.fill = fill::fill(content, text, Then::Stay);
+            }
+            action => content.perform(action),
+        }
+        let to = (to + content.line_count()).saturating_sub(lines);
+        self.chars = self.chars + chars_in(content, from..=to) - before;
+        None
+    }
+
+    /// Puts more in the editor, as far as there is room.
+    fn go_on(&mut self, room: &mut Room) {
+        let (Some(fill), Some(content)) = (&mut self.fill, &mut self.editor) else {
+            return;
+        };
+        let before = fill.done().len();
+        let complete = fill.go_on_within(content, room);
+        self.chars += fill.done()[before..].chars().count();
+        if complete {
+            self.fill = None;
         }
     }
+
+    /// Works out what the preview shows of the text.
+    fn show(&mut self) {
+        if let Some(line) = &self.line {
+            self.chars = line.chars().count();
+        }
+        let start = match (&self.line, &self.editor) {
+            (Some(line), _) => line.chars().take(SHOWN).collect(),
+            (None, Some(content)) => first_chars(content, SHOWN),
+            (None, None) => String::new(),
+        };
+        self.shown = if self.chars > SHOWN {
+            format!("{start}… ({} characters)", thousands(self.chars as u64))
+        } else {
+            start
+        };
+    }
+
+    fn is_changed(&self) -> bool {
+        let Some(original) = &self.original else {
+            return !self.null;
+        };
+        if self.null {
+            return true;
+        }
+        match (&self.line, &self.editor) {
+            (Some(line), _) => *line != **original,
+            (None, Some(_)) if !self.edited => false,
+            // To compare a large one takes long. Writing the same does no harm.
+            (None, Some(_)) if original.len() > PER_UPDATE => true,
+            // Only what is as long is worth the copy.
+            (None, Some(content)) => {
+                self.chars != original.chars().count() || content.text() != **original
+            }
+            (None, None) => !original.is_empty(),
+        }
+    }
+}
+
+fn all_selected(content: &Content) -> bool {
+    let cursor = content.cursor();
+    let last = content.line_count().saturating_sub(1);
+    let end = Position {
+        line: last,
+        column: content.line(last).map_or(0, |line| line.text.len()),
+    };
+    let start = Position { line: 0, column: 0 };
+    cursor.selection.is_some_and(|anchor| {
+        let ends = [anchor, cursor.position];
+        ends == [start, end] || ends == [end, start]
+    })
+}
+
+/// What ends this line in `content.text()`.
+fn ending(content: &Content, line: usize, ending: LineEnding) -> &'static str {
+    if line + 1 >= content.line_count() {
+        ""
+    } else if ending == LineEnding::None {
+        LineEnding::default().as_str()
+    } else {
+        ending.as_str()
+    }
+}
+
+/// How many characters these lines have in `content.text()`, as far as they are there.
+fn chars_in(content: &Content, lines: RangeInclusive<usize>) -> usize {
+    lines
+        .map_while(|i| {
+            let line = content.line(i)?;
+            Some(line.text.chars().count() + ending(content, i, line.ending).len())
+        })
+        .sum()
+}
+
+/// The start of `content.text()`.
+fn first_chars(content: &Content, most: usize) -> String {
+    let mut start = String::new();
+    let mut left = most;
+    for i in 0..content.line_count() {
+        let Some(line) = content.line(i) else { break };
+        let ending = ending(content, i, line.ending);
+        for c in line.text.chars().chain(ending.chars()).take(left) {
+            start.push(c);
+            left -= 1;
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    start
+}
+
+/// How much of `text` the next frame lays out at most: what is in view.
+fn in_view(text: &str) -> usize {
+    const LINES: usize = 8;
+    let start = &text.as_bytes()[..text.len().min(AT_ONCE)];
+    let mut ends = start.iter().enumerate().filter(|(_, b)| **b == b'\n');
+    ends.nth(LINES - 1).map_or(start.len(), |(at, _)| at)
 }
 
 pub enum Status {
@@ -82,6 +274,12 @@ pub struct RowEditor {
     specs: Vec<FieldSpec>,
     fields: Vec<Field>,
     pub status: Status,
+    /// The answer with the row is there.
+    fetched: bool,
+    /// See [`RowEditor::preview`].
+    preview: Option<String>,
+    /// Editors that others replaced, for a thread that frees them.
+    pub old: Vec<Content>,
     /// When the last error appeared (it shakes).
     pub failed_at: Option<Instant>,
     /// On a cautious connection: saving asks for confirmation first.
@@ -97,7 +295,9 @@ pub struct RowEditor {
 #[derive(Debug, Clone)]
 pub enum RowEditorMessage {
     Line(usize, String),
-    Editor(usize, text_editor::Action),
+    Editor(usize, Action),
+    /// More of the text with this id can go into a field.
+    GoOnFilling(usize, Id),
     Null(usize, bool),
     /// The checkbox of a boolean field.
     Bool(usize, bool),
@@ -161,16 +361,8 @@ impl RowEditor {
         mode: Mode,
     ) -> Self {
         let loading = matches!(mode, Mode::Edit(_) | Mode::Insert { from: Some(_) });
-        let fields = specs
-            .iter()
-            .map(|s| Field {
-                line: (!s.long_text).then(String::new),
-                editor: s.long_text.then(text_editor::Content::new),
-                null: false,
-                original: None,
-            })
-            .collect();
-        Self {
+        let fields = specs.iter().map(|s| Field::blank(s.long_text)).collect();
+        let mut editor = Self {
             tab,
             database,
             table,
@@ -183,12 +375,17 @@ impl RowEditor {
             } else {
                 Status::Ready
             },
+            fetched: false,
+            preview: None,
+            old: Vec::new(),
             failed_at: None,
             cautious: false,
             confirming: false,
             picker: None,
             picker_opened: None,
-        }
+        };
+        editor.make_preview();
+        editor
     }
 
     /// Asks for confirmation before saving.
@@ -202,8 +399,12 @@ impl RowEditor {
         self.mode.fetch_key()
     }
 
-    /// Fills the fields with the fetched row.
+    /// Fills the fields with the fetched row. Large values follow in pieces: see
+    /// [`RowEditor::next_fill`]. Does nothing when the row is already there.
     pub fn loaded(&mut self, result: Result<Vec<Cell>, String>, now: Instant) {
+        if self.fetched {
+            return;
+        }
         let cells = match result {
             Ok(cells) if cells.len() == self.specs.len() => cells,
             Ok(_) => {
@@ -215,7 +416,10 @@ impl RowEditor {
                 return;
             }
         };
+        self.fetched = true;
+        self.status = Status::Loading;
         let duplicate = matches!(self.mode, Mode::Insert { .. });
+        let mut room = Room::at_once();
         for ((field, spec), cell) in self.fields.iter_mut().zip(&mut self.specs).zip(cells) {
             // A PostgreSQL domain over `bytea` has a name of its own, so there
             // the value decides too. Its label must never be written back.
@@ -224,8 +428,8 @@ impl RowEditor {
             }
             let original = match cell {
                 Cell::Null => None,
-                Cell::Text(s) => Some(s),
-                Cell::Binary { len, .. } => Some(format!("[BLOB {len} bytes]")),
+                Cell::Text(s) => Some(Arc::new(s)),
+                Cell::Binary { len, .. } => Some(Arc::new(format!("[BLOB {len} bytes]"))),
             };
             // A copy gets a fresh auto-increment value and leaves binary data out.
             if duplicate && spec.skipped_in_copy() {
@@ -233,22 +437,95 @@ impl RowEditor {
             }
             let value = original.clone().unwrap_or_default();
             field.null = original.is_none();
-            if spec.long_text || value.contains('\n') {
+            // A single-line field lays out all of its text, and copies it per frame.
+            if spec.long_text || value.len() > AT_ONCE || value.contains('\n') {
+                let (content, fill) = fill::filled_within(value.clone(), &mut room);
+                field.chars = fill
+                    .as_ref()
+                    .map_or(&**value, Filling::done)
+                    .chars()
+                    .count();
                 field.line = None;
-                // A field can't wait yet for a large text to go in, piece by piece:
-                // it could be saved with only a part of it.
-                #[allow(clippy::disallowed_methods)]
-                let editor = text_editor::Content::with_text(&value);
-                field.editor = Some(editor);
+                field.editor = Some(content);
+                field.fill = fill;
             } else {
-                field.line = Some(value);
+                field.line = Some(value.to_string());
                 field.editor = None;
             }
             if !duplicate {
                 field.original = original;
             }
         }
-        self.status = Status::Ready;
+        // While it still loads this is worked out field by field: see `go_on_filling`.
+        for i in 0..self.fields.len() {
+            self.work_out(i);
+        }
+        self.finish_loading();
+    }
+
+    fn finish_loading(&mut self) {
+        if self.next_fill().is_none() {
+            if matches!(self.status, Status::Loading) {
+                self.status = Status::Ready;
+            }
+            self.make_preview();
+        }
+    }
+
+    /// The field that text goes into now, one at a time.
+    pub fn next_fill(&self) -> Option<(usize, &Filling)> {
+        let mut fields = self.fields.iter().enumerate();
+        fields.find_map(|(i, f)| Some((i, f.fill.as_ref()?)))
+    }
+
+    /// Puts more text in the fields, starting with this one.
+    fn go_on_filling(&mut self, i: usize, id: &Id) {
+        let Some((next, fill)) = self.next_fill() else {
+            return;
+        };
+        if next != i || fill.id() != id {
+            return;
+        }
+        // It was laid out, and then so were the others: they are in one list.
+        let laid_out = fill.waits();
+        let mut room = Room::per_update();
+        let mut seen = 0;
+        for i in i..self.fields.len() {
+            let field = &mut self.fields[i];
+            let Some(fill) = &field.fill else { continue };
+            if fill.waits() && !laid_out {
+                break;
+            }
+            seen += in_view(fill.rest());
+            if next != i && (seen > AT_ONCE || room.is_used()) {
+                break;
+            }
+            field.go_on(&mut room);
+            if field.fill.is_none() {
+                self.work_out(i);
+            }
+        }
+        self.finish_loading();
+    }
+
+    /// After a change of field `i`.
+    fn work_out(&mut self, i: usize) {
+        let field = &mut self.fields[i];
+        if field.fill.is_none() {
+            field.show();
+            field.changed = field.is_changed();
+        }
+    }
+
+    /// After the user changed field `i`.
+    fn field_changed(&mut self, i: usize) {
+        self.work_out(i);
+        self.make_preview();
+    }
+
+    /// Text is still going into a field.
+    fn is_filling(&self) -> bool {
+        self.next_fill().is_some()
     }
 
     fn fail_load(&mut self, e: String, now: Instant) {
@@ -290,11 +567,7 @@ impl RowEditor {
 
     /// Adding a row: the field holds a value of its own, not the default.
     pub fn uses_value(&self, i: usize) -> bool {
-        self.adding()
-            && self
-                .fields
-                .get(i)
-                .is_some_and(|f| f.null || !f.text().is_empty())
+        self.adding() && self.fields.get(i).is_some_and(|f| f.null || f.chars > 0)
     }
 
     /// The popup kind for a field that gets one.
@@ -328,26 +601,66 @@ impl RowEditor {
         Some(p.view(name, now().date()).map(RowEditorMessage::Picker))
     }
 
-    /// The edit to save, or `None` when there is nothing to save.
+    /// The edit to save, or `None` when there is nothing to save. Goes through all of
+    /// the values.
     pub fn edit(&self) -> Option<RowEdit> {
+        self.build(Field::value)
+    }
+
+    /// The edit with these values, of the fields that [`RowEditor::changed`] tells.
+    fn build(&self, value: impl Fn(&Field) -> EditValue) -> Option<RowEdit> {
+        if matches!(self.status, Status::Loading) || self.is_filling() {
+            return None;
+        }
+        let updates = matches!(self.mode, Mode::Edit(_));
         let fields: Vec<_> = self
             .specs
             .iter()
-            .zip(self.fields.iter().map(Field::input))
+            .zip(&self.fields)
+            .filter(|(_, f)| f.changed || !updates)
+            .map(|(spec, field)| {
+                let value = value(field);
+                // Whether it changed is known: this is only another one.
+                let original = match value {
+                    EditValue::Null => EditValue::Text(String::new()),
+                    EditValue::Text(_) => EditValue::Null,
+                };
+                (spec, FieldInput { value, original })
+            })
             .collect();
         build_edit(&self.database, &self.table, &self.mode, &fields)
     }
 
-    fn changed(&self, i: usize) -> bool {
-        let f = &self.fields[i];
-        match self.mode {
-            Mode::Edit(_) => self.editable(i) && f.input().changed(),
-            Mode::Insert { .. } => false,
-        }
+    /// The SQL of what Save writes, with long values cut short. `None` when there is
+    /// nothing to save, or not yet.
+    pub fn preview(&self) -> Option<&str> {
+        self.preview.as_deref()
+    }
+
+    fn make_preview(&mut self) {
+        // This edit has cut values: it must not leave this function.
+        let shown = self.build(Field::shown_value);
+        self.preview = shown.map(|edit| self.dialect.preview_sql(&edit));
+    }
+
+    /// Whether Save writes this field of an existing row.
+    pub fn changed(&self, i: usize) -> bool {
+        matches!(self.mode, Mode::Edit(_))
+            && self.editable(i)
+            && self.fields.get(i).is_some_and(|f| f.changed)
     }
 
     pub fn update(&mut self, message: RowEditorMessage) -> RowEditorAction {
         match message {
+            // What is in a field while it loads stays. Only its editor may scroll.
+            RowEditorMessage::Line(i, _)
+            | RowEditorMessage::Null(i, _)
+            | RowEditorMessage::Bool(i, _)
+            | RowEditorMessage::UseDefault(i)
+                if self.is_field_filling(i) => {}
+            RowEditorMessage::Editor(i, ref action)
+                if self.is_field_filling(i) && !matches!(action, Action::Scroll { .. }) => {}
+            RowEditorMessage::GoOnFilling(i, id) => self.go_on_filling(i, &id),
             // Editing again after Save takes the confirmation back.
             RowEditorMessage::Line(..)
             | RowEditorMessage::Editor(..)
@@ -366,20 +679,20 @@ impl RowEditor {
                     p.sync(&v);
                 }
                 if let Some(f) = self.fields.get_mut(i) {
-                    f.line = Some(v);
-                    f.null = false;
+                    f.set_line(v);
+                    self.field_changed(i);
                 }
             }
             RowEditorMessage::Bool(i, on) => {
                 if let (Some(spec), Some(f)) = (self.specs.get(i), self.fields.get_mut(i)) {
-                    f.line = Some(spec.bool_text(on).into());
-                    f.null = false;
+                    f.set_line(spec.bool_text(on).into());
+                    self.field_changed(i);
                 }
             }
             RowEditorMessage::UseDefault(i) => {
                 if let Some(f) = self.fields.get_mut(i) {
-                    f.line = Some(String::new());
-                    f.null = false;
+                    f.set_line(String::new());
+                    self.field_changed(i);
                 }
             }
             RowEditorMessage::OpenPicker(i) => {
@@ -395,8 +708,8 @@ impl RowEditor {
                     if let Some(text) = out.text
                         && let Some(f) = self.fields.get_mut(field)
                     {
-                        f.line = Some(text);
-                        f.null = false;
+                        f.set_line(text);
+                        self.field_changed(field);
                         self.confirming = false;
                     }
                     if out.close {
@@ -408,10 +721,12 @@ impl RowEditor {
                 if let Some(f) = self.fields.get_mut(i)
                     && let Some(e) = &mut f.editor
                 {
-                    let edits = action.is_edit();
-                    e.perform(action);
-                    if edits {
-                        f.null = false;
+                    if action.is_edit() {
+                        let old = f.edit(action);
+                        self.old.extend(old);
+                        self.field_changed(i);
+                    } else {
+                        e.perform(action);
                     }
                 }
             }
@@ -429,17 +744,24 @@ impl RowEditor {
                         && f.line.as_deref() == Some("")
                     {
                         f.line = Some(spec.bool_text(false).into());
+                        f.show();
                     }
+                    // The text is the same: no need to go through it.
+                    f.changed = f.is_changed();
+                    self.make_preview();
                 }
             }
             RowEditorMessage::Save => {
-                if matches!(self.status, Status::Ready | Status::Failed(_))
-                    && let Some(edit) = self.edit()
+                if !matches!(self.status, Status::Ready | Status::Failed(_))
+                    || self.preview.is_none()
                 {
-                    if self.cautious && !self.confirming {
-                        self.confirming = true;
-                        return RowEditorAction::None;
-                    }
+                    return RowEditorAction::None;
+                }
+                if self.cautious && !self.confirming {
+                    self.confirming = true;
+                    return RowEditorAction::None;
+                }
+                if let Some(edit) = self.edit() {
                     self.confirming = false;
                     self.status = Status::Saving;
                     return RowEditorAction::Save(edit);
@@ -449,6 +771,10 @@ impl RowEditor {
             RowEditorMessage::Cancel => return RowEditorAction::Cancel,
         }
         RowEditorAction::None
+    }
+
+    fn is_field_filling(&self, i: usize) -> bool {
+        self.fields.get(i).is_some_and(|f| f.fill.is_some())
     }
 
     /// The dialog, for a row on the connection `on`, in a window of this
@@ -469,20 +795,24 @@ impl RowEditor {
             "",
             room,
         );
-        let busy = matches!(self.status, Status::Loading | Status::Saving);
+        let busy = matches!(self.status, Status::Loading | Status::Saving) || self.is_filling();
 
         // In a small window the buttons have to stay in view.
         let fit = FIELDS_FIT.min(window - AROUND_FIELDS);
+        let filling = self.next_fill().map(|(i, _)| i);
         let body: Element<'_, RowEditorMessage> = match &self.status {
-            Status::Loading => row![anim::spinner(16.0, motion), text("Loading row…")]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into(),
+            // The fields are there while large values go in: that needs a frame.
+            Status::Loading if !self.fetched => {
+                row![anim::spinner(16.0, motion), text("Loading row…")]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+            }
             Status::LoadFailed(_) => space().height(0).into(),
             // When the fields don't fit, the list takes the room the title,
             // preview and buttons leave; otherwise it is as tall as it is.
             _ => scrollable(
-                column((0..self.specs.len()).map(|i| self.field_view(i)))
+                column((0..self.specs.len()).map(|i| self.field_view(i, filling == Some(i))))
                     .spacing(10)
                     .padding(iced::Padding::ZERO.right(14)),
             )
@@ -507,16 +837,22 @@ impl RowEditor {
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into(),
+            Status::Loading if self.fetched => {
+                row![anim::spinner(14.0, motion), text("Loading row…")]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+            }
             _ => space().height(0).into(),
         };
 
-        let edit = match self.status {
-            Status::Ready | Status::Failed(_) => self.edit(),
+        let sql = match self.status {
+            Status::Ready | Status::Failed(_) => self.preview(),
             _ => None,
         };
-        let preview: Element<'_, RowEditorMessage> = match &edit {
-            Some(e) => container(scrollable(
-                text(self.dialect.preview_sql(e))
+        let preview: Element<'_, RowEditorMessage> = match sql {
+            Some(sql) => container(scrollable(
+                text(sql)
                     .font(style::MONO)
                     .size(style::size::SMALL)
                     .style(style::weak_text),
@@ -525,7 +861,8 @@ impl RowEditor {
             .max_height(PREVIEW_MAX_HEIGHT)
             .into(),
             None if matches!(self.mode, Mode::Edit(_))
-                && matches!(self.status, Status::Ready | Status::Failed(_)) =>
+                && matches!(self.status, Status::Ready | Status::Failed(_))
+                && !self.is_filling() =>
             {
                 text("No changes yet")
                     .size(style::size::SMALL)
@@ -546,7 +883,7 @@ impl RowEditor {
                     space().width(Fill),
                     button(text(format!("{save_label} anyway")))
                         .style(style::caution_button)
-                        .on_press_maybe(edit.is_some().then_some(RowEditorMessage::Save)),
+                        .on_press_maybe(sql.is_some().then_some(RowEditorMessage::Save)),
                     button("Back")
                         .style(style::secondary)
                         .on_press(RowEditorMessage::Back),
@@ -558,7 +895,7 @@ impl RowEditor {
         } else {
             row![
                 space().width(Fill),
-                button(save_label).on_press_maybe(edit.is_some().then_some(RowEditorMessage::Save)),
+                button(save_label).on_press_maybe(sql.is_some().then_some(RowEditorMessage::Save)),
                 button("Cancel")
                     .style(style::secondary)
                     .on_press(RowEditorMessage::Cancel),
@@ -602,7 +939,8 @@ impl RowEditor {
         fields + 10.0 * self.fields.len().saturating_sub(1) as f32
     }
 
-    fn field_view(&self, i: usize) -> Element<'_, RowEditorMessage> {
+    /// `fills`: text goes into this field now.
+    fn field_view(&self, i: usize, fills: bool) -> Element<'_, RowEditorMessage> {
         let spec = &self.specs[i];
         let f = &self.fields[i];
         let changed = self.changed(i);
@@ -651,7 +989,8 @@ impl RowEditor {
         let input: Element<'_, RowEditorMessage> = if spec.binary {
             let shown = f
                 .original
-                .clone()
+                .as_ref()
+                .map(|label| label.to_string())
                 .unwrap_or_else(|| if insert { String::new() } else { "NULL".into() });
             tooltip(
                 container(
@@ -669,12 +1008,14 @@ impl RowEditor {
             )
             .into()
         } else if let Some(e) = &f.editor {
-            text_editor(e)
+            let editor = text_editor(e)
                 .placeholder(placeholder)
                 .on_action(move |a| RowEditorMessage::Editor(i, a))
                 .height(Length::Fixed(110.0))
-                .font(style::MONO)
-                .into()
+                .font(style::MONO);
+            filling(editor, f.fill.as_ref().filter(|_| fills), move |id| {
+                RowEditorMessage::GoOnFilling(i, id)
+            })
         } else if let Some(on) = self.checkbox(i) {
             // Unset (NULL, or the default when adding) shows as a note.
             let unset = f.null || f.line.as_deref() == Some("");
@@ -1147,6 +1488,403 @@ mod tests {
         e.update(RowEditorMessage::OpenPicker(2));
         assert!(e.close_picker());
         assert!(e.picker().is_none());
+    }
+
+    /// An edit dialog for `id` and a long text `body`, which holds this value.
+    fn body_editor(dialect: Dialect, body: &str) -> RowEditor {
+        let mut e = RowEditor::with_specs(
+            1,
+            "d".into(),
+            "t".into(),
+            dialect,
+            vec![
+                spec("id", false),
+                FieldSpec {
+                    long_text: true,
+                    ..spec("body", true)
+                },
+            ],
+            Mode::Edit(key()),
+        );
+        e.loaded(
+            Ok(vec![Cell::Text("7".into()), Cell::Text(body.into())]),
+            Instant::now(),
+        );
+        e
+    }
+
+    fn act(e: &mut RowEditor, action: Action) {
+        e.update(RowEditorMessage::Editor(1, action));
+    }
+
+    fn insert(c: char) -> Action {
+        Action::Edit(Edit::Insert(c))
+    }
+
+    fn paste(text: &str) -> Action {
+        Action::Edit(Edit::Paste(Arc::new(text.into())))
+    }
+
+    #[test]
+    fn a_long_value_is_cut_in_the_preview_only() {
+        let long = "é".repeat(201);
+        let shown = format!("{}… (201 characters)", "é".repeat(200));
+
+        let mut e = editor(Mode::Edit(key()));
+        e.update(RowEditorMessage::Line(1, long.clone()));
+        let sql = format!("UPDATE `d`.`t` SET `name` = '{shown}' WHERE `id` = '7' LIMIT 1");
+        assert_eq!(e.preview(), Some(sql.as_str()));
+        assert_eq!(set(&e), [("name".into(), EditValue::Text(long.clone()))]);
+
+        let mut e = editor(Mode::Insert { from: None });
+        e.update(RowEditorMessage::Line(1, long.clone()));
+        let sql = format!("INSERT INTO `d`.`t` (`name`) VALUES ('{shown}')");
+        assert_eq!(e.preview(), Some(sql.as_str()));
+        let RowEditorAction::Save(RowEdit::Insert { values, .. }) =
+            e.update(RowEditorMessage::Save)
+        else {
+            panic!("expected an insert")
+        };
+        assert_eq!(values, [("name".into(), EditValue::Text(long.clone()))]);
+
+        // The same in a multi-line field.
+        let mut e = body_editor(Dialect::Postgres, "");
+        act(&mut e, paste(&long));
+        let sql = format!(r#"UPDATE "d"."t" SET "body" = '{shown}' WHERE "id" = '7'"#);
+        assert_eq!(e.preview(), Some(sql.as_str()));
+        assert_eq!(set(&e), [("body".into(), EditValue::Text(long))]);
+
+        let mut e = body_editor(Dialect::Postgres, "");
+        act(&mut e, paste(&"ab\n".repeat(1_234_567 / 3)));
+        fill_up(&mut e);
+        let sql = e.preview().expect("a change");
+        assert!(sql.contains("ab\nab… (1,234,566 characters)'"), "{sql}");
+    }
+
+    #[test]
+    fn a_value_of_200_characters_is_not_cut() {
+        for value in ["é".repeat(200), "a\n'".repeat(66) + "\r\n"] {
+            assert_eq!(value.chars().count(), 200);
+            let mut line = editor(Mode::Edit(key()));
+            line.update(RowEditorMessage::Line(1, value.clone()));
+            let mut long = body_editor(Dialect::MySql, "");
+            act(&mut long, paste(&value));
+            for e in [line, long] {
+                assert!(matches!(&set(&e)[..], [(_, EditValue::Text(v))] if *v == value));
+                let whole = Dialect::MySql.preview_sql(&e.edit().unwrap());
+                assert_eq!(e.preview(), Some(whole.as_str()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_key_is_never_cut() {
+        let long = "k".repeat(300);
+        for (dialect, end) in [
+            (Dialect::MySql, format!(" WHERE `id` = '{long}' LIMIT 1")),
+            (Dialect::Postgres, format!(r#" WHERE "id" = '{long}'"#)),
+        ] {
+            let mut e = body_editor(dialect, "");
+            e.mode = Mode::Edit(RowKey(vec![("id".into(), long.clone())]));
+            act(&mut e, paste(&"v".repeat(300)));
+            let sql = e.preview().expect("a change");
+            assert!(sql.ends_with(&end), "{sql}");
+            assert!(sql.contains("v… (300 characters)'"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn untouched_line_ends_are_no_change() {
+        for value in ["a\r\nb", "a\rb", "a\n", "a\n\rb", "", "\n"] {
+            let mut e = body_editor(Dialect::MySql, value);
+            assert_eq!(e.edit(), None, "{value:?}");
+            assert!(!e.changed(1), "{value:?}");
+            // Nor when it is typed and taken back.
+            act(&mut e, insert('x'));
+            let changed = EditValue::Text(format!("x{value}"));
+            assert_eq!(set(&e), [("body".into(), changed)]);
+            act(&mut e, Action::Edit(Edit::Backspace));
+            assert_eq!(e.edit(), None, "{value:?}");
+            assert!(!e.changed(1), "{value:?}");
+            // In a column that has a single line otherwise.
+            let cells = ["7", value].map(|v| Cell::Text(v.into()));
+            let mut e = RowEditor::new(
+                1,
+                "d".into(),
+                "t".into(),
+                Dialect::MySql,
+                &[column("int", None), column("varchar(9)", None)],
+                Mode::Edit(key()),
+            );
+            e.loaded(Ok(cells.into()), Instant::now());
+            assert_eq!(e.edit(), None, "{value:?}");
+        }
+    }
+
+    const LINE: &str = "é, some text of a line\r\n";
+
+    /// Has the text go in, one `update` after the other. Gives how much each took,
+    /// over all fields.
+    fn fill_up(e: &mut RowEditor) -> Vec<(usize, usize)> {
+        let there = |e: &RowEditor| {
+            let done = e
+                .fields
+                .iter()
+                .filter_map(|f| Some(f.editor.as_ref()?.text()));
+            done.fold((0, 0), |(bytes, lines), text| {
+                (bytes + text.len(), lines + text.lines().count())
+            })
+        };
+        let mut sizes = vec![there(e)];
+        let mut before = sizes[0];
+        while let Some((i, id)) = e.next_fill().map(|(i, fill)| (i, fill.id().clone())) {
+            e.update(RowEditorMessage::GoOnFilling(i, id));
+            let now = there(e);
+            sizes.push((now.0 - before.0, now.1 - before.1));
+            before = now;
+        }
+        sizes
+    }
+
+    /// A dialog to duplicate a row with these long texts.
+    fn texts_editor(texts: &[String]) -> RowEditor {
+        let long = |i| FieldSpec {
+            long_text: true,
+            ..spec(&format!("c{i}"), true)
+        };
+        let mut e = RowEditor::with_specs(
+            1,
+            "d".into(),
+            "t".into(),
+            Dialect::MySql,
+            (0..texts.len()).map(long).collect(),
+            Mode::Insert { from: Some(key()) },
+        );
+        let cells = texts.iter().map(|t| Cell::Text(t.clone())).collect();
+        e.loaded(Ok(cells), Instant::now());
+        e
+    }
+
+    #[test]
+    fn saving_waits_until_a_value_is_complete() {
+        let large = LINE.repeat(30_000);
+        let mut e = texts_editor(&[large.clone(), "small".into()]);
+        for _ in 0..2 {
+            assert!(matches!(e.status, Status::Loading));
+            assert!(matches!(
+                e.update(RowEditorMessage::Save),
+                RowEditorAction::None
+            ));
+            assert_eq!((e.edit(), e.preview()), (None, None));
+            let (i, id) = e.next_fill().map(|(i, f)| (i, f.id().clone())).unwrap();
+            e.update(RowEditorMessage::GoOnFilling(i, id));
+        }
+        fill_up(&mut e);
+        assert!(matches!(e.status, Status::Ready));
+        assert!(e.preview().is_some());
+        let RowEditorAction::Save(RowEdit::Insert { values, .. }) =
+            e.update(RowEditorMessage::Save)
+        else {
+            panic!("expected an insert")
+        };
+        let text = |s: &str| EditValue::Text(s.into());
+        assert!(values == [("c0".into(), text(&large)), ("c1".into(), text("small"))]);
+
+        // The same while a paste goes in.
+        let mut e = body_editor(Dialect::MySql, "old");
+        act(&mut e, paste(&large));
+        assert!(e.is_filling());
+        assert!(matches!(
+            e.update(RowEditorMessage::Save),
+            RowEditorAction::None
+        ));
+        assert_eq!((e.edit(), e.preview()), (None, None));
+        fill_up(&mut e);
+        assert!(set(&e) == [("body".into(), EditValue::Text(large + "old"))]);
+    }
+
+    #[test]
+    fn a_field_that_loads_can_not_be_changed() {
+        let large = LINE.repeat(30_000);
+        let mut e = body_editor(Dialect::MySql, &large);
+        while e.is_filling() {
+            act(&mut e, insert('x'));
+            act(&mut e, paste("y"));
+            act(&mut e, Action::SelectAll);
+            act(&mut e, Action::Scroll { lines: 3 });
+            e.update(RowEditorMessage::Null(1, true));
+            let (i, id) = e.next_fill().map(|(i, f)| (i, f.id().clone())).unwrap();
+            e.update(RowEditorMessage::GoOnFilling(i, id));
+        }
+        assert_eq!(e.edit(), None);
+        assert!(e.fields[1].text() == large && !e.fields[1].null);
+        // A field that is complete can.
+        let mut e = body_editor(Dialect::MySql, &large);
+        e.update(RowEditorMessage::Line(0, "8".into()));
+        fill_up(&mut e);
+        assert_eq!(set(&e), [("id".into(), EditValue::Text("8".into()))]);
+    }
+
+    #[test]
+    fn one_update_takes_only_so_much_over_all_fields() {
+        for (line, lines) in [(LINE, 9_000), ("a\n", 6_000)] {
+            let texts = vec![line.repeat(lines); 4];
+            let mut e = texts_editor(&texts);
+            let sizes = fill_up(&mut e);
+            let (first, rest) = sizes.split_first().unwrap();
+            assert!(first.0 <= AT_ONCE && first.1 <= 129, "{first:?}");
+            let most = |f: fn(&(usize, usize)) -> usize| rest.iter().map(f).max().unwrap();
+            assert!(most(|s| s.0) <= PER_UPDATE, "{sizes:?}");
+            // A piece has at most 64 lines, and only the last goes over the limit.
+            assert!(most(|s| s.1) <= fill::LINES_PER_UPDATE + 64, "{sizes:?}");
+            assert!(e.fields.iter().all(|f| f.text() == texts[0]));
+        }
+    }
+
+    /// Together they take as long in the first frame as a large one.
+    #[test]
+    fn many_small_values_share_the_first_frame() {
+        let texts: Vec<_> = (0..200)
+            .map(|i| format!("{i} {}", "x".repeat(200)))
+            .collect();
+        let mut e = texts_editor(&texts);
+        let sizes = fill_up(&mut e);
+        assert!(sizes.iter().all(|s| s.0 <= AT_ONCE), "{sizes:?}");
+        assert!(sizes.len() < 20, "{sizes:?}");
+        assert!(e.fields.iter().zip(&texts).all(|(f, t)| f.text() == *t));
+    }
+
+    #[test]
+    fn a_long_value_of_one_line_gets_the_large_editor() {
+        for (len, large) in [(AT_ONCE, false), (AT_ONCE + 1, true)] {
+            let mut e = postgres_editor(column("character varying", None), Mode::Edit(key()));
+            e.loaded(Ok(vec![Cell::Text("x".repeat(len))]), Instant::now());
+            fill_up(&mut e);
+            assert_eq!(e.fields[0].editor.is_some(), large);
+            assert_eq!(e.edit(), None);
+        }
+    }
+
+    #[test]
+    fn a_large_value_is_changed_after_any_edit() {
+        let large = LINE.repeat(PER_UPDATE / LINE.len() + 1);
+        let mut e = body_editor(Dialect::MySql, &large);
+        fill_up(&mut e);
+        act(&mut e, Action::Move(text_editor::Motion::DocumentEnd));
+        assert!(!e.changed(1));
+        e.update(RowEditorMessage::Null(1, true));
+        assert!(e.changed(1));
+        e.update(RowEditorMessage::Null(1, false));
+        assert!(!e.changed(1) && e.edit().is_none() && e.preview().is_none());
+        act(&mut e, insert('x'));
+        act(&mut e, Action::Edit(Edit::Backspace));
+        // What the preview shows is what Save writes.
+        assert!(e.changed(1) && e.preview().is_some());
+        assert!(set(&e) == [("body".into(), EditValue::Text(large))]);
+    }
+
+    #[test]
+    fn a_cautious_connection_still_asks() {
+        let large = LINE.repeat(30_000);
+        let mut e = body_editor(Dialect::MySql, &large).with_caution(true);
+        e.update(RowEditorMessage::Save);
+        assert!(!e.confirming, "it still loads");
+        fill_up(&mut e);
+        e.update(RowEditorMessage::Save);
+        assert!(!e.confirming, "nothing to save");
+        act(&mut e, insert('x'));
+        assert!(matches!(
+            e.update(RowEditorMessage::Save),
+            RowEditorAction::None
+        ));
+        assert!(e.confirming);
+        let RowEditorAction::Save(RowEdit::Update { set, .. }) = e.update(RowEditorMessage::Save)
+        else {
+            panic!("expected an update")
+        };
+        assert!(set == [("body".into(), EditValue::Text(format!("x{large}")))]);
+    }
+
+    /// The count and the start follow each edit without going through all of the text.
+    #[test]
+    fn the_preview_follows_every_edit() {
+        use text_editor::Motion;
+        let many = "l\n".repeat(800);
+        let actions = [
+            insert('é'),
+            Action::Edit(Edit::Enter),
+            Action::Edit(Edit::Backspace),
+            Action::Edit(Edit::Delete),
+            Action::Edit(Edit::Indent),
+            Action::Edit(Edit::Unindent),
+            paste("p\r\nqé\n"),
+            paste(&many),
+            paste(""),
+            Action::Move(Motion::Up),
+            Action::Move(Motion::Right),
+            Action::Move(Motion::DocumentStart),
+            Action::Move(Motion::DocumentEnd),
+            Action::Select(Motion::Left),
+            Action::Select(Motion::Down),
+            Action::Select(Motion::DocumentStart),
+            Action::Select(Motion::DocumentEnd),
+            Action::SelectWord,
+            Action::SelectLine,
+            Action::SelectAll,
+        ];
+        let mut random = 7_u32;
+        let mut anew = 0;
+        for text in ["", "ab", "a\r\nb\rc\n\nd e\n", &LINE.repeat(300)] {
+            let mut e = body_editor(Dialect::MySql, text);
+            fill_up(&mut e);
+            for _ in 0..400 {
+                random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let action = actions[(random >> 16) as usize % actions.len()].clone();
+                let what = format!("{action:?}");
+                act(&mut e, action);
+                anew += e.old.drain(..).count();
+                fill_up(&mut e);
+                let now = e.fields[1].text();
+                assert_eq!(e.fields[1].chars, now.chars().count(), "{what}");
+                assert_eq!(e.changed(1), now != text, "{what}");
+                let mut whole = Field::blank(false);
+                whole.set_line(now);
+                whole.show();
+                assert_eq!(e.fields[1].shown, whole.shown, "{what}");
+            }
+        }
+        assert!(anew > 0, "no edit started from an empty editor");
+    }
+
+    #[test]
+    fn replacing_a_large_value_is_quick() {
+        let large = "a\n".repeat(100_000);
+        let mut e = body_editor(Dialect::MySql, &large);
+        fill_up(&mut e);
+        act(&mut e, Action::SelectAll);
+        act(&mut e, paste("new"));
+        assert_eq!(e.old.len(), 1, "it moved every line");
+        assert_eq!(set(&e), [("body".into(), EditValue::Text("new".into()))]);
+        // A part of it too, and what is around that stays.
+        let mut e = body_editor(Dialect::MySql, &large);
+        fill_up(&mut e);
+        act(&mut e, insert('x'));
+        act(&mut e, Action::Select(text_editor::Motion::DocumentEnd));
+        act(&mut e, Action::Edit(Edit::Backspace));
+        fill_up(&mut e);
+        assert_eq!(e.old.len(), 1, "it moved every line");
+        assert_eq!(set(&e), [("body".into(), EditValue::Text("x".into()))]);
+    }
+
+    #[test]
+    fn the_row_is_filled_in_once() {
+        let mut e = editor(Mode::Edit(key()));
+        e.update(RowEditorMessage::Line(1, "Grace".into()));
+        e.loaded(Err("The connection was lost".into()), Instant::now());
+        let again = ["7", "Ada", "x"].map(|v| Cell::Text(v.into()));
+        e.loaded(Ok(again.into()), Instant::now());
+        assert!(matches!(e.status, Status::Ready));
+        assert_eq!(set(&e), [("name".into(), EditValue::Text("Grace".into()))]);
     }
 
     /// A table with many columns still shows Save and Cancel.

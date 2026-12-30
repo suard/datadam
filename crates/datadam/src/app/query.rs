@@ -54,7 +54,7 @@ impl App {
 
     /// More goes in with the next message. An editor that has to be laid out first
     /// asks for it itself: see [`ui::fill::filling`].
-    fn keep_filling(&mut self, target: FillTarget) {
+    pub(super) fn keep_filling(&mut self, target: FillTarget) {
         let fill = match target {
             FillTarget::Sql(tab) => match self.tab(tab).map(|t| &t.kind) {
                 Some(TabKind::Sql(s)) => s.fill.as_deref(),
@@ -64,6 +64,10 @@ impl App {
                 Some(TabKind::Structure(s)) => s.ddl_fill.as_ref(),
                 _ => None,
             },
+            FillTarget::RowField(i) => {
+                let next = self.row_editor.as_ref().and_then(RowEditor::next_fill);
+                next.filter(|(next, _)| *next == i).map(|(_, fill)| fill)
+            }
         };
         if let Some(fill) = fill.filter(|fill| !fill.waits()) {
             let go_on = Message::GoOnFilling(target, fill.id().clone());
@@ -96,6 +100,10 @@ impl App {
                         s.ddl_fill = None;
                     }
                 }
+            }
+            FillTarget::RowField(i) => {
+                // It says itself which field is next.
+                return self.row_editor_message(RowEditorMessage::GoOnFilling(i, id.clone()));
             }
         }
         self.keep_filling(target);

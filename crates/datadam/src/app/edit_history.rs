@@ -13,7 +13,7 @@ use crate::ui::highlight::Colours;
 const MAX_STEPS: usize = 200;
 
 /// The most lines that one edit may move in the editor: about 1.5 ms.
-const MAX_MOVED: usize = 500_000;
+pub const MAX_MOVED: usize = 500_000;
 
 /// What was edited in one text editor. Only sees what goes through
 /// [`EditHistory::perform`]. Large text follows in the editor in pieces: while a
@@ -141,24 +141,16 @@ impl EditHistory {
     /// Whether the editor would have to move many lines to put `with` over its
     /// selection. Also when it would have to take many colours away.
     fn takes_long_in(&self, content: &Content, with: &str) -> bool {
-        let cursor = content.cursor();
-        let (a, b) = (cursor.position, cursor.selection.unwrap_or(cursor.position));
-        self.takes_long(
-            a.line.abs_diff(b.line),
-            with,
-            content.line_count() - 1 - a.line.max(b.line),
-        )
+        lines_moved_in(content, with) > self.max_moved || self.fades(with)
     }
 
     /// The same for `with` in the place of so many lines, before so many others.
     fn takes_long(&self, removed: usize, with: &str, after: usize) -> bool {
-        // The editor removes and inserts lines one by one, and moves those after
-        // them each time. It moves what it removes once more. To move one line is
-        // what an Enter does.
-        let changed = removed + endings(with);
-        let moved = changed * after + removed * removed;
-        let fades = with.len() > PER_UPDATE && self.colours != Colours::Off;
-        (changed > 1 && moved > self.max_moved) || fades
+        lines_moved(removed, with, after) > self.max_moved || self.fades(with)
+    }
+
+    fn fades(&self, with: &str) -> bool {
+        with.len() > PER_UPDATE && self.colours != Colours::Off
     }
 
     /// Like [`EditHistory::perform`], but with the text in an empty editor.
@@ -387,6 +379,30 @@ impl Step {
     }
 }
 
+/// How many lines the editor moves to put `with` over its selection.
+pub fn lines_moved_in(content: &Content, with: &str) -> usize {
+    let cursor = content.cursor();
+    let (a, b) = (cursor.position, cursor.selection.unwrap_or(cursor.position));
+    lines_moved(
+        a.line.abs_diff(b.line),
+        with,
+        content.line_count() - 1 - a.line.max(b.line),
+    )
+}
+
+/// The same for `with` in the place of so many lines, before so many others.
+fn lines_moved(removed: usize, with: &str, after: usize) -> usize {
+    // The editor removes and inserts lines one by one, and moves those after
+    // them each time. It moves what it removes once more. To move one line is
+    // what an Enter does.
+    let changed = removed + endings(with);
+    if changed > 1 {
+        changed * after + removed * removed
+    } else {
+        0
+    }
+}
+
 fn kind(edit: &Edit) -> Kind {
     match edit {
         Edit::Insert(_) => Kind::Typing,
@@ -437,7 +453,7 @@ fn in_ending(text: &str, at: usize) -> bool {
 
 /// What the edit puts in the place of the selection. `None` for one that does
 /// something else, or nothing.
-fn inserts(edit: &Edit) -> Option<Cow<'_, str>> {
+pub fn inserts(edit: &Edit) -> Option<Cow<'_, str>> {
     match edit {
         Edit::Paste(text) => Some(text.as_str().into()),
         Edit::Enter => Some("\n".into()),

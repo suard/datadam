@@ -13,7 +13,7 @@ use iced::widget::text_editor::{Action, Content, Edit};
 pub const PIECE: usize = 16 * 1024;
 /// The most lines that go in with one edit: each moves those of the same edit.
 const PIECE_LINES: usize = 64;
-/// The most bytes that go in within one `update`.
+/// The most bytes that go in within one `update`, except for a [`LONG_LINE`].
 pub const PER_UPDATE: usize = 256 * 1024;
 /// The most lines that go in within one `update`.
 pub const LINES_PER_UPDATE: usize = 4 * 1024;
@@ -22,6 +22,36 @@ pub const LINES_PER_UPDATE: usize = 4 * 1024;
 pub const AT_ONCE: usize = 4 * 1024;
 /// The same in lines, which is more than what is in view.
 const LINES_AT_ONCE: usize = 128;
+/// From this many bytes on a line goes in as a whole: iced lays out all of a line
+/// again whenever it gets longer.
+const LONG_LINE: usize = 64 * 1024;
+
+/// How much may still go in within this `update`, over all editors together.
+pub struct Room {
+    bytes: usize,
+    lines: usize,
+}
+
+impl Room {
+    /// For editors that were never laid out.
+    pub fn at_once() -> Self {
+        Self {
+            bytes: AT_ONCE,
+            lines: LINES_AT_ONCE,
+        }
+    }
+
+    pub fn per_update() -> Self {
+        Self {
+            bytes: PER_UPDATE,
+            lines: LINES_PER_UPDATE,
+        }
+    }
+
+    pub fn is_used(&self) -> bool {
+        self.bytes == 0 || self.lines == 0
+    }
+}
 
 /// Text that is still going into an editor. The cursor of the editor is where it
 /// goes on, so nothing may move that or change the text meanwhile.
@@ -69,13 +99,18 @@ impl Then {
 
 /// Puts `text` over the selection. `None`: complete.
 pub fn fill(content: &mut Content, text: Arc<String>, then: Then) -> Option<Fill> {
-    start(content, text, then, PER_UPDATE, LINES_PER_UPDATE)
+    start(content, text, then, &mut Room::per_update(), false)
 }
 
 /// A new editor with `text`, and the cursor at its start.
 pub fn filled(text: &str) -> (Content, Option<Fill>) {
+    filled_within(Arc::new(text.into()), &mut Room::at_once())
+}
+
+/// The same for one of several new editors, which share the `room`.
+pub fn filled_within(text: Arc<String>, room: &mut Room) -> (Content, Option<Fill>) {
     let mut content = Content::new();
-    let fill = start_new(&mut content, Arc::new(text.into()), Then::Start);
+    let fill = start(&mut content, text, Then::Start, room, true);
     (content, fill)
 }
 
@@ -83,22 +118,16 @@ pub fn filled(text: &str) -> (Content, Option<Fill>) {
 /// gives the old one: to free it can take long.
 pub fn refill(content: &mut Content, text: Arc<String>, then: Then) -> (Content, Option<Fill>) {
     let old = std::mem::take(content);
-    let fill = start_new(content, text, then);
+    let fill = start(content, text, then, &mut Room::at_once(), true);
     (old, fill)
-}
-
-fn start_new(content: &mut Content, text: Arc<String>, then: Then) -> Option<Fill> {
-    let mut fill = start(content, text, then, AT_ONCE, LINES_AT_ONCE)?;
-    fill.waits = true;
-    Some(fill)
 }
 
 fn start(
     content: &mut Content,
     text: Arc<String>,
     then: Then,
-    bytes: usize,
-    lines: usize,
+    room: &mut Room,
+    waits: bool,
 ) -> Option<Fill> {
     let mut fill = Fill {
         text,
@@ -107,7 +136,7 @@ fn start(
         position: None,
         selection: None,
         id: Id::unique(),
-        waits: false,
+        waits,
     };
     // First what was selected goes, so that the cursor is where the text starts.
     let selected = content.cursor().selection.is_some();
@@ -118,14 +147,24 @@ fn start(
         paste("")
     }));
     fill.find_offsets(content);
-    (!fill.put(content, bytes, lines)).then_some(fill)
+    (!fill.put(content, room)).then_some(fill)
 }
 
 impl Fill {
     /// Says whether it is complete.
     pub fn go_on(&mut self, content: &mut Content) -> bool {
+        self.go_on_within(content, &mut Room::per_update())
+    }
+
+    /// The same for one of several editors, which share the `room`.
+    pub fn go_on_within(&mut self, content: &mut Content, room: &mut Room) -> bool {
         self.waits = false;
-        self.put(content, PER_UPDATE, LINES_PER_UPDATE)
+        self.put(content, room)
+    }
+
+    /// What is in the editor by now.
+    pub fn done(&self) -> &str {
+        &self.text[..self.done]
     }
 
     /// What is not in the editor yet.
@@ -143,19 +182,25 @@ impl Fill {
         self.waits
     }
 
-    fn put(&mut self, content: &mut Content, mut bytes: usize, mut lines: usize) -> bool {
+    fn put(&mut self, content: &mut Content, room: &mut Room) -> bool {
         let first = content.cursor().position;
-        while lines > 0 {
-            let end = self.next_piece(bytes);
+        while room.lines > 0 {
+            let end = self.next_piece(room.bytes);
             if end == 0 {
                 break;
             }
             let piece = &self.rest()[..end];
-            lines = lines.saturating_sub(endings(piece));
-            bytes -= end;
-            content.perform(Action::Edit(paste(piece)));
-            self.done += end;
-            self.find_offsets(content);
+            room.lines = room.lines.saturating_sub(endings(piece));
+            room.bytes -= end;
+            self.put_piece(content, end);
+        }
+        while !self.waits && self.is_in_long_line() {
+            let end = self.rest().find(['\n', '\r']);
+            let end = self.until_offset(end.unwrap_or(self.rest().len()));
+            if end == 0 {
+                break;
+            }
+            self.put_piece(content, end);
         }
         // iced only remembers where the last edit was, and colours from there on.
         let here = content.cursor().position;
@@ -169,8 +214,25 @@ impl Fill {
         complete
     }
 
+    fn put_piece(&mut self, content: &mut Content, end: usize) {
+        content.perform(Action::Edit(paste(&self.rest()[..end])));
+        self.done += end;
+        self.find_offsets(content);
+    }
+
+    fn is_in_long_line(&self) -> bool {
+        let before = self.done.checked_sub(LONG_LINE);
+        before.is_some_and(|start| endings(&self.text.as_bytes()[start..self.done]) == 0)
+    }
+
     fn next_piece(&self, bytes: usize) -> usize {
-        let mut rest = self.rest();
+        let end = self.until_offset(self.rest().len());
+        cut(&self.rest()[..end], bytes.min(PIECE))
+    }
+
+    /// Where a piece of at most `end` bytes has to stop.
+    fn until_offset(&self, end: usize) -> usize {
+        let mut rest = &self.rest()[..end];
         // A piece ends where the cursor will go, also between "\r" and "\n": then the
         // editor tells where that is, and has a line there as the user saw it.
         if let Then::Offsets {
@@ -185,7 +247,7 @@ impl Fill {
                 }
             }
         }
-        cut(rest, bytes.min(PIECE))
+        rest.len()
     }
 
     fn find_offsets(&mut self, content: &Content) {
@@ -221,7 +283,8 @@ pub fn filling<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let waits = fill.filter(|fill| fill.waits()).map(Fill::id);
     // Always there: an editor that gets another place in the tree loses its focus.
-    let editor = sensor(editor).key(waits.cloned());
+    // Also for one that has to be scrolled to: it is laid out like the others.
+    let editor = sensor(editor).key(waits.cloned()).anticipate(f32::INFINITY);
     match waits {
         Some(id) => {
             let go_on = go_on(id.clone());
@@ -243,8 +306,9 @@ fn move_to(content: &mut Content, position: Position) {
 }
 
 /// How many lines end in `text`. Too many when some end with two characters.
-pub fn endings(text: &str) -> usize {
-    let count = |ending: u8| text.bytes().filter(|b| *b == ending).count();
+pub fn endings(text: impl AsRef<[u8]>) -> usize {
+    let text = text.as_ref();
+    let count = |ending: u8| text.iter().filter(|b| **b == ending).count();
     count(b'\n') + count(b'\r')
 }
 
@@ -401,6 +465,46 @@ mod tests {
         let sizes = fill_up(&mut content, fill);
         assert_eq!(sizes.len(), 3, "{sizes:?}");
         assert!(content.text() == text);
+    }
+
+    /// It would be laid out as a whole after each `update`.
+    #[test]
+    fn a_long_line_goes_in_as_a_whole() {
+        let line = "é".repeat(2 * PER_UPDATE);
+        let text = format!("a\n{line}\r\nb");
+        let (mut content, fill) = filled(&text);
+        let sizes = fill_up(&mut content, fill);
+        assert_eq!(sizes[0], AT_ONCE);
+        assert!(sizes.len() <= 3, "{sizes:?}");
+        assert!(content.text() == text);
+
+        // The cursor can go within it.
+        let mut content = Content::new();
+        let then = Then::Offsets {
+            position: 2 + 2 * PER_UPDATE,
+            selection: Some(4),
+        };
+        let fill = super::fill(&mut content, Arc::new(text.clone()), then);
+        fill_up(&mut content, fill);
+        assert!(content.text() == text);
+        let at = |column| Position { line: 1, column };
+        assert_eq!(content.cursor().position, at(2 * PER_UPDATE));
+        assert_eq!(content.cursor().selection, Some(at(2)));
+    }
+
+    #[test]
+    fn editors_share_the_room() {
+        let text = Arc::new("x".repeat(AT_ONCE / 2 + 1));
+        let mut room = Room::at_once();
+        let (_, first) = filled_within(text.clone(), &mut room);
+        let (mut content, second) = filled_within(text.clone(), &mut room);
+        assert!(first.is_none() && room.is_used());
+        assert_eq!(content.text().len(), AT_ONCE / 2 - 1);
+        let mut second = second.expect("no room for all");
+        assert_eq!(second.done(), content.text());
+        assert!(second.waits());
+        assert!(second.go_on_within(&mut content, &mut Room::per_update()));
+        assert!(content.text() == *text);
     }
 
     #[test]

@@ -57,6 +57,8 @@ pub struct LoadedExport {
 pub enum FillTarget {
     Sql(TabId),
     Ddl(TabId),
+    /// The field of this column in the row editor.
+    RowField(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +77,11 @@ pub enum Message {
         conn: ConnId,
         /// [`App::settings_number`] when it was asked.
         asked_with: u64,
+        response: Response,
+    },
+    /// The answer to asking for the row with this key, for the row editor.
+    RowAnswered {
+        key: RowKey,
         response: Response,
     },
     /// The answer to a change of a row.

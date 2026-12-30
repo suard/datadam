@@ -60,7 +60,7 @@ impl App {
         } else if let Some(editor) = &mut self.row_editor {
             // The date picker closes first; the dialog stays.
             if !editor.close_picker() && !matches!(editor.status, Status::Saving) {
-                self.row_editor = None;
+                self.close_row_editor();
             }
         } else if self.dialog.is_some() {
             self.dialog = None;

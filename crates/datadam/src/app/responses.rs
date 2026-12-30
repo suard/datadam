@@ -34,6 +34,16 @@ impl App {
         }
     }
 
+    pub(super) fn row_answered(&mut self, key: &RowKey, response: Response) -> Task<Message> {
+        // By now the dialog can be closed, or open for another row of the same tab.
+        let editor = self.row_editor.as_ref();
+        if editor.is_some_and(|e| e.fetch_key() == Some(key)) {
+            return self.on_response(response);
+        }
+        self.worker.free(response);
+        Task::none()
+    }
+
     fn edit_done(&mut self, label: &str, tab: TabId, edit: &RowEdit, result: Result<u64, String>) {
         let now = self.motion.now;
         let was_delete = matches!(edit, RowEdit::Delete { .. });
@@ -45,7 +55,7 @@ impl App {
                     self.confirm_delete = None;
                     self.deleting = false;
                 } else if self.row_editor.as_ref().is_some_and(|e| e.tab == tab) {
-                    self.row_editor = None;
+                    self.close_row_editor();
                 }
                 self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
                 self.handle_action(Action::ReloadData(tab));

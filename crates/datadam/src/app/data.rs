@@ -53,6 +53,9 @@ impl App {
         let Some(editor) = &mut self.row_editor else {
             return Task::none();
         };
+        let before = editor.next_fill().map(|(_, fill)| fill.id().clone());
+        let goes_on =
+            matches!(&msg, RowEditorMessage::GoOnFilling(_, id) if Some(id) == before.as_ref());
         let had_picker = editor.picker().is_some();
         let action = editor.update(msg);
         if !had_picker && editor.picker().is_some() {
@@ -64,7 +67,7 @@ impl App {
         };
         match action {
             RowEditorAction::None => {}
-            RowEditorAction::Cancel => self.row_editor = None,
+            RowEditorAction::Cancel => self.close_row_editor(),
             RowEditorAction::Save(edit) => {
                 let tab = editor.tab;
                 if let Some(conn) = self.tab(tab).map(|t| t.conn) {
@@ -72,7 +75,25 @@ impl App {
                 }
             }
         }
+        let Some(editor) = &mut self.row_editor else {
+            return Task::none();
+        };
+        for old in editor.old.drain(..) {
+            self.worker.free(old);
+        }
+        // Not after every message: the next piece can be on its way already.
+        if let Some((i, fill)) = editor.next_fill()
+            && (goes_on || Some(fill.id()) != before.as_ref())
+        {
+            self.keep_filling(FillTarget::RowField(i));
+        }
         Task::none()
+    }
+
+    pub(super) fn close_row_editor(&mut self) {
+        if let Some(editor) = self.row_editor.take() {
+            self.worker.free(editor);
+        }
     }
 
     pub(super) fn delete_confirmed(&mut self) -> Task<Message> {
@@ -272,6 +293,7 @@ impl App {
             };
             self.dispatch(conn, req);
         }
+        self.close_row_editor();
         self.row_editor = Some(editor);
         self.row_editor_opened = Some(self.motion.now);
         self.menu = None;

@@ -78,6 +78,11 @@ first, and an update to this file.
    (`EditHistory::text`, or the structure for the DDL), not from the editor. An edit
    that would move many lines starts from an empty editor (`EditHistory::takes_long`).
    SQL above `COLOURED` bytes has no colours.
+   The fields of the row editor share those limits (`Room`), and Save waits until all are
+   complete. What it writes comes from the whole fields (`RowEditor::edit`). The SQL that it
+   shows has long values cut short, so the `RowEdit` for that never leaves `make_preview`.
+   The answer with a row comes with its key (`Message::RowAnswered`): the dialog can be open
+   for another row by then.
    Nor does `update` split or judge the SQL that the user runs: a script can be
    megabytes long. Run sends the text to the worker (`Request::Analyse`), which
    picks what runs and gives back a `Script`: the text, and per statement what the
@@ -128,6 +133,7 @@ first, and an update to this file.
 | add a setting | a field with a default on `Settings` in `domain/update.rs`; an older `settings.json` lacks it |
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect`; `domain/script.rs` keeps the answers per statement |
 | change what is refused or asked before a run | `usecase/run.rs` in `datadam-core`; when that is decided, and what can happen meanwhile, is in `app/query.rs` |
+| change what the row editor shows or saves | `ui/row_editor.rs` in `crates/datadam/src/`; which columns are written is in `usecase/rows.rs` in `datadam-core` |
 | put text in an editor, or change how an edit or undo does | `ui/fill.rs` and `app/edit_history.rs` in `crates/datadam/src/` |
 | change what the SQL editor suggests | `usecase/complete/` in `datadam-core`; the popup is `app/completion.rs` and `ui/completion.rs` in `crates/datadam/src/` |
 | add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector` (`datadam-worker`), and an icon of our own in `ui/driver_icon.rs` |

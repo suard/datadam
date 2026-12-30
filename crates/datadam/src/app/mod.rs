@@ -70,7 +70,7 @@ mod actions;
 mod completion;
 mod connections;
 mod data;
-mod edit_history;
+pub(crate) mod edit_history;
 mod exporting;
 mod grid;
 mod history;
@@ -418,6 +418,7 @@ impl App {
                 asked_with,
                 response,
             } => self.structure_answered(conn, asked_with, response),
+            Message::RowAnswered { key, response } => self.row_answered(&key, response),
             Message::EditAnswered { label, response } => self.edit_answered(label, response),
             Message::PasswordAnswered {
                 number,
