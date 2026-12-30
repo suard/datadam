@@ -13,8 +13,13 @@ use datadam_core::ports::SecretStore;
 
 const SERVICE: &str = "dev.datadam.datadam";
 
+/// The name of the item with the password of one connection.
+pub(crate) fn account(id: ConnId) -> String {
+    format!("connection-{id}")
+}
+
 fn entry(id: ConnId) -> Result<Entry, SecretError> {
-    Entry::new(SERVICE, &format!("connection-{id}")).map_err(describe)
+    Entry::new(SERVICE, &account(id)).map_err(describe)
 }
 
 /// Converts a keychain error at the port.

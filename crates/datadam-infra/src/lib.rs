@@ -13,6 +13,7 @@ pub mod keychain;
 #[cfg(target_os = "macos")]
 pub mod mac_app;
 mod password_file;
+pub mod password_store;
 mod private_file;
 pub mod releases;
 pub mod settings_file;
@@ -24,6 +25,7 @@ pub use config_file::FileConfigStore;
 pub use keychain::KeyringStore;
 #[cfg(target_os = "macos")]
 pub use mac_app::MacInstaller as SystemInstaller;
+pub use password_store::EncryptedStore;
 pub use releases::GitHubReleases;
 pub use settings_file::FileSettingsStore;
 #[cfg(not(target_os = "macos"))]
