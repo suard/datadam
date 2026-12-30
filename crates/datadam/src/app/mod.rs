@@ -10,7 +10,7 @@
 //! - `navigator`: the tree on the left
 //! - `connections`: connecting, passwords, the connection dialog
 //! - `connector`: the adapter that fits a connection's type
-//! - `query`: the SQL editor; `data`: the data viewer and row edits;
+//! - `query`: the SQL editor; `edit_history`: undo and redo in it; `data`: the data viewer and row edits;
 //!   `structure`: the Structure tab; `grid`: the result grid
 //! - `row_graph`: the drawing of a row and the rows related to it
 //! - `history`: the back and forward buttons of the mouse
@@ -64,6 +64,7 @@ mod actions;
 mod connections;
 pub mod connector;
 mod data;
+mod edit_history;
 mod exporting;
 mod grid;
 mod history;
@@ -425,6 +426,7 @@ impl App {
             Message::Toggle(node) => self.on_toggle(node),
             Message::Select(node) => self.on_select(node),
             Message::Editor(tab, action) => self.editor_action(tab, action),
+            Message::UndoEdit { tab, redo } => self.undo_edit(tab, redo),
             Message::Ddl(tab, action) => self.ddl_action(tab, action),
             Message::Run { tab, script } => self.run_sql(tab, script),
             Message::RunActive { script } => match self.active_tab {

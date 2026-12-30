@@ -27,22 +27,7 @@ pub(super) fn sql_to_run(
 
 /// Byte offset of the editor cursor in `editor.text()`.
 pub(super) fn cursor_offset(editor: &text_editor::Content) -> usize {
-    use iced::advanced::text::editor::LineEnding;
-
-    let position = editor.cursor().position;
-    let mut offset = 0;
-    for (i, line) in editor.lines().enumerate() {
-        if i == position.line {
-            return offset + position.column.min(line.text.len());
-        }
-        let ending = if line.ending == LineEnding::None {
-            LineEnding::default()
-        } else {
-            line.ending
-        };
-        offset += line.text.len() + ending.as_str().len();
-    }
-    offset
+    edit_history::offset_of(editor, editor.cursor().position)
 }
 
 impl App {
@@ -56,7 +41,22 @@ impl App {
             ..
         }) = self.tab_mut(tab)
         {
-            s.editor.perform(action);
+            s.history.perform(&mut s.editor, action);
+        }
+        Task::none()
+    }
+
+    pub(super) fn undo_edit(&mut self, tab: TabId, redo: bool) -> Task<Message> {
+        if let Some(Tab {
+            kind: TabKind::Sql(s),
+            ..
+        }) = self.tab_mut(tab)
+        {
+            if redo {
+                s.history.redo(&mut s.editor);
+            } else {
+                s.history.undo(&mut s.editor);
+            }
         }
         Task::none()
     }

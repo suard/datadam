@@ -111,6 +111,11 @@ pub enum Message {
     Toggle(Node),
     Select(Node),
     Editor(TabId, text_editor::Action),
+    /// Undo (or redo) the last edit in a tab's SQL editor.
+    UndoEdit {
+        tab: TabId,
+        redo: bool,
+    },
     Ddl(TabId, text_editor::Action),
     Run {
         tab: TabId,

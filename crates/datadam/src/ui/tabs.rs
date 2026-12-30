@@ -310,10 +310,22 @@ fn editor_binding(id: TabId, press: KeyPress) -> Option<Binding<Message>> {
             script: press.modifiers.shift(),
         }));
     }
+    // iced asks for every key press, also while the editor has no focus.
+    let focused = matches!(press.status, text_editor::Status::Focused { .. });
+    if focused && press.modifiers.command() && !press.modifiers.alt() {
+        let shift = press.modifiers.shift();
+        let redo = match press.key.to_latin(press.physical_key) {
+            Some('z') => Some(shift),
+            Some('y') if !shift => Some(true),
+            _ => None,
+        };
+        if let Some(redo) = redo {
+            return Some(Binding::Custom(Message::UndoEdit { tab: id, redo }));
+        }
+    }
     if press.key == Key::Named(key::Named::Tab) {
-        // Tab indents; Shift+Tab, and Tab while the editor has no focus (iced
-        // asks for every key press), are left to the app, which moves the pane.
-        let focused = matches!(press.status, text_editor::Status::Focused { .. });
+        // Tab indents; Shift+Tab, and Tab while the editor has no focus, are
+        // left to the app, which moves the pane.
         return (focused && press.modifiers.is_empty())
             .then(|| Binding::Sequence(vec![Binding::Insert(' '); 4]));
     }

@@ -67,11 +67,13 @@ impl App {
                     a: Box::new(Configuration::Pane(SqlPane::Editor)),
                     b: Box::new(Configuration::Pane(SqlPane::Results)),
                 });
+                let editor = text_editor::Content::with_text(&sql);
                 self.open_tab(
                     conn,
                     "SQL".into(),
                     TabKind::Sql(SqlTab {
-                        editor: text_editor::Content::with_text(&sql),
+                        history: edit_history::EditHistory::new(&editor),
+                        editor,
                         database,
                         max_rows: DEFAULT_MAX_ROWS.to_string(),
                         split,

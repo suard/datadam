@@ -234,6 +234,8 @@ pub enum SqlPane {
 
 pub struct SqlTab {
     pub editor: text_editor::Content,
+    /// What was edited in `editor`, to undo it.
+    pub(super) history: edit_history::EditHistory,
     pub database: Option<String>,
     pub max_rows: String,
     /// Split between the editor (top) and the results (bottom).

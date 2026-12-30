@@ -116,6 +116,7 @@ page, put it in Applications, and do step 3 as well.
   row limit.
   - `Ctrl+Enter`: the selection, or else the statement under the cursor (like DBeaver)
   - `Ctrl+Shift+Enter`: the whole script; each statement gets its own result tab
+  - `Cmd/Ctrl+Z` undoes, word by word; `Cmd/Ctrl+Shift+Z` or `Cmd/Ctrl+Y` does it again
   - **Transactions per tab**: every SQL tab has its own database session. In *Manual commit*
     (the default, toggle in the toolbar) the first run that changes data opens a
     transaction; the toolbar then shows *Uncommitted: N* with Commit and Rollback. Reads
