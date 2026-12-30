@@ -58,7 +58,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
             MainPane::Log => log_pane(app),
         };
         let active = kind == &MainPane::Navigator && app.active_pane() == ActivePane::Navigator;
-        pane_grid::Content::new(container(body).padding(6).width(Fill).height(Fill)).style(
+        let mut padding = iced::Padding::new(6.0);
+        if kind == &MainPane::Center && !app.tabs.is_empty() {
+            // The scrollbar of the tabs is right below the border.
+            padding.top = 1.0;
+        }
+        pane_grid::Content::new(container(body).padding(padding).width(Fill).height(Fill)).style(
             if active {
                 style::pane_active
             } else {
@@ -201,7 +206,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
         let at = app.tabs.iter().position(|t| t.id == id)?;
         Some((at, id))
     });
-    let tab_bar = tab_strip::tab_strip(tabs.collect(), active);
+    let tab_bar = tab_strip::tab_strip(tabs.collect(), active, app.motion.enabled);
 
     let (bar, content) = match app.active_tab.and_then(|id| app.tab(id)) {
         Some(tab) => (

@@ -5,6 +5,8 @@ mod window;
 
 use datadam::app::{Action, App, Message};
 use datadam_core::domain::{ConnectionConfig, DriverKind};
+use std::time::{Duration, Instant};
+
 use iced::{Event, Point, Rectangle, Theme, mouse};
 use window::Window;
 
@@ -41,23 +43,28 @@ fn seen(window: &mut Window, at: usize) -> Option<Rectangle> {
     window.visible(&title)
 }
 
-/// The strip with the scrollbar, which starts 6 px above the tabs.
+/// The strip with the scrollbar, which starts right below the border of the pane.
 fn strip(window: &mut Window) -> Rectangle {
     let last = window.app.tabs.len() - 1;
     let at = (0..=last).find_map(|i| seen(window, i)).expect("a tab");
     let line = window.visible("Log").expect("the log");
-    let top = 32.0 + 6.0;
-    assert!(at.y > top + 6.0, "the tabs are below the strip");
+    let top = 32.0 + 1.0;
+    assert!(at.y > top + 7.0, "the tabs are below the strip");
     Rectangle::new(
         Point::new(line.x, top),
-        iced::Size::new(window.size.width - line.x - 6.0, 6.0),
+        iced::Size::new(window.size.width - line.x - 6.0, 7.0),
     )
 }
 
 /// Where the thumb starts and ends, in points.
 fn thumb(window: &mut Window, theme: &Theme) -> Option<(f32, f32)> {
+    thumb_at(window, theme, Instant::now()).map(|(start, end, _)| (start, end))
+}
+
+/// The same in the frame at `now`, with the colour.
+fn thumb_at(window: &mut Window, theme: &Theme, now: Instant) -> Option<(f32, f32, [u8; 3])> {
     let strip = strip(window);
-    let pixels = window.pixels(theme, 1.0);
+    let pixels = window.pixels_at(theme, 1.0, now);
     let row = |y: f32| {
         pixels.part(Rectangle {
             y: strip.y + y,
@@ -71,7 +78,8 @@ fn thumb(window: &mut Window, theme: &Theme) -> Option<(f32, f32)> {
     let row = row(0.0);
     let first = row.iter().position(drawn)?;
     let last = row.iter().rposition(drawn)?;
-    Some((strip.x + first as f32, strip.x + last as f32 + 1.0))
+    let color = row[(first + last) / 2];
+    Some((strip.x + first as f32, strip.x + last as f32 + 1.0, color))
 }
 
 fn wheel(window: &mut Window, lines: f32) {
@@ -93,8 +101,11 @@ fn activate(window: &mut Window, at: usize) {
 #[test]
 fn the_scrollbar_is_there_only_when_the_tabs_do_not_fit() {
     for theme in THEMES {
-        assert_eq!(thumb(&mut window(2), &theme), None);
+        let mut few = window(2);
+        over_tabs(&mut few);
+        assert_eq!(thumb(&mut few, &theme), None);
         let mut many = window(12);
+        over_tabs(&mut many);
         let (start, end) = thumb(&mut many, &theme).expect("a scrollbar");
         let strip = strip(&mut many);
         assert!(start > strip.x + 50.0, "at the end: {start}");
@@ -165,7 +176,7 @@ fn an_end_fades_when_there_are_more_tabs_behind_it() {
         // In the active tab, which is filled, so that a fade shows on it.
         let ends = |window: &mut Window| {
             let pixels = window.pixels(&theme, 1.0);
-            let y = strip.y as usize + 10;
+            let y = strip.y as usize + 12;
             let right = (strip.x + strip.width) as usize;
             let at = |x| pixels.at(x, y);
             let left = strip.x as usize;
@@ -212,4 +223,50 @@ fn the_close_button_is_muted_until_the_mouse_is_over_the_tab() {
     let title = title(&window, 0);
     window.hover(&title);
     assert!(darkest(&mut window) + 40 < muted);
+}
+
+const AWAY: Point = Point::new(600.0, 400.0);
+
+/// Whether the scrollbar is there, this long after `start`.
+fn there(window: &mut Window, start: Instant, ms: u64) -> Option<[u8; 3]> {
+    let at = start + Duration::from_millis(ms);
+    thumb_at(window, &Theme::Light, at).map(|(.., color)| color)
+}
+
+#[test]
+fn the_scrollbar_fades_in_and_out_with_the_mouse() {
+    let mut window = window(12);
+    window.app.motion.enabled = true;
+    let start = Instant::now();
+    window.move_to(AWAY);
+    // Opening the last tab scrolled.
+    there(&mut window, start, 0);
+    there(&mut window, start, 2000);
+    assert_eq!(there(&mut window, start, 3000), None);
+
+    over_tabs(&mut window);
+    assert_eq!(there(&mut window, start, 4000), None, "not at once");
+    let half = there(&mut window, start, 4100).expect("on its way");
+    let full = there(&mut window, start, 4300).expect("in view");
+    assert!(half[0] > full[0], "{half:?} {full:?}");
+    assert_eq!(there(&mut window, start, 9000), Some(full), "it stays");
+
+    window.move_to(AWAY);
+    there(&mut window, start, 10_000);
+    let half = there(&mut window, start, 10_100).expect("on its way");
+    assert!(half[0] > full[0]);
+    assert_eq!(there(&mut window, start, 10_300), None);
+}
+
+#[test]
+fn the_scrollbar_shows_for_a_moment_when_the_tabs_scroll() {
+    let mut window = window(12);
+    window.move_to(AWAY);
+    let start = Instant::now();
+    there(&mut window, start, 0);
+    assert_eq!(there(&mut window, start, 2000), None);
+    activate(&mut window, 0);
+    assert!(there(&mut window, start, 3000).is_some());
+    assert!(there(&mut window, start, 3900).is_some());
+    assert_eq!(there(&mut window, start, 4100), None);
 }

@@ -9,8 +9,12 @@ in PhpStorm.
 
 ## Design
 
-- A scrollbar of 2 px in a strip of its own above the tabs, only when they do not fit. It can be
-  dragged; the whole strip (6 px) takes the mouse. The strip is always there, so nothing shifts.
+- A scrollbar of 2 px at the top of the pane, above the tabs, only when they do not fit. It can be
+  dragged; the whole strip above the tabs (7 px) takes the mouse. The strip is always there, so
+  nothing shifts.
+- The scrollbar fades in while the mouse is over the tab bar or the tabs scroll, and fades out after
+  that: at once when the mouse leaves, and a second after scrolling without the mouse there. With
+  animations off it comes and goes without a fade.
 - A fade of 24 px at an end behind which there are more tabs.
 - Tabs that are not active have no border. The active one looks as before.
 - The mouse wheel scrolls the tabs, without Shift.
