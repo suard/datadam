@@ -1,6 +1,6 @@
 # Nothing heavy on the UI thread
 
-Status: complete, waiting for the human's approval. The human chose approach B. Decisions marked
+Status: approved by the human on 2026-12-30. The human chose approach B. Decisions marked
 **(call)** are the writer's proposal.
 
 ## Why
