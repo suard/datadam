@@ -10,7 +10,7 @@ use iced::{Alignment, Element, Fill};
 
 use crate::app::{
     Action, ActivePane, App, CompletionMessage, ConnState, ConnStatus, CopyTarget, CountState,
-    DataTab, DbChoice, Load, Message, OpenCompletion, QueryState, Sort, SqlPane, SqlTab,
+    DataTab, DbChoice, Doing, Load, Message, OpenCompletion, QueryState, Sort, SqlPane, SqlTab,
     StructureTab, StructureView, Tab, TabKind, loaded_before, outdated_reason,
 };
 use crate::ui::anim::{self, Motion};
@@ -189,7 +189,9 @@ fn sql_tab<'a>(
     t: &'a SqlTab,
     conn: Option<&'a ConnState>,
 ) -> Element<'a, Message> {
-    let busy = t.query.running;
+    let running = t.query.running;
+    // Loading more rows is not something the user asked for.
+    let busy = running && !matches!(t.query.doing, Doing::More);
     let motion = app.motion;
 
     let databases: Vec<DbChoice> = std::iter::once(DbChoice(None))
@@ -204,7 +206,7 @@ fn sql_tab<'a>(
     let mut toolbar = row![
         tooltip(
             button(busy_label(busy, "▶ Run", "Running…", motion)).on_press_maybe(
-                (!busy).then_some(Message::Run {
+                (!running).then_some(Message::Run {
                     tab: id,
                     script: false
                 })
@@ -215,7 +217,7 @@ fn sql_tab<'a>(
         tooltip(
             button("⏩ Script")
                 .style(style::secondary)
-                .on_press_maybe((!busy).then_some(Message::Run {
+                .on_press_maybe((!running).then_some(Message::Run {
                     tab: id,
                     script: true
                 })),
@@ -231,10 +233,6 @@ fn sql_tab<'a>(
             Message::SetDatabase(id, c)
         })
         .width(170),
-        text("Max rows:"),
-        text_input("", &t.max_rows)
-            .on_input(move |v| Message::MaxRows(id, v))
-            .width(90),
     ]
     .spacing(8)
     .height(32)
@@ -567,7 +565,7 @@ fn query_results<'a>(
     in_table: Option<u64>,
 ) -> Element<'a, Message> {
     let motion = app.motion;
-    if q.running {
+    if !q.shows_rows() {
         // A big, calm "working" panel, so it is obvious the query runs.
         let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
         let pulse = motion.pulse(1400);
@@ -616,6 +614,36 @@ fn query_results<'a>(
             .into();
     };
 
+    let with_grid = move |bar: iced::widget::Row<'a, Message>| -> Element<'a, Message> {
+        let bar = container(bar.height(28))
+            .padding([0, 6])
+            .width(Fill)
+            .style(style::flash(flash));
+
+        let links = app.links(id);
+        // The grid fades in and rises a few pixels.
+        let scroll = q.scroll;
+        let selection = app.selection_block(id);
+        let font = app.grid_font();
+        let grid = container(responsive(move |size| {
+            result_grid(
+                id,
+                rs,
+                scroll,
+                sort,
+                editable,
+                selection.clone(),
+                &links,
+                font,
+                size.width,
+            )
+        }))
+        .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
+        .style(style::fade_in(appear));
+
+        column![bar, grid].spacing(4).into()
+    };
+
     let mut bar = row![].spacing(8).align_y(Alignment::Center);
     if q.results.len() > 1 {
         let selected = q.selected.min(q.results.len() - 1);
@@ -631,11 +659,44 @@ fn query_results<'a>(
     }
     // The numbers count up from zero, which makes a fresh result stand out.
     let count = motion.progress(q.finished, 600);
+    if q.running {
+        let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
+        let doing = match &q.doing {
+            Doing::Export(rows) => {
+                let rows = rows.load(std::sync::atomic::Ordering::Relaxed);
+                format!("exporting all, {} so far", format::thousands(rows))
+            }
+            _ => "loading more".into(),
+        };
+        let bar = row![
+            anim::spinner(14.0, motion),
+            text(format!(
+                "First {} row(s)",
+                format::thousands(rs.rows.len() as u64)
+            ))
+            .font(style::BOLD),
+            text(format!("{doing}… {:.1} s", elapsed.as_secs_f32())).style(style::weak_text),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        return with_grid(bar);
+    }
     if rs.has_rows() {
-        let shown = (rs.rows.len() as f32 * count).round() as usize;
-        let mut status = format!("{shown} row(s)");
+        // A part does not count up: more of it comes while scrolling.
+        let count = if rs.truncated { 1.0 } else { count };
+        let shown = (rs.rows.len() as f32 * count).round() as u64;
+        let mut status = format!("{} row(s)", format::thousands(shown));
         if rs.truncated {
-            status.push_str(" (truncated — raise 'Max rows' or use LIMIT)");
+            status = format!("First {status}");
+            status.push_str(if q.grows() {
+                " · scroll for more"
+            } else if q.sort.is_some() {
+                " · only these are sorted, ORDER BY sorts all"
+            } else if q.results.len() > 1 {
+                " · run this statement alone for more"
+            } else {
+                ""
+            });
         }
         if let Some(n) = in_table {
             status.push_str(&format!(" · ≈ {} in table", format::thousands(n)));
@@ -657,33 +718,7 @@ fn query_results<'a>(
                 .on_press(Message::OpenExport(id)),
         );
     }
-    let bar = container(bar.height(28))
-        .padding([0, 6])
-        .width(Fill)
-        .style(style::flash(flash));
-
-    let links = app.links(id);
-    // The grid fades in and rises a few pixels.
-    let scroll = q.scroll;
-    let selection = app.selection_block(id);
-    let font = app.grid_font();
-    let grid = container(responsive(move |size| {
-        result_grid(
-            id,
-            rs,
-            scroll,
-            sort,
-            editable,
-            selection.clone(),
-            &links,
-            font,
-            size.width,
-        )
-    }))
-    .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
-    .style(style::fade_in(appear));
-
-    column![bar, grid].spacing(4).into()
+    with_grid(bar)
 }
 
 // ---------------------------------------------------------------------------

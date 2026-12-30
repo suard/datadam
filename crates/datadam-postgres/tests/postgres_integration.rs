@@ -19,10 +19,10 @@ use datadam_core::domain::failure::explain;
 use datadam_core::domain::sql;
 use datadam_core::domain::{
     Cell, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect, DriverKind, EditValue,
-    ForeignKey, ResultSet, RowEdit, RowKey, TableKind,
+    FirstRows, ForeignKey, ResultSet, RowEdit, RowKey, TableKind,
 };
-use datadam_core::error::DbError;
-use datadam_core::ports::{Connector, Database, Session};
+use datadam_core::error::{DbError, ExportError};
+use datadam_core::ports::{Connector, Database, RowSink, Session};
 use datadam_postgres::PgConnector;
 
 fn config() -> Option<ConnectionConfig> {
@@ -2025,4 +2025,75 @@ async fn mistakes_are_found_in_the_sql() {
         assert!(said.contains(tip), "{sql}: {said}");
     }
     drop_schema(&conn, S).await;
+}
+
+/// The server stops after the rows that are shown, and the result is
+/// otherwise that of the statement itself.
+#[tokio::test]
+async fn the_server_limits_the_rows() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PG_PORT not set — test skipped");
+        return;
+    };
+    let conn = PgConnector.connect(&cfg).await.expect("connect");
+    let session = conn.open_session().await.unwrap();
+    let run = async |sql: &str| {
+        let sets = session.execute(sql, None, 3).await;
+        sets.unwrap_or_else(|e| panic!("{sql}: {e}")).remove(0)
+    };
+    run("CREATE TEMP TABLE t AS SELECT g AS id FROM generate_series(1, 8) g").await;
+    for (sql, expect) in [
+        ("SELECT id FROM t ORDER BY id DESC -- last first", "8 7 6 +"),
+        ("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 3;", "4 5"),
+        ("SELECT id FROM t WHERE id < 4 ORDER BY 1", "1 2 3"),
+        (
+            "(SELECT 1) UNION ALL (SELECT 2) ORDER BY 1 DESC /* x */",
+            "2 1",
+        ),
+        ("WITH q AS (SELECT id FROM t) SELECT count(*) FROM q", "8"),
+        ("VALUES (1), (2)", "1 2"),
+        // Far more rows than fit, if the server went on.
+        (
+            "SELECT 1 FROM t a, t b, t c, t d, t e, t f, t g, t h, t i, t j, t k",
+            "1 1 1 +",
+        ),
+        ("SELECT id FROM t ORDER BY id FOR UPDATE", "1 2 3 +"),
+    ] {
+        let set = run(sql).await;
+        let mut found: Vec<String> = set.rows.iter().map(|r| shown(r)[0].clone()).collect();
+        if set.truncated {
+            found.push("+".into());
+        }
+        assert_eq!(found.join(" "), expect, "{sql}");
+        assert_eq!(set.affected_rows, 0, "{sql}");
+    }
+    // An export gets all of them, in parts, up to a LIMIT of its own.
+    struct Count(Vec<usize>);
+    impl RowSink for Count {
+        fn rows(&mut self, part: &ResultSet) -> Result<(), ExportError> {
+            assert_eq!(part.columns.len(), 1);
+            self.0.push(part.rows.len());
+            Ok(())
+        }
+    }
+    let mut count = Count(Vec::new());
+    let sql = "SELECT a.id FROM t a, t b, t c, t d LIMIT 2500;";
+    session.read_all(sql, None, &mut count).await.unwrap();
+    assert_eq!(count.0, [1000, 1000, 500]);
+    // The first ones are there to look at before the rest is in.
+    let first = FirstRows::default();
+    let sql = "SELECT a.id FROM t a, t b, t c, t d ORDER BY a.id; SELECT 1";
+    let sets = session.run(sql, None, 1000, &first).await.unwrap();
+    let early = first.take().expect("rows");
+    assert_eq!((early.columns.len(), early.rows.len()), (1, 200));
+    assert_eq!((sets[0].rows.len(), sets[0].truncated), (1000, true));
+    // Names that are there twice, and none at all.
+    let set = run("SELECT 1 AS a, 2 AS a, 'x', NULL, ROW(1, 2)").await;
+    let names: Vec<_> = set.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["a", "a", "?column?", "?column?", "row"]);
+    assert_eq!(shown(&set.rows[0])[..3], ["1", "2", "x"]);
+
+    let set = run("DELETE FROM t RETURNING id").await;
+    assert_eq!((set.rows.len(), set.affected_rows), (3, 8));
+    session.close().await.unwrap();
 }

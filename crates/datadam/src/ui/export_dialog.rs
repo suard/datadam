@@ -33,6 +33,8 @@ pub struct ExportDialog {
     pub file_stem: String,
     pub selection: Option<Block>,
     pub all: Block,
+    /// `all` is only what is loaded: the query is to run again for the rest.
+    pub whole: bool,
     /// `QueryState::generation` when the dialog opened: the blocks above are
     /// only valid while the tab still shows those rows.
     pub generation: u64,
@@ -59,6 +61,13 @@ pub enum ExportAction {
     Copy(String),
     /// Save the export; the string is the file name to suggest.
     Save(String),
+    /// The query has to run again for all its rows. Without a file name they go
+    /// to the clipboard.
+    Whole {
+        file_name: Option<String>,
+        format: Format,
+        options: Options,
+    },
     Cancel,
 }
 
@@ -85,11 +94,17 @@ impl ExportDialog {
             file_stem,
             selection,
             all: Block::all(rs),
+            whole: false,
             generation: 0,
             preview: text_editor::Content::new(),
         };
         dialog.refresh_preview(rs);
         dialog
+    }
+
+    pub fn set_whole(&mut self, whole: bool, rs: &ResultSet) {
+        self.whole = whole;
+        self.refresh_preview(rs);
     }
 
     /// The first rows only, so a big export stays fast.
@@ -101,9 +116,17 @@ impl ExportDialog {
         };
         let mut preview = export(rs, &head, self.format, &self.options());
         if block.rows.len() > PREVIEW_ROWS {
-            preview.push_str(&format!("… {} more rows", block.rows.len() - PREVIEW_ROWS));
+            preview.push_str(&if self.runs_again() {
+                "… and all other rows".to_string()
+            } else {
+                format!("… {} more rows", block.rows.len() - PREVIEW_ROWS)
+            });
         }
         self.preview = text_editor::Content::with_text(&preview);
+    }
+
+    fn runs_again(&self) -> bool {
+        self.whole && self.scope == Scope::All
     }
 
     /// What to export, from the result the dialog was opened for.
@@ -135,6 +158,14 @@ impl ExportDialog {
                 }
                 return ExportAction::None;
             }
+            ExportMessage::Copy | ExportMessage::Save if self.runs_again() => {
+                let file = format!("{}.{}", self.file_stem, self.format.extension());
+                return ExportAction::Whole {
+                    file_name: matches!(message, ExportMessage::Save).then_some(file),
+                    format: self.format,
+                    options: self.options(),
+                };
+            }
             ExportMessage::Copy => {
                 let what = format!("{} as {}", self.block().size_label(), self.format.label());
                 return ExportAction::Copy(what);
@@ -164,7 +195,11 @@ impl ExportDialog {
             scope_button(Scope::Selection, selection_label, self.selection.is_some()),
             scope_button(
                 Scope::All,
-                format!("All ({} rows)", self.all.rows.len()),
+                if self.whole {
+                    "All rows of the query".into()
+                } else {
+                    format!("All ({} rows)", self.all.rows.len())
+                },
                 true
             ),
         ]

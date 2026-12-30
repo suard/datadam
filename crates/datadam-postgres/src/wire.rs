@@ -97,7 +97,10 @@ impl PgClient {
     /// those, so this follows on connecting and on every `RESET ALL`.
     pub async fn apply_settings(&self) -> Result<(), DbError> {
         self.batch(
-            "SET datestyle TO ISO; SET bytea_output TO hex; SET standard_conforming_strings TO on",
+            // Without the last one a big table starts at another row each time,
+            // and asking for more rows would give others.
+            "SET datestyle TO ISO; SET bytea_output TO hex; SET standard_conforming_strings TO on; \
+             SET synchronize_seqscans TO off",
         )
         .await?;
         self.restore_read_only().await
@@ -604,7 +607,14 @@ mod tests {
             // Typed in a tab, with a string that reads otherwise when off.
             for reset in ["DISCARD ALL", "RESET ALL", "BEGIN; RESET ALL; COMMIT"] {
                 let script = format!("{reset}; SELECT 'a\\', '\\xff'::bytea");
-                let sets = crate::run::run_sql(&client, &script, None, 1).await;
+                let sets = crate::run::run_sql(
+                    &client,
+                    &script,
+                    None,
+                    1,
+                    &datadam_core::domain::FirstRows::default(),
+                )
+                .await;
                 let row = &sets.unwrap_or_else(|e| panic!("{reset}: {e}"));
                 let row = &row.last().unwrap().rows[0];
                 assert_eq!(row[0].to_clipboard(), "a\\", "{reset}");

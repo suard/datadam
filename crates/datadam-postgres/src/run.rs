@@ -7,11 +7,14 @@ use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use datadam_core::domain::sql::{self, TokenKind, TxEffect};
-use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, Dialect, ResultSet, ServerError};
+use datadam_core::domain::{
+    Cell, ColumnMeta, ColumnOrigin, Dialect, FirstRows, ResultSet, ServerError,
+};
 use datadam_core::error::DbError;
+use datadam_core::ports::{PART, RowSink};
 use futures_util::StreamExt;
 use tokio_postgres::types::{Kind, Type};
-use tokio_postgres::{Column, SimpleQueryMessage};
+use tokio_postgres::{Column, SimpleQueryMessage, SimpleQueryRow};
 
 use crate::error::db_error;
 use crate::wire::{PgClient, TxStatus};
@@ -40,12 +43,14 @@ pub async fn run_sql(
     script: &str,
     schema: Option<&str>,
     max_rows: usize,
+    first: &FirstRows,
 ) -> Result<Vec<ResultSet>, DbError> {
     let schema = schema.filter(|s| !s.is_empty());
     client.status().await?;
     let mut path_is_set = false;
     let mut set_in_transaction = false;
     let mut sets = Vec::new();
+    let mut first = Some(first);
     for range in sql::split_statements(SQL, script) {
         let before = script[..range.start].chars().count();
         let statement = &script[range];
@@ -55,8 +60,13 @@ pub async fn run_sql(
             set_in_transaction = client.last_status() == TxStatus::Open;
         }
         let words = top_level_words(statement);
-        match run_one(client, statement, &words, max_rows).await {
-            Ok(set) => sets.push(set),
+        match run_one(client, statement, &words, max_rows, first).await {
+            Ok(set) => {
+                if !set.rows.is_empty() {
+                    first = None;
+                }
+                sets.push(set);
+            }
             Err(mut e) => {
                 // The server only knows this statement.
                 if let DbError::Query(ServerError { at: Some(at), .. }) = &mut e {
@@ -141,6 +151,7 @@ async fn run_one(
     statement: &str,
     words: &[String],
     max_rows: usize,
+    first: Option<&FirstRows>,
 ) -> Result<ResultSet, DbError> {
     if copies_with_client(words) {
         // The driver would wait for data forever and lose the connection.
@@ -165,11 +176,11 @@ async fn run_one(
             client.deallocate().await?;
         }
         ["RESET", "ALL"] => {
-            let set = run_statement(client, statement, max_rows, Text::Cut).await?;
+            let set = run_statement(client, statement, max_rows, Text::Cut, first).await?;
             client.apply_settings().await?;
             return Ok(set);
         }
-        _ => return run_statement(client, statement, max_rows, Text::Cut).await,
+        _ => return run_statement(client, statement, max_rows, Text::Cut, first).await,
     }
     Ok(ResultSet {
         elapsed: start.elapsed(),
@@ -183,6 +194,7 @@ pub async fn run_statement(
     statement: &str,
     max_rows: usize,
     text: Text,
+    first: Option<&FirstRows>,
 ) -> Result<ResultSet, DbError> {
     let start = Instant::now();
     client.restore_read_only().await?;
@@ -203,20 +215,17 @@ pub async fn run_statement(
             .collect(),
         ..ResultSet::default()
     };
-    let messages = client.driver().simple_query_raw(statement).await;
+    let limited = limited(statement, max_rows).filter(|_| set.has_rows());
+    let sent = limited.as_deref().unwrap_or(statement);
+    let messages = client.driver().simple_query_raw(sent).await;
     let mut messages = pin!(messages.map_err(db_error)?);
     while let Some(message) = messages.next().await {
         match message.map_err(db_error)? {
             SimpleQueryMessage::Row(row) if set.rows.len() < max_rows => {
-                let cells = shapes.iter().enumerate().take(row.len());
-                set.rows.push(
-                    cells
-                        .map(|(i, shape)| match row.try_get(i) {
-                            Ok(v) => cell(v, *shape, text),
-                            Err(_) => not_utf8(),
-                        })
-                        .collect(),
-                );
+                set.rows.push(cells(&row, &shapes, text));
+                if let Some(first) = first {
+                    first.offer(start, &set.columns, &set.rows);
+                }
             }
             SimpleQueryMessage::Row(_) => set.truncated = true,
             SimpleQueryMessage::CommandComplete(n) => set.affected_rows = n,
@@ -229,6 +238,72 @@ pub async fn run_statement(
     }
     set.elapsed = start.elapsed();
     Ok(set)
+}
+
+/// All rows of one query, in parts.
+pub async fn read_all(
+    client: &PgClient,
+    script: &str,
+    schema: Option<&str>,
+    sink: &mut dyn RowSink,
+) -> Result<(), DbError> {
+    client.status().await?;
+    client
+        .choose_schema(schema.filter(|s| !s.is_empty()))
+        .await?;
+    let ranges = sql::split_statements(SQL, script);
+    let statement = ranges.first().map_or(script, |r| &script[r.clone()]);
+    client.restore_read_only().await?;
+    let prepared = client.driver().prepare(statement).await.map_err(db_error)?;
+    let columns = prepared.columns();
+    let shapes: Vec<Shape> = columns.iter().map(|c| Shape::of(c.type_())).collect();
+    let mut part = ResultSet {
+        columns: columns
+            .iter()
+            .map(|c| ColumnMeta {
+                name: c.name().into(),
+                type_name: type_name(c.type_()),
+                origin: None,
+            })
+            .collect(),
+        ..ResultSet::default()
+    };
+    let messages = client.driver().simple_query_raw(statement).await;
+    let mut messages = pin!(messages.map_err(db_error)?);
+    while let Some(message) = messages.next().await {
+        if let SimpleQueryMessage::Row(row) = message.map_err(db_error)? {
+            part.rows.push(cells(&row, &shapes, Text::Whole));
+            if part.rows.len() == PART {
+                sink.rows(&part)
+                    .map_err(|e| DbError::Other(e.to_string()))?;
+                part.rows.clear();
+            }
+        }
+    }
+    sink.rows(&part).map_err(|e| DbError::Other(e.to_string()))
+}
+
+fn cells(row: &SimpleQueryRow, shapes: &[Shape], text: Text) -> Vec<Cell> {
+    let shapes = shapes.iter().enumerate().take(row.len());
+    shapes
+        .map(|(i, shape)| match row.try_get(i) {
+            Ok(v) => cell(v, *shape, text),
+            Err(_) => not_utf8(),
+        })
+        .collect()
+}
+
+/// The statement with a limit on its rows, one more than are kept to know that
+/// there are more. Otherwise the server sends all of them, and they have to be
+/// read before the connection can do anything else. As a subquery it keeps
+/// its order and a `LIMIT` of its own.
+fn limited(statement: &str, max_rows: usize) -> Option<String> {
+    sql::can_limit_rows(SQL, statement).then(|| {
+        let statement = statement.trim_end().trim_end_matches(';');
+        let limit = max_rows.saturating_add(1);
+        // The statement can end in a comment.
+        format!("SELECT * FROM ({statement}\n) AS limited LIMIT {limit}")
+    })
 }
 
 fn origin_key(c: &Column) -> Option<(u32, i16)> {

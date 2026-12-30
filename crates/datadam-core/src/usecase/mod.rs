@@ -3,7 +3,9 @@
 //! outcome into UI state; every rule here has its own unit tests.
 
 pub mod complete;
+pub mod export_all;
 pub mod fk_cache;
+pub mod paging;
 pub mod passwords;
 pub mod row_graph;
 pub mod rows;

@@ -2,7 +2,8 @@
 //! [`datadam_core::ports::SecretStore`], on macOS together with a file of
 //! encrypted passwords ([`EncryptedStore`]), and files behind
 //! [`datadam_core::ports::ConfigStore`] and
-//! [`datadam_core::ports::SettingsStore`].
+//! [`datadam_core::ports::SettingsStore`], and exports behind
+//! [`datadam_core::ports::ExportFiles`].
 //!
 //! And for updating: releases on GitHub behind
 //! [`datadam_core::ports::ReleaseSource`], and [`SystemInstaller`] behind
@@ -10,6 +11,7 @@
 
 pub mod config_file;
 pub mod envelope;
+pub mod export_files;
 pub mod keychain;
 #[cfg(target_os = "macos")]
 pub mod keychain_items;
@@ -25,6 +27,7 @@ mod testing;
 pub mod unsupported;
 
 pub use config_file::FileConfigStore;
+pub use export_files::DiskExports;
 pub use keychain::KeyringStore;
 #[cfg(not(target_os = "macos"))]
 pub use keychain::KeyringStore as SystemSecretStore;

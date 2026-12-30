@@ -113,6 +113,7 @@ impl Block {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Options {
     /// Column names as the first line (CSV, TSV, Markdown, HTML).
     pub header: bool,
@@ -268,6 +269,72 @@ impl Part<'_> {
         &row[self.cols.start.min(row.len())..self.cols.end.min(row.len())]
     }
 }
+
+/// Writes a result that comes in parts. All parts together are what [`export`]
+/// makes of the whole.
+pub struct Exporter {
+    format: Format,
+    opts: Options,
+    started: bool,
+    any: bool,
+}
+
+impl Exporter {
+    pub fn new(format: Format, opts: Options) -> Self {
+        Self {
+            format,
+            opts,
+            started: false,
+            any: false,
+        }
+    }
+
+    pub fn part(&mut self, rs: &ResultSet) -> String {
+        let first = !std::mem::replace(&mut self.started, true);
+        let had_rows = self.any;
+        self.any |= !rs.rows.is_empty();
+        if !first && matches!(self.format, Format::Csv | Format::Tsv) {
+            self.opts.header = false;
+        }
+        let text = export(rs, &Block::all(rs), self.format, &self.opts);
+        let (head, tail) = match self.format {
+            Format::Csv | Format::Tsv | Format::SqlInsert => return text,
+            Format::Markdown => {
+                // The names and the line below them.
+                let head = text.match_indices('\n').nth(1).map_or(0, |(i, _)| i + 1);
+                return if first { text } else { text[head..].into() };
+            }
+            Format::Json if rs.rows.is_empty() => return String::new(),
+            Format::Json => {
+                let rows = &text["[\n".len()..text.len() - JSON_END.len()];
+                return format!("{}{rows}", if had_rows { ",\n" } else { "[\n" });
+            }
+            Format::Html => {
+                let empty = ResultSet {
+                    columns: rs.columns.clone(),
+                    ..ResultSet::default()
+                };
+                let frame = export(&empty, &Block::all(&empty), self.format, &self.opts);
+                (frame.len() - HTML_END.len(), HTML_END.len())
+            }
+        };
+        let end = text.len() - tail;
+        text[if first { 0 } else { head }..end].into()
+    }
+
+    /// What comes after the last part.
+    pub fn end(self) -> &'static str {
+        match self.format {
+            Format::Json if self.any => JSON_END,
+            Format::Json => "[]\n",
+            Format::Html => HTML_END,
+            _ => "",
+        }
+    }
+}
+
+const JSON_END: &str = "\n]\n";
+const HTML_END: &str = "  </tbody>\n</table>\n";
 
 /// `None` for NULL.
 fn cell_text(cell: &Cell) -> Option<&str> {
@@ -501,6 +568,40 @@ fn html<E>(out: &mut Output<E>, part: &Part, header: bool) -> Result<(), E> {
 mod tests {
     use super::*;
     use crate::domain::ColumnMeta;
+
+    #[test]
+    fn parts_give_the_same_as_the_whole() {
+        let whole = rs();
+        for format in Format::ALL {
+            for header in [true, false] {
+                for size in [0, 1, 2, 100] {
+                    let opts = || Options {
+                        header,
+                        null: "",
+                        table: "`t`".into(),
+                        dialect: Dialect::MySql,
+                    };
+                    let part = |rows: &[Vec<Cell>]| ResultSet {
+                        columns: whole.columns.clone(),
+                        rows: rows.to_vec(),
+                        ..ResultSet::default()
+                    };
+                    let mut exporter = Exporter::new(format, opts());
+                    let mut text = String::new();
+                    let rows = if size == 0 { &[] } else { &whole.rows[..] };
+                    for rows in rows.chunks(size.max(1)) {
+                        text += &exporter.part(&part(rows));
+                    }
+                    // The last part can be empty.
+                    text += &exporter.part(&part(&[]));
+                    text += exporter.end();
+                    let all = part(rows);
+                    let expect = export(&all, &Block::all(&all), format, &opts());
+                    assert_eq!(text, expect, "{format:?} {header} {size}");
+                }
+            }
+        }
+    }
 
     fn rs() -> ResultSet {
         let col = |n: &str| ColumnMeta {

@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
 
 use datadam_core::domain::failure::explain;
 use datadam_core::domain::{
-    Cell, ColumnOrigin, Dialect, EditValue, ForeignKey, RowEdit, RowKey, TableKind,
+    Cell, ColumnOrigin, Dialect, EditValue, FirstRows, ForeignKey, ResultSet, RowEdit, RowKey,
+    TableKind,
 };
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
-use datadam_core::error::DbError;
-use datadam_core::ports::{Connector, Database};
+use datadam_core::error::{DbError, ExportError};
+use datadam_core::ports::{Connector, Database, RowSink};
 use datadam_mysql::MySqlConnector;
 
 fn config() -> Option<ConnectionConfig> {
@@ -1277,7 +1278,7 @@ async fn time_limit_covers_waiting_for_a_lock() {
         let waits = conn
             .execute(
                 "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
-                 WHERE STATE LIKE 'Waiting for table metadata lock%'",
+                 WHERE DB = 'datadam_lock' AND STATE LIKE 'Waiting for table metadata lock%'",
                 None,
                 1,
             )
@@ -1450,4 +1451,111 @@ async fn mistakes_are_found_in_the_sql() {
     conn.execute("DROP DATABASE datadam_mistakes", None, 1)
         .await
         .unwrap();
+}
+
+/// The server stops after the rows that are shown, but never does less of
+/// anything else.
+#[tokio::test]
+async fn the_server_limits_the_rows() {
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let session = conn.open_session().await.unwrap();
+    let run = async |sql: &str| {
+        let sets = session.execute(sql, None, 3).await;
+        sets.unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    run(
+        "DROP DATABASE IF EXISTS datadam_limit; CREATE DATABASE datadam_limit; \
+         USE datadam_limit; CREATE TABLE t (id INT PRIMARY KEY, a INT); \
+         INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0)",
+    )
+    .await;
+
+    for sql in ["SELECT * FROM t", "SELECT id FROM t UNION SELECT 9 FROM t"] {
+        let set = run(sql).await.remove(0);
+        assert_eq!((set.rows.len(), set.truncated), (3, true), "{sql}");
+    }
+    let set = run("SELECT * FROM t WHERE id < 4").await.remove(0);
+    assert_eq!((set.rows.len(), set.truncated), (3, false));
+    // Billions of rows, if the server went on.
+    let many = ["t"; 11]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{t} t{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for limit in ["", "LIMIT 2000000000", "LIMIT 5, 2000000000"] {
+        let sql = format!("SELECT t0.id FROM {many} {limit}");
+        let set = run(&sql).await.remove(0);
+        assert_eq!((set.rows.len(), set.truncated), (3, true), "{limit}");
+    }
+    // An export gets all of them, in parts, up to a LIMIT of its own.
+    struct Count(Vec<usize>);
+    impl RowSink for Count {
+        fn rows(&mut self, part: &ResultSet) -> Result<(), ExportError> {
+            assert_eq!(part.columns.len(), 1);
+            self.0.push(part.rows.len());
+            Ok(())
+        }
+    }
+    for (limit, expect) in [("LIMIT 2500", vec![1000, 1000, 500]), ("LIMIT 0", vec![0])] {
+        let mut count = Count(Vec::new());
+        let sql = format!("SELECT t0.id FROM {many} {limit}");
+        session.read_all(&sql, None, &mut count).await.unwrap();
+        assert_eq!(count.0, expect);
+    }
+    // The first ones are there to look at before the rest is in.
+    let first = FirstRows::default();
+    let sql = format!("DO 1; SELECT t0.id FROM {many}; SELECT 1");
+    let sets = session.run(&sql, None, 1000, &first).await.unwrap();
+    let early = first.take().expect("rows");
+    assert_eq!((early.columns.len(), early.rows.len()), (1, 200));
+    assert_eq!((sets[1].rows.len(), sets[1].truncated), (1000, true));
+
+    let count = async |sql: &str| match &run(sql).await.last().unwrap().rows[0][0] {
+        Cell::Text(n) => n.clone(),
+        other => panic!("unexpected: {other:?}"),
+    };
+    for (sql, expect) in [
+        ("SELECT COUNT(*) FROM (SELECT * FROM t) x", "8"),
+        (
+            "CREATE TABLE u AS SELECT * FROM t; SELECT COUNT(*) FROM u",
+            "8",
+        ),
+        (
+            "INSERT INTO u SELECT id + 10, a FROM t; SELECT COUNT(*) FROM u",
+            "16",
+        ),
+        (
+            "UPDATE u SET a = 1 WHERE id IN (SELECT id FROM t); SELECT SUM(a) FROM u",
+            "8",
+        ),
+        (
+            "DELETE FROM u WHERE id IN (SELECT id FROM t); SELECT COUNT(*) FROM u",
+            "8",
+        ),
+        ("SELECT * FROM t; SELECT FOUND_ROWS()", "8"),
+    ] {
+        assert_eq!(count(sql).await, expect, "{sql}");
+    }
+
+    // A locking read locks all its rows: another session can't have the last.
+    session.begin().await.unwrap();
+    run("SELECT * FROM t FOR UPDATE").await;
+    let other = conn.open_session().await.unwrap();
+    let locked = other
+        .execute(
+            "SET innodb_lock_wait_timeout = 1; UPDATE t SET a = 5 WHERE id = 8",
+            Some("datadam_limit"),
+            3,
+        )
+        .await;
+    assert!(locked.is_err(), "{locked:?}");
+    session.rollback().await.unwrap();
+    run("DROP DATABASE datadam_limit").await;
+    other.close().await.unwrap();
+    session.close().await.unwrap();
 }

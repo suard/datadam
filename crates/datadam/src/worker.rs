@@ -8,13 +8,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datadam_core::domain::{
-    Cell, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Schema, ServerError, ServerInfo,
-    TableInfo, TableProps, TableStructure,
+    Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Schema, ServerError,
+    ServerInfo, TableInfo, TableProps, TableStructure,
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sql};
 use datadam_core::domain::{Progress, Release, Version};
 use datadam_core::error::{DbError, SecretError, UpdateError};
-use datadam_core::ports::{Connector, Database, Installer, ReleaseSource, SecretStore, Session};
+use datadam_core::ports::{
+    Connector, Database, ExportFiles, Installer, ReleaseSource, SecretStore, Session,
+};
+use datadam_core::usecase::export_all::{ExportJob, Exported, export_all};
 use datadam_core::usecase::row_graph::{Answer, Lookup, LookupError, Wanted};
 use datadam_core::usecase::run::check_table_select;
 use datadam_core::usecase::update;
@@ -65,6 +68,13 @@ pub enum Request {
     },
     /// Runs SQL from a SQL tab on that tab's own session (opened on first
     /// use); with `begin` a transaction is started first.
+    /// Runs one query again and writes all its rows.
+    ExportAll {
+        conn: ConnId,
+        tab: TabId,
+        job: ExportJob,
+        not_on_new: Option<String>,
+    },
     Execute {
         conn: ConnId,
         tab: TabId,
@@ -75,6 +85,8 @@ pub enum Request {
         /// Why this may not run on a new session: that starts in another
         /// database than the user was shown.
         not_on_new: Option<String>,
+        /// Gets the first rows while the others come in.
+        first: Arc<FirstRows>,
     },
     /// Commits (`commit`) or rolls back the transaction of a tab's session.
     EndTransaction {
@@ -209,6 +221,14 @@ pub enum Response {
         /// and for PostgreSQL.
         session_database: Option<SessionDatabase>,
     },
+    Exported {
+        tab: TabId,
+        sql: String,
+        result: Result<Exported, String>,
+        /// These two are as in `QueryDone`.
+        lost_session: bool,
+        in_transaction: Option<bool>,
+    },
     TransactionEnded {
         tab: TabId,
         commit: bool,
@@ -306,6 +326,7 @@ pub struct Worker {
     secrets: Arc<dyn SecretStore>,
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
+    exports: Arc<dyn ExportFiles>,
     /// Held by the job that uses the update folder: one at a time, in order.
     installing: Arc<tokio::sync::Mutex<()>>,
 }
@@ -319,6 +340,7 @@ struct Env {
     secrets: Arc<dyn SecretStore>,
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
+    exports: Arc<dyn ExportFiles>,
     /// Held by the job that uses the update folder: one at a time, in order.
     installing: Arc<tokio::sync::Mutex<()>>,
 }
@@ -329,6 +351,7 @@ impl Worker {
         secrets: Arc<dyn SecretStore>,
         releases: Arc<dyn ReleaseSource>,
         installer: Arc<dyn Installer>,
+        exports: Arc<dyn ExportFiles>,
     ) -> Self {
         Self {
             conns: ConnMap::default(),
@@ -337,6 +360,7 @@ impl Worker {
             secrets,
             releases,
             installer,
+            exports,
             installing: Arc::default(),
         }
     }
@@ -351,6 +375,7 @@ impl Worker {
                 secrets: self.secrets.clone(),
                 releases: self.releases.clone(),
                 installer: self.installer.clone(),
+                exports: self.exports.clone(),
                 installing: self.installing.clone(),
             },
         )
@@ -626,6 +651,25 @@ async fn row_lookup(db: Result<Arc<dyn Database>, String>, lookup: &Lookup) -> A
     }
 }
 
+/// Whether the session was lost in a run, which closes it, and whether a
+/// transaction is open on it now.
+async fn after_run<T>(
+    sessions: &SessionMap,
+    tab: TabId,
+    result: &Result<T, DbError>,
+) -> (bool, Option<bool>) {
+    let is_open = || sessions.lock().unwrap().open.contains_key(&tab);
+    if matches!(result, Err(DbError::Unreachable(_))) && is_open() {
+        close_sessions(sessions, |t, _| t == tab).await;
+        return (true, Some(false));
+    }
+    let in_transaction = match transaction_state(sessions, tab).await {
+        None if !is_open() => Some(false),
+        state => state,
+    };
+    (false, in_transaction)
+}
+
 async fn handle(req: Request, env: Env) -> Response {
     let Env {
         conns,
@@ -634,6 +678,7 @@ async fn handle(req: Request, env: Env) -> Response {
         secrets,
         releases,
         installer,
+        exports,
         installing,
     } = env;
     match req {
@@ -792,28 +837,17 @@ async fn handle(req: Request, env: Env) -> Response {
             max_rows,
             begin,
             not_on_new,
+            first,
         } => {
             let result = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
                 if begin {
                     s.begin().await?;
                 }
-                s.execute(&sql, database.as_deref(), max_rows).await
+                s.run(&sql, database.as_deref(), max_rows, &first).await
             }
             .await;
-            let lost_session = matches!(result, Err(DbError::Unreachable(_)))
-                && sessions.lock().unwrap().open.contains_key(&tab);
-            if lost_session {
-                close_sessions(&sessions, |t, _| t == tab).await;
-            }
-            let in_transaction = if lost_session {
-                Some(false)
-            } else {
-                match transaction_state(&sessions, tab).await {
-                    None if !sessions.lock().unwrap().open.contains_key(&tab) => Some(false),
-                    state => state,
-                }
-            };
+            let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
             let session_database = session_database(
                 &conns,
                 &sessions,
@@ -830,6 +864,26 @@ async fn handle(req: Request, env: Env) -> Response {
                 lost_session,
                 in_transaction,
                 session_database,
+            }
+        }
+        Request::ExportAll {
+            conn,
+            tab,
+            job,
+            not_on_new,
+        } => {
+            let result = async {
+                let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
+                export_all(&*s, &*exports, &job).await
+            }
+            .await;
+            let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
+            Response::Exported {
+                tab,
+                sql: job.sql,
+                result: result.map_err(err),
+                lost_session,
+                in_transaction,
             }
         }
         Request::EndTransaction { tab, commit } => {
@@ -992,9 +1046,10 @@ async fn handle(req: Request, env: Env) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datadam_core::domain::export::{Format, Options};
     use datadam_core::domain::{Blocked, DriverKind, TableColumn, TableKind};
     use datadam_core::testing::{
-        FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, MemorySecrets,
+        FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, MemoryExports, MemorySecrets,
     };
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1104,6 +1159,7 @@ mod tests {
             Arc::new(MemorySecrets::default()),
             slow.clone(),
             slow.clone(),
+            Arc::new(MemoryExports::default()),
         );
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.spawn(worker.run(req));
@@ -1167,6 +1223,7 @@ mod tests {
             Arc::new(MemorySecrets::default()),
             Arc::new(FakeReleases::default()),
             installer.clone(),
+            Arc::new(MemoryExports::default()),
         );
         let (_, prepared) = tokio::join!(
             worker.run(Request::CleanUpUpdate { staged_too: true }),
@@ -1187,6 +1244,7 @@ mod tests {
             secrets.clone(),
             Arc::new(FakeReleases::default()),
             Arc::new(FakeInstaller::default()),
+            Arc::new(MemoryExports::default()),
         );
         (worker, connector, secrets)
     }
@@ -1230,6 +1288,7 @@ mod tests {
                 max_rows: 10,
                 begin: false,
                 not_on_new: None,
+                first: Arc::default(),
             };
             worker.run(run).await;
         }
@@ -1408,6 +1467,7 @@ mod tests {
             max_rows: 10,
             begin,
             not_on_new: None,
+            first: Arc::default(),
         }
     }
 
@@ -1649,5 +1709,45 @@ mod tests {
         ));
         worker.run(execute(cfg.id, 1, "SELECT 3", false)).await;
         assert_eq!(*db.sessions.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_export_goes_where_the_ports_say() {
+        let db = Arc::new(FakeDatabase::default());
+        let exports = Arc::new(MemoryExports::default());
+        let worker = Worker::new(
+            Arc::new(FakeConnector::to(db)),
+            Arc::new(MemorySecrets::default()),
+            Arc::new(FakeReleases::default()),
+            Arc::new(FakeInstaller::default()),
+            exports.clone(),
+        );
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        let path = std::path::PathBuf::from("t.json");
+        let job = ExportJob {
+            sql: "SELECT 1".into(),
+            database: None,
+            format: Format::Json,
+            options: Options {
+                header: true,
+                null: "",
+                table: String::new(),
+                dialect: Dialect::MySql,
+            },
+            path: Some(path.clone()),
+            written: Arc::default(),
+        };
+        let request = Request::ExportAll {
+            conn: cfg.id,
+            tab: 1,
+            job,
+            not_on_new: None,
+        };
+        let Response::Exported { result, .. } = worker.run(request).await else {
+            panic!("another answer");
+        };
+        assert_eq!(result.unwrap().path.as_ref(), Some(&path));
+        assert_eq!(exports.saved.lock().unwrap()[&path], "[]\n");
     }
 }

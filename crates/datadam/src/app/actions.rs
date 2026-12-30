@@ -76,7 +76,6 @@ impl App {
                         history: edit_history::EditHistory::new(&editor),
                         editor,
                         database,
-                        max_rows: DEFAULT_MAX_ROWS.to_string(),
                         split,
                         query: QueryState::default(),
                         commit_mode: CommitMode::default(),

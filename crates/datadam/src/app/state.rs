@@ -1,6 +1,9 @@
 //! The app's UI state: connections, tabs, query results, menus and toasts.
 
+use std::sync::atomic::AtomicU64;
+
 use super::*;
+use crate::ui::results::ROW_HEIGHT;
 use datadam_core::domain::ServerError;
 use datadam_core::domain::failure::{Explained, explain};
 
@@ -124,10 +127,29 @@ impl Failure {
     }
 }
 
+/// What a run is for. All but the first keep the rows on the screen.
+#[derive(Debug, Default, Clone)]
+pub enum Doing {
+    #[default]
+    Run,
+    /// Its first rows are there already.
+    Rest,
+    /// The same query again, for more rows.
+    More,
+    /// The same query again, for a file or the clipboard. Counts its rows.
+    Export(Arc<AtomicU64>),
+}
+
 #[derive(Default)]
 pub struct QueryState {
     pub running: bool,
     pub started: Option<Instant>,
+    /// Where the run puts its first rows.
+    pub(super) first: Option<Arc<FirstRows>>,
+    /// What the run that is going on does for the results.
+    pub doing: Doing,
+    /// What the results are from, to ask for more of them.
+    pub(super) ran: Option<Ran>,
     /// Shared with the exports that are still running.
     pub results: Vec<Arc<ResultSet>>,
     pub selected: usize,
@@ -195,12 +217,72 @@ impl QueryState {
         self.running = true;
         self.started = Some(Instant::now());
         self.error = None;
+        self.first = None;
+        self.doing = Doing::Run;
         self.changed();
     }
 
     /// What the last run failed with, as the server said it.
     pub fn error_text(&self) -> Option<&str> {
         self.error.as_ref().map(|e| e.said.message.as_str())
+    }
+
+    /// Whether there are rows to see, also while a run goes on.
+    pub fn shows_rows(&self) -> bool {
+        !self.running || !matches!(self.doing, Doing::Run)
+    }
+
+    /// The query of the results when there are rows that are not loaded, and it
+    /// can be asked for them.
+    pub fn unread(&self) -> Option<&Ran> {
+        let ran = self.ran.as_ref().filter(|_| self.error.is_none())?;
+        ran.has_unread(&self.results).then_some(ran)
+    }
+
+    /// What to ask when the end of the loaded rows comes near.
+    pub(super) fn wants_more(&self) -> Option<Ran> {
+        // Sorted here, new rows would come in between.
+        if self.running || self.sort.is_some() || self.scroll.y <= 0.0 {
+            return None;
+        }
+        let more = self.unread()?.more()?;
+        let seen = (self.scroll.y + self.scroll.height) / ROW_HEIGHT;
+        (seen * 2.0 > self.results[0].rows.len() as f32).then_some(more)
+    }
+
+    /// Whether scrolling will get more.
+    pub fn grows(&self) -> bool {
+        self.sort.is_none() && self.unread().is_some_and(|r| r.more().is_some())
+    }
+
+    /// Starts a run that keeps the results.
+    pub(super) fn start_beside(&mut self, doing: Doing) {
+        self.running = true;
+        self.started = Some(Instant::now());
+        self.first = None;
+        self.doing = doing;
+    }
+
+    /// Shows the first rows of the run, when there are new ones.
+    pub(super) fn show_first(&mut self, now: Instant) -> bool {
+        let set = self.first.as_ref().filter(|_| self.running);
+        let Some(set) = set.and_then(|first| first.take()) else {
+            return false;
+        };
+        if matches!(self.doing, Doing::Rest) {
+            // More of the same rows.
+            let selection = self.selection;
+            self.set_results(vec![set]);
+            self.selection = selection;
+        } else {
+            self.clear_sort();
+            self.selected = 0;
+            self.scroll = GridScroll::default();
+            self.finished = Some(now);
+            self.set_results(vec![set]);
+        }
+        self.doing = Doing::Rest;
+        true
     }
 
     /// The shown rows changed: positions held elsewhere are no longer valid.
@@ -226,7 +308,7 @@ impl QueryState {
     /// Whether there are rows to see from before the settings that have this
     /// number.
     pub(super) fn shows_other_than(&self, settings: u64) -> bool {
-        let shown = !self.running && self.error.is_none() && !self.results.is_empty();
+        let shown = self.shows_rows() && self.error.is_none() && !self.results.is_empty();
         shown && self.loaded_with != settings
     }
 
@@ -293,7 +375,6 @@ pub struct SqlTab {
     /// What was edited in `editor`, to undo it.
     pub(super) history: edit_history::EditHistory,
     pub database: Option<String>,
-    pub max_rows: String,
     /// Split between the editor (top) and the results (bottom).
     pub split: pane_grid::State<SqlPane>,
     pub query: QueryState,
@@ -599,7 +680,6 @@ pub struct PendingRun {
     pub conn: ConnId,
     pub database: Option<String>,
     pub sql: String,
-    pub max_rows: usize,
     /// The statements that write, for the confirmation.
     pub writes: Vec<String>,
     /// The `UPDATE` and `DELETE` statements without a `WHERE`.

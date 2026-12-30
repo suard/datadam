@@ -143,16 +143,25 @@ impl App {
         else {
             return Task::none();
         };
+        let options = export::Options {
+            header: true,
+            null: "NULL",
+            table: String::new(),
+            dialect: self.dialect(conn),
+        };
+        // Not all rows are loaded: the query runs again for them.
+        if self
+            .tab(tab)
+            .and_then(|t| t.kind.query()?.unread())
+            .is_some()
+        {
+            return self.start_whole_export(tab, None, export::Format::Tsv, options);
+        }
         let export = Export {
             block: Block::all(rs),
             rs: rs.clone(),
             format: export::Format::Tsv,
-            options: export::Options {
-                header: true,
-                null: "NULL",
-                table: String::new(),
-                dialect: self.dialect(conn),
-            },
+            options,
         };
         let what = format!("{} row(s) as TSV, with header", export.rs.rows.len());
         self.copy_export(export, false, what, Some(CopyTarget::Result(tab)))

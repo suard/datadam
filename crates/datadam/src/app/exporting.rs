@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::*;
+use crate::ui::format::thousands;
 
 /// What to export. Shares the rows, so they stay as they were when the user
 /// asked for it, whatever the tab shows by the time it is written.
@@ -94,6 +95,15 @@ impl App {
                 self.export_dialog = None;
                 self.copy_export(export, true, what, None)
             }
+            ExportAction::Whole {
+                file_name,
+                format,
+                options,
+            } => {
+                let tab = dialog.tab;
+                self.export_dialog = None;
+                self.start_whole_export(tab, file_name, format, options)
+            }
             ExportAction::Save(file_name) => {
                 let export = Export::chosen(dialog, rs);
                 self.export_dialog = None;
@@ -161,6 +171,101 @@ impl App {
         }
     }
 
+    /// Exports what the query of a tab gives, also what is not loaded. Without
+    /// a file name it goes to the clipboard.
+    pub(super) fn start_whole_export(
+        &mut self,
+        tab: TabId,
+        file_name: Option<String>,
+        format: export::Format,
+        options: export::Options,
+    ) -> Task<Message> {
+        let query = self.tab(tab).and_then(|t| t.kind.query());
+        let Some(ran) = query.and_then(QueryState::unread) else {
+            return Task::none();
+        };
+        let job = ExportJob {
+            sql: ran.sql.clone(),
+            database: ran.database.clone(),
+            format,
+            options,
+            path: None,
+            written: Arc::default(),
+        };
+        let Some(file_name) = file_name else {
+            return self.export_all(tab, Some(Box::new(job)));
+        };
+        let ask = rfd::AsyncFileDialog::new()
+            .set_file_name(&file_name)
+            .add_filter(format.label(), &[format.extension()])
+            .save_file();
+        Task::perform(ask, move |file| Message::ExportTo {
+            tab,
+            job: file.map(|file| {
+                Box::new(ExportJob {
+                    path: Some(file.path().to_path_buf()),
+                    ..job.clone()
+                })
+            }),
+        })
+    }
+
+    pub(super) fn export_all(&mut self, tab: TabId, job: Option<Box<ExportJob>>) -> Task<Message> {
+        let Some(job) = job else {
+            return Task::none();
+        };
+        // While the user chose a file the tab can have gone on.
+        let query = self.tab(tab).and_then(|t| t.kind.query());
+        let same = query
+            .and_then(QueryState::unread)
+            .is_some_and(|ran| ran.sql == job.sql && ran.database == job.database);
+        let Some((conn, not_on_new)) = self.can_ask_again(tab).filter(|_| same) else {
+            let why = "The tab is busy, not connected or shows another result now.";
+            self.toast(ToastKind::Error, "Nothing was exported", why);
+            return Task::none();
+        };
+        if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
+            q.start_beside(Doing::Export(job.written.clone()));
+        }
+        self.send(Request::ExportAll {
+            conn,
+            tab,
+            job: *job,
+            not_on_new,
+        });
+        Task::none()
+    }
+
+    pub(super) fn exported(
+        &mut self,
+        tab: TabId,
+        result: Result<Exported, String>,
+    ) -> Task<Message> {
+        if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
+            q.running = false;
+            q.doing = Doing::Run;
+        }
+        match result {
+            Ok(Exported {
+                rows,
+                path: None,
+                text,
+            }) => self.copy(text, &format!("{} row(s)", thousands(rows))),
+            Ok(Exported {
+                rows,
+                path: Some(path),
+                ..
+            }) => {
+                let rows = thousands(rows);
+                self.log(format!("Exported {rows} row(s) to {}", path.display()));
+                let body = format!("{rows} row(s) · {}", path.display());
+                self.toast(ToastKind::Success, "Exported", body);
+                Task::none()
+            }
+            Err(e) => self.export_saved(Err(e)),
+        }
+    }
+
     pub(super) fn export_saved(
         &mut self,
         result: Result<Option<PathBuf>, String>,
@@ -184,7 +289,8 @@ impl App {
         let Some(rs) = t.kind.query().and_then(QueryState::selected_result) else {
             return;
         };
-        if !rs.has_rows() {
+        // The first rows of a run are not its result yet.
+        if !rs.has_rows() || t.kind.query().is_some_and(|q| q.running) {
             return;
         }
         let dialect = self.dialect(t.conn);
@@ -196,6 +302,7 @@ impl App {
         let mut dialog =
             ExportDialog::new(tab, dialect, rs, self.selection_block(tab), table, stem);
         dialog.generation = generation;
+        dialog.set_whole(t.kind.query().is_some_and(|q| q.unread().is_some()), rs);
         self.export_dialog = Some(dialog);
         self.export_opened = Some(self.motion.now);
         self.animate(300);

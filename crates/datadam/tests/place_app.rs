@@ -950,7 +950,6 @@ fn long_names_keep_the_connection_and_the_buttons() {
                 conn,
                 database: None,
                 sql: "DELETE FROM t".into(),
-                max_rows: 10,
                 writes: statements(9),
                 unbounded: statements(7),
                 asked: Instant::now(),

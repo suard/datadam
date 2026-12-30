@@ -147,7 +147,6 @@ pub enum Message {
         script: bool,
     },
     SetDatabase(TabId, DbChoice),
-    MaxRows(TabId, String),
     Filter(TabId, String),
     OrderBy(TabId, String),
     Limit(TabId, String),
@@ -209,6 +208,11 @@ pub enum Message {
     PeekOpenTable,
     /// Opens the export dialog for a tab's shown result.
     OpenExport(TabId),
+    /// Where to save all rows of a query was chosen; `None` is cancelled.
+    ExportTo {
+        tab: TabId,
+        job: Option<Box<ExportJob>>,
+    },
     Export(ExportMessage),
     /// The export file was written (`None`: the save dialog was cancelled).
     ExportSaved(Result<Option<std::path::PathBuf>, String>),

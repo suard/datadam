@@ -47,14 +47,16 @@ use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::sql;
 use datadam_core::domain::{
-    AppConfig, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind,
+    AppConfig, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, FirstRows,
 };
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
     TableRelations, TableStructure,
 };
 use datadam_core::ports::{ConfigStore, Ports};
+use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::fk_cache::FkCache;
+use datadam_core::usecase::paging::{MAX_ROWS, Ran, goes_on};
 use datadam_core::usecase::passwords::{self, KeychainChange};
 use datadam_core::usecase::rows;
 use datadam_core::usecase::run::{RunDecision, decide_run};
@@ -96,11 +98,7 @@ pub use message::*;
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
 pub use state::*;
 
-pub const DEFAULT_MAX_ROWS: usize = 500;
-
 pub const DEFAULT_DATA_LIMIT: usize = 200;
-
-const MAX_ROW_LIMIT: usize = 1_000_000;
 
 const MAX_LOG: usize = 500;
 
@@ -202,7 +200,7 @@ fn parse_limit(text: &str, default: usize) -> usize {
         .parse::<usize>()
         .ok()
         .filter(|n| *n > 0)
-        .map(|n| n.min(MAX_ROW_LIMIT))
+        .map(|n| n.min(MAX_ROWS))
         .unwrap_or(default)
 }
 
@@ -232,6 +230,7 @@ impl App {
                 ports.secrets,
                 ports.releases,
                 ports.installer,
+                ports.exports,
             ),
             tasks: Vec::new(),
             config: ports.config.load(),
@@ -377,6 +376,7 @@ impl App {
         if !navigating {
             self.remember(before);
         }
+        self.load_more_rows();
         self.release_logout();
         // An export dialog whose rows changed (new result, sort, closed tab)
         // would export the wrong cells: close it.
@@ -464,7 +464,7 @@ impl App {
                 _ => Task::none(),
             },
             Message::SetDatabase(tab, choice) => self.set_database(tab, choice),
-            Message::MaxRows(tab, v) => self.set_max_rows(tab, v),
+            Message::ExportTo { tab, job } => self.export_all(tab, job),
             Message::Filter(tab, v) => self.set_filter(tab, v),
             Message::OrderBy(tab, v) => self.set_order_by(tab, v),
             Message::Limit(tab, v) => self.set_limit(tab, v),
