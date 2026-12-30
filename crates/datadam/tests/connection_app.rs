@@ -6,7 +6,9 @@ mod window;
 
 use std::sync::Arc;
 
-use datadam::app::{Action, App, ConnStatus, Load, Menu, Message, PendingDiscard, TabKind};
+use datadam::app::{
+    Action, App, Clause, ClauseEdit, ConnStatus, Load, Menu, Message, PendingDiscard, TabKind,
+};
 use datadam::ui::connection_dialog::{DialogMessage, TestState};
 use datadam::ui::row_editor::Status;
 use datadam::worker::{NoPassword, Response};
@@ -1670,6 +1672,44 @@ async fn a_refresh_after_other_settings_reads_the_key_again() {
     s.send(Message::Do(Action::DeleteRow(tab, 0))).await;
     let (_, key, _) = s.app.confirm_delete.as_ref().expect("the question");
     assert_eq!(key.label(), "code = 7");
+}
+
+fn typed(tab: u64, text: &str) -> Message {
+    use iced::widget::text_editor::{Action, Edit};
+    let paste = Edit::Paste(Arc::new(text.into()));
+    Message::Clause {
+        tab,
+        clause: Clause::Where,
+        edit: ClauseEdit::Do(Action::Edit(paste)),
+    }
+}
+
+/// What the user is still typing is for later.
+#[tokio::test]
+async fn a_load_that_waits_uses_what_was_asked_for() {
+    let (mut s, tab) = setup_with_rows().await;
+    let all = "SELECT * FROM shop.orders";
+    let asked = |s: &Setup| std::mem::take(&mut *s.database.executed.lock().unwrap());
+    asked(&s);
+    s.send(typed(tab, "id > 1")).await;
+    // Two clicks on a header, and the first one is not answered yet.
+    let first = s.app.update(Message::SortColumn(tab, 0));
+    s.send(Message::SortColumn(tab, 0)).await;
+    s.send(typed(tab, " AND id = ")).await;
+    s.settle(first).await;
+    let sorted = |by: &str| format!("{all} WHERE id > 1 ORDER BY `id` {by} LIMIT 200");
+    assert_eq!(asked(&s), [sorted("ASC"), sorted("DESC")]);
+    let d = s.app.data_tab(tab).unwrap();
+    assert!(!d.query.running && d.query.error.is_none());
+    assert_eq!(d.filter.text(), "id > 1 AND id = ");
+
+    // The same for the rows that are loaded again after one was deleted.
+    s.send(Message::Do(Action::DeleteRow(tab, 0))).await;
+    s.send(Message::ConfirmDelete).await;
+    assert_eq!(asked(&s), [sorted("DESC")]);
+    s.refresh(tab).await;
+    let typed = "SELECT * FROM shop.orders WHERE id > 1 AND id =  ORDER BY `id` DESC LIMIT 200";
+    assert_eq!(asked(&s), [typed]);
 }
 
 /// Without rows it is the structure alone that can be from another server.

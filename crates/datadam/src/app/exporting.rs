@@ -116,7 +116,7 @@ impl App {
             }
             ExportAction::Copy(mut what) => {
                 let export = Export::chosen(dialog, rs);
-                if let Some(why) = dialog.part() {
+                if let Some(why) = dialog.part().or(dialog.from_before.as_deref()) {
                     what = format!("{what}. {why}");
                 }
                 self.export_dialog = None;
@@ -421,6 +421,7 @@ impl App {
         let mut dialog =
             ExportDialog::new(tab, dialect, rs, self.selection_block(tab), table, stem);
         dialog.generation = generation;
+        dialog.from_before = self.rows_from_before(tab);
         let part = self.only_loaded(tab);
         let unread = t.kind.query().is_some_and(|q| q.unread().is_some());
         dialog.set_whole(unread && part.is_none(), part, rs);

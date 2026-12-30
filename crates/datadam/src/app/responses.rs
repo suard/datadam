@@ -48,7 +48,7 @@ impl App {
                     self.row_editor = None;
                 }
                 self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
-                self.handle_action(Action::ReloadData(tab));
+                self.refresh_rows(tab);
             }
             Err(e) => {
                 let what = if was_delete {
@@ -511,6 +511,9 @@ impl App {
                     return;
                 };
                 t.unseen = !active;
+                if let TabKind::Data(d) = &mut t.kind {
+                    d.loads.shown = d.loads.asked.clone();
+                }
                 let ran = t.kind.query_mut().and_then(|q| q.ran.as_mut());
                 if let (Some(ran), Some(server)) = (ran, server) {
                     ran.confirm(server);
@@ -630,9 +633,7 @@ impl App {
                 }
                 self.animate(1200);
                 self.load_fks_for_tab(tab);
-                if self.data_tab(tab).is_some_and(|d| d.load_again) {
-                    self.reload_data(tab);
-                }
+                self.load_again(tab);
             }
         }
     }

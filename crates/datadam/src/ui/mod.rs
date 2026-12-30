@@ -1,6 +1,7 @@
 //! The view: layout, menu bar, popup menus and the connection dialog.
 
 pub mod anim;
+pub mod below;
 pub mod caret_popup;
 pub mod clause_input;
 pub mod completion;
