@@ -464,7 +464,9 @@ impl Looks {
         cell: &Cell,
         room: f32,
     ) -> Element<'a, Message> {
-        let (shown, cut) = cell_text(cell, TEXT, |line| shorten(line, room, TEXT, style::SANS));
+        let (shown, cut) = cell_text(cell, TEXT, style::SANS, |line| {
+            shorten(line, room, TEXT, style::SANS)
+        });
         let menu = RelationsMessage::ValueMenu(block, part, n);
         let shown = mouse_area(shown).on_right_press(Message::Relations(self.tab, menu));
         with_tip(shown, cut.then(|| hover_text(cell)))

@@ -686,6 +686,11 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                 app.motion.enabled,
                 Some(Message::ToggleAnimations),
             ));
+            items.push(Item::Check(
+                "Monospaced table font".into(),
+                app.mono_grid,
+                Some(Message::ToggleMonoGrid),
+            ));
             items
         }
         Menu::Help => updates::help_menu(app),

@@ -1,7 +1,10 @@
 //! The window around the work: view, subscriptions, animation, toasts, the log,
 //! menus, the clipboard and quitting.
 
+use iced::Font;
+
 use super::*;
+use crate::ui::style;
 
 /// The largest part of the width for the navigator. In the smallest window the
 /// tabs then keep 200 points.
@@ -123,6 +126,20 @@ impl App {
     pub(super) fn set_theme(&mut self, theme: ThemeChoice) -> Task<Message> {
         self.theme = theme;
         Task::none()
+    }
+
+    pub(super) fn toggle_mono_grid(&mut self) -> Task<Message> {
+        self.mono_grid = !self.mono_grid;
+        Task::none()
+    }
+
+    /// The font of the rows of a result.
+    pub(crate) fn grid_font(&self) -> Font {
+        if self.mono_grid {
+            style::MONO
+        } else {
+            style::SANS
+        }
     }
 
     pub(super) fn resize_panes(&mut self, e: pane_grid::ResizeEvent) -> Task<Message> {

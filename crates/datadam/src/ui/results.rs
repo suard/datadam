@@ -4,7 +4,7 @@
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, column, container, mouse_area, row, scrollable, space, text, tooltip};
-use iced::{Element, Fill, Length, mouse};
+use iced::{Element, Fill, Font, Length, font, mouse};
 
 use crate::app::{Action, GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
 use crate::ui::navigator::tip;
@@ -21,6 +21,8 @@ const SCROLLBAR_ROOM: f32 = 14.0;
 pub(crate) const NUMBER_WIDTH: f32 = 52.0;
 const TEXT_SIZE: f32 = style::size::BODY;
 const CHAR_WIDTH: f32 = 8.0;
+/// Every character of [`style::MONO`] is 0.6 of its size wide.
+const MONO_CHAR_WIDTH: f32 = 0.6 * TEXT_SIZE;
 const MIN_COL_WIDTH: f32 = 60.0;
 /// Between a column name and its sort icon.
 const SORT_ICON_GAP: f32 = 4.0;
@@ -38,6 +40,7 @@ pub fn result_grid<'a>(
     editable: bool,
     selection: Option<Block>,
     links: &[Option<ColumnLink>],
+    font: Font,
     available: f32,
 ) -> Element<'a, Message> {
     if !rs.has_rows() {
@@ -48,7 +51,7 @@ pub fn result_grid<'a>(
         return container(text(msg)).padding([8, 0]).into();
     }
 
-    let widths = column_widths(rs);
+    let widths = column_widths(rs, font);
     // Header and stripes reach the right edge, even when the columns don't.
     let total_width = (NUMBER_WIDTH + widths.iter().sum::<f32>()).max(available - SCROLLBAR_ROOM);
 
@@ -124,6 +127,7 @@ pub fn result_grid<'a>(
         let number = mouse_area(grid_cell(
             text((idx + 1).to_string())
                 .size(TEXT_SIZE)
+                .font(font)
                 .style(style::weak_text)
                 .into(),
             NUMBER_WIDTH,
@@ -136,7 +140,7 @@ pub fn result_grid<'a>(
                     |(col, (cell, &w))| {
                         let selected = selection.as_ref().is_some_and(|b| b.contains(idx, col));
                         let linked = links.get(col).is_some_and(Option::is_some);
-                        cell_view(tab, idx, col, cell, w, editable, selected, linked)
+                        cell_view(tab, idx, col, cell, w, font, editable, selected, linked)
                     },
                 )),
             );
@@ -176,11 +180,16 @@ fn grid_cell(content: Element<'_, Message>, width: f32) -> Element<'_, Message> 
 pub(crate) fn cell_text<'a>(
     cell: &Cell,
     size: f32,
+    font: Font,
     shorten: impl FnOnce(&str) -> (String, bool),
 ) -> (Element<'a, Message>, bool) {
     match cell {
         Cell::Null => {
-            let null = text("NULL").size(size).font(style::ITALIC);
+            let italic = Font {
+                style: font::Style::Italic,
+                ..font
+            };
+            let null = text("NULL").size(size).font(italic);
             (null.style(style::weak_text).into(), false)
         }
         Cell::Text(s) => {
@@ -191,10 +200,11 @@ pub(crate) fn cell_text<'a>(
                 shown.push('…');
                 cut = true;
             }
-            (text(shown).size(size).wrapping(Wrapping::None).into(), cut)
+            let shown = text(shown).size(size).font(font);
+            (shown.wrapping(Wrapping::None).into(), cut)
         }
         Cell::Binary { len, .. } => {
-            let blob = text(format!("[BLOB {len} bytes]")).size(size);
+            let blob = text(format!("[BLOB {len} bytes]")).size(size).font(font);
             let blob = blob.style(style::weak_text).wrapping(Wrapping::None);
             (blob.into(), true)
         }
@@ -217,6 +227,7 @@ fn cell_view(
     col: usize,
     cell: &Cell,
     width: f32,
+    font: Font,
     editable: bool,
     selected: bool,
     linked: bool,
@@ -225,7 +236,7 @@ fn cell_view(
         Some((end, _)) => (format!("{}…", &line[..end]), true),
         None => (line.to_string(), false),
     };
-    let (content, cut) = cell_text(cell, TEXT_SIZE, shorten);
+    let (content, cut) = cell_text(cell, TEXT_SIZE, font, shorten);
     let long = match cell {
         Cell::Text(s) => cut || s.chars().count() > 40,
         Cell::Null | Cell::Binary { .. } => cut,
@@ -263,8 +274,14 @@ fn cell_view(
     }
 }
 
-/// Column widths estimated from the header and the first rows.
-pub(crate) fn column_widths(rs: &ResultSet) -> Vec<f32> {
+/// Column widths estimated from the header and the first rows, which are in
+/// `font`.
+pub(crate) fn column_widths(rs: &ResultSet, font: Font) -> Vec<f32> {
+    let char_width = if font == style::MONO {
+        MONO_CHAR_WIDTH
+    } else {
+        CHAR_WIDTH
+    };
     rs.columns
         .iter()
         .enumerate()
@@ -280,10 +297,10 @@ pub(crate) fn column_widths(rs: &ResultSet) -> Vec<f32> {
                     Cell::Binary { .. } => 18,
                 })
                 .max()
-                .unwrap_or(0)
-                .max(col.name.chars().count());
-            (widest as f32 * CHAR_WIDTH + 14.0 + SORT_ICON_GAP + sort_icon::WIDTH)
-                .clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
+                .unwrap_or(0);
+            let name = col.name.chars().count() as f32 * CHAR_WIDTH;
+            let widest = (widest as f32 * char_width).max(name);
+            (widest + 14.0 + SORT_ICON_GAP + sort_icon::WIDTH).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
         })
         .collect()
 }

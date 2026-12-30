@@ -252,6 +252,7 @@ impl App {
         let Some(tab) = self.active_tab else {
             return Task::none();
         };
+        let font = self.grid_font();
         let Some(q) = self.active_query_mut() else {
             return Task::none();
         };
@@ -262,7 +263,7 @@ impl App {
         if rows == 0 || cols == 0 {
             return Task::none();
         }
-        let widths = column_widths(rs);
+        let widths = column_widths(rs, font);
         let Some(sel) = q.selection else {
             if matches!(
                 key,

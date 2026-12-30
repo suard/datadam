@@ -81,6 +81,7 @@ pub enum Message {
     Frame(Instant),
     DismissToast(u64),
     ToggleAnimations,
+    ToggleMonoGrid,
     /// The close button, or Quit in the File menu.
     CloseRequested,
     /// The system wants Datadam to quit; with a [`Logout`] it waits for that.
