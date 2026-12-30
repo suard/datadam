@@ -1,0 +1,215 @@
+//! The tabs when they do not fit: the scrollbar, the fades, the wheel, and
+//! keeping the active one in view.
+
+mod window;
+
+use datadam::app::{Action, App, Message};
+use datadam_core::domain::{ConnectionConfig, DriverKind};
+use iced::{Event, Point, Rectangle, Theme, mouse};
+use window::Window;
+
+const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
+
+/// The last of the tabs is the active one.
+fn window(tabs: usize) -> Window {
+    let mut app = App::new(datadam_core::testing::ports());
+    app.motion.enabled = false;
+    let mut c = ConnectionConfig::new(DriverKind::MySql);
+    c.name = "Shop".into();
+    c.password = "secret".into();
+    let conn = c.id;
+    app.config.upsert(c);
+    for i in 0..tabs {
+        let _ = app.update(Message::Do(Action::OpenSql {
+            conn,
+            database: None,
+            sql: String::new(),
+        }));
+        // Not the "SQL" of the menu.
+        app.tabs[i].title = format!("Script {i}");
+    }
+    Window::new(app, (1000.0, 700.0))
+}
+
+fn title(window: &Window, at: usize) -> String {
+    window.app.tabs[at].title.clone()
+}
+
+/// The part of the title of a tab that is in view.
+fn seen(window: &mut Window, at: usize) -> Option<Rectangle> {
+    let title = title(window, at);
+    window.visible(&title)
+}
+
+/// The strip with the scrollbar, which starts 6 px above the tabs.
+fn strip(window: &mut Window) -> Rectangle {
+    let last = window.app.tabs.len() - 1;
+    let at = (0..=last).find_map(|i| seen(window, i)).expect("a tab");
+    let line = window.visible("Log").expect("the log");
+    let top = 32.0 + 6.0;
+    assert!(at.y > top + 6.0, "the tabs are below the strip");
+    Rectangle::new(
+        Point::new(line.x, top),
+        iced::Size::new(window.size.width - line.x - 6.0, 6.0),
+    )
+}
+
+/// Where the thumb starts and ends, in points.
+fn thumb(window: &mut Window, theme: &Theme) -> Option<(f32, f32)> {
+    let strip = strip(window);
+    let pixels = window.pixels(theme, 1.0);
+    let row = |y: f32| {
+        pixels.part(Rectangle {
+            y: strip.y + y,
+            height: 1.0,
+            ..strip
+        })
+    };
+    let background = row(4.0)[0];
+    assert!(row(2.0).iter().all(|p| *p == background), "2 px high");
+    let drawn = |p: &[u8; 3]| *p != background;
+    let row = row(0.0);
+    let first = row.iter().position(drawn)?;
+    let last = row.iter().rposition(drawn)?;
+    Some((strip.x + first as f32, strip.x + last as f32 + 1.0))
+}
+
+fn wheel(window: &mut Window, lines: f32) {
+    window.send(vec![Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: lines },
+    })]);
+}
+
+fn over_tabs(window: &mut Window) {
+    let strip = strip(window);
+    window.move_to(strip.center() + iced::Vector::new(0.0, 20.0));
+}
+
+fn activate(window: &mut Window, at: usize) {
+    let id = window.app.tabs[at].id;
+    let _ = window.app.update(Message::Do(Action::ActivateTab(id)));
+}
+
+#[test]
+fn the_scrollbar_is_there_only_when_the_tabs_do_not_fit() {
+    for theme in THEMES {
+        assert_eq!(thumb(&mut window(2), &theme), None);
+        let mut many = window(12);
+        let (start, end) = thumb(&mut many, &theme).expect("a scrollbar");
+        let strip = strip(&mut many);
+        assert!(start > strip.x + 50.0, "at the end: {start}");
+        assert!((end - strip.x - strip.width).abs() <= 1.0, "{end}");
+    }
+}
+
+#[test]
+fn the_active_tab_comes_into_view() {
+    let mut window = window(12);
+    assert!(seen(&mut window, 11).is_some(), "a new tab");
+    assert_eq!(seen(&mut window, 0), None);
+    activate(&mut window, 0);
+    assert!(seen(&mut window, 0).is_some());
+    assert_eq!(seen(&mut window, 11), None);
+}
+
+#[test]
+fn the_wheel_scrolls_the_tabs_and_they_stay_there() {
+    let mut window = window(12);
+    over_tabs(&mut window);
+    wheel(&mut window, 100.0);
+    assert!(seen(&mut window, 0).is_some());
+    // The next frame does not go back to the active tab.
+    let _ = window.app.update(Message::Frame(std::time::Instant::now()));
+    assert!(seen(&mut window, 0).is_some());
+    assert_eq!(seen(&mut window, 11), None);
+    wheel(&mut window, -100.0);
+    assert!(seen(&mut window, 11).is_some());
+}
+
+#[test]
+fn tabs_that_fit_do_not_scroll() {
+    let mut window = window(2);
+    let before = seen(&mut window, 0);
+    over_tabs(&mut window);
+    wheel(&mut window, -5.0);
+    let strip = strip(&mut window);
+    window.click_at(strip.center());
+    assert_eq!(seen(&mut window, 0), before);
+}
+
+#[test]
+fn the_scrollbar_can_be_dragged() {
+    let mut window = window(12);
+    let strip = strip(&mut window);
+    let (start, _) = thumb(&mut window, &Theme::Light).unwrap();
+    // At the lower edge of the strip, below the line itself.
+    window.move_to(Point::new(start + 10.0, strip.y + 5.0));
+    let press = mouse::Event::ButtonPressed(mouse::Button::Left);
+    window.send(vec![Event::Mouse(press)]);
+    // Also when the mouse leaves the strip.
+    window.move_to(Point::new(strip.x + 10.0, 400.0));
+    assert!(seen(&mut window, 0).is_some());
+    let (first, _) = thumb(&mut window, &Theme::Light).unwrap();
+    assert!((first - strip.x).abs() <= 1.0, "{first}");
+    let release = mouse::Event::ButtonReleased(mouse::Button::Left);
+    window.send(vec![Event::Mouse(release)]);
+    window.move_to(Point::new(strip.x + 500.0, 400.0));
+    assert!(seen(&mut window, 0).is_some(), "the mouse let go of it");
+}
+
+#[test]
+fn an_end_fades_when_there_are_more_tabs_behind_it() {
+    for theme in THEMES {
+        let mut window = window(12);
+        let strip = strip(&mut window);
+        // In the active tab, which is filled, so that a fade shows on it.
+        let ends = |window: &mut Window| {
+            let pixels = window.pixels(&theme, 1.0);
+            let y = strip.y as usize + 10;
+            let right = (strip.x + strip.width) as usize;
+            let at = |x| pixels.at(x, y);
+            let left = strip.x as usize;
+            [
+                (at(left + 3), at(left + 40)),
+                (at(right - 4), at(right - 40)),
+            ]
+        };
+        // At its last tab: nothing hidden at the right.
+        let [_, (edge, inside)] = ends(&mut window);
+        assert_eq!(edge, inside, "{theme}: no fade at the right");
+        // The first one is active, and then half out of view.
+        activate(&mut window, 0);
+        let [(edge, inside), _] = ends(&mut window);
+        assert_eq!(edge, inside, "{theme}: no fade at the left");
+        over_tabs(&mut window);
+        wheel(&mut window, -1.0);
+        let [(edge, inside), _] = ends(&mut window);
+        assert_ne!(edge, inside, "{theme}: a fade at the left");
+    }
+}
+
+#[test]
+fn only_the_active_tab_has_a_border() {
+    use datadam::ui::style;
+    use iced::widget::button::Status;
+    for theme in THEMES {
+        for status in [Status::Active, Status::Hovered, Status::Pressed] {
+            assert_eq!(style::tab(false)(&theme, status).border.color.a, 0.0);
+            assert_eq!(style::tab(true)(&theme, status).border.color.a, 1.0);
+        }
+    }
+}
+
+#[test]
+fn the_close_button_is_muted_until_the_mouse_is_over_the_tab() {
+    let mut window = window(2);
+    let darkest = |window: &mut Window| {
+        let close = window.visible("✕").unwrap();
+        let pixels = window.pixels(&Theme::Light, 2.0).part(close);
+        pixels.iter().map(|p| p[0]).min().unwrap()
+    };
+    let muted = darkest(&mut window);
+    let title = title(&window, 0);
+    window.hover(&title);
+    assert!(darkest(&mut window) + 40 < muted);
+}

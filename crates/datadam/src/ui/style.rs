@@ -152,7 +152,7 @@ pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
             background: None,
             text_color: palette.background.base.text,
             border: Border {
-                color: palette.background.strong.color,
+                color: Color::TRANSPARENT,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -177,6 +177,30 @@ pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
             _ => base,
         }
     }
+}
+
+/// The button that closes a [`tab`], muted unless the tab is `lit`.
+pub fn tab_close(lit: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let base = flat(theme, status);
+        button::Style {
+            text_color: match status {
+                button::Status::Active if !lit => weak_color(theme),
+                _ => base.text_color,
+            },
+            ..base
+        }
+    }
+}
+
+/// The thin scrollbar above the tabs; `lit` while the mouse is on it.
+pub fn tab_scrollbar(theme: &Theme, lit: bool) -> Color {
+    let palette = theme.palette();
+    super::anim::mix(
+        palette.background,
+        palette.text,
+        if lit { 0.6 } else { 0.3 },
+    )
 }
 
 /// The connection's name in a [`tab`], weaker than the title before it.
