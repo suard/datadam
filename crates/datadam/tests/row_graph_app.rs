@@ -875,3 +875,133 @@ impl Desk {
         panic!("{label} is not in the drawing");
     }
 }
+
+impl Desk {
+    /// Where a block is. In a drawing
+    /// that is not scrolled this is also its place in the window.
+    fn block(&mut self, wanted: impl Fn(&Block) -> bool) -> Rectangle {
+        let tab = self.app().active_tab.unwrap();
+        let mut blocks = self.relations().graph.blocks().iter();
+        let id = blocks.find(|b| wanted(b)).expect("the block").id;
+        let id = datadam::ui::row_graph::block_id(tab, id);
+        self.window.with_id(id).expect("it is drawn")
+    }
+}
+
+#[tokio::test]
+async fn tables_without_rows_are_only_a_text() {
+    let mut heights = Vec::new();
+    for count in [1, 3, 15] {
+        let shop = mariadb();
+        let empty = |i| key(&format!("empty_table_{i}"), "order_id", "orders", "id");
+        shop.keys("orders", "id", vec![], (0..count).map(empty).collect());
+        let mut desk = Desk::drawing(shop).await;
+        let block = desk.block(|b| matches!(b.content, Content::Empty(_)));
+        // Nothing but the names, with the same space above and below.
+        let texts = desk.window.texts_in(block);
+        let [text] = texts[..] else {
+            panic!("{texts:?}");
+        };
+        let above = text.y - block.y;
+        let below = block.y + block.height - text.y - text.height;
+        assert!((4.0..=9.0).contains(&above), "{above} above");
+        assert!((above - below).abs() <= 1.5, "{above} above, {below} below");
+        heights.push(block.height);
+    }
+    // One line, two lines, and never more than three.
+    assert!(heights[0] < 32.0, "{heights:?}");
+    assert!(heights[0] < heights[1] && heights[1] < heights[2]);
+    assert!(heights[2] < 64.0, "{heights:?}");
+}
+
+#[tokio::test]
+async fn no_scroll_bar_when_the_blocks_fit() {
+    let mut desk = Desk::drawing(mariadb()).await;
+    let bars = |desk: &Desk| {
+        let RelationsTab { canvas, view, .. } = desk.relations();
+        (canvas.width > view.width, canvas.height > view.height)
+    };
+    assert_eq!(bars(&desk), (false, false), "in an ordinary window");
+    // As narrow as the blocks, so that their margin does not fit.
+    let blocks = desk.relations().layout.width - 2.0 * SIZES.margin;
+    let around = desk.window.size.width - desk.relations().view.width;
+    for (spare, bar) in [(4.0, false), (-8.0, true)] {
+        desk.window.size.width = blocks + around + spare;
+        desk.settle().await;
+        assert_eq!(bars(&desk).0, bar, "{spare} to spare");
+        let customer = desk.place("customer");
+        desk.key(Named::ArrowLeft).await;
+        desk.key(Named::ArrowLeft).await;
+        let moved = desk.place("customer") != customer;
+        assert_eq!(moved, bar, "the keyboard scrolls only when it has to");
+    }
+    // What grew out of view can be scrolled to.
+    desk.window.size.width = SIZE.0;
+    desk.settle().await;
+    desk.click("customer").await;
+    assert!(bars(&desk).0);
+}
+
+#[tokio::test]
+async fn values_use_the_room_there_is() {
+    let shop = mariadb();
+    let mail = "grace.hopper@navy.example";
+    let customer = format!("222|Grace|Arlington|{mail}");
+    shop.row("customer: id = 222", "id|name|city|email", &customer);
+    let wordy = "a value with many words that goes on and on and on";
+    let lines = [format!("1|1044|{wordy}"), format!("2|1044|x{mail}")];
+    shop.list("order_line: order_id = 1044", LINE, &lines);
+    let mut desk = Desk::drawing(shop).await;
+    assert!(desk.shows(mail), "{:?}", desk.window.texts());
+    assert!(desk.shows(&format!("x{mail}")));
+    // What does not fit is cut at the edge of the block, not before.
+    let texts = desk.window.texts();
+    let cut = |t: &&String| t.starts_with("a value") && t.ends_with('…');
+    let value = desk.place(texts.iter().find(cut).expect("too long"));
+    let block = desk.block(|b| b.table == "order_line");
+    let left = block.x + block.width - (value.x + value.width);
+    assert!((8.0..20.0).contains(&left), "{left} left");
+}
+
+#[tokio::test]
+async fn name_of_a_key_leaves_its_line_and_arrow_in_view() {
+    for name in ["buyer", "customer_id", "customer_identification_number"] {
+        let shop = mariadb();
+        let customer = key("orders", name, "customer", "id");
+        shop.keys("orders", "id", vec![customer], vec![]);
+        let names = format!("id|{name}|status");
+        shop.row("orders: id = 1044", &names, "1044|222|shipped");
+        let mut desk = Desk::drawing(shop).await;
+        let from = desk.block(|b| b.table == "customer");
+        let to = desk.block(|b| b.table == "orders");
+        let (from, to) = (from.x + from.width, to.x);
+        let mut texts = desk.window.texts();
+        texts.sort();
+        texts.dedup();
+        let mut labels = Vec::new();
+        for text in texts {
+            let start: String = text.trim_end_matches('…').into();
+            if !start.is_empty() && name.starts_with(&start) {
+                labels.extend(desk.window.visible_all(&text));
+            }
+        }
+        // Not the one that is a column of the row.
+        labels.retain(|l| l.x > from && l.x < to);
+        let [label] = labels[..] else {
+            panic!("{name}: {labels:?}");
+        };
+        assert!(label.x - from >= 24.0, "{name}: {label:?} from {from}");
+        assert!(to - label.x - label.width >= 24.0, "{name}: {label:?}");
+        if name.len() > 20 {
+            let differ = |a: &window::Pixels, b: &window::Pixels| {
+                let all = Rectangle::with_size(iced::Size::new(SIZE.0, SIZE.1));
+                let (a, b) = (a.part(all), b.part(all));
+                a.iter().zip(&b).filter(|(a, b)| a != b).count()
+            };
+            let before = desk.window.pixels(&iced::Theme::Light, 1.0);
+            desk.window.move_to(label.center());
+            let after = desk.window.pixels(&iced::Theme::Light, 1.0);
+            assert!(differ(&before, &after) > 1000, "a tooltip with all of it");
+        }
+    }
+}

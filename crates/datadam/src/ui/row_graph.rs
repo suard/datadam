@@ -19,6 +19,7 @@ use crate::ui::pane_click::pane_click;
 use crate::ui::results::{cell_text, hover_text};
 use crate::ui::scroll_at::scroll_at;
 use crate::ui::style;
+use crate::ui::text_width::{measure, shorten, shorten_lines, text_width};
 use crate::worker::TabId;
 use datadam_core::domain::{Cell, ConnId, Dialect};
 use datadam_core::usecase::row_graph::{
@@ -41,13 +42,17 @@ pub const SIZES: Sizes = Sizes {
 const TEXT: f32 = style::size::SMALL;
 /// Left and right in a block.
 const SIDE: f32 = 8.0;
-/// Room for the name of a column.
+/// The most room for the name of a column, with the space behind it.
 const NAME: f32 = 90.0;
-/// A character of the code typeface, as a part of its size.
-const MONO_CHAR: f32 = 0.6;
-/// How much wider a bold text is.
-const BOLDER: f32 = 1.08;
+const NAME_GAP: f32 = 8.0;
+/// For the name of a foreign key on its line: on both sides a piece of the line
+/// stays in view, with the arrow.
+const KEY_NAME: f32 = SIZES.column_gap - 2.0 * 24.0;
+/// Lines of a message that fit in its height.
+const MESSAGE_LINES: usize = 3;
 const SEPARATOR: &str = " · ";
+/// On a line of which the row is elsewhere in the drawing.
+const MARK: &str = "↗";
 
 pub fn block_id(tab: TabId, block: BlockId) -> iced::widget::Id {
     iced::widget::Id::from(format!("relations-{tab}-{block:?}"))
@@ -55,6 +60,25 @@ pub fn block_id(tab: TabId, block: BlockId) -> iced::widget::Id {
 
 fn scroll_id(tab: TabId) -> iced::widget::Id {
     iced::widget::Id::from(format!("relations-{tab}"))
+}
+
+/// Between the borders and the space at the sides. The starting block has the
+/// thickest border.
+fn inner_width(border: f32) -> f32 {
+    SIZES.width - 2.0 * border - 2.0 * SIDE
+}
+
+/// Of a block that is only a text, in whole points so that nothing is blurred.
+pub fn text_height(block: &Block) -> f32 {
+    let (shown, _) = message_lines(&block.message().unwrap_or_default(), inner_width(1.0));
+    let text = measure(&shown, TEXT, style::SANS, inner_width(1.0));
+    (text.height + 2.0 * SIZES.padding + 2.0).ceil()
+}
+
+/// As much of a message as fits, and whether that is not all.
+fn message_lines(message: &str, room: f32) -> (String, bool) {
+    let flat = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    shorten_lines(&flat, MESSAGE_LINES, room, TEXT, style::SANS)
 }
 
 pub fn view<'a>(
@@ -153,14 +177,8 @@ fn drawing<'a>(looks: &Looks, relations: &'a RelationsTab, origin: Point) -> Ele
 /// The names of the columns of a foreign key, and how wide that is.
 fn link_label<'a>(columns: &[String]) -> (Element<'a, Message>, f32) {
     let names = columns.join(", ");
-    let room = ((SIZES.column_gap - 12.0) / (MONO_CHAR * TEXT)) as usize;
-    let cut = names.chars().count() > room;
-    let shown = if cut {
-        names.chars().take(room - 1).chain(['…']).collect()
-    } else {
-        names.clone()
-    };
-    let width = shown.chars().count() as f32 * MONO_CHAR * TEXT + 6.0;
+    let (shown, cut) = shorten(&names, KEY_NAME - 6.0, TEXT, style::MONO);
+    let width = text_width(&shown, TEXT, style::MONO) + 6.0;
     let shown = text(shown).size(TEXT).font(style::MONO);
     let shown = shown.style(style::weak_text).wrapping(Wrapping::None);
     let label = container(shown)
@@ -180,10 +198,21 @@ impl Looks {
     fn block<'a>(&self, block: &'a Block, rect: &Rect) -> Element<'a, Message> {
         let start = block.side == Side::Start;
         let border = if start { 2.0 } else { 1.0 };
-        let mut parts = column![self.header(block, start, border)];
+        let room = inner_width(border);
+        let empty = matches!(block.content, Content::Empty(_));
+        let mut parts = column![];
+        if !empty {
+            parts = parts.push(self.header(block, start, border));
+        }
+        let names = names_width(block);
         for part in block.parts() {
-            let height = SIZES.part(part);
-            let content = self.part(block, part);
+            // A block that is only a text has no more height than that needs.
+            let height = if empty {
+                rect.height - 2.0 * border
+            } else {
+                SIZES.part(part)
+            };
+            let content = self.part(block, part, room, names);
             let focused = self.focus == Some((block.id, Spot::Part(part)));
             parts = parts.push(
                 container(center_y(content).padding(0))
@@ -217,13 +246,13 @@ impl Looks {
     /// The name of the table, how many rows there are and "Open table".
     fn header<'a>(&self, block: &'a Block, start: bool, border: f32) -> Element<'a, Message> {
         let mut header = row![].spacing(8).align_y(Alignment::Center);
-        let mut room = SIZES.width - 2.0 * SIDE;
+        let mut room = inner_width(border);
         if let Content::Row(content) = &block.content
             && block.status == Status::Ready
         {
             // Whether its relations are unfolded.
             let sign = if content.open { "−" } else { "+" };
-            let sign = text(sign).style(style::weak_text).width(9);
+            let sign = text(sign).style(style::block_weak_text).width(9);
             header = header.push(sign.align_x(Alignment::Center));
             room -= 17.0;
         }
@@ -232,37 +261,27 @@ impl Looks {
             Content::Row(_) | Content::Empty(_) => None,
         };
         if let Some(count) = &count {
-            room -= text_width(count, TEXT) + 8.0;
+            room -= text_width(count, TEXT, style::SANS) + 8.0;
         }
-        let empty = matches!(block.content, Content::Empty(_));
-        if !empty {
-            room -= text_width("Open table", TEXT) + 8.0 + 8.0;
-        }
+        // The space before it, and around it in the button.
+        room -= text_width("Open table", TEXT, style::SANS) + 8.0 + 8.0;
         let size = style::size::BODY;
-        let shown = shorten(&block.label, room / BOLDER, size);
-        let cut = shown.len() < block.label.len();
-        let shown = if cut { shown + "…" } else { shown };
-        let mut name = text(shown).size(size).wrapping(Wrapping::None);
-        name = if empty {
-            name.style(style::weak_text)
-        } else {
-            name.font(style::BOLD)
-        };
+        let (shown, cut) = shorten(&block.label, room, size, style::BOLD);
+        let name = text(shown).size(size).font(style::BOLD);
+        let name = name.wrapping(Wrapping::None);
         let name = container(name).width(Fill).clip(true);
         header = header.push(with_tip(name, cut.then(|| block.label.clone())));
         if let Some(count) = count {
-            let count = text(count).size(TEXT).style(style::weak_text);
+            let count = text(count).size(TEXT).style(style::block_weak_text);
             header = header.push(count.wrapping(Wrapping::None));
         }
-        if !empty {
-            let open = text("Open table").size(TEXT).wrapping(Wrapping::None);
-            let open = button(open)
-                .padding([2, 4])
-                .style(style::link)
-                .on_press(self.press(block.id, Spot::OpenTable));
-            let focused = self.focus == Some((block.id, Spot::OpenTable));
-            header = header.push(container(open).style(style::active_outline(focused)));
-        }
+        let open = text("Open table").size(TEXT).wrapping(Wrapping::None);
+        let open = button(open)
+            .padding([2, 4])
+            .style(style::link)
+            .on_press(self.press(block.id, Spot::OpenTable));
+        let focused = self.focus == Some((block.id, Spot::OpenTable));
+        header = header.push(container(open).style(style::active_outline(focused)));
         let focused = self.focus == Some((block.id, Spot::Block));
         container(
             container(header)
@@ -276,14 +295,20 @@ impl Looks {
         .into()
     }
 
-    fn part<'a>(&self, block: &'a Block, part: Part) -> Element<'a, Message> {
+    fn part<'a>(
+        &self,
+        block: &'a Block,
+        part: Part,
+        room: f32,
+        names: f32,
+    ) -> Element<'a, Message> {
         let action = |label: String| self.action(block.id, part, label);
         match (part, &block.content) {
             (Part::Field(i), Content::Row(row)) => match row.field(i) {
-                Some(field) => self.field(block.id, part, field),
+                Some(field) => self.field(block.id, part, field, room, names),
                 None => text("").into(),
             },
-            (Part::Line(i), Content::List(list)) => self.line(block.id, list, i),
+            (Part::Line(i), Content::List(list)) => self.line(block.id, list, i, room),
             (Part::Columns, Content::Row(row)) => action(columns_label(row)),
             (Part::MoreRelations, Content::Row(row)) => {
                 action(format!("Show {} more", row.more_relations))
@@ -294,7 +319,7 @@ impl Looks {
             (Part::Spinner, _) => container(anim::spinner(14.0, self.motion))
                 .center_x(Fill)
                 .into(),
-            (Part::Message, _) => self.message(block),
+            (Part::Message, _) => self.message(block, room),
             (Part::Field(_) | Part::Line(_) | Part::Columns | Part::MoreRelations, _) => {
                 text("").into()
             }
@@ -313,24 +338,19 @@ impl Looks {
     }
 
     /// Cut to what fits in its fixed height, with everything in the tooltip.
-    fn message<'a>(&self, block: &Block) -> Element<'a, Message> {
+    fn message<'a>(&self, block: &Block, room: f32) -> Element<'a, Message> {
         let mut message = block.message().unwrap_or_default();
         if self.names_index
             && let Some(columns) = block.slow_key()
         {
             message += &format!(" Maybe {} has no index.", columns.join(", "));
         }
-        let line = SIZES.width - 2.0 * SIDE - 4.0;
-        // Three lines, that lose a word at the end when they wrap.
-        let flat = message.split_whitespace().collect::<Vec<_>>().join(" ");
-        let shown = shorten(&flat, 2.6 * line, TEXT);
-        let cut = shown.len() < flat.len();
-        let shown = if cut { shown + "…" } else { shown };
+        let (shown, cut) = message_lines(&message, room);
         let failed = matches!(block.status, Status::Failed(_));
         let style = if failed {
-            style::error_text
+            style::block_error_text
         } else {
-            style::weak_text
+            style::block_weak_text
         };
         let shown = text(shown).size(TEXT).style(style);
         let shown = container(shown.wrapping(Wrapping::WordOrGlyph))
@@ -342,20 +362,22 @@ impl Looks {
         with_tip(shown, cut.then_some(full))
     }
 
-    fn field<'a>(&self, block: BlockId, part: Part, field: Field<'a>) -> Element<'a, Message> {
+    fn field<'a>(
+        &self,
+        block: BlockId,
+        part: Part,
+        field: Field<'a>,
+        room: f32,
+        names: f32,
+    ) -> Element<'a, Message> {
         let name = &field.column.name;
-        let shown = shorten(name, NAME - 6.0, TEXT);
-        let cut = shown.len() < name.len();
-        let shown = if cut { shown + "…" } else { shown };
-        let mut label = text(shown).size(TEXT).wrapping(Wrapping::None);
-        label = match field.kind {
-            FieldKind::PrimaryKey => label.font(style::BOLD).style(style::weak_text),
-            FieldKind::ForeignKey | FieldKind::Plain => label.style(style::weak_text),
-        };
-        let label = container(label).width(NAME).clip(true);
+        let font = name_font(field.kind);
+        let (shown, cut) = shorten(name, names - NAME_GAP, TEXT, font);
+        let label = text(shown).size(TEXT).font(font);
+        let label = label.style(style::block_weak_text).wrapping(Wrapping::None);
+        let label = container(label).width(names).clip(true);
         let label = with_tip(label, cut.then(|| name.clone()));
-        let room = SIZES.width - NAME - 2.0 * SIDE - 4.0;
-        let value = self.value(block, part, 0, field.cell, room);
+        let value = self.value(block, part, 0, field.cell, room - names);
         let value = container(value).width(Fill).clip(true);
         row![label, value]
             .padding([0.0, SIDE])
@@ -372,27 +394,33 @@ impl Looks {
         cell: &Cell,
         room: f32,
     ) -> Element<'a, Message> {
-        let (shown, cut) = cell_text(cell, TEXT, |line| shorten(line, room, TEXT));
+        let (shown, cut) = cell_text(cell, TEXT, |line| shorten(line, room, TEXT, style::SANS));
         let menu = RelationsMessage::ValueMenu(block, part, n);
         let shown = mouse_area(shown).on_right_press(Message::Relations(self.tab, menu));
         with_tip(shown, cut.then(|| hover_text(cell)))
     }
 
     /// A row of a list: its first values, as many as fit.
-    fn line<'a>(&self, block: BlockId, list: &'a ListContent, i: usize) -> Element<'a, Message> {
+    fn line<'a>(
+        &self,
+        block: BlockId,
+        list: &'a ListContent,
+        i: usize,
+        mut room: f32,
+    ) -> Element<'a, Message> {
         let part = Part::Line(i);
         let LineState { opened, marked } = list.line_state(i);
-        let mut room = SIZES.width - 2.0 * SIDE - 4.0;
+        let width = |s: &str| text_width(s, TEXT, style::SANS);
         if marked.is_some() {
-            room -= 18.0;
+            room -= width(MARK) + 4.0;
         }
-        let separator = text_width(SEPARATOR, TEXT);
+        let separator = width(SEPARATOR);
         let mut values = row![].align_y(Alignment::Center);
         for (n, (_, cell)) in list.line(i).enumerate() {
             let wanted = match cell {
-                Cell::Null => text_width("NULL", TEXT),
-                Cell::Text(s) => text_width(s.lines().next().unwrap_or(""), TEXT),
-                Cell::Binary { .. } => text_width("[BLOB 00000 bytes]", TEXT),
+                Cell::Null => text_width("NULL", TEXT, style::ITALIC),
+                Cell::Text(s) => width(s.lines().next().unwrap_or("")),
+                Cell::Binary { len, .. } => width(&format!("[BLOB {len} bytes]")),
             };
             if n > 0 {
                 // At least a few characters of it, or nothing.
@@ -400,7 +428,7 @@ impl Looks {
                     break;
                 }
                 room -= separator;
-                values = values.push(text(SEPARATOR).size(TEXT).style(style::weak_text));
+                values = values.push(text(SEPARATOR).size(TEXT).style(style::block_weak_text));
             }
             values = values.push(self.value(block, part, n, cell, room));
             room -= wanted.min(room);
@@ -409,7 +437,7 @@ impl Looks {
             .padding([0.0, SIDE])
             .align_y(Alignment::Center);
         if marked.is_some() {
-            let mark = text("↗").size(TEXT).style(style::accent_text);
+            let mark = text(MARK).size(TEXT).style(style::block_accent_text);
             line = line.push(with_tip(
                 mark,
                 Some("This row is in the drawing already. Click to go there".into()),
@@ -429,6 +457,27 @@ impl Looks {
     }
 }
 
+fn name_font(kind: FieldKind) -> iced::Font {
+    match kind {
+        FieldKind::PrimaryKey => style::BOLD,
+        FieldKind::ForeignKey | FieldKind::Plain => style::SANS,
+    }
+}
+
+/// The room for the names of the columns of a row: what the widest needs, so
+/// that the values get the rest.
+fn names_width(block: &Block) -> f32 {
+    let Content::Row(row) = &block.content else {
+        return 0.0;
+    };
+    let shown = block.parts().into_iter().filter_map(|part| match part {
+        Part::Field(i) => row.field(i),
+        _ => None,
+    });
+    let widths = shown.map(|f| text_width(&f.column.name, TEXT, name_font(f.kind)));
+    (widths.fold(0.0, f32::max) + NAME_GAP).min(NAME)
+}
+
 fn columns_label(row: &RowContent) -> String {
     if row.shows_all() {
         "Show fewer".into()
@@ -445,45 +494,6 @@ fn with_tip<'a>(
         Some(full) => tooltip(content, tip(full), tooltip::Position::FollowCursor).into(),
         None => content.into(),
     }
-}
-
-/// About how wide a text is on one line. A guess, as this is asked for every
-/// value on every frame; what is a little too wide is clipped.
-fn text_width(s: &str, size: f32) -> f32 {
-    s.chars().map(char_width).sum::<f32>() * size
-}
-
-fn char_width(c: char) -> f32 {
-    match c {
-        ' ' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' | 'i' | 'l' | 'j' | 'I' | '·' => 0.3,
-        'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '/' | '\\' => 0.4,
-        '"' | '-' | '_' | '{' | '}' => 0.47,
-        'm' | 'w' | 'M' => 0.9,
-        'W' | '@' | '%' => 1.02,
-        'A'..='Z' => 0.76,
-        '0'..='9' => 0.63,
-        c if c < '\u{2000}' => 0.62,
-        _ => 1.0,
-    }
-}
-
-/// As much of `s` as fits in `room`, with room left for an "…" when that is not
-/// all of it.
-fn shorten(s: &str, room: f32, size: f32) -> String {
-    let mut left = room / size;
-    let mut fits = 0;
-    let mut with_dots = 0;
-    for (at, c) in s.char_indices() {
-        left -= char_width(c);
-        if left < 0.0 {
-            return s[..with_dots].to_string();
-        }
-        fits = at + c.len_utf8();
-        if left >= 1.0 {
-            with_dots = fits;
-        }
-    }
-    s[..fits].to_string()
 }
 
 /// The lines between the blocks, with an arrowhead where there is a relation.
@@ -545,76 +555,6 @@ impl Lines {
                 b.close();
             });
             frame.fill(&head, color);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// How wide a text really is.
-    fn measured(s: &str, size: f32, font: iced::Font) -> f32 {
-        use iced::advanced::text::{self, Paragraph};
-        drop(iced_test::Simulator::<()>::with_size(
-            style::settings(),
-            Size::new(1.0, 1.0),
-            "",
-        ));
-        let paragraph = iced::advanced::graphics::text::Paragraph::with_text(text::Text {
-            content: s,
-            bounds: Size::INFINITE,
-            size: size.into(),
-            line_height: text::LineHeight::default(),
-            font,
-            align_x: text::Alignment::Default,
-            align_y: iced::alignment::Vertical::Top,
-            shaping: text::Shaping::Advanced,
-            wrapping: Wrapping::None,
-        });
-        paragraph.min_bounds().width
-    }
-
-    #[test]
-    fn the_guessed_width_is_close_and_not_too_small() {
-        let texts = [
-            "Open table",
-            "2026-12-02 09:39:00",
-            "grace.hopper@navy.example",
-            "50+ rows",
-            "billing_address_id",
-            "UNITED STATES OF AMERICA",
-            "WWWWWWWWWW",
-            "Café Zürich, 1e étage",
-            "日本語のテキスト",
-        ];
-        for s in texts {
-            let (guess, real) = (text_width(s, 12.0), measured(s, 12.0, style::SANS));
-            assert!(guess >= real - 1.0, "{s}: {guess} for {real}");
-            assert!(guess <= real * 1.3, "{s}: {guess} for {real}");
-            let bold = measured(s, 12.0, style::BOLD);
-            assert!(guess * BOLDER >= bold - 1.0, "{s}: {guess} for {bold}");
-        }
-        let mono = measured("customer_id", 12.0, style::MONO);
-        assert!((mono - 11.0 * MONO_CHAR * 12.0).abs() < 0.5, "{mono}");
-    }
-
-    #[test]
-    fn a_text_that_fits_is_not_cut() {
-        assert_eq!(shorten("status", 100.0, 12.0), "status");
-        assert_eq!(shorten("", 100.0, 12.0), "");
-    }
-
-    #[test]
-    fn a_cut_text_leaves_room_for_the_dots() {
-        for text in [
-            "billing_address_identifier",
-            "WWWWWWWWWWWW",
-            "日本語日本語日本語",
-        ] {
-            let shown = shorten(text, 90.0, 12.0);
-            assert!(!shown.is_empty() && shown.len() < text.len());
-            assert!(text_width(&shown, 12.0) + 12.0 <= 90.0, "{shown}");
         }
     }
 }

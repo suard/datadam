@@ -14,20 +14,27 @@ const SIZES: Sizes = Sizes {
     margin: 40.0,
 };
 
+/// Of the block with the tables without rows.
+const TEXT_HEIGHT: f32 = 27.0;
+
 fn near(a: f32, b: f32) -> bool {
     (a - b).abs() < 0.05
 }
 
 /// What holds for every drawing.
 fn check(graph: &RowGraph) -> Layout {
-    let layout = layout(graph, &SIZES);
+    let layout = layout(graph, &SIZES, |_| TEXT_HEIGHT);
     let blocks = graph.blocks();
     assert_eq!(layout.blocks.len(), blocks.len());
     assert_eq!(layout.links.len(), graph.links().len());
     let rect = |id| layout.blocks[blocks.iter().position(|b| b.id == id).unwrap()];
 
     for (i, (a, block)) in layout.blocks.iter().zip(blocks).enumerate() {
-        assert_eq!((a.width, a.height), (SIZES.width, SIZES.block(block)));
+        let height = match block.content {
+            Content::Empty(_) => TEXT_HEIGHT,
+            _ => SIZES.block(block),
+        };
+        assert_eq!((a.width, a.height), (SIZES.width, height));
         assert!(a.x >= SIZES.margin - 0.05 && a.y >= SIZES.margin - 0.05);
         assert!(a.right() <= layout.width - SIZES.margin + 0.05);
         assert!(a.bottom() <= layout.height - SIZES.margin + 0.05);
@@ -113,9 +120,13 @@ fn line_of_a_row_to_itself_is_a_loop() {
     let graph = shop.open("person", "1 1");
     assert_eq!(names(&graph), ["person 1", "[person]"]);
     let own = graph.links().iter().position(|l| l.from == l.to).unwrap();
-    let curve = check(&graph).links[own];
+    let layout = check(&graph);
+    let curve = layout.links[own];
     assert!(curve.from.y < curve.to.y);
     assert!(curve.middle.x > curve.from.x);
+    // The names in the middle of it are in the drawing.
+    let names = SIZES.column_gap / 2.0;
+    assert!(curve.middle.x + names + SIZES.margin <= layout.width);
 }
 
 #[test]

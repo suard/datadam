@@ -616,12 +616,49 @@ pub fn block_header(starts: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// A button that is only a text in the accent color.
+/// The accent color for a text in a block: closer to the color of ordinary text,
+/// as the accent itself is hard to read there.
+pub fn block_accent(theme: &Theme) -> Color {
+    let palette = theme.palette();
+    let much = if theme.extended_palette().is_dark {
+        0.6
+    } else {
+        0.2
+    };
+    super::anim::mix(palette.primary, palette.text, much)
+}
+
+pub fn block_accent_text(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(block_accent(theme)),
+    }
+}
+
+/// Secondary text in a block; [`weak_text`] is too weak on its header.
+pub fn block_weak_text(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(theme.palette().text.scale_alpha(0.7)),
+    }
+}
+
+pub fn block_error_text(theme: &Theme) -> text::Style {
+    let palette = theme.palette();
+    let much = if theme.extended_palette().is_dark {
+        0.4
+    } else {
+        0.0
+    };
+    text::Style {
+        color: Some(super::anim::mix(palette.danger, palette.text, much)),
+    }
+}
+
+/// A button in a block that is only a text in the accent color.
 pub fn link(theme: &Theme, status: button::Status) -> button::Style {
     let base = flat(theme, status);
     button::Style {
         text_color: match status {
-            button::Status::Active => theme.palette().primary,
+            button::Status::Active => block_accent(theme),
             _ => base.text_color,
         },
         ..base
@@ -636,6 +673,33 @@ mod tests {
         match background {
             Some(Background::Color(color)) => color,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn texts_in_a_block_are_readable_in_both_themes() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let base = color(block(false)(&theme).background);
+            let over = |c: Color| super::super::anim::mix(base, Color { a: 1.0, ..c }, c.a);
+            let lit = over(color(selected_cell(&theme).background));
+            let headers = [true, false].map(|s| color(block_header(s)(&theme).background));
+            let check = |text: Color, on: Color, what: &str| {
+                let solid = super::super::anim::mix(on, Color { a: 1.0, ..text }, text.a);
+                let contrast = on.relative_contrast(solid);
+                assert!(contrast >= 4.5, "{theme}, {what}: {contrast}");
+            };
+            for on in [base, lit, headers[0], headers[1]] {
+                check(
+                    link(&theme, button::Status::Active).text_color,
+                    on,
+                    "accent",
+                );
+                check(block_accent_text(&theme).color.unwrap(), on, "mark");
+                check(block_weak_text(&theme).color.unwrap(), on, "weak");
+            }
+            check(block_error_text(&theme).color.unwrap(), base, "error");
+            let hovered = link(&theme, button::Status::Hovered);
+            check(hovered.text_color, color(hovered.background), "hovered");
         }
     }
 

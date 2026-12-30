@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use super::{Block, BlockId, End, Part, RowGraph, Side};
+use super::{Block, BlockId, Content, End, Part, RowGraph, Side};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sizes {
@@ -170,8 +170,9 @@ impl Tree<'_> {
     }
 }
 
-/// Positions from numbers of lines only.
-pub fn layout(graph: &RowGraph, sizes: &Sizes) -> Layout {
+/// Positions from numbers of lines only. The block with the tables without rows
+/// is just a text, without a header: `text_height` says how high it is.
+pub fn layout(graph: &RowGraph, sizes: &Sizes, text_height: impl Fn(&Block) -> f32) -> Layout {
     let blocks = graph.blocks();
     let mut children: HashMap<BlockId, Vec<usize>> = HashMap::new();
     for (i, block) in blocks.iter().enumerate() {
@@ -183,7 +184,13 @@ pub fn layout(graph: &RowGraph, sizes: &Sizes) -> Layout {
         sizes,
         blocks,
         children,
-        heights: blocks.iter().map(|b| sizes.block(b)).collect(),
+        heights: blocks
+            .iter()
+            .map(|block| match block.content {
+                Content::Empty(_) => text_height(block),
+                Content::Row(_) | Content::List(_) => sizes.block(block),
+            })
+            .collect(),
         reach: vec![Reach::default(); blocks.len()],
     };
     // A block comes after the one it was opened from.
@@ -213,7 +220,11 @@ pub fn layout(graph: &RowGraph, sizes: &Sizes) -> Layout {
 
     let place: HashMap<BlockId, Rect> = blocks.iter().map(|b| b.id).zip(rects.clone()).collect();
     let links = graph.links().iter();
-    let links = links.map(|l| curve(&place, l.from, l.to, sizes)).collect();
+    let links: Vec<Curve> = links.map(|l| curve(&place, l.from, l.to, sizes)).collect();
+    // A line within the last column goes around on the right, with its names.
+    let names = |c: &Curve| c.middle.x + sizes.column_gap / 2.0;
+    let around = links.iter().filter(|c| c.middle.x > right);
+    let right = around.map(names).fold(right, f32::max);
     Layout {
         blocks: rects,
         links,

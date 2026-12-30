@@ -9,10 +9,12 @@ use datadam_core::usecase::row_graph::{
 };
 
 use super::*;
-use crate::ui::row_graph::SIZES;
+use crate::ui::row_graph::{SIZES, text_height};
 
 /// Kept free around what the keyboard moves to.
 const REVEAL: f32 = 12.0;
+/// A scroll bar covers this much at the edge.
+const BAR: f32 = 12.0;
 /// Longer keys are cut in the title of the tab.
 const TITLE_CHARS: usize = 60;
 
@@ -61,7 +63,7 @@ impl RelationsTab {
     fn new(graph: RowGraph) -> Self {
         let start = graph.blocks()[0].id;
         let mut tab = Self {
-            layout: layout(&graph, &SIZES),
+            layout: layout(&graph, &SIZES, text_height),
             graph,
             view: Rect::default(),
             canvas: Rect::default(),
@@ -87,7 +89,7 @@ impl RelationsTab {
 
     /// Works out the places again after a change. The anchor stays in place.
     fn place(&mut self) {
-        self.layout = layout(&self.graph, &SIZES);
+        self.layout = layout(&self.graph, &SIZES, text_height);
         // Whole points, or borders and text get blurred.
         for rect in &mut self.layout.blocks {
             rect.x = rect.x.round();
@@ -109,13 +111,17 @@ impl RelationsTab {
     /// Makes room for the view, and lets the scrolling follow it.
     fn follow(&mut self) {
         let view = self.view;
-        let before = |view: f32| view.max(0.0);
-        let after = |end: f32, size: f32| (size - end).max(0.0);
+        let wide = |bar| reach(view.x, view.width, self.layout.width, bar);
+        let high = |bar| reach(view.y, view.height, self.layout.height, bar);
+        // The bar of one direction takes room from the other.
+        let bar = |(_, length): (f32, f32), view: f32| if length > view { BAR } else { 0.0 };
+        let (x, width) = wide(bar(high(0.0), view.height));
+        let (y, height) = high(bar((x, width), view.width));
         self.canvas = Rect {
-            x: view.x.min(0.0),
-            y: view.y.min(0.0),
-            width: view.width + before(view.x) + after(view.right(), self.layout.width),
-            height: view.height + before(view.y) + after(view.bottom(), self.layout.height),
+            x,
+            y,
+            width,
+            height,
         };
         self.moved += 1;
     }
@@ -176,9 +182,15 @@ impl RelationsTab {
                 at
             }
         };
-        let view = self.view;
-        let x = into(view.x, view.width, rect.x, rect.right());
-        let y = into(view.y, view.height, rect.y, rect.bottom());
+        let (view, canvas) = (self.view, self.canvas);
+        let (mut x, mut y) = (view.x, view.y);
+        // Where everything is in view there is nothing to scroll.
+        if canvas.width > view.width {
+            x = into(x, view.width, rect.x, rect.right());
+        }
+        if canvas.height > view.height {
+            y = into(y, view.height, rect.y, rect.bottom());
+        }
         if (x, y) != (view.x, view.y) {
             (self.view.x, self.view.y) = (x.round(), y.round());
             self.follow();
@@ -294,6 +306,20 @@ impl RelationsTab {
         };
         Some(cell.to_clipboard())
     }
+}
+
+/// What can be scrolled to in one direction, from where and how far: nothing
+/// more than the view when all blocks are in it, up to the scroll bar. The
+/// margin around them is only for a drawing that has to scroll anyway.
+fn reach(view: f32, length: f32, drawing: f32, bar: f32) -> (f32, f32) {
+    let end = view + length;
+    // Places are rounded.
+    let blocks = (SIZES.margin + 1.0, drawing - SIZES.margin - 1.0);
+    if blocks.0 >= view && blocks.1 + bar <= end {
+        return (view, length);
+    }
+    let start = view.min(0.0);
+    (start, end.max(drawing) - start)
 }
 
 /// What the keyboard can go to in a block, from top to bottom. A list does

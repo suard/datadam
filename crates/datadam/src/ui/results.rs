@@ -173,7 +173,7 @@ fn grid_cell(content: Element<'_, Message>, width: f32) -> Element<'_, Message> 
 pub(crate) fn cell_text<'a>(
     cell: &Cell,
     size: f32,
-    shorten: impl FnOnce(&str) -> String,
+    shorten: impl FnOnce(&str) -> (String, bool),
 ) -> (Element<'a, Message>, bool) {
     match cell {
         Cell::Null => {
@@ -181,10 +181,12 @@ pub(crate) fn cell_text<'a>(
             (null.style(style::weak_text).into(), false)
         }
         Cell::Text(s) => {
-            let mut shown = shorten(s.lines().next().unwrap_or(""));
-            let cut = shown.len() < s.len();
-            if cut {
+            let first = s.lines().next().unwrap_or("");
+            let (mut shown, mut cut) = shorten(first);
+            if !cut && first.len() < s.len() {
+                // There are more lines.
                 shown.push('…');
+                cut = true;
             }
             (text(shown).size(size).wrapping(Wrapping::None).into(), cut)
         }
@@ -216,7 +218,10 @@ fn cell_view(
     selected: bool,
     linked: bool,
 ) -> Element<'_, Message> {
-    let shorten = |line: &str| line.chars().take(MAX_INLINE_CHARS).collect();
+    let shorten = |line: &str| match line.char_indices().nth(MAX_INLINE_CHARS) {
+        Some((end, _)) => (format!("{}…", &line[..end]), true),
+        None => (line.to_string(), false),
+    };
     let (content, cut) = cell_text(cell, TEXT_SIZE, shorten);
     let long = match cell {
         Cell::Text(s) => cut || s.chars().count() > 40,
