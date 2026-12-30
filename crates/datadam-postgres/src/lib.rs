@@ -449,6 +449,14 @@ impl Session for PgSession {
             .await
     }
 
+    async fn current_database(&self) -> Result<Option<String>, DbError> {
+        self.with_client(async |c| {
+            let rows = c.rows("SELECT pg_catalog.current_schema()").await?;
+            Ok(rows.into_iter().flatten().next().flatten())
+        })
+        .await
+    }
+
     async fn close(&self) -> Result<(), DbError> {
         let Some(client) = self.client.lock().await.take() else {
             return Ok(());

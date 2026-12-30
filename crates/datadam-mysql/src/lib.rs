@@ -853,6 +853,14 @@ impl Session for MySqlSession {
         .await
     }
 
+    async fn current_database(&self) -> Result<Option<String>, DbError> {
+        self.with_conn(async |c| {
+            let row: Option<Option<String>> = c.query_first("SELECT DATABASE()").await?;
+            Ok(row.flatten())
+        })
+        .await
+    }
+
     async fn close(&self) -> Result<(), DbError> {
         let Some(mut conn) = self.conn.lock().await.take() else {
             return Ok(());
