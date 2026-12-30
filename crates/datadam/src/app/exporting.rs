@@ -34,6 +34,11 @@ impl Export {
     }
 
     /// Writes piece by piece: the whole text never has to be in memory.
+    #[allow(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the app still writes exported files itself, not the worker"
+    )]
     fn write(&self, path: &Path) -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
         export::export_to(&self.rs, &self.block, self.format, &self.options, |piece| {
@@ -43,6 +48,10 @@ impl Export {
 }
 
 /// Asks where to save an export and writes it there. `Ok(None)`: cancelled.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the app still saves an export on a thread of its own, not the worker"
+)]
 async fn save_export(export: Export, file_name: String) -> Result<Option<PathBuf>, String> {
     let format = export.format;
     let Some(file) = rfd::AsyncFileDialog::new()
@@ -114,6 +123,10 @@ impl App {
 
     /// Copies an export once its text is written, with or without the line
     /// break at its end; `target` is the button that then says so.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the app still writes the text of a copy on a thread of its own, not the worker"
+    )]
     pub(super) fn copy_export(
         &mut self,
         export: Export,
@@ -348,6 +361,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "checks the file that was written"
+    )]
     #[test]
     fn a_saved_file_has_the_same_text_as_a_copy() {
         let dir = std::env::temp_dir().join(format!("datadam-export-{}", std::process::id()));

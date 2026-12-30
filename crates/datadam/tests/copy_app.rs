@@ -12,9 +12,12 @@ use iced::Task;
 use iced::futures::StreamExt;
 use iced_test::runtime::{Action as Effect, clipboard, task};
 
+mod window;
+use window::app_with;
+
 /// An app with an SQL tab that shows two rows.
 fn app() -> (App, u64) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     let mut c = ConnectionConfig::new(DriverKind::MySql);
     c.password = "secret".into();
     let id = c.id;
@@ -79,6 +82,7 @@ async fn copied(app: &mut App, task: Task<Message>) -> Vec<String> {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn copying_all_rows_has_the_header_and_says_null() {
     let (mut app, tab) = app();
     let task = app.update(Message::CopyResult(tab));
@@ -98,6 +102,7 @@ async fn copying_all_rows_has_the_header_and_says_null() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn copying_a_selection_has_only_its_cells() {
     let (mut app, _) = app();
     let _ = app.update(Message::SelectAll);
@@ -106,6 +111,7 @@ async fn copying_a_selection_has_only_its_cells() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_dialog_copies_what_it_shows() {
     let (mut app, tab) = app();
     let _ = app.update(Message::OpenExport(tab));
@@ -123,6 +129,7 @@ async fn the_dialog_copies_what_it_shows() {
 
 /// A big copy can be ready after a small one that was asked for later.
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_late_copy_does_not_replace_a_newer_one() {
     let (mut app, tab) = app();
     let late = app.update(Message::CopyResult(tab));
@@ -134,6 +141,7 @@ async fn a_late_copy_does_not_replace_a_newer_one() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_copy_has_the_rows_from_when_it_was_asked_for() {
     let (mut app, tab) = app();
     let task = app.update(Message::CopyResult(tab));

@@ -2,16 +2,16 @@
 
 mod window;
 
-use datadam::app::{Action, App, Message, TabKind};
+use datadam::app::{Action, Message, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{ConnectionConfig, DriverKind, ServerError};
-use window::Window;
+use window::{Window, app_with};
 
 const SQL: &str = "SELECT * FROM item WHERE YEAR(item.created) == YEAR(NOW())";
 
 /// An SQL tab whose run of `sql` ended with this error.
 fn failed(driver: DriverKind, sql: &str, e: ServerError) -> Window {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     let mut cfg = ConnectionConfig::new(driver);
     cfg.name = "Shop".into();

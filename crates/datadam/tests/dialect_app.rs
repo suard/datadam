@@ -10,13 +10,16 @@ use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind};
 use datadam_core::ports::Database;
 use datadam_core::testing::FakeDatabase;
 
+mod window;
+use window::app_with;
+
 /// An app connected to a PostgreSQL server, database `shop_db`.
 fn app() -> (App, ConnId) {
     app_on(DriverKind::Postgres)
 }
 
 fn app_on(kind: DriverKind) -> (App, ConnId) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     let mut c = ConnectionConfig::new(kind);
     c.password = "secret".into();
     c.database = Some("shop_db".into());

@@ -355,10 +355,17 @@ mod tests {
         }
     }
 
+    fn app() -> App {
+        let ports = datadam_core::testing::ports();
+        let start = Start::load(&ports);
+        let stores = (ports.config.clone(), ports.settings.clone());
+        App::new(Worker::new(ports), start, stores)
+    }
+
     #[test]
     fn a_function_that_changes_something_is_not_asked_again() {
         for (driver, grows) in [(DriverKind::MariaDb, true), (DriverKind::Postgres, false)] {
-            let mut app = App::new(datadam_core::testing::ports());
+            let mut app = app();
             let cfg = ConnectionConfig::new(driver);
             let conn = cfg.id;
             app.config.upsert(cfg);
@@ -380,7 +387,7 @@ mod tests {
 
     /// An app with a run going on in its tab.
     fn running() -> (App, TabId, Arc<FirstRows>) {
-        let mut app = App::new(datadam_core::testing::ports());
+        let mut app = app();
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
         let conn = cfg.id;
         app.config.upsert(cfg);

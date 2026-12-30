@@ -23,7 +23,7 @@ use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::{Action as RuntimeAction, task};
 
 mod window;
-use window::Window;
+use window::{Window, app_with};
 
 const SIZE: (f32, f32) = (1400.0, 900.0);
 
@@ -145,7 +145,7 @@ impl Desk {
 
     async fn with_mode(shop: Shop, mode: ConnectionMode) -> Self {
         let db = Arc::new(shop.0);
-        let mut app = App::new(Ports {
+        let mut app = app_with(Ports {
             connector: Arc::new(FakeConnector::to(db.clone())),
             ..datadam_core::testing::ports()
         });
@@ -272,6 +272,7 @@ fn mariadb() -> Shop {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn show_relations_is_in_the_menu_of_a_data_row_only() {
     for mode in [
         ConnectionMode::Normal,
@@ -313,6 +314,7 @@ async fn show_relations_is_in_the_menu_of_a_data_row_only() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn opens_a_tab_titled_with_the_key() {
     let mut desk = Desk::new(mariadb()).await;
     let show = Message::Do(Action::ShowRelations(desk.grid, 0));
@@ -342,6 +344,7 @@ async fn opens_a_tab_titled_with_the_key() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn same_row_goes_to_the_open_tab() {
     let mut desk = Desk::drawing(mariadb()).await;
     let first = desk.app().active_tab;
@@ -360,6 +363,7 @@ async fn same_row_goes_to_the_open_tab() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn click_grows_and_folds() {
     let mut desk = Desk::drawing(mariadb()).await;
     assert!(!desk.shows("country"));
@@ -382,6 +386,7 @@ async fn click_grows_and_folds() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn relations_of_a_table_are_asked_once_until_refresh() {
     let mut desk = Desk::drawing(mariadb()).await;
     let times = |desk: &Desk| {
@@ -399,6 +404,7 @@ async fn relations_of_a_table_are_asked_once_until_refresh() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn failed_relations_are_asked_again() {
     let shop = mariadb();
     let answers = shop.0.relations.clone();
@@ -419,6 +425,7 @@ async fn failed_relations_are_asked_again() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn clicked_block_stays_on_the_same_spot() {
     let shop = mariadb();
     // So many orders that everything else moves down.
@@ -461,6 +468,7 @@ async fn clicked_block_stays_on_the_same_spot() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn list_line_opens_its_row() {
     let mut desk = Desk::drawing(mariadb()).await;
     let line = desk.place("thing 2");
@@ -475,6 +483,7 @@ async fn list_line_opens_its_row() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn click_on_a_marked_line_scrolls_to_its_block() {
     let shop = mariadb();
     // Far more orders than fit.
@@ -498,6 +507,7 @@ async fn click_on_a_marked_line_scrolls_to_its_block() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn one_failing_block_offers_try_again() {
     let shop = mariadb();
     let list = "order_line: order_id = 1044";
@@ -528,6 +538,7 @@ async fn one_failing_block_offers_try_again() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn timeout_text_names_the_column_only_for_postgres_lists() {
     let slow = || DbError::TimedOut("stopped".into());
     let list = "order_line: order_id = 1044";
@@ -557,6 +568,7 @@ async fn timeout_text_names_the_column_only_for_postgres_lists() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn late_answer_for_a_closed_tab_is_dropped() {
     let mut desk = Desk::new(mariadb()).await;
     let task = desk
@@ -589,6 +601,7 @@ async fn late_answer_for_a_closed_tab_is_dropped() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn open_table_filters_on_the_row_or_the_key() {
     let mut desk = Desk::drawing(mariadb()).await;
     let relations = desk.app().active_tab.unwrap();
@@ -615,6 +628,7 @@ async fn open_table_filters_on_the_row_or_the_key() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn copy_value_from_a_block() {
     let mut desk = Desk::drawing(mariadb()).await;
     for value in ["Grace", "thing 3"] {
@@ -634,6 +648,7 @@ async fn copy_value_from_a_block() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn arrows_and_enter_work_in_the_drawing_and_tab_leaves_it() {
     let mut desk = Desk::drawing(mariadb()).await;
     assert_eq!(desk.app().active_pane(), ActivePane::Drawing);
@@ -675,6 +690,7 @@ async fn arrows_and_enter_work_in_the_drawing_and_tab_leaves_it() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_keyboard_scrolls_along() {
     let shop = mariadb();
     let names: Vec<String> = (0..200).map(|i| format!("c{i}")).collect();
@@ -695,6 +711,7 @@ async fn the_keyboard_scrolls_along() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn deleting_the_connection_closes_the_tab() {
     let mut desk = Desk::drawing(mariadb()).await;
     desk.send(Message::Do(Action::DeleteConnection(desk.conn)))
@@ -703,6 +720,7 @@ async fn deleting_the_connection_closes_the_tab() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn without_a_connection_what_is_there_stays() {
     let mut desk = Desk::drawing(mariadb()).await;
     desk.send(Message::Do(Action::Disconnect(desk.conn))).await;
@@ -730,6 +748,7 @@ async fn without_a_connection_what_is_there_stays() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn disconnecting_does_not_connect_again_for_what_waits() {
     let shop = mariadb();
     // More than run at the same time.
@@ -756,6 +775,7 @@ async fn disconnecting_does_not_connect_again_for_what_waits() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn block_size_holds_with_long_values() {
     let shop = mariadb();
     let long = "a_very_long_name_".repeat(12);
@@ -824,6 +844,7 @@ impl Desk {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_full_drawing_says_so() {
     let shop = mariadb();
     let lines: Vec<String> = (1..=50).map(|i| format!("{i}|1044|thing {i}")).collect();
@@ -889,6 +910,7 @@ impl Desk {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn tables_without_rows_are_only_a_text() {
     let mut heights = Vec::new();
     for count in [1, 3, 15] {
@@ -915,6 +937,7 @@ async fn tables_without_rows_are_only_a_text() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn no_scroll_bar_when_the_blocks_fit() {
     let mut desk = Desk::drawing(mariadb()).await;
     let bars = |desk: &Desk| {
@@ -948,6 +971,7 @@ async fn no_scroll_bar_when_the_blocks_fit() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn values_use_the_room_there_is() {
     let shop = mariadb();
     let mail = "grace.hopper@navy.example";
@@ -969,6 +993,7 @@ async fn values_use_the_room_there_is() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn name_of_a_key_leaves_its_line_and_arrow_in_view() {
     for name in ["buyer", "customer_id", "customer_identification_number"] {
         let shop = mariadb();
@@ -1027,6 +1052,7 @@ async fn late(desk: &mut Desk) -> Vec<Message> {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn late_keys_do_not_refill_a_cache_that_was_cleared() {
     for disconnect in [true, false] {
         let mut desk = Desk::new(mariadb()).await;
@@ -1070,6 +1096,7 @@ async fn late_keys_do_not_refill_a_cache_that_was_cleared() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_grid_has_the_keyboard_after_a_drawing() {
     let mut desk = Desk::new(mariadb()).await;
     let grid = desk.grid;
@@ -1093,6 +1120,7 @@ async fn the_grid_has_the_keyboard_after_a_drawing() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn resizing_the_window_does_not_lose_the_place() {
     let mut desk = Desk::drawing(mariadb()).await;
     for width in [1361.0, 1250.0, 1400.0] {
@@ -1112,6 +1140,7 @@ async fn resizing_the_window_does_not_lose_the_place() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_keyboard_shows_on_every_block() {
     let mut desk = Desk::drawing(mariadb()).await;
     let blocks: Vec<(BlockId, String)> = {
@@ -1221,6 +1250,7 @@ fn addresses(billing: &str, shipping: &str) -> Shop {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn names_of_a_row_that_refers_to_itself_are_apart() {
     let mut desk = Desk::drawing(own_manager()).await;
     assert_eq!(check_names(&desk), 2);
@@ -1238,6 +1268,7 @@ async fn names_of_a_row_that_refers_to_itself_are_apart() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn name_of_a_line_behind_a_block_is_where_the_line_can_be_seen() {
     let mut desk = Desk::drawing(two_addresses()).await;
     assert_eq!(check_names(&desk), 4);
@@ -1267,6 +1298,7 @@ fn key_names(desk: &Desk) -> Vec<String> {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn keys_to_the_same_row_each_have_their_name() {
     let mut desk = Desk::drawing(addresses("1", "1")).await;
     assert_eq!(check_names(&desk), 4);
@@ -1301,6 +1333,7 @@ async fn keys_to_the_same_row_each_have_their_name() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn names_of_three_keys_are_apart() {
     for to_itself in [false, true] {
         let mut shop = mariadb();
@@ -1328,6 +1361,7 @@ async fn names_of_three_keys_are_apart() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn names_of_three_keys_are_apart_behind_other_blocks() {
     let mut shop = mariadb();
     let names = "id|agent_id|buyer_id|payer_id|receiver_id";

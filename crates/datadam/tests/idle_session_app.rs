@@ -7,12 +7,12 @@ mod window;
 use std::sync::Arc;
 use std::time::Duration;
 
-use datadam::app::{Action, App, DbChoice, Message};
+use datadam::app::{Action, DbChoice, Message};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::ports::{Connector, Database, Ports};
 use datadam_mysql::MySqlConnector;
 use iced::widget::text_editor::{Action as Edit, Edit as Change};
-use window::Window;
+use window::{Window, app_with};
 
 const DELETE: &str = "DELETE FROM klant WHERE id = 12";
 
@@ -67,7 +67,7 @@ impl Live {
         }
         cfg.database = Some(shop.clone());
         let conn = cfg.id;
-        let mut app = App::new(Ports {
+        let mut app = app_with(Ports {
             connector: Arc::new(MySqlConnector),
             ..datadam_core::testing::ports()
         });
@@ -217,17 +217,20 @@ async fn runs_nothing_in_another_database(end: End) {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_killed_session_runs_nothing_in_another_database() {
     runs_nothing_in_another_database(End::Kill).await;
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_session_that_was_idle_too_long_runs_nothing_in_another_database() {
     runs_nothing_in_another_database(End::IdleTooLong).await;
 }
 
 /// It goes to the same place as before: nobody has to hear about it.
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_new_session_in_the_same_database_goes_on() {
     for end in [End::Kill, End::IdleTooLong] {
         for chosen in [false, true] {

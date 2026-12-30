@@ -2,18 +2,18 @@
 
 mod window;
 
-use datadam::app::{Action, App, Message, TabKind};
+use datadam::app::{Action, Message, TabKind};
 use datadam_core::domain::{ConnectionConfig, DriverKind};
 use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::widget::text_editor;
 use iced::{Event, Point};
-use window::Window;
+use window::{Window, app_with};
 
 const SQL: &str = "SELECT 1";
 
 /// A SQL tab with [`SQL`], and the caret at its end.
 fn desk() -> (Window, u64) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     let mut c = ConnectionConfig::new(DriverKind::MariaDb);
     c.password = "secret".into();
     let conn = c.id;

@@ -4,7 +4,7 @@ mod window;
 
 use std::sync::Arc;
 
-use datadam::app::{Action, App, CompletionMessage, DbChoice, Menu, Message, TabKind};
+use datadam::app::{Action, CompletionMessage, DbChoice, Menu, Message, TabKind};
 use datadam::worker::{Response, SessionDatabase};
 use datadam_core::domain::{
     ConnId, ConnectionConfig, DriverKind, ForeignKey, ResultSet, Schema, ServerInfo, TableColumn,
@@ -14,7 +14,7 @@ use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::widget::text_editor;
 use iced::{Event, Point, Theme, mouse};
 use iced_test::simulator::typewrite;
-use window::Window;
+use window::{Window, app_with};
 
 struct Desk {
     window: Window,
@@ -69,7 +69,7 @@ impl Desk {
     /// A connected SQL tab with the caret at the end of this text, in the
     /// editor, before any names are there.
     fn without_names(driver: DriverKind, sql: &str) -> Self {
-        let mut app = App::new(datadam_core::testing::ports());
+        let mut app = app_with(datadam_core::testing::ports());
         app.motion.enabled = false;
         let mut c = ConnectionConfig::new(driver);
         c.name = "Shop".into();
@@ -183,6 +183,10 @@ impl Desk {
         &list.found.items[list.chosen].label
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "writes pictures for a person to look at"
+    )]
     fn picture(&mut self, name: &str) {
         let Ok(dir) = std::env::var("DATADAM_PICTURES") else {
             return;
@@ -479,7 +483,7 @@ fn it_says_that_names_are_on_their_way_or_did_not_come() {
 
 #[test]
 fn without_a_connection_there_is_still_sql_and_nothing_connects() {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     let c = ConnectionConfig::new(DriverKind::MariaDb);
     let conn = c.id;
     app.config.upsert(c);

@@ -5,9 +5,12 @@ use datadam::app::{Action, App, Message};
 use datadam::worker::Response;
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind, ServerInfo};
 
+mod window;
+use window::app_with;
+
 /// A connected app in `mode` with a SQL tab holding `sql`.
 fn sql_tab_with_mode(sql: &str, mode: ConnectionMode) -> (App, u64) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     let mut c = ConnectionConfig::new(DriverKind::MariaDb);
     c.name = "Shop".into();
     c.password = "secret".into();

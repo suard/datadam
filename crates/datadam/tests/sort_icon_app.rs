@@ -2,11 +2,11 @@
 
 mod window;
 
-use datadam::app::{Action, App, Message, TabKind};
+use datadam::app::{Action, Message, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
 use iced::{Color, Point, Rectangle, Size, Theme};
-use window::Window;
+use window::{Window, app_with};
 
 const LONG: &str = "a_very_long_column_name_that_does_not_fit_in_the_widest_column_of_the_grid";
 /// What a cell keeps free at its left and right.
@@ -14,7 +14,7 @@ const PADDING: f32 = 6.0;
 const ICON: Size = Size::new(10.0, 18.0);
 
 fn window() -> (Window, u64) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     let mut c = ConnectionConfig::new(DriverKind::MySql);
     c.password = "secret".into();

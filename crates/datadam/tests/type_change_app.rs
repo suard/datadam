@@ -4,11 +4,10 @@
 
 use std::sync::Arc;
 
-use datadam::app::connector::DriverConnector;
 use datadam::app::{Action, App, ConnStatus, CountState, Load, Message, SqlTab, TabKind};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::row_editor::Status;
-use datadam::worker::Response;
+use datadam::worker::{DriverConnector, Response};
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnId, ConnectionConfig, DriverKind, IndexInfo,
     ResultSet, TableStructure,
@@ -18,6 +17,9 @@ use datadam_core::testing::{FakeConnector, FakeDatabase};
 use iced::Task;
 use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::{Action as RuntimeAction, task};
+
+mod window;
+use window::app_with;
 
 struct Servers {
     mysql: Arc<FakeDatabase>,
@@ -30,7 +32,7 @@ fn app() -> (App, ConnId, Servers) {
         mysql: Arc::new(FakeDatabase::with_flavor(DriverKind::MySql)),
         postgres: Arc::new(FakeDatabase::with_flavor(DriverKind::Postgres)),
     };
-    let mut app = App::new(Ports {
+    let mut app = app_with(Ports {
         connector: Arc::new(DriverConnector {
             mysql: Arc::new(FakeConnector::to(servers.mysql.clone())),
             postgres: Arc::new(FakeConnector::to(servers.postgres.clone())),
@@ -96,6 +98,7 @@ fn assert_says_connect_again(error: &str) {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn nothing_runs_on_a_server_of_the_type_from_before() {
     let (mut app, id, servers) = app();
     // To MySQL this has no WHERE, to PostgreSQL it does.
@@ -148,6 +151,7 @@ fn a_run_while_the_connection_closes_does_not_stay_waiting() {
 
 /// What the user was told had failed must not run after all.
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_run_that_failed_to_connect_is_not_sent_by_the_next_connect() {
     let (mut app, id, servers) = app();
     let (tab, _) = open_sql(&mut app, id, "DELETE FROM t WHERE id = 1");

@@ -9,7 +9,6 @@
 //! - `keys`: panes, arrow keys and shortcuts
 //! - `navigator`: the tree on the left
 //! - `connections`: connecting, passwords, the connection dialog
-//! - `connector`: the adapter that fits a connection's type
 //! - `query`: the SQL editor; `edit_history`: undo and redo in it; `data`: the data viewer and row edits;
 //!   `completion`: suggestions while typing; `structure`: the Structure tab; `grid`: the result grid
 //! - `row_graph`: the drawing of a row and the rows related to it
@@ -42,7 +41,7 @@ use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::results::row_to_tsv;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
-use crate::worker::{Request, Response, SessionDatabase, TabId, Worker};
+use crate::worker::{Request, Response, SessionDatabase, Start, TabId, Worker};
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::sql;
@@ -53,7 +52,7 @@ use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
     TableRelations, TableStructure,
 };
-use datadam_core::ports::{ConfigStore, Ports};
+use datadam_core::ports::{ConfigStore, SettingsStore};
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::paging::{MAX_ROWS, Ran, goes_on};
@@ -66,7 +65,6 @@ use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, Tx
 mod actions;
 mod completion;
 mod connections;
-pub mod connector;
 mod data;
 mod edit_history;
 mod exporting;
@@ -210,7 +208,13 @@ fn digits(text: String) -> String {
 }
 
 impl App {
-    pub fn new(ports: Ports) -> Self {
+    /// `stores` are where the app saves the connections and the settings.
+    pub fn new(
+        worker: Worker,
+        start: Start,
+        stores: (Arc<dyn ConfigStore>, Arc<dyn SettingsStore>),
+    ) -> Self {
+        let (config_store, settings_store) = stores;
         let panes = pane_grid::State::with_configuration(Configuration::Split {
             axis: Axis::Vertical,
             ratio: 0.22,
@@ -222,19 +226,13 @@ impl App {
                 b: Box::new(Configuration::Pane(MainPane::Log)),
             }),
         });
-        let updates = Updates::new(&ports);
+        let updates = Updates::new(&start, settings_store);
         let mut app = Self {
             updates,
-            worker: Worker::new(
-                ports.connector,
-                ports.secrets,
-                ports.releases,
-                ports.installer,
-                ports.exports,
-            ),
+            worker,
             tasks: Vec::new(),
-            config: ports.config.load(),
-            config_store: ports.config,
+            config: start.config,
+            config_store,
             conns: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
@@ -284,7 +282,7 @@ impl App {
             pane: ActivePane::Navigator,
             history: history::History::default(),
         };
-        if let Some(location) = app.config_store.location() {
+        if let Some(location) = start.config_location {
             app.log(format!("Config: {location}"));
         }
         app

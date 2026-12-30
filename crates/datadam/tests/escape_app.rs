@@ -14,7 +14,7 @@ use datadam_core::domain::{Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey};
 use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind};
 use iced::{Event, Point, keyboard};
 use iced_test::simulator::typewrite;
-use window::Window;
+use window::{Window, app_with};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 
@@ -34,7 +34,7 @@ const WINDOWS: [&str; 10] = [
 
 /// An app with the connection Shop, and a SQL tab of it with a row.
 fn app() -> (App, ConnId, u64) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     let mut shop = ConnectionConfig::new(DriverKind::MariaDb);
     shop.name = "Shop".into();
@@ -170,6 +170,7 @@ fn type_text(window: &mut Window, text: &str) {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn escape_goes_back_from_the_question_to_the_settings() {
     // With the button of the question it is the same.
     for button in [None, Some("Cancel")] {
@@ -205,6 +206,7 @@ async fn escape_goes_back_from_the_question_to_the_settings() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_sql_editor_gets_the_keyboard_back_after_the_question() {
     for submit in [false, true] {
         let (app, conn, tab) = app();

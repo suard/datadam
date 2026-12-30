@@ -11,13 +11,13 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{self, Modifiers};
 use iced::{Event, Rectangle, Theme};
 use iced_test::simulator::{press_key, typewrite};
-use window::Window;
+use window::{Window, app_with};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 
 /// A connected app, and its connection.
 fn connected(name: &str) -> (App, ConnId) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     let mut connection = ConnectionConfig::new(DriverKind::MariaDb);
     connection.name = name.into();

@@ -1,6 +1,9 @@
-//! Background worker: all database I/O runs as async tasks on the tokio
-//! runtime, so the UI thread never blocks. The UI sends [`Request`]s and gets
-//! a [`Response`] back as a message.
+//! Background worker: it owns the ports, and all database I/O runs as async
+//! tasks on the tokio runtime, so the UI thread never blocks. The UI sends
+//! [`Request`]s and gets a [`Response`] back as a message.
+//!
+//! What has to happen before the window opens is in [`Start`] and
+//! [`before_start`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -15,16 +18,27 @@ use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sq
 use datadam_core::domain::{Progress, Release, Version};
 use datadam_core::error::{DbError, SecretError, UpdateError};
 use datadam_core::ports::{
-    Connector, Database, ExportFiles, Installer, ReleaseSource, SecretStore, Session,
+    Connector, Database, ExportFiles, Installer, Ports, ReleaseSource, SecretStore, Session,
 };
 use datadam_core::usecase::export_all::{ExportJob, Exported, export_all};
 use datadam_core::usecase::row_graph::{Answer, Lookup, LookupError, Wanted};
 use datadam_core::usecase::run::check_table_select;
 use datadam_core::usecase::update;
 
-use iced::futures::future::join_all;
+use futures_util::future::join_all;
 
-use crate::version;
+mod connector;
+mod start;
+
+pub use connector::DriverConnector;
+pub use start::{First, Start, before_start};
+
+/// The version of this program.
+pub fn version() -> Version {
+    env!("CARGO_PKG_VERSION")
+        .parse()
+        .expect("the workspace version is major.minor.patch")
+}
 
 pub type TabId = u64;
 
@@ -346,21 +360,15 @@ struct Env {
 }
 
 impl Worker {
-    pub fn new(
-        connector: Arc<dyn Connector>,
-        secrets: Arc<dyn SecretStore>,
-        releases: Arc<dyn ReleaseSource>,
-        installer: Arc<dyn Installer>,
-        exports: Arc<dyn ExportFiles>,
-    ) -> Self {
+    pub fn new(ports: Ports) -> Self {
         Self {
             conns: ConnMap::default(),
             sessions: SessionMap::default(),
-            connector,
-            secrets,
-            releases,
-            installer,
-            exports,
+            connector: ports.connector,
+            secrets: ports.secrets,
+            releases: ports.releases,
+            installer: ports.installer,
+            exports: ports.exports,
             installing: Arc::default(),
         }
     }
@@ -417,7 +425,7 @@ async fn downloading<T: Send + 'static>(
 }
 
 /// What the user hears when an update call panicked.
-pub(crate) fn update_panicked() -> UpdateError {
+fn update_panicked() -> UpdateError {
     UpdateError::Install("Something went wrong in Datadam".into())
 }
 
@@ -1049,7 +1057,7 @@ mod tests {
     use datadam_core::domain::export::{Format, Options};
     use datadam_core::domain::{Blocked, DriverKind, TableColumn, TableKind};
     use datadam_core::testing::{
-        FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, MemoryExports, MemorySecrets,
+        FakeConnector, FakeDatabase, FakeInstaller, MemoryExports, MemorySecrets,
     };
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1154,13 +1162,11 @@ mod tests {
     /// how long that took, and whether the work was done.
     fn quit_during(req: Request) -> (Duration, bool) {
         let slow = Arc::new(Slow::default());
-        let worker = Worker::new(
-            Arc::new(FakeConnector::refusing()),
-            Arc::new(MemorySecrets::default()),
-            slow.clone(),
-            slow.clone(),
-            Arc::new(MemoryExports::default()),
-        );
+        let worker = Worker::new(Ports {
+            releases: slow.clone(),
+            installer: slow.clone(),
+            ..ports()
+        });
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.spawn(worker.run(req));
         while !slow.begun.load(Ordering::SeqCst) {
@@ -1218,13 +1224,10 @@ mod tests {
     #[tokio::test]
     async fn update_jobs_run_one_after_the_other() {
         let installer = Arc::new(SlowCleanUp::default());
-        let worker = Worker::new(
-            Arc::new(FakeConnector::refusing()),
-            Arc::new(MemorySecrets::default()),
-            Arc::new(FakeReleases::default()),
-            installer.clone(),
-            Arc::new(MemoryExports::default()),
-        );
+        let worker = Worker::new(Ports {
+            installer: installer.clone(),
+            ..ports()
+        });
         let (_, prepared) = tokio::join!(
             worker.run(Request::CleanUpUpdate { staged_too: true }),
             worker.run(Request::PrepareUpdate(release(), Arc::default())),
@@ -1236,16 +1239,22 @@ mod tests {
         assert!(installer.staged().is_some(), "the download is still there");
     }
 
+    /// The fakes, with an installer that can update.
+    fn ports() -> Ports {
+        Ports {
+            installer: Arc::new(FakeInstaller::default()),
+            ..datadam_core::testing::ports()
+        }
+    }
+
     fn worker(db: &Arc<FakeDatabase>) -> (Worker, Arc<FakeConnector>, Arc<MemorySecrets>) {
         let connector = Arc::new(FakeConnector::to(db.clone()));
         let secrets = Arc::new(MemorySecrets::default());
-        let worker = Worker::new(
-            connector.clone(),
-            secrets.clone(),
-            Arc::new(FakeReleases::default()),
-            Arc::new(FakeInstaller::default()),
-            Arc::new(MemoryExports::default()),
-        );
+        let worker = Worker::new(Ports {
+            connector: connector.clone(),
+            secrets: secrets.clone(),
+            ..ports()
+        });
         (worker, connector, secrets)
     }
 
@@ -1715,13 +1724,11 @@ mod tests {
     async fn an_export_goes_where_the_ports_say() {
         let db = Arc::new(FakeDatabase::default());
         let exports = Arc::new(MemoryExports::default());
-        let worker = Worker::new(
-            Arc::new(FakeConnector::to(db)),
-            Arc::new(MemorySecrets::default()),
-            Arc::new(FakeReleases::default()),
-            Arc::new(FakeInstaller::default()),
-            exports.clone(),
-        );
+        let worker = Worker::new(Ports {
+            connector: Arc::new(FakeConnector::to(db)),
+            exports: exports.clone(),
+            ..ports()
+        });
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
         connect(&worker, &cfg).await;
         let path = std::path::PathBuf::from("t.json");

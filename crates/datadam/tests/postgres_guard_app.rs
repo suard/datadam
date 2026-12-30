@@ -16,11 +16,11 @@ use datadam_core::ports::Database;
 use datadam_core::testing::FakeDatabase;
 use datadam_core::usecase::transaction::Transaction;
 use iced::{Point, Rectangle, Size};
-use window::Window;
+use window::{Window, app_with};
 
 /// An app connected to PostgreSQL in `mode`, with a SQL tab holding `sql`.
 fn sql_app(mode: ConnectionMode, sql: &str) -> (App, ConnId, u64) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     let mut c = ConnectionConfig::new(DriverKind::Postgres);
     c.password = "secret".into();
     c.mode = mode;
@@ -201,7 +201,7 @@ fn the_ddl_view_colours_what_postgres_reads() {
 /// The Structure tab on its DDL, filling the window: the navigator names the
 /// type of the connection.
 fn ddl_view(kind: DriverKind, ddl: &str) -> App {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     let mut c = ConnectionConfig::new(kind);
     c.name = "Shop".into();

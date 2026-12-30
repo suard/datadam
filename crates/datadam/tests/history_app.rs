@@ -5,8 +5,11 @@ use datadam::worker::Response;
 use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet, ServerInfo};
 use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
 
+mod window;
+use window::app_with;
+
 fn app() -> (App, ConnId) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     let mut c = ConnectionConfig::new(DriverKind::MariaDb);
     c.name = "Shop".into();
     c.password = "secret".into();

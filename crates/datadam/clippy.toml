@@ -1,0 +1,33 @@
+# Nothing that blocks runs on the UI thread: files, the network and whatever
+# waits for them belong to `datadam-worker`.
+disallowed-methods = [
+    { path = "std::fs::read", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::read_to_string", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::read_dir", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::write", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::rename", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::remove_file", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::remove_dir_all", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::create_dir", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::create_dir_all", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::copy", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::metadata", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::canonicalize", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::File::open", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::File::create", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::File::options", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::thread::sleep", reason = "Sleeping freezes the window: waiting is the worker's job" },
+    { path = "std::thread::spawn", reason = "The app starts no threads: give the work to the worker" },
+    { path = "tokio::task::spawn_blocking", reason = "The app starts no threads: give the work to the worker" },
+    { path = "std::process::Command::output", reason = "Waiting for a program blocks: that is the worker's job" },
+    { path = "std::process::Command::status", reason = "Waiting for a program blocks: that is the worker's job" },
+    { path = "std::process::Command::spawn", reason = "Waiting for a program blocks: that is the worker's job" },
+    { path = "std::net::TcpStream::connect", reason = "Connecting blocks: the worker owns everything that uses the network" },
+    { path = "tokio::runtime::Runtime::block_on", reason = "Waiting for a future freezes the window: send the worker a request" },
+    { path = "tokio::task::block_in_place", reason = "Waiting for a future freezes the window: send the worker a request" },
+    { path = "iced::futures::executor::block_on", reason = "Waiting for a future freezes the window: send the worker a request" },
+]
+disallowed-types = [
+    { path = "std::fs::File", reason = "Reading or writing a file blocks: ask the worker" },
+    { path = "std::fs::OpenOptions", reason = "Reading or writing a file blocks: ask the worker" },
+]

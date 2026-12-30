@@ -3,10 +3,10 @@
 
 mod window;
 
-use datadam::app::{App, Menu, ThemeChoice};
+use datadam::app::{Menu, ThemeChoice};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, mouse};
-use window::Window;
+use window::{Window, app_with};
 
 const TITLES: [(&str, Menu); 4] = [
     ("File", Menu::File),
@@ -16,7 +16,7 @@ const TITLES: [(&str, Menu); 4] = [
 ];
 
 fn window() -> Window {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     Window::new(app, (1280.0, 800.0))
 }

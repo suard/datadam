@@ -5,6 +5,9 @@ use datadam::ui::date_picker::PickerMessage;
 use datadam::ui::row_editor::{Mode, RowEditor, RowEditorMessage};
 use datadam_core::domain::{ColumnInfo, Dialect};
 
+mod window;
+use window::app_with;
+
 fn column(name: &str, column_type: &str) -> ColumnInfo {
     ColumnInfo {
         name: name.into(),
@@ -19,7 +22,7 @@ fn column(name: &str, column_type: &str) -> ColumnInfo {
 
 /// An app showing the "Add row" dialog for a boolean and a datetime.
 fn app() -> App {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.row_editor = Some(RowEditor::new(
         1,
         "shop".into(),

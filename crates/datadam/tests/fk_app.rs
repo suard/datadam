@@ -7,8 +7,11 @@ use datadam::worker::Response;
 use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet, ServerInfo};
 use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
 
+mod window;
+use window::app_with;
+
 fn app() -> App {
-    App::new(datadam_core::testing::ports())
+    app_with(datadam_core::testing::ports())
 }
 
 fn add_conn(app: &mut App) -> ConnId {

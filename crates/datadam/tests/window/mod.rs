@@ -4,6 +4,8 @@
 #![allow(dead_code)]
 
 use datadam::app::{App, Message};
+use datadam::worker::{Start, Worker};
+use datadam_core::ports::Ports;
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::operation::{Outcome, black_box};
 use iced::advanced::widget::{Id, Operation};
@@ -15,6 +17,13 @@ use iced_test::futures::futures::executor::block_on;
 use iced_test::runtime::user_interface::{Cache, UserInterface};
 use iced_test::runtime::{Action, task};
 use iced_test::selector::{Candidate, Selector};
+
+/// The app as `main.rs` makes it, with these adapters.
+pub fn app_with(ports: Ports) -> App {
+    let start = Start::load(&ports);
+    let stores = (ports.config.clone(), ports.settings.clone());
+    App::new(Worker::new(ports), start, stores)
+}
 
 /// A window that keeps the widget state (hover, focus) between events, as the
 /// real one does, and handles every message.
@@ -308,6 +317,7 @@ impl Pixels {
     }
 }
 
+#[allow(clippy::disallowed_methods, reason = "a test waits for its renderer")]
 fn headless() -> iced::Renderer {
     // Loads the fonts of the app.
     let settings = datadam::ui::style::settings();

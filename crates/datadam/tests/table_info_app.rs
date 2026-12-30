@@ -6,8 +6,11 @@ use datadam::worker::Response;
 use datadam_core::domain::{ConnectionConfig, DriverKind};
 use datadam_core::domain::{ServerInfo, TableKind, TableProps};
 
+mod window;
+use window::app_with;
+
 fn app() -> App {
-    App::new(datadam_core::testing::ports())
+    app_with(datadam_core::testing::ports())
 }
 
 /// A connected app with the Structure tab of `shop.orders` open.

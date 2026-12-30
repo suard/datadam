@@ -7,11 +7,11 @@ use datadam::ui::connection_dialog::{DialogMessage, TestState};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, Size, mouse};
-use window::Window;
+use window::{Window, app_with};
 
 /// Without animations: a dialog that is still moving in would miss a click.
 fn app() -> App {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     app
 }

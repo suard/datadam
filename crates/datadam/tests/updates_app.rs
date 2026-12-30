@@ -5,10 +5,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use datadam::app::updates::{UpdateMessage, before_start};
+use datadam::app::updates::UpdateMessage;
 use datadam::app::{Action, App, Menu, Message, OpenMenu, PendingDiscard, TabKind};
 use datadam::version;
-use datadam::worker::Response;
+use datadam::worker::{Response, before_start};
 use datadam_core::domain::{
     Blocked, ConnectionConfig, DriverKind, Progress, Release, ServerInfo, Settings, Version,
 };
@@ -20,6 +20,9 @@ use iced::{Point, Task};
 use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::{Action as RuntimeAction, task};
 use iced_test::selector::Candidate;
+
+mod window;
+use window::app_with;
 
 const NEW: &str = "99.0.0";
 
@@ -61,7 +64,7 @@ fn setup_with(settings: Settings, blocked: Option<Blocked>) -> Setup {
         settings: store.clone(),
         ..datadam_core::testing::ports()
     };
-    let mut app = App::new(ports.clone());
+    let mut app = app_with(ports.clone());
     app.motion.enabled = false;
     Setup {
         app,
@@ -458,6 +461,7 @@ fn later_hides_the_strip_and_a_check_brings_it_back() {
     assert!(shows(&s.app, "Restart now"));
 }
 
+#[allow(clippy::disallowed_methods, reason = "a test waits for its renderer")]
 /// Clicks at `at`, types a letter, lets the strip come, and types another.
 /// Returns whether each letter sent a message that `counts`. Widget state goes
 /// by position, so a strip that comes must not move what is around it.
@@ -652,7 +656,7 @@ fn a_blocked_copy_says_why_in_the_help_menu() {
 fn a_source_that_is_not_ready_blocks_too() {
     let releases = FakeReleases::default();
     *releases.blocked.lock().unwrap() = Some(Blocked::NoKey);
-    let app = App::new(Ports {
+    let app = app_with(Ports {
         releases: Arc::new(releases),
         installer: Arc::new(FakeInstaller::default()),
         ..datadam_core::testing::ports()
@@ -663,6 +667,7 @@ fn a_source_that_is_not_ready_blocks_too() {
 // Checking
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn an_asked_check_always_gets_an_answer() {
     let mut s = setup();
     s.releases.release.lock().unwrap().as_mut().unwrap().version = version();
@@ -683,6 +688,7 @@ async fn an_asked_check_always_gets_an_answer() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_start_checks_and_only_offers_the_new_version() {
     let mut s = setup();
     let task = update(&mut s.app, UpdateMessage::Started);
@@ -694,6 +700,7 @@ async fn a_start_checks_and_only_offers_the_new_version() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_failed_check_at_the_start_is_only_logged() {
     let mut s = setup();
     *s.releases.latest_error.lock().unwrap() = Some(UpdateError::Unreachable("dns".into()));
@@ -725,6 +732,7 @@ fn checks(s: &Setup) -> usize {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn an_open_datadam_checks_again_after_a_day() {
     let mut s = setup();
     let new = s.releases.release.lock().unwrap().take();
@@ -739,6 +747,7 @@ async fn an_open_datadam_checks_again_after_a_day() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn with_checking_off_nothing_is_sent_until_it_is_turned_on() {
     let mut s = setup_with(
         Settings {
@@ -759,6 +768,7 @@ async fn with_checking_off_nothing_is_sent_until_it_is_turned_on() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn no_check_overtakes_the_clean_up_at_the_start() {
     let mut s = setup();
     let clean_up = update(&mut s.app, UpdateMessage::Started);
@@ -789,6 +799,7 @@ fn a_timer_runs_only_while_datadam_checks_by_itself() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_daily_check_does_not_fold_the_notes_someone_reads() {
     let mut s = setup();
     send(&mut s, UpdateMessage::Started).await;
@@ -803,6 +814,7 @@ async fn the_daily_check_does_not_fold_the_notes_someone_reads() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_start_keeps_a_version_that_is_staged() {
     let mut s = setup();
     *s.installer.staged.lock().unwrap() = Some(new_version());
@@ -814,6 +826,7 @@ async fn a_start_keeps_a_version_that_is_staged() {
 // Updating
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn one_click_updates_and_another_restarts() {
     use InstallerCall::{Begin, Install, Relaunch, Stage};
     let mut s = available();
@@ -828,6 +841,7 @@ async fn one_click_updates_and_another_restarts() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn an_automatic_update_installs_on_quit_and_never_restarts_by_itself() {
     use InstallerCall::{Begin, CleanUp, Install, Stage};
     let mut s = setup_with(auto(), None);
@@ -840,6 +854,7 @@ async fn an_automatic_update_installs_on_quit_and_never_restarts_by_itself() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_failed_install_does_not_stop_quitting() {
     let mut s = staged();
     let busy = (InstallerCall::Install, UpdateError::Busy);
@@ -850,6 +865,7 @@ async fn a_failed_install_does_not_stop_quitting() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn quitting_stops_a_download() {
     let mut s = preparing();
     let State::Preparing { progress, .. } = s.app.updates.updater.state() else {
@@ -863,6 +879,7 @@ async fn quitting_stops_a_download() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_cancel_just_after_staging_removes_what_is_staged() {
     let mut s = preparing();
     *s.installer.staged.lock().unwrap() = Some(new_version());
@@ -924,8 +941,9 @@ impl Installer for Broken {
 
 /// Without an answer the strip and the menu would wait forever.
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn every_job_is_answered_even_when_it_panics() {
-    let mut app = App::new(Ports {
+    let mut app = app_with(Ports {
         releases: Arc::new(Broken::default()),
         installer: Arc::new(Broken::default()),
         ..datadam_core::testing::ports()
@@ -959,6 +977,7 @@ async fn every_job_is_answered_even_when_it_panics() {
 // Restarting
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_restart_installs_a_staged_version_first() {
     let mut s = staged();
     assert!(press(&mut s.app, "Restart now").await);
@@ -966,6 +985,7 @@ async fn a_restart_installs_a_staged_version_first() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_restart_with_an_open_transaction_asks_first() {
     let mut s = staged();
     let tab = open_transaction(&mut s.app);
@@ -984,6 +1004,7 @@ async fn a_restart_with_an_open_transaction_asks_first() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_failed_install_or_relaunch_keeps_connections_and_transactions() {
     for (call, button) in [
         (InstallerCall::Install, "Try again"),
@@ -1039,6 +1060,7 @@ fn a_new_transaction_in_a_tab_that_was_agreed_to_is_asked_about() {
 
 /// Pressing Commit takes back that the transaction may be lost.
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_commit_that_still_runs_holds_back_the_restart() {
     let mut s = installed();
     let tab = open_transaction(&mut s.app);
@@ -1052,6 +1074,7 @@ async fn a_commit_that_still_runs_holds_back_the_restart() {
 
 /// The new version runs already, so all that is left is to quit this one.
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_transaction_opened_while_the_new_version_starts_is_asked_about() {
     let mut s = installed();
     let _ = update(&mut s.app, UpdateMessage::Restart);
@@ -1070,6 +1093,7 @@ async fn a_transaction_opened_while_the_new_version_starts_is_asked_about() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_transaction_that_was_agreed_to_does_not_stop_the_restart() {
     let mut s = installed();
     open_transaction(&mut s.app);
@@ -1081,6 +1105,7 @@ async fn a_transaction_that_was_agreed_to_does_not_stop_the_restart() {
 
 /// Someone about to click "Roll back and close" must not hit another button.
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn an_open_question_is_not_replaced() {
     let mut s = staged();
     let _ = update(&mut s.app, UpdateMessage::Restart);
@@ -1105,6 +1130,7 @@ async fn an_open_question_is_not_replaced() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_second_restart_click_does_not_start_two_copies() {
     let mut s = installed();
     let first = update(&mut s.app, UpdateMessage::Restart);
@@ -1118,20 +1144,25 @@ async fn a_second_restart_click_does_not_start_two_copies() {
 
 // Before the window opens
 
+/// What `before_start` tells the app.
+fn first_message(ports: &Ports) -> Option<UpdateMessage> {
+    before_start(ports).map(UpdateMessage::from)
+}
+
 /// `before_start` with a staged version.
 fn started_with_staged(failing: Option<InstallerCall>) -> (Option<UpdateMessage>, Setup) {
     let s = setup_with(auto(), None);
     *s.installer.staged.lock().unwrap() = Some(new_version());
     *s.installer.failing.lock().unwrap() =
         failing.map(|call| (call, UpdateError::Install("No permission".into())));
-    (before_start(&s.ports), s)
+    (first_message(&s.ports), s)
 }
 
 #[test]
 fn a_normal_start_opens_the_window() {
     let s = setup();
     assert!(matches!(
-        before_start(&s.ports),
+        first_message(&s.ports),
         Some(UpdateMessage::Started)
     ));
     assert!(calls(&s).is_empty());
@@ -1145,6 +1176,7 @@ fn a_start_with_a_staged_version_installs_it_and_starts_that() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_staged_version_that_does_not_install_is_reported() {
     let (first, mut s) = started_with_staged(Some(InstallerCall::Install));
     let first = first.expect("this version goes on");
@@ -1166,7 +1198,7 @@ fn a_panic_at_the_start_does_not_stop_datadam_from_opening() {
         staged: Some(new_version()),
         installs: false,
     });
-    let first = before_start(&s.ports).expect("this version goes on");
+    let first = first_message(&s.ports).expect("this version goes on");
     assert!(matches!(first, UpdateMessage::StartFailed(_)));
     let _ = update(&mut s.app, first);
     let toast = s.app.toasts.last().unwrap();
@@ -1177,11 +1209,12 @@ fn a_panic_at_the_start_does_not_stop_datadam_from_opening() {
         staged: Some(new_version()),
         installs: true,
     });
-    let first = before_start(&s.ports).expect("this version goes on");
+    let first = first_message(&s.ports).expect("this version goes on");
     assert!(matches!(first, UpdateMessage::NotRelaunched(..)));
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_new_version_that_does_not_start_keeps_the_old_one_on_disk() {
     let (first, mut s) = started_with_staged(Some(InstallerCall::Relaunch));
     let first = first.expect("this version goes on");

@@ -15,10 +15,13 @@ add a crate, a dependency or a new kind of I/O.
   encrypted passwords), `ConfigStore` and `SettingsStore` (JSON files),
   `ReleaseSource` and `Installer` (updating Datadam itself), and `ExportFiles`
   (exports that are written while the query runs).
+- `datadam-worker`: the worker. It owns the ports, does the app's I/O off the UI
+  thread (`Request` in, `Response` out) and reads what the app starts with.
+  `DriverConnector` is here too. No UI.
 - `datadam-release`: the tool that builds and signs a release, for CI and
   developers. Never part of what users get.
-- `datadam`: the iced app. It owns the UI state and wires the adapters in
-  `main.rs`.
+- `datadam`: the iced app. It owns the UI state, asks the worker for the rest
+  and wires the adapters in `main.rs`.
 
 ## Invariants
 
@@ -29,8 +32,9 @@ first, and an update to this file.
    only on `async-trait`, `serde` (derives) and `thiserror`. No iced, database
    driver, keychain, file system or tokio. Its `Cargo.toml` enforces this:
    such an import does not compile.
-2. **Dependencies point inward.** The adapters and the app depend on the core.
-   The core depends on none of them, and adapters do not depend on each other.
+2. **Dependencies point inward.** The adapters, the worker and the app depend
+   on the core. The core depends on none of them, and adapters do not depend on
+   each other. The app depends on the worker, which depends on the core only.
    The release tool may use `datadam-infra`, so that it writes the signed
    release file with the code that reads it. Nothing depends on the release
    tool.
@@ -46,12 +50,15 @@ first, and an update to this file.
    `update`: it goes to the worker and comes back as a message. The exception
    is saving the two small local files: `save_config` writes
    `connections.json` and `follow_update` writes `settings.json` directly.
-   Before the window opens there is no worker yet: `before_start` installs a
-   version that waits.
-6. **Only `main.rs` picks the adapters.** The worker and the app receive them
-   as `Arc<dyn …>` and never name a concrete adapter. `DriverConnector` in the
-   app picks one of them by the connection's `DriverKind`, but only `main.rs`
-   fills it.
+   Before the window opens `main.rs` calls `before_start`, which installs a
+   version that waits, and `Start::load`, which reads what the app starts
+   with. Both may block. `crates/datadam/clippy.toml` refuses the usual
+   blocking calls in the app; an `#[allow]` there says why.
+6. **Only `main.rs` picks the adapters.** The worker receives them as
+   `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
+   holds no port, except the two stores it saves through (see 5).
+   `DriverConnector` in the worker picks a database adapter by the connection's
+   `DriverKind`, but only `main.rs` fills it.
 7. **Errors are typed at the core boundary.** Adapters may use `anyhow`
    inside but return `DbError`, `SecretError`, `ConfigError` or `UpdateError`
    through a port.
@@ -67,6 +74,7 @@ first, and an update to this file.
 | add a field or type the whole app shares | `datadam-core/src/domain/` |
 | ask the database something new | a method on `Database` in `ports.rs`, implemented in `datadam-mysql` and `datadam-postgres`, faked in `testing.rs` |
 | talk to a new outside system | a new port in `ports.rs`, an adapter in `datadam-infra` (or a new crate), wired in `main.rs` |
+| do I/O or other blocking work for the app | a `Request` and its `Response` in `datadam-worker` |
 | change what is on screen | `crates/datadam/src/ui/` |
 | react to a click or key | the topic module in `crates/datadam/src/app/` |
 | change when Datadam checks, downloads, installs or restarts for an update | `usecase/update.rs` in `datadam-core` |
@@ -79,12 +87,13 @@ first, and an update to this file.
 | add a setting | a field with a default on `Settings` in `domain/update.rs`; an older `settings.json` lacks it |
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect` |
 | change what the SQL editor suggests | `usecase/complete/` in `datadam-core`; the popup is `app/completion.rs` and `ui/completion.rs` in `crates/datadam/src/` |
-| add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector`, and an icon of our own in `ui/driver_icon.rs` |
+| add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector` (`datadam-worker`), and an icon of our own in `ui/driver_icon.rs` |
 
 ## Testing
 
 - Use cases and domain: unit tests in `datadam-core`, using the in-memory fakes
   in `testing.rs` (`test-support` feature for other crates).
+- Worker: unit tests in `datadam-worker`, with the same fakes.
 - Adapters: tests in their own crate. Those that need a database server or the real keychain are skipped
   unless their environment variables are set (see the README). The macOS keychain calls are tested on a
   temporary keychain. Those for updating always run, with a local server and temporary folders, and

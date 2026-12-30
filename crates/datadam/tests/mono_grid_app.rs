@@ -2,11 +2,11 @@
 
 mod window;
 
-use datadam::app::{Action, App, Menu, Message};
+use datadam::app::{Action, Menu, Message};
 use datadam::worker::Response;
 use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
 use iced::Point;
-use window::Window;
+use window::{Window, app_with};
 
 const ENTRY: &str = "Monospaced table font";
 const NARROW: &str = "iiiiiiiiii";
@@ -15,7 +15,7 @@ const WIDE: &str = "WWWWWWWWWW";
 const LONG: &str = "0123456789012345678901234567890123456789";
 
 fn window() -> Window {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     let mut c = ConnectionConfig::new(DriverKind::MySql);
     c.password = "secret".into();

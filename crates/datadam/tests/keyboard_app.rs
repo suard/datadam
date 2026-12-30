@@ -8,7 +8,7 @@ use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
 use iced::keyboard::key::Named;
 
 fn app() -> App {
-    App::new(datadam_core::testing::ports())
+    app_with(datadam_core::testing::ports())
 }
 
 fn connected(app: &mut App) -> ConnId {
@@ -243,6 +243,9 @@ fn moving_below_the_viewport_scrolls() {
 
 use datadam::app::Node;
 use datadam_core::domain::{TableInfo, TableKind};
+
+mod window;
+use window::app_with;
 
 fn table(name: &str) -> TableInfo {
     TableInfo {
