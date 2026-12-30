@@ -53,8 +53,9 @@ one place, `center_pane`, not in each kind of tab.
   tab's session can still be in a database, from an earlier choice or a typed `USE`. Then Datadam asks
   the server after each run and shows the answer. Another connection looks the session up in the server's
   process list: a `SELECT DATABASE()` on the session itself would change `FOUND_ROWS()` and `ROW_COUNT()`
-  for the user's next statement. Before the first run the bar shows the database from the settings. Without any it says "no database" **(call)**. A failure of
-  that question is no error of the run: the bar then says "database unknown".
+  for the user's next statement. Before the first run the bar shows the database from the settings. Without
+  any it says "no database" **(call)**. A failure of that question is no error of the run: the bar then says
+  "database unknown".
 - Right: host and port, and the mode in words with its mark: `⚠ Cautious`, `🔒 Read only`. *Normal* has
   no word **(call)**: the neutral bar with the name is enough.
 - *Cautious* gives the bar the orange of the existing warnings, *Read only* and *Normal* a neutral
