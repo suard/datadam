@@ -23,7 +23,7 @@ Tables open, sort and filter without a flash, and you filter them in fields that
 - The monospaced table font is also for the column names. (by Tim Fennis)
 - In the menus only one entry lights up at a time, and you can drag from any entry to another. A click on a line or a grey entry does nothing. (by Tim Fennis)
 
-Thanks to Tim Fennis for the improvements with his name.
+Thanks to Tim Fennis for every improvement marked with that name.
 
 ## 0.6.0
 
