@@ -1215,6 +1215,34 @@ async fn the_chosen_schema_is_the_only_one_searched() {
     drop_schema(&conn, S).await;
 }
 
+#[tokio::test]
+async fn sessions_say_which_schema_they_are_in() {
+    const S: &str = "dd_current";
+    let Some(conn) = schema(S).await else {
+        return;
+    };
+    let s = conn.open_session().await.unwrap();
+    let now = async || s.current_database().await.unwrap();
+    let run = async |sql: &str, schema: Option<&str>| s.execute(sql, schema, 1).await;
+
+    assert_eq!(now().await.as_deref(), Some("public"), "before any choice");
+    run("SELECT 1", Some(S)).await.unwrap();
+    assert_eq!(now().await.as_deref(), Some(S), "chosen");
+    run("SELECT 1", None).await.unwrap();
+    assert_eq!(now().await.as_deref(), Some("public"), "chosen no more");
+    run("SET search_path TO dd_current", None).await.unwrap();
+    assert_eq!(now().await.as_deref(), Some(S), "typed");
+    run("SET search_path TO dd_not_there", None).await.unwrap();
+    assert_eq!(now().await, None, "a schema that is not there");
+
+    s.begin().await.unwrap();
+    now().await;
+    assert!(s.in_transaction().await.unwrap());
+    s.close().await.unwrap();
+    s.current_database().await.expect_err("a closed session");
+    drop_schema(&conn, S).await;
+}
+
 /// A SQL tab keeps its session, so choosing no schema after one must bring
 /// the server's own path back: else a write hits the wrong table.
 #[tokio::test]

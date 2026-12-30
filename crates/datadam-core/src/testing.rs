@@ -165,6 +165,9 @@ pub struct FakeDatabase {
     /// What sessions report as the server's transaction state. They follow
     /// begin, commit, rollback and the statements they run; a test may set it.
     pub in_transaction: Arc<Mutex<bool>>,
+    /// What sessions answer to `current_database`. They don't follow what is
+    /// run: a test sets it.
+    pub current_database: Arc<Mutex<Result<Option<String>, DbError>>>,
     /// When set, closing never ends, as with a server that stopped answering.
     pub close_hangs: Arc<AtomicBool>,
     /// The answers of `table_relations`.
@@ -203,6 +206,7 @@ impl FakeDatabase {
             open_error: Arc::default(),
             probe_error: Arc::default(),
             in_transaction: Arc::default(),
+            current_database: Arc::new(Mutex::new(Ok(None))),
             close_hangs: Arc::default(),
             relations: Arc::default(),
             referenced: Arc::default(),
@@ -352,6 +356,7 @@ impl Database for FakeDatabase {
             error: self.session_error.clone(),
             probe_error: self.probe_error.clone(),
             in_transaction: self.in_transaction.clone(),
+            current_database: self.current_database.clone(),
             close_hangs: self.close_hangs.clone(),
         }))
     }
@@ -365,6 +370,7 @@ struct FakeSession {
     error: Arc<Mutex<Option<DbError>>>,
     probe_error: Arc<Mutex<Option<DbError>>>,
     in_transaction: Arc<Mutex<bool>>,
+    current_database: Arc<Mutex<Result<Option<String>, DbError>>>,
     close_hangs: Arc<AtomicBool>,
 }
 
@@ -432,6 +438,10 @@ impl Session for FakeSession {
             return Err(e);
         }
         Ok(*self.in_transaction.lock().unwrap())
+    }
+
+    async fn current_database(&self) -> Result<Option<String>, DbError> {
+        self.current_database.lock().unwrap().clone()
     }
 
     async fn close(&self) -> Result<(), DbError> {

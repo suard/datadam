@@ -515,6 +515,60 @@ async fn sessions_keep_a_transaction_between_runs() {
         .unwrap();
 }
 
+/// Also when the choice was typed, or made in a run before this one.
+#[tokio::test]
+async fn sessions_say_which_database_they_are_in() {
+    let Some(mut cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    conn.execute(
+        "DROP DATABASE IF EXISTS `datadam_in é`; CREATE DATABASE `datadam_in é`;
+         DROP DATABASE IF EXISTS datadam_in_b; CREATE DATABASE datadam_in_b;",
+        None,
+        1,
+    )
+    .await
+    .expect("setup");
+    let s = conn.open_session().await.expect("session");
+    let now = async || s.current_database().await.unwrap();
+    let run = async |sql: &str, database: Option<&str>| s.execute(sql, database, 1).await;
+
+    assert_eq!(now().await, None, "before any choice");
+    run("SELECT 1", Some("datadam_in é")).await.unwrap();
+    assert_eq!(now().await.as_deref(), Some("datadam_in é"), "chosen");
+    run("SELECT 1", None).await.unwrap();
+    assert_eq!(now().await.as_deref(), Some("datadam_in é"), "still there");
+    run("USE datadam_in_b", None).await.unwrap();
+    assert_eq!(now().await.as_deref(), Some("datadam_in_b"), "typed");
+    // The script fails after it went to the other one.
+    run("USE `datadam_in é`; SELECT nope", None)
+        .await
+        .unwrap_err();
+    assert_eq!(now().await.as_deref(), Some("datadam_in é"), "failed run");
+
+    // Asking neither ends a transaction nor needs one.
+    s.begin().await.unwrap();
+    now().await;
+    assert!(s.in_transaction().await.unwrap());
+    s.rollback().await.unwrap();
+
+    run("DROP DATABASE `datadam_in é`", None).await.unwrap();
+    assert_eq!(now().await, None, "its database is gone");
+    s.close().await.unwrap();
+    s.current_database().await.expect_err("a closed session");
+
+    cfg.database = Some("datadam_in_b".into());
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let s = conn.open_session().await.expect("session");
+    let now = s.current_database().await.unwrap();
+    assert_eq!(now.as_deref(), Some("datadam_in_b"), "from the settings");
+    conn.execute("DROP DATABASE datadam_in_b", None, 1)
+        .await
+        .unwrap();
+}
+
 /// A session of a read-only connection is read-only too.
 #[tokio::test]
 async fn read_only_sessions_refuse_writes() {

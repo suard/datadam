@@ -1,6 +1,8 @@
 //! Saved connections: what a connection is and what it may do. Where they
 //! are stored is not decided here.
 
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 pub type ConnId = u64;
@@ -197,6 +199,19 @@ impl ConnectionConfig {
     }
 }
 
+/// Whether `host` is certainly the computer Datadam runs on, going by how it is
+/// written: nothing is looked up. A tunnel to another server looks local too.
+pub fn is_this_computer(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let address = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        // A path to a socket.
+        || host.starts_with('/')
+        || (address.unwrap_or(&host).parse()).is_ok_and(|ip: IpAddr| ip.is_loopback())
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     pub connections: Vec<ConnectionConfig>,
@@ -311,6 +326,38 @@ mod tests {
         assert!(changed(|c| c.use_tls = !c.use_tls));
         assert!(changed(|c| c.tls_accept_invalid_certs = true));
         assert!(changed(|c| c.mode = ConnectionMode::ReadOnly));
+    }
+
+    #[test]
+    fn only_this_computer_is_this_computer() {
+        for host in [
+            "",
+            "  ",
+            "localhost",
+            " LocalHost ",
+            "db.localhost",
+            "127.0.0.1",
+            "127.8.9.1",
+            "::1",
+            "[::1]",
+            "/tmp/mysql.sock",
+        ] {
+            assert!(is_this_computer(host), "{host:?}");
+        }
+        for host in [
+            "localhost.example.com",
+            "notlocalhost",
+            "127.example.com",
+            "127.0.0.1.example.com",
+            "10.0.0.1",
+            "192.168.1.5",
+            "mymac.local",
+            "db",
+            "0.0.0.0",
+            "::2",
+        ] {
+            assert!(!is_this_computer(host), "{host:?}");
+        }
     }
 
     #[test]

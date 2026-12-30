@@ -97,7 +97,9 @@ page, put it in Applications, and do step 3 as well.
   edits, and makes every session read-only on the server too (`SET SESSION TRANSACTION READ
   ONLY`, or `default_transaction_read_only` in PostgreSQL) so it refuses what slips through.
   *Cautious* asks for confirmation, naming the connection, before SQL or a row edit changes
-  data. *Normal* does neither. On every connection, an `UPDATE` or
+  data. *Normal* does neither. A new connection to a server that is not on your own computer
+  starts as *Cautious*, until you choose a mode yourself. That goes by the host you type, so an
+  SSH tunnel to a production server looks local: choose the mode yourself there. On every connection, an `UPDATE` or
   `DELETE` without a `WHERE` asks for confirmation first, because it hits every row of its
   table. This is a guard against mistakes, not a security boundary: for real protection give
   the database user read-only grants.
