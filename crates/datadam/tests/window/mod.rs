@@ -100,7 +100,7 @@ impl Window {
         }
     }
 
-    fn operate(&mut self, operation: Box<dyn Operation>) {
+    pub fn operate(&mut self, operation: Box<dyn Operation>) {
         let mut ui = UserInterface::build(
             self.app.view(),
             self.size,

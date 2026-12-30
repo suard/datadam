@@ -4,7 +4,7 @@ mod window;
 
 use std::sync::Arc;
 
-use datadam::app::{Action, App, Clause, ClauseEdit, DataTab, Message, TabKind};
+use datadam::app::{Action, ActivePane, App, Clause, ClauseEdit, DataTab, Message, TabKind};
 use datadam::ui::clause_input::clause_id;
 use datadam::worker::Response;
 use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet, ServerInfo};
@@ -12,6 +12,7 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers, key};
 use iced::widget::text_editor::{Action as Edits, Edit};
 use iced::{Event, Point, Rectangle, Theme, mouse};
+use iced_test::futures::futures::executor::block_on;
 use iced_test::selector::Candidate;
 use window::Window;
 
@@ -311,6 +312,51 @@ fn a_header_click_fills_order_by_and_only_a_change_clears_its_arrow() {
     assert!(data(&window).sort.is_some());
     write(&mut window, " ");
     assert!(data(&window).sort.is_none());
+}
+
+/// The app gets the key because no field used it.
+fn tab(window: &mut Window, shift: bool) {
+    window.key(Named::Tab);
+    block_on(window.update(Message::NavKey {
+        key: Named::Tab,
+        shift,
+    }));
+}
+
+#[test]
+fn tab_goes_through_the_fields_and_then_to_the_rows() {
+    let mut window = window();
+    window.click("WHERE");
+    write(&mut window, "a");
+    tab(&mut window, false);
+    write(&mut window, "b");
+    tab(&mut window, false);
+    write(&mut window, "5");
+    let limit = |window: &Window| data(window).limit.clone();
+    assert_eq!(filter(&window), "a");
+    assert_eq!(data(&window).order_by.text(), "b");
+    assert_eq!(limit(&window), "2005");
+
+    tab(&mut window, false);
+    assert_eq!(window.app.active_pane(), ActivePane::Grid);
+    write(&mut window, "9");
+    assert_eq!(limit(&window), "2005", "no field has the focus");
+    tab(&mut window, false);
+    assert_eq!(window.app.active_pane(), ActivePane::Navigator);
+}
+
+#[test]
+fn shift_tab_goes_back_through_the_fields() {
+    let mut window = window();
+    window.click("ORDER BY");
+    tab(&mut window, true);
+    write(&mut window, "a");
+    assert_eq!(filter(&window), "a");
+    assert_eq!(data(&window).order_by.text(), "");
+    tab(&mut window, true);
+    assert_eq!(window.app.active_pane(), ActivePane::Navigator);
+    write(&mut window, "b");
+    assert_eq!(filter(&window), "a");
 }
 
 #[test]

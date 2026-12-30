@@ -147,6 +147,13 @@ pub enum Message {
         script: bool,
     },
     SetDatabase(TabId, DbChoice),
+    /// Tab or Shift+Tab in a data tab, while this one of its
+    /// [`crate::ui::tabs::data_fields`] had the focus.
+    TabInData {
+        tab: TabId,
+        field: Option<usize>,
+        back: bool,
+    },
     /// Typing, moving the caret or undoing in a field of the data viewer.
     Clause {
         tab: TabId,

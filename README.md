@@ -142,7 +142,8 @@ page, put it in Applications, and do step 3 as well.
   mistake it is and marks it in the SQL, with a tip for common ones such as `==`, a comma too many, a
   misspelled keyword or a quote that is not closed. Copy gives all that the server said.
 - **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`. Type behind the keyword in the field;
-  it has the colours of the SQL editor and the same keys for undo. `Enter` loads the rows.
+  it has the colours of the SQL editor and the same keys for undo. `Enter` loads the rows, and `Tab`
+  goes to the next field.
 - **Edit, add, duplicate and delete rows** in the data viewer: double-click a row (or
   right-click → Edit row…) to open it in a form, with a NULL checkbox per nullable column and
   the SQL shown before you save. The row is fetched again in full, so long values are never

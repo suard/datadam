@@ -260,9 +260,13 @@ async fn run(window: &mut Window, task: Task<Message>) {
         return;
     };
     while let Some(action) = actions.next().await {
-        if let RuntimeAction::Output(message) = action {
-            let next = window.app.update(message);
-            window.tasks.push(next);
+        match action {
+            RuntimeAction::Output(message) => {
+                let next = window.app.update(message);
+                window.tasks.push(next);
+            }
+            RuntimeAction::Widget(operation) => window.operate(operation),
+            _ => {}
         }
     }
 }

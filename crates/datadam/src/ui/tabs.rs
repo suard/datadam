@@ -15,7 +15,7 @@ use crate::app::{
 };
 use crate::ui::anim::{self, Motion};
 use crate::ui::caret_popup::{Popup, caret_popup};
-use crate::ui::clause_input::clause_input;
+use crate::ui::clause_input::{clause_id, clause_input};
 use crate::ui::driver_icon::driver_icon;
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
@@ -489,6 +489,19 @@ fn outdated_rows<'a>(app: &App, id: TabId, busy: bool) -> Option<Element<'a, Mes
     Some(line.into())
 }
 
+/// The fields of a data tab, in the order Tab goes through them.
+pub fn data_fields(tab: TabId) -> [iced::widget::Id; 3] {
+    [
+        clause_id(tab, Clause::Where),
+        clause_id(tab, Clause::OrderBy),
+        limit_id(tab),
+    ]
+}
+
+fn limit_id(tab: TabId) -> iced::widget::Id {
+    iced::widget::Id::from(format!("limit-{tab}"))
+}
+
 fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
     let reload = Message::Do(Action::ReloadData(id));
     let busy = t.query.running;
@@ -500,6 +513,7 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
         clause_input(id, Clause::OrderBy, &t.order_by, dialect, reload.clone()),
         text("Limit"),
         text_input("", &t.limit)
+            .id(limit_id(id))
             .on_input(move |v| Message::Limit(id, v))
             .on_submit(reload.clone())
             .width(90),

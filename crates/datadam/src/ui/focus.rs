@@ -4,7 +4,7 @@
 //! also keeps it in view when it is in a scrollable.
 
 use iced::advanced::widget::operation::scrollable::AbsoluteOffset;
-use iced::advanced::widget::operation::{Focusable, Scrollable, TextInput};
+use iced::advanced::widget::operation::{Focusable, Outcome, Scrollable, TextInput};
 use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget};
 use iced::advanced::{layout, mouse, overlay, renderer};
@@ -276,6 +276,32 @@ impl Operation for Find {
 
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
         operate(self);
+    }
+}
+
+/// Finds which of the widgets with these ids has the focus.
+pub fn which_focused(ids: Vec<Id>) -> impl Operation<Option<usize>> {
+    WhichFocused { ids, found: None }
+}
+
+struct WhichFocused {
+    ids: Vec<Id>,
+    found: Option<usize>,
+}
+
+impl Operation<Option<usize>> for WhichFocused {
+    fn focusable(&mut self, id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+        if state.is_focused() {
+            self.found = self.ids.iter().position(|i| Some(i) == id);
+        }
+    }
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Option<usize>>)) {
+        operate(self);
+    }
+
+    fn finish(&self) -> Outcome<Option<usize>> {
+        Outcome::Some(self.found)
     }
 }
 

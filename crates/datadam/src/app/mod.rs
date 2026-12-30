@@ -468,6 +468,7 @@ impl App {
             },
             Message::SetDatabase(tab, choice) => self.set_database(tab, choice),
             Message::ExportTo { tab, job } => self.export_all(tab, job),
+            Message::TabInData { tab, field, back } => self.tab_in_data(tab, field, back),
             Message::Clause { tab, clause, edit } => self.edit_clause(tab, clause, edit),
             Message::Limit(tab, v) => self.set_limit(tab, v),
             Message::SelectResult(tab, i) => self.select_result(tab, i),

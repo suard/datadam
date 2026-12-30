@@ -150,9 +150,48 @@ impl App {
         }
     }
 
+    /// Tab / Shift+Tab in a data tab: through its fields, and from the last one
+    /// to the rows or from the first one to the navigator.
+    pub(super) fn tab_in_data(
+        &mut self,
+        tab: TabId,
+        field: Option<usize>,
+        back: bool,
+    ) -> Task<Message> {
+        let Some(field) = field else {
+            return self.move_pane(back);
+        };
+        let next = if back {
+            field.checked_sub(1)
+        } else {
+            Some(field + 1)
+        };
+        let fields = ui::tabs::data_fields(tab);
+        if let Some(id) = next.and_then(|i| fields.into_iter().nth(i)) {
+            return operation::focus(id);
+        }
+        self.pane = if back {
+            ActivePane::Navigator
+        } else {
+            ActivePane::Grid
+        };
+        iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::unfocus())
+    }
+
     pub(super) fn nav_key(&mut self, key: key::Named, shift: bool) -> Task<Message> {
         match key {
-            key::Named::Tab => self.move_pane(shift),
+            key::Named::Tab => match self.active_tab {
+                // Only the widgets know whether a field has the focus.
+                Some(tab) if self.data_tab(tab).is_some() => iced::advanced::widget::operate(
+                    ui::focus::which_focused(ui::tabs::data_fields(tab).into()),
+                )
+                .map(move |field| Message::TabInData {
+                    tab,
+                    field,
+                    back: shift,
+                }),
+                _ => self.move_pane(shift),
+            },
             _ if self.active_pane() == ActivePane::Grid => self.grid_key(key, shift),
             _ if self.active_pane() == ActivePane::Drawing => self.drawing_key(key),
             _ if self.active_pane() == ActivePane::Navigator => self.navigator_key(key),
