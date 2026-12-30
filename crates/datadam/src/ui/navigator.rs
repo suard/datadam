@@ -436,7 +436,12 @@ fn selected_id() -> iced::widget::Id {
 
 /// Where a view (from `view_top`, `view_height` high) must start to show a
 /// row from `top` to `bottom`; `None` when it shows the row already.
-fn scroll_to_show(top: f32, bottom: f32, view_top: f32, view_height: f32) -> Option<f32> {
+pub(super) fn scroll_to_show(
+    top: f32,
+    bottom: f32,
+    view_top: f32,
+    view_height: f32,
+) -> Option<f32> {
     if top < view_top {
         Some(top)
     } else if bottom > view_top + view_height {

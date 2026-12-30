@@ -1,14 +1,18 @@
 //! Dialog to create or edit a connection.
 
-use iced::widget::{button, checkbox, column, container, row, rule, space, text, text_input};
+use iced::widget::{
+    button, checkbox, column, container, row, rule, scrollable, space, text, text_input,
+};
 use std::time::Instant;
 
+use iced::widget::text::Wrapping;
 use iced::{Alignment, Element, Fill, Length};
 
 use crate::ui::anim::{self, Motion};
 use crate::ui::driver_icon::driver_icon;
+use crate::ui::footer::with_footer;
 use crate::ui::{focus, style};
-use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
+use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind, is_this_computer};
 
 pub enum TestState {
     Idle,
@@ -33,6 +37,9 @@ pub struct ConnectionDialog {
     /// Whether that password was not found, can't be opened anymore or could not
     /// be saved. It then counts as not saved, but a test still asks for it, so it never tests without one.
     pub password_lost: bool,
+    /// Whether the mode follows the host: only for a new connection, and only
+    /// until the user chooses a mode.
+    suggests_mode: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +83,8 @@ pub struct SavedDialog {
 }
 
 const LABEL_WIDTH: f32 = 90.0;
+/// A longer error scrolls, so that the form keeps most of the room.
+const STATUS_MAX_HEIGHT: f32 = 90.0;
 
 /// The field that has the focus when the dialog opens.
 pub fn name_input_id() -> iced::widget::Id {
@@ -90,6 +99,7 @@ impl ConnectionDialog {
             password_text: String::new(),
             was_saving: cfg.save_password,
             password_lost,
+            suggests_mode: is_new,
             cfg,
             is_new,
             test: TestState::Idle,
@@ -125,6 +135,18 @@ impl ConnectionDialog {
         }
     }
 
+    /// Someone else's server gets a guard, unless the user chose the mode.
+    fn set_host(&mut self, host: String) {
+        self.cfg.host = host;
+        if self.suggests_mode {
+            self.cfg.mode = if is_this_computer(&self.cfg.host) {
+                ConnectionMode::Normal
+            } else {
+                ConnectionMode::Cautious
+            };
+        }
+    }
+
     fn build(&self) -> Result<ConnectionConfig, String> {
         let mut cfg = self.cfg.clone();
         cfg.port = self
@@ -144,7 +166,7 @@ impl ConnectionDialog {
         match message {
             DialogMessage::Driver(kind) => self.set_driver(kind),
             DialogMessage::Name(v) => self.cfg.name = v,
-            DialogMessage::Host(v) => self.cfg.host = v,
+            DialogMessage::Host(v) => self.set_host(v),
             DialogMessage::Port(v) => self.port_text = v,
             DialogMessage::User(v) => self.cfg.user = v,
             DialogMessage::Password(v) => self.password_text = v,
@@ -152,7 +174,10 @@ impl ConnectionDialog {
             DialogMessage::Database(v) => self.database_text = v,
             DialogMessage::UseTls(v) => self.cfg.use_tls = v,
             DialogMessage::AcceptInvalidCerts(v) => self.cfg.tls_accept_invalid_certs = v,
-            DialogMessage::Mode(m) => self.cfg.mode = m,
+            DialogMessage::Mode(m) => {
+                self.cfg.mode = m;
+                self.suggests_mode = false;
+            }
             DialogMessage::Test => match self.build() {
                 Ok(mut cfg) => {
                     self.test = TestState::Running;
@@ -285,6 +310,10 @@ impl ConnectionDialog {
                  mistakes; for real protection give the user read-only grants."
             }
             ConnectionMode::Normal => "Reads and writes.",
+            ConnectionMode::Cautious if self.suggests_mode => {
+                "Reads and writes, but asks before changing data. Suggested because \
+                 this server is not on your own computer."
+            }
             ConnectionMode::Cautious => "Reads and writes, but asks before changing data.",
         };
         let mode = column![
@@ -315,7 +344,14 @@ impl ConnectionDialog {
             ),
             TestState::Failed(e) => offset(
                 slide + shake,
-                text(format!("✖ {e}")).style(move |t| style::faded(style::error_text(t), shown)),
+                container(scrollable(
+                    text(format!("✖ {e}"))
+                        .width(Fill)
+                        // Also breaks a long path or host name.
+                        .wrapping(Wrapping::WordOrGlyph)
+                        .style(move |t| style::faded(style::error_text(t), shown)),
+                ))
+                .max_height(STATUS_MAX_HEIGHT),
             ),
         };
 
@@ -350,9 +386,7 @@ impl ConnectionDialog {
         ]
         .spacing(8);
 
-        let form = column![
-            text(title).size(style::size::TITLE).font(style::BOLD),
-            anim::progress_line(testing, motion),
+        let fields = column![
             field("Type", drivers),
             field(
                 "Name",
@@ -373,16 +407,27 @@ impl ConnectionDialog {
             ),
             field("TLS", tls).align_y(Alignment::Start),
             field("Mode", mode).align_y(Alignment::Start),
+        ]
+        .spacing(10)
+        // Room for the ring around what has the focus.
+        .padding([4, 0]);
+        let footer = column![
             // One child: iced leaves out the empty status, which would shift the
             // buttons and reset their focus when a test starts.
             column![status, rule::horizontal(1)].spacing(10),
             buttons,
         ]
         .spacing(10);
+        let form = column![
+            text(title).size(style::size::TITLE).font(style::BOLD),
+            anim::progress_line(testing, motion),
+            with_footer(scrollable(fields).spacing(4), footer, 6.0),
+        ]
+        .spacing(6);
 
         let dialog = container(form)
             .padding(16)
-            .width(Length::Fixed(460.0))
+            .width(Length::Fixed(480.0))
             .style(style::popup);
         focus::scope(dialog, Some(DialogMessage::Save))
     }
@@ -425,11 +470,14 @@ fn offset<'a>(
 #[cfg(test)]
 mod tests {
     use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::Operation;
+    use iced::advanced::widget::operation::{Outcome, black_box};
     use iced::keyboard::key::Named;
     use iced::keyboard::{self, Modifiers};
-    use iced::{Event, Size, mouse};
+    use iced::{Event, Rectangle, Size, mouse};
     use iced_test::core::clipboard;
     use iced_test::runtime::user_interface::{Cache, UserInterface};
+    use iced_test::selector::{Candidate, Selector};
     use iced_test::simulator::{press_key, typewrite};
 
     use super::*;
@@ -440,11 +488,14 @@ mod tests {
         dialog: ConnectionDialog,
         cache: Cache,
         renderer: iced::Renderer,
+        size: Size,
         /// "test", "save" and "cancel", as the app was asked to do.
         actions: Vec<&'static str>,
     }
 
     const SIZE: Size = Size::new(600.0, 700.0);
+    /// The smallest window there is.
+    const SMALLEST: Size = Size::new(800.0, 500.0);
 
     impl Harness {
         fn new() -> Self {
@@ -457,6 +508,7 @@ mod tests {
                 dialog: ConnectionDialog::new(cfg, true, false),
                 cache: Cache::default(),
                 renderer,
+                size: SIZE,
                 actions: Vec::new(),
             }
         }
@@ -469,7 +521,7 @@ mod tests {
             let mut messages = Vec::new();
             let mut ui = UserInterface::build(
                 self.dialog.view(Motion::new(false)),
-                SIZE,
+                self.size,
                 std::mem::take(&mut self.cache),
                 &mut self.renderer,
             );
@@ -495,7 +547,7 @@ mod tests {
         fn focus_initial(&mut self) {
             let mut ui = UserInterface::build(
                 self.dialog.view(Motion::new(false)),
-                SIZE,
+                self.size,
                 std::mem::take(&mut self.cache),
                 &mut self.renderer,
             );
@@ -508,7 +560,7 @@ mod tests {
         fn press_on(&mut self, label: &str, event: Event) {
             let bounds = iced_test::Simulator::with_size(
                 style::settings(),
-                SIZE,
+                self.size,
                 self.dialog.view(Motion::new(false)),
             )
             .find(label)
@@ -812,5 +864,350 @@ mod tests {
         h.tab(2);
         h.press(Named::Enter);
         assert_eq!(h.actions, ["save"]);
+    }
+
+    /// What the dialog says when it chose the mode itself.
+    const SUGGESTED: &str = "Reads and writes, but asks before changing data. Suggested because \
+                             this server is not on your own computer.";
+
+    impl Harness {
+        fn host(&mut self, host: &str) {
+            self.dialog.update(DialogMessage::Host(host.into()));
+        }
+
+        fn shows(&self, text: &str) -> bool {
+            let view = self.dialog.view(Motion::new(false));
+            iced_test::Simulator::with_size(style::settings(), SIZE, view)
+                .find(text)
+                .is_ok()
+        }
+    }
+
+    #[test]
+    fn a_remote_host_suggests_cautious() {
+        let mut h = Harness::new();
+        assert_eq!(h.dialog.cfg.mode, ConnectionMode::Normal);
+        assert!(!h.shows(SUGGESTED));
+        h.host("db.example.com");
+        assert_eq!(h.dialog.cfg.mode, ConnectionMode::Cautious);
+        assert!(h.shows(SUGGESTED));
+        assert_eq!(h.dialog.build().unwrap().mode, ConnectionMode::Cautious);
+    }
+
+    #[test]
+    fn a_local_host_goes_back_to_normal() {
+        let mut h = Harness::new();
+        h.tab(3);
+        // Letter by letter, as someone types it over "localhost".
+        h.type_text("localhos");
+        assert_eq!(h.dialog.cfg.mode, ConnectionMode::Cautious);
+        h.type_text("t");
+        assert_eq!(h.dialog.cfg.host, "localhost");
+        assert_eq!(h.dialog.cfg.mode, ConnectionMode::Normal);
+        assert!(h.shows("Reads and writes."));
+        h.type_text(".example.com");
+        assert_eq!(h.dialog.cfg.mode, ConnectionMode::Cautious);
+    }
+
+    #[test]
+    fn a_choice_is_never_undone() {
+        fn click(h: &mut Harness, mode: &str) {
+            h.press_on(mode, click_event(true));
+            h.press_on(mode, click_event(false));
+        }
+        fn click_event(down: bool) -> Event {
+            let button = mouse::Button::Left;
+            Event::Mouse(if down {
+                mouse::Event::ButtonPressed(button)
+            } else {
+                mouse::Event::ButtonReleased(button)
+            })
+        }
+        type Choose = fn(&mut Harness);
+        let choices: [(&str, Choose, ConnectionMode); 6] = [
+            (
+                "a click on another mode",
+                |h| click(h, "Read only"),
+                ConnectionMode::ReadOnly,
+            ),
+            (
+                "a click on the mode that is on",
+                |h| click(h, "Normal"),
+                ConnectionMode::Normal,
+            ),
+            (
+                "an arrow key",
+                |h| {
+                    h.tab(10);
+                    h.press(Named::ArrowLeft);
+                },
+                ConnectionMode::ReadOnly,
+            ),
+            (
+                "Space on the mode that is on",
+                |h| {
+                    h.tab(10);
+                    h.press(Named::Space);
+                },
+                ConnectionMode::Normal,
+            ),
+            (
+                "a click on what was suggested",
+                |h| {
+                    h.host("db.example.com");
+                    click(h, "Cautious");
+                },
+                ConnectionMode::Cautious,
+            ),
+            (
+                "Space on what was suggested",
+                |h| {
+                    h.host("db.example.com");
+                    h.tab(10);
+                    h.press(Named::Space);
+                },
+                ConnectionMode::Cautious,
+            ),
+        ];
+        for (how, choose, mode) in choices {
+            let mut h = Harness::new();
+            choose(&mut h);
+            assert_eq!(h.dialog.cfg.mode, mode, "{how}");
+            for host in ["db.example.com", "localhost", "10.0.0.1"] {
+                h.host(host);
+                assert_eq!(h.dialog.cfg.mode, mode, "{how}, then {host}");
+                assert!(!h.shows(SUGGESTED), "{how}, then {host}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_type_is_no_choice() {
+        let mut h = Harness::new();
+        h.tab(1);
+        h.press(Named::ArrowRight);
+        h.press(Named::Space);
+        h.host("db.example.com");
+        assert_eq!(h.dialog.cfg.mode, ConnectionMode::Cautious);
+        h.press(Named::ArrowRight);
+        assert_eq!(h.dialog.cfg.driver, DriverKind::Postgres);
+        assert!(h.shows(SUGGESTED));
+        h.host("localhost");
+        assert_eq!(h.dialog.cfg.mode, ConnectionMode::Normal);
+    }
+
+    #[test]
+    fn an_existing_connection_gets_no_suggestion() {
+        for mode in ConnectionMode::ALL {
+            let mut cfg = ConnectionConfig::new(DriverKind::MySql);
+            cfg.mode = mode;
+            let mut h = Harness::new();
+            h.dialog = ConnectionDialog::new(cfg, false, false);
+            for host in ["db.example.com", "localhost"] {
+                h.host(host);
+                assert_eq!(h.dialog.cfg.mode, mode);
+                assert!(!h.shows(SUGGESTED));
+            }
+        }
+    }
+
+    impl Harness {
+        /// The widgets that `pick` takes, scrolled as they are now.
+        fn select<T: Clone + Send + 'static>(
+            &mut self,
+            pick: impl FnMut(Candidate<'_>) -> Option<T> + Send,
+        ) -> Vec<T> {
+            let mut ui = UserInterface::build(
+                self.dialog.view(Motion::new(false)),
+                self.size,
+                std::mem::take(&mut self.cache),
+                &mut self.renderer,
+            );
+            let mut find = pick.find_all();
+            ui.operate(&self.renderer, &mut black_box(&mut find));
+            self.cache = ui.into_cache();
+            match find.finish() {
+                Outcome::Some(found) => found,
+                _ => Vec::new(),
+            }
+        }
+
+        /// How much of this text is in view, from 0 to 1.
+        fn part_in_view(&mut self, label: &str) -> f32 {
+            let label = label.to_string();
+            let window = Rectangle::with_size(self.size);
+            let found = self.select(move |c: Candidate<'_>| match c {
+                Candidate::Text {
+                    content, bounds, ..
+                } if content == label => {
+                    let visible = c.visible_bounds().and_then(|v| v.intersection(&window));
+                    Some(visible.map_or(0.0, |v| v.height) / bounds.height)
+                }
+                _ => None,
+            });
+            *found.first().expect("the text is in the dialog")
+        }
+
+        /// How much of the focused widget is in view, from 0 to 1.
+        fn focus_in_view(&mut self) -> f32 {
+            let window = Rectangle::with_size(self.size);
+            let found = self.select(move |c: Candidate<'_>| match c {
+                Candidate::Focusable { bounds, state, .. } if state.is_focused() => {
+                    let visible = c.visible_bounds().and_then(|v| v.intersection(&window));
+                    Some(visible.map_or(0.0, |v| v.height) / bounds.height)
+                }
+                _ => None,
+            });
+            assert_eq!(found.len(), 1, "one widget has the focus");
+            found[0]
+        }
+    }
+
+    fn whole(part: f32) -> bool {
+        part > 0.99
+    }
+
+    #[test]
+    fn the_buttons_stay_in_view() {
+        let long = "Access denied for user 'app'@'10.0.0.1' (using password: YES) ".repeat(20);
+        for mode in ConnectionMode::ALL {
+            for error in [None, Some("No route to host"), Some(&*long)] {
+                let mut h = Harness::new();
+                h.size = SMALLEST;
+                h.host("db.example.com");
+                h.dialog.update(DialogMessage::UseTls(true));
+                h.dialog.update(DialogMessage::AcceptInvalidCerts(true));
+                h.dialog.update(DialogMessage::Mode(mode));
+                if let Some(error) = error {
+                    h.dialog.test = TestState::Failed(error.into());
+                }
+                for button in ["Test connection", "Save", "Cancel"] {
+                    let part = h.part_in_view(button);
+                    assert!(whole(part), "{button} in {mode:?}: {part}, {error:?}");
+                }
+                if let Some(error) = error {
+                    assert!(h.part_in_view(&format!("✖ {error}")) > 0.0, "{mode:?}");
+                }
+                // The title does not scroll away either, and the form has room.
+                assert!(whole(h.part_in_view("New connection")));
+                assert!(whole(h.part_in_view("Name")), "{mode:?}, {error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_form_that_fits_does_not_scroll() {
+        let mut h = Harness::new();
+        for text in ["Type", "Database", "Mode", "Reads and writes.", "Cancel"] {
+            assert!(whole(h.part_in_view(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_focus_is_scrolled_into_view() {
+        for back in [false, true] {
+            let mut h = Harness::new();
+            h.size = SMALLEST;
+            h.host("db.example.com");
+            h.dialog.update(DialogMessage::UseTls(true));
+            h.dialog.update(DialogMessage::AcceptInvalidCerts(true));
+            h.dialog.test = TestState::Failed("No route to host".into());
+            for stop in 1..=15 {
+                if back {
+                    h.shift_tab()
+                } else {
+                    h.tab(1)
+                }
+                let part = h.focus_in_view();
+                assert!(whole(part), "stop {stop}, back: {back}: {part}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_hint_of_a_mode_chosen_with_the_keyboard_is_in_view() {
+        let mut h = Harness::new();
+        h.size = SMALLEST;
+        h.host("db.example.com");
+        h.dialog.update(DialogMessage::UseTls(true));
+        h.dialog.update(DialogMessage::AcceptInvalidCerts(true));
+        h.tab(11);
+        assert!(whole(h.part_in_view(SUGGESTED)));
+        h.press(Named::ArrowRight);
+        let hint = "Only reads: writing SQL and row edits are refused. A guard against \
+                    mistakes; for real protection give the user read-only grants.";
+        assert!(whole(h.part_in_view(hint)));
+    }
+
+    #[test]
+    fn an_error_does_not_push_the_focus_out_of_view() {
+        let mut h = Harness::new();
+        h.size = SMALLEST;
+        h.dialog.update(DialogMessage::UseTls(true));
+        h.tab(11);
+        assert!(whole(h.focus_in_view()));
+        h.dialog.test = TestState::Failed("No route to host. ".repeat(20));
+        assert!(whole(h.focus_in_view()));
+    }
+
+    #[test]
+    fn scrolling_away_from_the_focus_is_possible() {
+        let mut h = Harness::new();
+        h.size = SMALLEST;
+        h.dialog.update(DialogMessage::UseTls(true));
+        h.dialog.update(DialogMessage::AcceptInvalidCerts(true));
+        h.dialog.test = TestState::Failed("No route to host".into());
+        h.tab(1);
+        assert!(whole(h.part_in_view("Type")));
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -500.0 },
+        });
+        h.send_at(
+            wheel,
+            mouse::Cursor::Available(iced::Point::new(200.0, 200.0)),
+        );
+        assert!(whole(h.part_in_view("Reads and writes.")));
+        assert!(h.part_in_view("Type") < 0.5);
+    }
+
+    #[test]
+    fn a_click_does_not_scroll_what_is_clicked_away() {
+        let mut h = Harness::new();
+        h.size = SMALLEST;
+        h.dialog.update(DialogMessage::UseTls(true));
+        h.dialog.update(DialogMessage::AcceptInvalidCerts(true));
+        h.dialog.test = TestState::Failed("No route to host".into());
+        // Only the top of it is in view.
+        let field = h.select(|c: Candidate<'_>| match c {
+            Candidate::Focusable { bounds, .. } => c
+                .visible_bounds()
+                .filter(|v| v.height < bounds.height - 1.0),
+            _ => None,
+        });
+        let field = field.first().expect("a stop at the edge").center();
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        h.send_at(press, mouse::Cursor::Available(field));
+        assert!(h.focus_in_view() < 1.0);
+        assert!(whole(h.part_in_view("Type")));
+    }
+
+    #[test]
+    fn the_types_fit_beside_a_scrollbar() {
+        let label = |h: &mut Harness| {
+            let found = h.select(|c: Candidate<'_>| match c {
+                Candidate::Text {
+                    content: "PostgreSQL",
+                    bounds,
+                    ..
+                } => Some(bounds.size()),
+                _ => None,
+            });
+            found[0]
+        };
+        let mut h = Harness::new();
+        h.size = SMALLEST;
+        h.dialog.test = TestState::Failed("No route to host. ".repeat(20));
+        assert!(h.part_in_view("Reads and writes.") < 1.0, "it scrolls");
+        assert_eq!(label(&mut h), label(&mut Harness::new()));
     }
 }

@@ -1,13 +1,17 @@
 //! Keyboard control for dialogs and menus. In iced only text fields can have
 //! the focus; [`button`], [`toggle`] and [`choice`] give it to other widgets,
-//! and a [`scope`] or [`menu`] moves it with Tab and the arrow keys.
+//! and a [`scope`] or [`menu`] moves it with Tab and the arrow keys. A scope
+//! also keeps it in view when it is in a scrollable.
 
-use iced::advanced::widget::operation::{Focusable, TextInput};
+use iced::advanced::widget::operation::scrollable::AbsoluteOffset;
+use iced::advanced::widget::operation::{Focusable, Scrollable, TextInput};
 use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget};
 use iced::advanced::{layout, mouse, overlay, renderer};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::{Border, Color, Element, Event, Length, Rectangle, Size, Vector, touch};
+
+use crate::ui::navigator::scroll_to_show;
 
 /// What a focused widget does with a key.
 enum Reaction<Message> {
@@ -116,7 +120,8 @@ pub fn toggle<'a, Message: Clone + 'a>(
 }
 
 /// A row of options of which one is chosen. It is a single stop: Left and
-/// Right choose the option next to `selected`, wrapping around.
+/// Right choose the option next to `selected`, wrapping around, and Space
+/// chooses `selected` itself, as a click on it does.
 pub fn choice<'a, T: Copy + PartialEq + 'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
     options: &'a [T],
@@ -127,6 +132,7 @@ pub fn choice<'a, T: Copy + PartialEq + 'a, Message: Clone + 'a>(
         let step = match key {
             Named::ArrowRight => 1,
             Named::ArrowLeft => options.len() - 1,
+            Named::Space => 0,
             _ => return Reaction::Pass,
         };
         match options.iter().position(|o| *o == selected) {
@@ -214,6 +220,8 @@ struct State {
     /// Draw the ring: only when focused with the keyboard, not by a click.
     ring: bool,
     question: u64,
+    /// Of a [`scope`]: where the focus was when it was last brought in view.
+    shown: Option<Place>,
 }
 
 impl Focusable for State {
@@ -314,6 +322,144 @@ fn move_focus(back: bool, mut operate: impl FnMut(&mut dyn Operation)) {
     operate(&mut SelectText { target, current: 0 });
 }
 
+/// Where the focused stop is in the scrollable around it.
+#[derive(Clone, Copy, PartialEq)]
+struct Place {
+    /// Which stop it is, and in which scrollable, both counted from the start.
+    stop: usize,
+    scrollable: usize,
+    /// What has to be in view, from the top of the content.
+    top: f32,
+    bottom: f32,
+    view_height: f32,
+}
+
+/// Finds the [`Place`] of the focused stop.
+#[derive(Default)]
+struct Locate {
+    /// The height of each view, the top and height of its content, and how far
+    /// it is scrolled.
+    scrollables: Vec<(f32, f32, f32, f32)>,
+    /// The scrollable whose content comes next, and the one we are in.
+    entering: Option<usize>,
+    inside: Option<usize>,
+    /// The stops, each with the scrollable it is in.
+    stops: Vec<(Option<usize>, Rectangle)>,
+    focused: Option<usize>,
+}
+
+impl Operation for Locate {
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        content: Rectangle,
+        translation: Vector,
+        _state: &mut dyn Scrollable,
+    ) {
+        self.entering = Some(self.scrollables.len());
+        self.scrollables
+            .push((bounds.height, content.y, content.height, translation.y));
+    }
+
+    fn focusable(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+        if state.is_focused() {
+            self.focused = Some(self.stops.len());
+        }
+        self.stops.push((self.inside, bounds));
+    }
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let outer = self.inside;
+        self.inside = self.entering.take().or(outer);
+        operate(self);
+        self.inside = outer;
+    }
+}
+
+impl Locate {
+    /// The place, and how far its scrollable is scrolled.
+    fn place(&self) -> Option<(Place, f32)> {
+        let stop = self.focused?;
+        let (inside, bounds) = self.stops[stop];
+        let scrollable = inside?;
+        let (view_height, content_y, content_height, offset) = self.scrollables[scrollable];
+        let neighbour = |i: usize| self.stops.get(i).filter(|(s, _)| *s == inside);
+        let (mut top, mut bottom) = (bounds.y - content_y, bounds.y + bounds.height - content_y);
+        // A hint below a stop belongs to it, and so does the edge of the form.
+        let with_hint = match neighbour(stop + 1) {
+            Some((_, next)) => bottom.max(next.y - content_y),
+            None => content_height,
+        };
+        if with_hint - top <= view_height {
+            bottom = with_hint;
+        }
+        if stop.checked_sub(1).and_then(neighbour).is_none() && bottom <= view_height {
+            top = 0.0;
+        }
+        let place = Place {
+            stop,
+            scrollable,
+            top,
+            bottom,
+            view_height,
+        };
+        Some((place, offset))
+    }
+}
+
+/// Scrolls the scrollable at `target`.
+struct ScrollTo {
+    target: usize,
+    current: usize,
+    y: f32,
+}
+
+impl Operation for ScrollTo {
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        _content: Rectangle,
+        _translation: Vector,
+        state: &mut dyn Scrollable,
+    ) {
+        if self.current == self.target {
+            state.scroll_to(AbsoluteOffset {
+                x: None,
+                y: Some(self.y),
+            });
+        }
+        self.current += 1;
+    }
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+}
+
+/// Scrolls the focused stop into view when it moved, or when it is another one,
+/// since it was last `shown`. So the user can still scroll away from it.
+fn show_focus(shown: &mut Option<Place>, mut operate: impl FnMut(&mut dyn Operation)) {
+    let mut locate = Locate::default();
+    operate(&mut locate);
+    let found = locate.place();
+    let place = found.map(|(place, _)| place);
+    if *shown == place {
+        return;
+    }
+    *shown = place;
+    if let Some((place, offset)) = found
+        && let Some(y) = scroll_to_show(place.top, place.bottom, offset, place.view_height)
+    {
+        operate(&mut ScrollTo {
+            target: place.scrollable,
+            current: 0,
+            y,
+        });
+    }
+}
+
 impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -324,6 +470,7 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
             focused: self.starts_focused,
             ring: self.starts_focused,
             question: self.question,
+            shown: None,
         })
     }
 
@@ -353,9 +500,16 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
         renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+        let content = self.content.as_widget_mut();
+        let child = &mut tree.children[0];
+        let node = content.layout(child, renderer, limits);
+        if let Role::Scope { .. } = self.role {
+            let shown = &mut tree.state.downcast_mut::<State>().shown;
+            show_focus(shown, |operation| {
+                content.operate(child, Layout::new(&node), renderer, operation);
+            });
+        }
+        node
     }
 
     fn operate(
@@ -411,6 +565,24 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
             return;
         }
 
+        // What the user clicks on stays where it is, else the release of the
+        // button would be somewhere else.
+        if let (
+            Role::Scope { .. },
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. }),
+        ) = (&self.role, event)
+        {
+            let mut locate = Locate::default();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut locate,
+            );
+            tree.state.downcast_mut::<State>().shown = locate.place().map(|(place, _)| place);
+        }
+
         if shell.is_event_captured() {
             return;
         }
@@ -457,14 +629,17 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
                 | Named::ArrowUp
                 | Named::ArrowLeft => {
                     let back = back || matches!(key, Named::ArrowUp | Named::ArrowLeft);
-                    move_focus(back, |operation| {
+                    let mut operate = |operation: &mut dyn Operation| {
                         self.content.as_widget_mut().operate(
                             &mut tree.children[0],
                             layout,
                             renderer,
                             operation,
                         );
-                    });
+                    };
+                    move_focus(back, &mut operate);
+                    let shown = &mut tree.state.downcast_mut::<State>().shown;
+                    show_focus(shown, operate);
                 }
                 Named::Enter => match on_enter {
                     Some(message) if !held => shell.publish(message.clone()),
