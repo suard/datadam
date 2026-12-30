@@ -28,6 +28,7 @@ impl App {
         self.motion.enabled = !self.motion.enabled;
         let state = if self.motion.enabled { "on" } else { "off" };
         self.toast(ToastKind::Info, format!("Animations {state}"), "");
+        self.save_settings();
         Task::none()
     }
 
@@ -141,12 +142,29 @@ impl App {
 
     pub(super) fn set_theme(&mut self, theme: ThemeChoice) -> Task<Message> {
         self.theme = theme;
+        self.save_settings();
         Task::none()
     }
 
     pub(super) fn toggle_mono_grid(&mut self) -> Task<Message> {
         self.mono_grid = !self.mono_grid;
+        self.save_settings();
         Task::none()
+    }
+
+    /// Keeps the user's choices for the next start.
+    pub(super) fn save_settings(&mut self) {
+        let settings = Settings {
+            updates: self.updates.updater.settings().clone(),
+            view: ViewSettings {
+                theme: self.theme,
+                mono_grid: self.mono_grid,
+                animations: self.motion.enabled,
+            },
+        };
+        if let Err(e) = self.settings_store.save(&settings) {
+            self.log(format!("Saving the settings failed: {e}"));
+        }
     }
 
     /// The font of the rows of a result.

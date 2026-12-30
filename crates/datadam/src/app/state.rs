@@ -624,13 +624,6 @@ pub enum CopyTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThemeChoice {
-    System,
-    Light,
-    Dark,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainPane {
     Navigator,
     Center,
