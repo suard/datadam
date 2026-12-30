@@ -728,3 +728,22 @@ fn nothing_is_there_twice() {
     assert_eq!(found.iter().filter(|f| *f == "c.id").count(), 1);
     assert_eq!(found[0], "c.id");
 }
+
+#[test]
+fn names_without_a_database_are_in_the_chosen_or_the_current_one() {
+    let of = |dialect, chosen: Option<&str>, current: Option<&str>| {
+        default_database(dialect, chosen.map(Into::into), current.map(Into::into))
+    };
+    for dialect in [Dialect::MySql, Dialect::Postgres] {
+        let chosen = of(dialect, Some("shop"), Some("stock"));
+        assert_eq!(chosen.as_deref(), Some("shop"), "{dialect:?}");
+    }
+    let current = of(Dialect::MySql, None, Some("stock"));
+    assert_eq!(current.as_deref(), Some("stock"));
+    assert_eq!(of(Dialect::MySql, None, Some("")), None);
+    assert_eq!(of(Dialect::MySql, None, None), None);
+    for current in [None, Some("stock")] {
+        let public = of(Dialect::Postgres, None, current);
+        assert_eq!(public.as_deref(), Some("public"));
+    }
+}

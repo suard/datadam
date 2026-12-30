@@ -281,17 +281,12 @@ impl App {
         let TabKind::Sql(s) = &t.kind else {
             return None;
         };
-        s.database.clone().or(match self.dialect(t.conn) {
-            Dialect::MySql => match &s.session_database {
-                SessionDatabase::FromSettings => {
-                    let config = self.config.get(t.conn)?;
-                    config.default_schema().filter(|d| !d.is_empty())
-                }
-                SessionDatabase::In(database) => database.clone(),
-                SessionDatabase::Unknown => None,
-            },
-            Dialect::Postgres => Some("public".into()),
-        })
+        let current = match &s.session_database {
+            SessionDatabase::FromSettings => self.config.get(t.conn)?.default_schema(),
+            SessionDatabase::In(database) => database.clone(),
+            SessionDatabase::Unknown => None,
+        };
+        complete::default_database(self.dialect(t.conn), s.database.clone(), current)
     }
 
     /// Loads the names for a SQL tab, unless they are there. Never connects for

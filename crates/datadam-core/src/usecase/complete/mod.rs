@@ -103,5 +103,19 @@ pub fn complete(
     })
 }
 
+/// The database of names without one in front: the one `chosen` for the query,
+/// or else where the session is. In PostgreSQL it is a schema, and then `public`:
+/// `current` only counts in MySQL.
+pub fn default_database(
+    dialect: Dialect,
+    chosen: Option<String>,
+    current: Option<String>,
+) -> Option<String> {
+    chosen.or(match dialect {
+        Dialect::MySql => current.filter(|d| !d.is_empty()),
+        Dialect::Postgres => Some("public".into()),
+    })
+}
+
 #[cfg(test)]
 mod tests;
