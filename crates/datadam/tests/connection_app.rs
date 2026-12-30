@@ -1,12 +1,16 @@
 //! Deleting a connection and saving an edited one: both ask first when that
-//! would roll back an open transaction. The worker does what the app asks, on
-//! a fake server.
+//! would roll back an open transaction. Also what happens when a password is
+//! lost or not saved. The worker does what the app asks, on a fake server.
 
 use std::sync::Arc;
 
-use datadam::app::{Action, App, Message, PendingDiscard, TabKind};
-use datadam::ui::connection_dialog::DialogMessage;
+use datadam::app::{Action, App, ConnStatus, Load, Message, PendingDiscard, TabKind};
+use datadam::ui::connection_dialog::{DialogMessage, TestState};
+use datadam::ui::row_editor::Status;
+use datadam::worker::Response;
+use datadam_core::domain::{Cell, ColumnInfo, ColumnMeta, IndexInfo, ResultSet, TableStructure};
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, DriverKind};
+use datadam_core::error::SecretError;
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryConfig, MemorySecrets};
 use iced::Task;
@@ -538,4 +542,338 @@ async fn turning_off_saving_removes_the_password() {
     s.edit(&[DialogMessage::SavePassword(false)]).await;
     s.save().await;
     assert!(!s.has_password());
+}
+
+const LOST: &str =
+    "The saved password can't be opened anymore; save it again in the connection's settings";
+const SAVED: &str = "Saved in keychain — leave empty to keep";
+
+impl Setup {
+    /// From now on the saved password of this connection can't be opened.
+    fn lose(&self, conn: ConnId) {
+        self.secrets.lost.lock().unwrap().insert(conn);
+    }
+
+    async fn connect(&mut self, conn: ConnId) {
+        self.send(Message::Do(Action::Connect(conn))).await;
+    }
+
+    /// Answers the question for a password.
+    async fn answer(&mut self, password: &str) {
+        self.send(Message::PromptInput(password.into())).await;
+        self.send(Message::PromptSubmit).await;
+    }
+
+    /// The connection a password is asked for, and what is typed.
+    fn asked(&self) -> Option<(ConnId, &str)> {
+        let prompt = self.app.password_prompt.as_ref();
+        prompt.map(|p| (p.conn, p.input.as_str()))
+    }
+
+    fn status(&self, conn: ConnId) -> &ConnStatus {
+        &self.app.conns[&conn].status
+    }
+
+    /// The passwords that were sent to a server.
+    fn sent_passwords(&self) -> Vec<String> {
+        let connects = self.connector.connects.lock().unwrap();
+        connects.iter().map(|c| c.password.clone()).collect()
+    }
+
+    /// The password of this connection is not saved.
+    fn do_not_save(&mut self, conn: ConnId) {
+        let mut cfg = self.app.config.get(conn).unwrap().clone();
+        cfg.save_password = false;
+        self.app.config.upsert(cfg);
+    }
+
+    /// The log lines that say that this connection's question has to wait.
+    fn told_to_wait(&self, name: &str) -> usize {
+        let line = format!("{name} is not connected: another password is being asked for");
+        self.app.log.iter().filter(|l| l.contains(&line)).count()
+    }
+}
+
+#[tokio::test]
+async fn a_lost_password_is_asked_for() {
+    let mut s = setup();
+    s.lose(s.shop);
+    s.connect(s.shop).await;
+    assert_eq!(s.asked(), Some((s.shop, "")));
+    assert!(s.shows(&format!(
+        "{LOST}. The password is kept for this session only."
+    )));
+    assert_eq!(s.sent_passwords(), [""; 0]);
+    s.answer("typed").await;
+    assert!(s.is_connected());
+    assert_eq!(s.sent_passwords(), ["typed"]);
+}
+
+#[tokio::test]
+async fn saving_the_settings_stores_the_session_password_after_a_loss() {
+    let mut s = setup();
+    s.lose(s.shop);
+    s.connect(s.shop).await;
+    s.answer("typed").await;
+    s.edit(&[]).await;
+    s.save().await;
+    assert_eq!(s.password(), "typed");
+    assert!(s.secrets.lost.lock().unwrap().is_empty());
+    assert!(s.is_connected());
+}
+
+#[tokio::test]
+async fn saving_the_settings_without_a_loss_stores_nothing() {
+    let mut s = setup();
+    // The keychain is locked: the password in it is still good.
+    let locked = SecretError::Other("locked".into());
+    s.send(Message::Worker(Response::NeedPassword(s.shop, locked)))
+        .await;
+    s.answer("typed").await;
+    s.edit(&[]).await;
+    assert!(s.shows(SAVED));
+    s.save().await;
+    assert_eq!(s.password(), "secret");
+}
+
+#[tokio::test]
+async fn saving_the_settings_after_a_loss_without_a_password_stores_nothing() {
+    let mut s = setup();
+    s.lose(s.shop);
+    s.connect(s.shop).await;
+    s.send(Message::PromptCancel).await;
+    s.edit(&[DialogMessage::Name("Shop 2".into())]).await;
+    s.save().await;
+    assert_eq!(s.saved().name, "Shop 2");
+    assert!(s.secrets.lost.lock().unwrap().contains(&s.shop));
+    // It is still lost, so connecting asks again.
+    s.connect(s.shop).await;
+    assert_eq!(s.asked(), Some((s.shop, "")));
+    assert_eq!(s.sent_passwords(), [""; 0]);
+}
+
+#[tokio::test]
+async fn the_field_does_not_say_saved_after_a_loss() {
+    let mut s = setup();
+    s.edit(&[]).await;
+    assert!(s.shows(SAVED));
+    s.send(Message::Escape).await;
+
+    s.lose(s.shop);
+    s.connect(s.shop).await;
+    s.answer("typed").await;
+    s.edit(&[]).await;
+    assert!(!s.shows(SAVED));
+    s.save().await;
+    s.edit(&[]).await;
+    assert!(s.shows(SAVED));
+}
+
+#[tokio::test]
+async fn a_loss_while_the_settings_are_open_counts_too() {
+    let mut s = setup();
+    s.lose(s.shop);
+    let connecting = s.app.update(Message::Do(Action::Connect(s.shop)));
+    s.edit(&[]).await;
+    assert!(s.shows(SAVED));
+    s.settle(connecting).await;
+    s.answer("typed").await;
+    assert!(s.app.dialog.is_some() && !s.shows(SAVED));
+    s.save().await;
+    assert_eq!(s.password(), "typed");
+}
+
+#[tokio::test]
+async fn a_loss_of_one_connection_is_not_that_of_another() {
+    let mut s = setup();
+    s.lose(s.blog());
+    s.edit(&[]).await;
+    s.connect(s.blog()).await;
+    s.send(Message::PromptCancel).await;
+    assert!(s.shows(SAVED));
+}
+
+#[tokio::test]
+async fn a_password_that_could_not_be_saved_is_still_lost() {
+    let mut s = setup();
+    s.lose(s.shop);
+    s.connect(s.shop).await;
+    s.answer("typed").await;
+    let failed = Err("disk full".to_string());
+    s.send(Message::Worker(Response::PasswordSaved(s.shop, failed)))
+        .await;
+    s.edit(&[]).await;
+    assert!(!s.shows(SAVED));
+    s.save().await;
+    assert_eq!(s.password(), "typed");
+}
+
+#[tokio::test]
+async fn testing_a_lost_password_asks_for_it() {
+    // Also when the app does not know yet that it is lost.
+    for known in [false, true] {
+        let mut s = setup();
+        s.lose(s.shop);
+        if known {
+            s.connect(s.shop).await;
+            s.send(Message::PromptCancel).await;
+        }
+        s.edit(&[DialogMessage::Test]).await;
+        let dialog = s.app.dialog.as_ref().unwrap();
+        let TestState::Failed(error) = &dialog.test else {
+            panic!("no error, known: {known}");
+        };
+        assert_eq!(*error, format!("{LOST}; type the password to test"));
+        assert_eq!(s.sent_passwords(), [""; 0]);
+    }
+}
+
+#[tokio::test]
+async fn a_second_question_does_not_replace_the_first() {
+    for saved in [true, false] {
+        let mut s = setup();
+        let blog = s.blog();
+        s.lose(blog);
+        s.lose(s.shop);
+        s.connect(blog).await;
+        s.send(Message::PromptInput("half".into())).await;
+        if !saved {
+            s.do_not_save(s.shop);
+        }
+
+        // Its tab waits for two things: the columns and the rows.
+        s.send(Message::Do(Action::OpenData {
+            conn: s.shop,
+            database: "shop".into(),
+            table: "orders".into(),
+        }))
+        .await;
+        assert_eq!(s.asked(), Some((blog, "half")), "saved: {saved}");
+        assert!(matches!(s.status(s.shop), ConnStatus::Disconnected));
+        assert_eq!(s.told_to_wait("Shop"), 1, "{:?}", s.app.log);
+        let tab = s.app.tab(s.app.active_tab.unwrap()).unwrap();
+        let TabKind::Data(data) = &tab.kind else {
+            panic!("a data tab");
+        };
+        assert!(!data.query.running && data.query.error.is_some());
+        assert!(matches!(data.structure, Load::Failed(_)));
+
+        // The first goes on, and then the second can be asked.
+        s.answer("typed").await;
+        assert!(s.app.conns[&blog].is_connected());
+        assert_eq!(s.asked(), None);
+        s.connect(s.shop).await;
+        assert_eq!(s.asked(), Some((s.shop, "")));
+        s.answer("other").await;
+        assert!(s.is_connected());
+        assert_eq!(s.sent_passwords(), ["typed", "other"]);
+        // What waited was told so: it does not run after all.
+        assert!(s.database.executed.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn connections_that_connect_together_ask_one_question() {
+    let mut s = setup();
+    let blog = s.blog();
+    s.lose(blog);
+    s.lose(s.shop);
+    let first = s.app.update(Message::Do(Action::Connect(blog)));
+    let second = s.app.update(Message::Do(Action::Connect(s.shop)));
+    s.settle(first).await;
+    s.send(Message::PromptInput("half".into())).await;
+    s.settle(second).await;
+    assert_eq!(s.asked(), Some((blog, "half")));
+    assert!(matches!(s.status(s.shop), ConnStatus::Disconnected));
+    assert_eq!(s.told_to_wait("Shop"), 1, "{:?}", s.app.log);
+    // The log says why, and only the first is being asked for.
+    assert!(
+        s.app
+            .log
+            .iter()
+            .any(|l| l.contains(&format!("Shop: {LOST}")))
+    );
+    let asking = s
+        .app
+        .log
+        .iter()
+        .filter(|l| l.contains("asking for the password"));
+    assert_eq!(asking.count(), 1);
+    // Lost all the same: its settings do not say that it is saved.
+    s.edit(&[]).await;
+    assert!(!s.shows(SAVED));
+}
+
+#[tokio::test]
+async fn a_connection_that_asks_again_replaces_its_own_question() {
+    let mut s = setup();
+    s.lose(s.shop);
+    s.connect(s.shop).await;
+    s.send(Message::PromptInput("half".into())).await;
+    s.connect(s.shop).await;
+    assert_eq!(s.asked(), Some((s.shop, "")));
+    assert_eq!(s.told_to_wait("Shop"), 0);
+}
+
+/// The row editor opens only after it asked for its row.
+#[tokio::test]
+async fn a_row_that_cannot_be_fetched_during_another_question_says_so() {
+    let mut s = setup();
+    let blog = s.blog();
+    s.connect(s.shop).await;
+    s.send(Message::Do(Action::OpenData {
+        conn: s.shop,
+        database: "shop".into(),
+        table: "orders".into(),
+    }))
+    .await;
+    let tab = s.app.active_tab.unwrap();
+    let id = ColumnInfo {
+        name: "id".into(),
+        column_type: "int".into(),
+        nullable: false,
+        key: "PRI".into(),
+        default: None,
+        extra: String::new(),
+        comment: String::new(),
+    };
+    let structure = TableStructure {
+        columns: vec![id],
+        indexes: vec![IndexInfo {
+            name: "PRIMARY".into(),
+            columns: vec!["id".into()],
+            unique: true,
+            primary: true,
+            index_type: "BTREE".into(),
+        }],
+        ddl: String::new(),
+    };
+    s.send(Message::Worker(Response::Structure(tab, Ok(structure))))
+        .await;
+    let rows = ResultSet {
+        columns: vec![ColumnMeta {
+            name: "id".into(),
+            type_name: "int".into(),
+            origin: None,
+        }],
+        rows: vec![vec![Cell::Text("1".into())]],
+        ..ResultSet::default()
+    };
+    s.send(Message::Worker(Response::QueryDone {
+        tab,
+        sql: String::new(),
+        result: Ok(vec![rows]),
+        lost_session: false,
+        in_transaction: None,
+    }))
+    .await;
+    s.send(Message::Do(Action::Disconnect(s.shop))).await;
+    s.do_not_save(s.shop);
+    s.lose(blog);
+    s.connect(blog).await;
+
+    s.send(Message::Do(Action::EditRow(tab, 0))).await;
+    assert_eq!(s.asked(), Some((blog, "")));
+    let editor = s.app.row_editor.as_ref().expect("the row editor");
+    assert!(matches!(editor.status, Status::LoadFailed(_)));
 }

@@ -121,7 +121,19 @@ impl App {
         }));
     }
 
-    pub(super) fn ask_password(&mut self, conn: ConnId, reason: String) {
+    /// Asks for a password, unless that of another connection is being asked
+    /// for: what is typed there stays. Returns whether it asks.
+    pub(super) fn ask_password(&mut self, conn: ConnId, reason: String) -> bool {
+        if self
+            .password_prompt
+            .as_ref()
+            .is_some_and(|p| p.conn != conn)
+        {
+            if !self.refused_prompts.contains(&conn) {
+                self.refused_prompts.push(conn);
+            }
+            return false;
+        }
         self.password_prompt = Some(PasswordPrompt {
             conn,
             name: self.conn_name(conn),
@@ -132,6 +144,38 @@ impl App {
         self.menu = None;
         self.tasks.push(operation::focus(password_prompt_id()));
         self.animate(300);
+        true
+    }
+
+    /// Disconnects the connections that could not ask for their password. Not
+    /// in [`App::ask_password`]: whoever asked for the connection may only
+    /// after that note that it waits, and would then wait forever.
+    pub(super) fn refuse_prompts(&mut self) {
+        for conn in std::mem::take(&mut self.refused_prompts) {
+            let now = self.motion.now;
+            let state = self.conns.entry(conn).or_default();
+            state.set_status(ConnStatus::Disconnected, now);
+            let reason = format!(
+                "{} is not connected: another password is being asked for. \
+                 Nothing was run; connect again.",
+                self.conn_name(conn)
+            );
+            self.log(reason.clone());
+            self.fail_waiting(conn, &reason);
+        }
+    }
+
+    /// Notes whether the saved password of a connection can't be opened
+    /// anymore, also for its settings when they are open.
+    pub(super) fn set_password_lost(&mut self, conn: ConnId, lost: bool) {
+        if lost {
+            self.lost_passwords.insert(conn);
+        } else {
+            self.lost_passwords.remove(&conn);
+        }
+        if let Some(dialog) = self.dialog.as_mut().filter(|d| d.cfg.id == conn) {
+            dialog.password_lost = lost;
+        }
     }
 
     /// No connection came: nothing that waits for it will be answered. Forgets
@@ -210,7 +254,8 @@ impl App {
     }
 
     pub(super) fn open_dialog(&mut self, cfg: ConnectionConfig, is_new: bool) {
-        self.dialog = Some(ConnectionDialog::new(cfg, is_new));
+        let lost = self.lost_passwords.contains(&cfg.id);
+        self.dialog = Some(ConnectionDialog::new(cfg, is_new, lost));
         self.dialog_opened = Some(self.motion.now);
         // Also takes the focus from inputs behind the dialog.
         self.tasks.push(operation::focus(name_input_id()));

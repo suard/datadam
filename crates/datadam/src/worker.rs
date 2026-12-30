@@ -12,7 +12,7 @@ use datadam_core::domain::{
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode};
 use datadam_core::domain::{Progress, Release, Version};
-use datadam_core::error::{DbError, UpdateError};
+use datadam_core::error::{DbError, SecretError, UpdateError};
 use datadam_core::ports::{Connector, Database, Installer, ReleaseSource, SecretStore, Session};
 use datadam_core::usecase::row_graph::{Answer, Lookup, LookupError, Wanted};
 use datadam_core::usecase::run::check_table_select;
@@ -143,7 +143,7 @@ pub enum Request {
 pub enum Response {
     Connected(ConnId, Result<ServerInfo, String>),
     /// The keychain could not provide the password: the app has to ask for it.
-    NeedPassword(ConnId, String),
+    NeedPassword(ConnId, SecretError),
     PasswordSaved(ConnId, Result<(), String>),
     Disconnected(ConnId),
     TestResult(Result<ServerInfo, String>),
@@ -327,14 +327,11 @@ async fn with_keychain_password(
     secrets: &Arc<dyn SecretStore>,
     mut cfg: ConnectionConfig,
     from_keychain: bool,
-) -> Result<ConnectionConfig, String> {
+) -> Result<ConnectionConfig, SecretError> {
     if from_keychain {
         let id = cfg.id;
         let secrets = secrets.clone();
-        cfg.password = blocking(move || secrets.get(id))
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
+        cfg.password = blocking(move || secrets.get(id)).await?.unwrap_or_default();
     }
     Ok(cfg)
 }

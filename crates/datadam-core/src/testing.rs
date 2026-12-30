@@ -1,7 +1,7 @@
 //! In-memory fakes of the ports, for tests. Nothing here talks to a server,
 //! the keychain or the file system.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,20 +59,27 @@ impl ConfigStore for MemoryConfig {
 #[derive(Default)]
 pub struct MemorySecrets {
     pub passwords: Mutex<HashMap<ConnId, String>>,
+    /// Connections whose password can't be opened, until another is saved.
+    pub lost: Mutex<HashSet<ConnId>>,
 }
 
 impl SecretStore for MemorySecrets {
     fn get(&self, id: ConnId) -> Result<Option<String>, SecretError> {
+        if self.lost.lock().unwrap().contains(&id) {
+            return Err(SecretError::Lost);
+        }
         Ok(self.passwords.lock().unwrap().get(&id).cloned())
     }
 
     fn set(&self, id: ConnId, password: &str) -> Result<(), SecretError> {
         self.passwords.lock().unwrap().insert(id, password.into());
+        self.lost.lock().unwrap().remove(&id);
         Ok(())
     }
 
     fn delete(&self, id: ConnId) -> Result<(), SecretError> {
         self.passwords.lock().unwrap().remove(&id);
+        self.lost.lock().unwrap().remove(&id);
         Ok(())
     }
 }

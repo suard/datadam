@@ -146,26 +146,33 @@ impl App {
                     self.send(req);
                 }
             }
-            Response::NeedPassword(id, reason) => {
+            Response::NeedPassword(id, error) => {
+                let reason = error.to_string();
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.set_status(ConnStatus::Disconnected, now);
-                self.log(format!("{reason}; asking for the password"));
-                self.ask_password(
+                if error == SecretError::Lost {
+                    self.set_password_lost(id, true);
+                }
+                let asked = self.ask_password(
                     id,
                     format!("{reason}. The password is kept for this session only."),
                 );
+                self.log(if asked {
+                    format!("{reason}; asking for the password")
+                } else {
+                    format!("{}: {reason}", self.conn_name(id))
+                });
             }
-            Response::PasswordSaved(id, result) => {
-                if let Err(e) = result {
-                    let name = self.conn_name(id);
-                    self.log(format!("Password for {name} not saved: {e}"));
-                    self.toast(
-                        ToastKind::Error,
-                        "Password not saved",
-                        format!("{e}. It is kept for this session only."),
-                    );
-                }
+            Response::PasswordSaved(id, Ok(())) => self.set_password_lost(id, false),
+            Response::PasswordSaved(id, Err(e)) => {
+                let name = self.conn_name(id);
+                self.log(format!("Password for {name} not saved: {e}"));
+                self.toast(
+                    ToastKind::Error,
+                    "Password not saved",
+                    format!("{e}. It is kept for this session only."),
+                );
             }
             Response::Connected(id, Err(e)) => {
                 let name = self.conn_name(id);
