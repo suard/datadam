@@ -4,6 +4,23 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.5.0
+
+You always see which connection you are on, and Datadam no longer ends up on another server.
+
+- Important for MySQL and MariaDB: Datadam could connect to a server on your own Mac instead of the one in the settings, when both accept the same user and password. It now always uses the host and port you set.
+- A bar above every tab names the connection, database, table and server. It is orange for Cautious.
+- The tabs, the log and messages name the connection too.
+- So does every window in which you add, edit or delete a row, or confirm SQL.
+- A new connection to a server that is not on your own computer starts as Cautious. You can choose another mode. A tunnel looks like your own computer, so choose Cautious yourself there.
+- Existing connections keep their mode: set production to Cautious or Read only yourself.
+- An SQL tab on MySQL or MariaDB shows the database it is really in, also after USE.
+- When the server closed the session of such a tab, and it would go on in another database, Datadam runs nothing and says so.
+- After you change the server of a connection, you refresh old rows before you can change them.
+- SQL that was waiting for a connection is not run when its settings changed in the meantime.
+- The connection settings scroll in a small window, so Save stays in view.
+- The back and forward buttons of your mouse go through the tabs, filters and related rows you looked at.
+
 ## 0.4.0
 
 After an update, macOS asks for your keychain password once, not once for each saved connection.
