@@ -4,7 +4,7 @@
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, column, container, mouse_area, row, scrollable, space, text, tooltip};
-use iced::{Alignment, Element, Fill, Font, Length, Padding, font, mouse};
+use iced::{Alignment, Element, Fill, Font, Length, Padding, Size, font, mouse};
 
 use crate::app::{Action, GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
 use crate::ui::navigator::tip;
@@ -43,7 +43,7 @@ pub fn result_grid<'a>(
     selection: Option<Block>,
     links: &[Option<ColumnLink>],
     font: Font,
-    available: f32,
+    available: Size,
 ) -> Element<'a, Message> {
     if !rs.has_rows() {
         let mut msg = format!("{} row(s) affected", rs.affected_rows);
@@ -55,7 +55,8 @@ pub fn result_grid<'a>(
 
     let widths = column_widths(rs, font);
     // Header and stripes reach the right edge, even when the columns don't.
-    let total_width = (NUMBER_WIDTH + widths.iter().sum::<f32>()).max(available - SCROLLBAR_ROOM);
+    let total_width =
+        (NUMBER_WIDTH + widths.iter().sum::<f32>()).max(available.width - SCROLLBAR_ROOM);
 
     let header = row(std::iter::once(grid_cell(
         text("#").size(TEXT_SIZE).style(style::weak_text).into(),
@@ -117,12 +118,13 @@ pub fn result_grid<'a>(
 
     // Virtual scrolling: spacers stand in for the rows outside the viewport.
     let total = rs.rows.len();
-    let viewport = if scroll.height > 0.0 {
-        scroll.height
-    } else {
-        1000.0
-    };
-    let first = ((scroll.y / ROW_HEIGHT) as usize)
+    let viewport = (available.height - ROW_HEIGHT).max(0.0);
+    // As the scrollable does: it does not tell a new place when all rows fit,
+    // after the window got larger or rows were deleted.
+    let y = scroll
+        .y
+        .min((total as f32 * ROW_HEIGHT - viewport).max(0.0));
+    let first = ((y / ROW_HEIGHT) as usize)
         .saturating_sub(OVERSCAN)
         .min(total);
     let last = (first + (viewport / ROW_HEIGHT) as usize + 2 * OVERSCAN).min(total);

@@ -418,6 +418,8 @@ pub struct DataTab {
     /// The same for `order_by` and `limit`.
     pub(super) loaded_order_by: String,
     pub(super) loaded_limit: String,
+    /// A load was asked for while another one was running: it comes after that.
+    pub(super) load_again: bool,
     pub order_by: String,
     /// Column (by name) and direction picked by clicking a header; `None` when
     /// ORDER BY was typed by hand or is empty.

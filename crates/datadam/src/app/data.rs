@@ -168,6 +168,7 @@ impl App {
                 loaded_filter: String::new(),
                 loaded_order_by: String::new(),
                 loaded_limit: String::new(),
+                load_again: false,
                 order_by: String::new(),
                 sort: None,
                 limit: DEFAULT_DATA_LIMIT.to_string(),
@@ -180,7 +181,7 @@ impl App {
 
     /// Asks for the rows of a data tab again, and for the structure when that
     /// is not there or can be from another server: rows are changed by the key
-    /// that it gives.
+    /// that it gives. While a load is running, it waits for that one.
     pub(super) fn reload_data(&mut self, tab: TabId) {
         let Some(conn) = self.tab(tab).map(|t| t.conn) else {
             return;
@@ -194,6 +195,7 @@ impl App {
         else {
             return;
         };
+        d.load_again = d.query.running;
         if d.query.running {
             return;
         }

@@ -18,30 +18,13 @@ pub(super) fn reset_grid_scroll(tab: TabId) -> Task<Message> {
     ])
 }
 
-/// Puts the grid where it was in this tab. Tabs take over the widgets of the
-/// one that was in view before, and those are where that one was.
-pub(super) fn restore_grid_scroll(tab: TabId, scroll: GridScroll) -> Task<Message> {
-    let body = AbsoluteOffset {
-        x: Some(scroll.x),
-        y: Some(scroll.y),
-    };
-    let header = AbsoluteOffset {
-        x: Some(scroll.x),
-        y: None,
-    };
-    Task::batch([
-        operation::scroll_to(grid_body_id(tab), body),
-        operation::scroll_to(grid_header_id(tab), header),
-    ])
-}
-
-/// Goes to this height, at the same columns.
-pub(super) fn scroll_grid_to(tab: TabId, y: f32) -> Task<Message> {
-    let to = AbsoluteOffset {
+/// Goes to the first row, at the same columns.
+pub(super) fn scroll_grid_to_top(tab: TabId) -> Task<Message> {
+    let top = AbsoluteOffset {
         x: None,
-        y: Some(y),
+        y: Some(0.0),
     };
-    operation::scroll_to(grid_body_id(tab), to)
+    operation::scroll_to(grid_body_id(tab), top)
 }
 
 /// Takes element `i` out of a vector of options.
@@ -60,6 +43,21 @@ impl<T> TakeAt<T> for Vec<Option<T>> {
 }
 
 impl App {
+    /// Puts the grid where it was in the tab in view. A tab takes over the
+    /// widgets of the one before it, and those are where that one was.
+    pub(super) fn restore_grid_scroll(&self) -> Task<Message> {
+        let tab = self.active_tab.and_then(|id| self.tab(id));
+        let Some((id, query)) = tab.and_then(|t| Some((t.id, t.kind.query()?))) else {
+            return Task::none();
+        };
+        let x = Some(query.scroll.x);
+        let y = Some(query.scroll.y);
+        Task::batch([
+            operation::scroll_to(grid_body_id(id), AbsoluteOffset { x, y }),
+            operation::scroll_to(grid_header_id(id), AbsoluteOffset { x, y: None }),
+        ])
+    }
+
     pub(super) fn cell_press(&mut self, tab: TabId, row: usize, col: usize) -> Task<Message> {
         if self.modifiers.command() && self.cell_key(tab, row, col).is_some() {
             return self.update(Message::PeekCell { tab, row, col });
@@ -213,9 +211,6 @@ impl App {
         };
         match &mut t.kind {
             TabKind::Data(d) => {
-                if d.query.running {
-                    return Task::none();
-                }
                 let Some(name) = d
                     .query
                     .selected_result()
@@ -252,8 +247,8 @@ impl App {
                 }
                 let sort = next_sort(q.sort, column);
                 q.sort_by(sort);
-                q.scroll = GridScroll::default();
-                return reset_grid_scroll(tab);
+                q.scroll.y = 0.0;
+                return scroll_grid_to_top(tab);
             }
             TabKind::Structure(_) | TabKind::Relations(_) => {}
         }

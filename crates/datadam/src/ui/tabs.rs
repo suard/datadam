@@ -412,10 +412,13 @@ fn data_sort(t: &DataTab) -> Option<Sort> {
 }
 
 /// "+ Add row", or why rows of this table can't be edited.
-fn edit_controls<'a>(app: &App, id: TabId, t: &DataTab, busy: bool) -> Element<'a, Message> {
-    let writes = app
-        .tab(id)
-        .is_some_and(|tab| app.mode(tab.conn).allows_writes());
+fn edit_controls<'a>(
+    app: &App,
+    id: TabId,
+    t: &DataTab,
+    writes: bool,
+    busy: bool,
+) -> Element<'a, Message> {
     let editable = match app.rows_editable(id) {
         Ok(()) => Ok(!busy),
         // Most tables have a key: the button has its place already.
@@ -529,7 +532,7 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
     let filters = if outdated.is_some() && writes {
         filters
     } else {
-        filters.push(edit_controls(app, id, t, busy))
+        filters.push(edit_controls(app, id, t, writes, busy))
     };
 
     let mut content = column![filters]
@@ -594,15 +597,15 @@ fn query_results<'a>(
 ) -> Element<'a, Message> {
     let motion = app.motion;
     if !q.shows_rows() {
+        if !q.shows_busy(motion.now) {
+            return empty_grid();
+        }
         // A big, calm "working" panel, so it is obvious the query runs.
         let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
         let pulse = motion.pulse(1400);
         let target = database
             .map(|d| format!("on {d}"))
             .unwrap_or_else(|| "without a default database".into());
-        if !q.shows_busy(motion.now) {
-            return empty_grid();
-        }
         return center(
             column![
                 anim::spinner(36.0, motion),
@@ -666,7 +669,7 @@ fn query_results<'a>(
                 selection.clone(),
                 &links,
                 font,
-                size.width,
+                size,
             )
         }))
         .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))

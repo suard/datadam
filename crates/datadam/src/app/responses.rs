@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::ui::format::thousands;
-use crate::ui::results::ROW_HEIGHT;
 use datadam_core::domain::RowEdit;
 
 impl App {
@@ -538,18 +537,16 @@ impl App {
                 let seen = matches!(doing, Doing::Rest) && result.is_ok();
                 // The table was in view already: that is not worth an animation,
                 // and the user goes on at the same columns. With the same rows
-                // also at the same height, as far as there still are rows.
-                let reloaded = match (&doing, &result) {
-                    (Doing::Reload { same }, Ok(sets)) => {
-                        let rows = sets.first().map_or(0, |s| s.rows.len());
-                        let end = (rows as f32 * ROW_HEIGHT - query.scroll.height).max(0.0);
-                        Some(if *same { query.scroll.y.min(end) } else { 0.0 })
-                    }
+                // also at the same height.
+                let reloaded = match doing {
+                    Doing::Reload { same } if result.is_ok() => Some(same),
                     _ => None,
                 };
                 let selection = query.selection.filter(|_| seen);
-                if let Some(y) = reloaded {
-                    query.scroll.y = y;
+                if let Some(same) = reloaded {
+                    if !same {
+                        query.scroll.y = 0.0;
+                    }
                 } else if !seen {
                     // The rows of a table just appear: opening one is no news.
                     let opened = matches!(doing, Doing::Load) && result.is_ok();
@@ -601,10 +598,11 @@ impl App {
                         )
                     }
                 };
-                if let Some(y) = reloaded {
-                    self.tasks.push(scroll_grid_to(tab, y));
-                } else if !seen {
-                    self.tasks.push(reset_grid_scroll(tab));
+                match reloaded {
+                    Some(true) => {}
+                    Some(false) => self.tasks.push(scroll_grid_to_top(tab)),
+                    None if seen => {}
+                    None => self.tasks.push(reset_grid_scroll(tab)),
                 }
                 // A menu of a cell is about the row that was there.
                 let of_cell =
@@ -621,6 +619,9 @@ impl App {
                 }
                 self.animate(1200);
                 self.load_fks_for_tab(tab);
+                if self.data_tab(tab).is_some_and(|d| d.load_again) {
+                    self.reload_data(tab);
+                }
             }
         }
     }

@@ -154,6 +154,8 @@ page, put it in Applications, and do step 3 as well.
   this sets `ORDER BY` and reloads, so it holds beyond the row limit; in SQL results it sorts
   the fetched rows (numbers by value, `NULL` first). The icon at the right of each header shows
   the order: two triangles when the column is not sorted.
+- **Tables load without a flash**: when you sort, filter or refresh, the rows stay in view until
+  the new ones are there. A refresh stays at the same row, and every tab keeps its place.
 - **Structure** per table: columns, indexes, DDL (`SHOW CREATE TABLE`; for PostgreSQL
   rebuilt from the catalog) and **Info**: the estimated row count (with a button to count
   exactly), data and index size, next auto increment, engine, collation and dates, as far as
@@ -188,7 +190,7 @@ page, put it in Applications, and do step 3 as well.
   [Updating](#updating).
 - **Visible progress everywhere**: connection status dots, spinners and progress lines while
   connecting, loading or running a query (with elapsed time), toasts when work finishes or
-  fails, flashes and shakes on new results and errors, and a pulsing dot on background tabs
+  fails, flashes and shakes on new results of SQL and errors, and a pulsing dot on background tabs
   with new results. Turn the animations off under View → Animations.
 
 ## Fonts

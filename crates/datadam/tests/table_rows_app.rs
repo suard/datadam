@@ -391,3 +391,76 @@ fn every_table_is_where_it_was_when_you_come_back() {
         }
     }
 }
+
+#[test]
+fn what_is_asked_during_a_load_happens_after_it() {
+    let (mut window, tab) = window();
+    // Two clicks: descending, also when the first one is not answered yet.
+    sort(&mut window, tab, 1);
+    sort(&mut window, tab, 1);
+    let descending = "`column 1` DESC";
+    assert_eq!(data(&window, tab).order_by, descending);
+    let _ = window.app.update(answer(tab, Ok(rows("ascending"))));
+    assert!(data(&window, tab).query.running, "it loads again");
+    let _ = window.app.update(answer(tab, Ok(rows("descending"))));
+    assert!(!data(&window, tab).query.running, "once");
+    assert!(window.shows("descending value 0 0"));
+
+    // Such as after a row was saved. Asked twice is still one load more.
+    let reload = || Message::Do(Action::ReloadData(tab));
+    for _ in 0..3 {
+        let _ = window.app.update(reload());
+    }
+    for more in [true, false] {
+        let _ = window.app.update(answer(tab, Ok(rows("new"))));
+        assert_eq!(data(&window, tab).query.running, more);
+    }
+}
+
+#[test]
+fn the_first_rows_are_there_when_all_of_them_fit() {
+    let (mut window, tab) = window();
+    let _ = window.app.update(Message::Do(Action::ReloadData(tab)));
+    let mut few = rows("new");
+    few.rows.truncate(40);
+    // Also in width: iced tells no place then.
+    few.columns.truncate(3);
+    few.rows.iter_mut().for_each(|row| row.truncate(3));
+    let _ = window.app.update(answer(tab, Ok(few)));
+    let to = AbsoluteOffset { x: 0.0, y: 900.0 };
+    block_on(window.finish(operation::scroll_to(grid_body_id(tab), to)));
+    follow_scroll(&mut window);
+    assert!(window.visible("new value 0 0").is_none());
+
+    window.size.height = 1600.0;
+    follow_scroll(&mut window);
+    for row in [0, 39] {
+        let cell = format!("new value {row} 0");
+        assert!(window.visible(&cell).is_some(), "{cell}");
+    }
+}
+
+#[test]
+fn sorting_an_sql_result_stays_at_the_column() {
+    let (mut window, tab) = window();
+    let conn = window.app.tab(tab).unwrap().conn;
+    let _ = window.app.update(Message::Do(Action::OpenSql {
+        conn,
+        database: None,
+        sql: "SELECT 1".into(),
+    }));
+    let sql = window.app.active_tab.unwrap();
+    let task = window.app.update(answer(sql, Ok(rows("sql"))));
+    block_on(window.finish(task));
+    let to = AbsoluteOffset { x: 300.0, y: 600.0 };
+    block_on(window.finish(operation::scroll_to(grid_body_id(sql), to)));
+    follow_scroll(&mut window);
+    let header = window.visible("column 5").expect("the header");
+
+    let task = window.app.update(Message::SortColumn(sql, 5));
+    block_on(window.finish(task));
+    follow_scroll(&mut window);
+    let after = window.visible("column 5").expect("the header, still");
+    assert_eq!(after.x, header.x);
+    assert!(window.visible("sql value 0 5").is_some(), "the first row");
+}
