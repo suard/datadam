@@ -28,12 +28,6 @@ pub struct OpenCompletion {
 }
 
 impl OpenCompletion {
-    /// Whether Enter inserts the chosen line. Not when the word is finished or
-    /// not even started: then it is for a new line.
-    pub fn takes_enter(&self) -> bool {
-        self.has_items() && (self.picked || !self.found.complete && !self.found.typed.is_empty())
-    }
-
     pub fn has_items(&self) -> bool {
         !self.found.items.is_empty()
     }

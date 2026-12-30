@@ -315,14 +315,13 @@ fn completion_key(list: Option<&OpenCompletion>, press: &KeyPress) -> Option<Com
         key::Named::Escape if modifiers == Modifiers::ALT => return Some(CompletionMessage::Ask),
         _ => {}
     }
-    let list = list.filter(|c| c.has_items() && modifiers.is_empty())?;
+    list.filter(|c| c.has_items() && modifiers.is_empty())?;
     match key {
         key::Named::ArrowDown => Some(CompletionMessage::Move { down: true }),
         key::Named::ArrowUp => Some(CompletionMessage::Move { down: false }),
         key::Named::PageDown => Some(CompletionMessage::Page { down: true }),
         key::Named::PageUp => Some(CompletionMessage::Page { down: false }),
-        key::Named::Tab => Some(CompletionMessage::Insert),
-        key::Named::Enter if list.takes_enter() => Some(CompletionMessage::Insert),
+        key::Named::Tab | key::Named::Enter => Some(CompletionMessage::Insert),
         _ => None,
     }
 }

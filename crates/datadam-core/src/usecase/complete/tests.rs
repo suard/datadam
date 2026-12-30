@@ -497,9 +497,9 @@ fn nothing_where_a_name_is_made_up() {
 #[test]
 fn a_finished_word_does_not_open_the_list() {
     let found = ask(Dialect::MySql, "SELECT message| FROM log", false).unwrap();
-    assert!(found.complete && !found.opens);
+    assert!(!found.opens);
     let found = ask(Dialect::MySql, "SELECT id| FROM orders", false).unwrap();
-    assert!(found.complete && found.opens, "customer_id is there too");
+    assert!(found.opens, "customer_id is there too");
 }
 
 #[test]
@@ -507,8 +507,6 @@ fn an_alias_does_not_go_before_the_columns_that_start_with_it() {
     let marked = "SELECT * FROM customers c JOIN orders o ON true WHERE c|";
     starts(marked, &["country_code"]);
     has(marked, &["c"], &[]);
-    let found = ask(Dialect::MySql, marked, false).unwrap();
-    assert!(found.complete, "Enter is for a new line");
 }
 
 #[test]

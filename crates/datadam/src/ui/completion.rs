@@ -69,7 +69,7 @@ fn footer(list: &OpenCompletion, motion: Motion) -> Element<'_, CompletionMessag
     if list.has_items() {
         footer = footer
             .push(
-                small("Tab".to_string())
+                small("Enter".to_string())
                     .font(style::BOLD)
                     .style(style::weak_text),
             )

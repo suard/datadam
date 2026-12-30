@@ -274,28 +274,22 @@ fn the_chosen_line_stays_in_view() {
 }
 
 #[test]
-fn enter_gives_a_new_line_after_a_finished_word() {
-    let mut desk = Desk::new("SELECT * FROM orders ORDER BY ");
-    desk.types("id");
-    assert!(desk.is_open(), "customer_id fits too");
-    desk.press(key::Named::Enter);
-    assert_eq!(desk.text(), "SELECT * FROM orders ORDER BY id\n");
-    assert!(!desk.is_open());
-    // Chosen with the arrows it is meant.
-    let mut desk = Desk::new("SELECT * FROM orders ORDER BY ");
-    desk.types("id");
-    desk.press(key::Named::ArrowDown);
-    desk.press(key::Named::Enter);
-    assert_eq!(desk.text(), "SELECT * FROM orders ORDER BY customer_id");
-}
-
-#[test]
-fn enter_is_for_the_editor_when_nothing_was_typed() {
+fn enter_inserts_whenever_the_list_is_there() {
+    // Also when nothing of the word is typed yet.
     let mut desk = Desk::new("SELECT * FROM orders o JOIN");
     desk.types(" ");
     assert_eq!(desk.chosen(), "customers");
     desk.press(key::Named::Enter);
-    assert_eq!(desk.text(), "SELECT * FROM orders o JOIN \n");
+    assert_eq!(desk.text(), "SELECT * FROM orders o JOIN customers");
+    // A finished word stays as it is, and the next Enter is a new line.
+    let mut desk = Desk::new("SELECT * FROM orders ORDER BY ");
+    desk.types("id");
+    assert!(desk.is_open(), "customer_id fits too");
+    desk.press(key::Named::Enter);
+    assert_eq!(desk.text(), "SELECT * FROM orders ORDER BY id");
+    assert!(!desk.is_open());
+    desk.press(key::Named::Enter);
+    assert_eq!(desk.text(), "SELECT * FROM orders ORDER BY id\n");
 }
 
 #[test]

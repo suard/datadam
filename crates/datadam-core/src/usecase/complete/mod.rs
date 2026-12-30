@@ -65,8 +65,6 @@ pub struct Completion {
     pub items: Vec<Suggestion>,
     /// Whether to show them without being asked to.
     pub opens: bool,
-    /// The word is one of the suggestions already, maybe not the first.
-    pub complete: bool,
     /// Databases that this query needs and that are not loaded.
     pub wanted: Vec<String>,
 }
@@ -101,7 +99,6 @@ pub fn complete(
         typed: text[word.range.start..caret].to_string(),
         word: word.range,
         items: found.items,
-        complete,
         wanted: found.wanted,
     })
 }

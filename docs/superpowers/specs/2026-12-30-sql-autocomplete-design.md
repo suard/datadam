@@ -52,9 +52,8 @@ a part of the editor, not something put on top.
 
 - Up and Down choose, and go round at the ends. Page Up and Page Down go one
   page.
-- Tab and Enter insert. **(call)** Enter only does that when the word is not
-  complete yet or you chose with the arrows: `ORDER BY id` and Enter gives a
-  new line. So does Enter when nothing of the word is typed yet.
+- Tab and Enter insert the chosen line, whenever the list is there. For a new
+  line, Escape first.
 - Every other key goes to the editor. Ctrl+Enter still runs, with the popup
   open too.
 - With the mouse: a click inserts, the wheel scrolls the list, and the editor
