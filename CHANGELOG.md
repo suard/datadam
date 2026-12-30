@@ -22,9 +22,8 @@ Tables open, sort and filter without a flash, and you filter them in fields that
 - A settings file that can't be read is kept under another name, and Datadam says so. One wrong value in it no longer resets the others.
 - The monospaced table font is also for the column names. (by Tim Fennis)
 - In the menus only one entry lights up at a time, and you can drag from any entry to another. A click on a line or a grey entry does nothing. (by Tim Fennis)
-- Scrolling through rows with many emoji is smooth. (by Tim Fennis)
 
-Thanks to Tim Fennis for these eight improvements.
+Thanks to Tim Fennis for these seven improvements.
 
 ## 0.6.0
 
