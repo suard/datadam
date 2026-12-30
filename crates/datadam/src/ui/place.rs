@@ -360,7 +360,7 @@ pub fn tab_button<'a>(app: &'a App, tab: &'a Tab) -> Element<'a, Message> {
     let lit = Rc::new(Cell::new(active));
     let tab_lit = lit.clone();
     let close = button(text("✕").size(style::size::SMALL))
-        .style(move |theme, status| style::tab_close(lit.get())(theme, status))
+        .style(move |theme, status| style::tab_close(active, lit.get())(theme, status))
         .padding([1, 4])
         .on_press(Message::Do(Action::CloseTab(tab.id)));
     let label = button(label.push(close))

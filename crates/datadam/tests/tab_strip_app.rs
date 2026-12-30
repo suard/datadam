@@ -270,3 +270,28 @@ fn the_scrollbar_shows_for_a_moment_when_the_tabs_scroll() {
     assert!(there(&mut window, start, 3900).is_some());
     assert_eq!(there(&mut window, start, 4100), None);
 }
+
+#[test]
+fn the_close_button_gets_darker_under_the_mouse_on_every_tab() {
+    for theme in THEMES {
+        let mut window = window(2);
+        for at in [0, 1] {
+            let title = title(&window, at);
+            let close = window.visible_all("✕")[at];
+            // Next to the ✕ itself, in the button.
+            let corner = Point::new(close.x - 2.0, close.center_y());
+            let color = |window: &mut Window| {
+                let pixels = window.pixels(&theme, 1.0);
+                pixels.at(corner.x as usize, corner.y as usize)
+            };
+            window.hover(&title);
+            let tab = color(&mut window);
+            window.move_to(close.center());
+            let button = color(&mut window);
+            assert!(
+                (0..3).all(|i| button[i] + 8 < tab[i]),
+                "{theme}, tab {at}: {button:?} on {tab:?}"
+            );
+        }
+    }
+}

@@ -22,6 +22,7 @@ in PhpStorm.
   width; not otherwise, so the user can scroll away from it.
 - 4 px between the tabs, and no extra space below them.
 - The ✕ of a tab that is not active is muted until the mouse is over the tab.
+  Under the mouse its button is darker than the tab, on every tab.
 
 Later: a list of all tabs behind a button at the right.
 

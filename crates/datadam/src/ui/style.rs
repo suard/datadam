@@ -179,16 +179,24 @@ pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
-/// The button that closes a [`tab`], muted unless the tab is `lit`.
-pub fn tab_close(lit: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// The button that closes a [`tab`], muted unless the tab is `lit`. Under the
+/// mouse it is darker than the tab, whatever the colour of that is.
+pub fn tab_close(active: bool, lit: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
-        let base = flat(theme, status);
+        let shade = match status {
+            button::Status::Hovered => Some(0.2),
+            button::Status::Pressed => Some(0.3),
+            _ => None,
+        };
         button::Style {
-            text_color: match status {
-                button::Status::Active if !lit => weak_color(theme),
-                _ => base.text_color,
+            background: shade.map(|a| Background::Color(Color::BLACK.scale_alpha(a))),
+            text_color: if lit || shade.is_some() {
+                tab(active)(theme, status).text_color
+            } else {
+                weak_color(theme)
             },
-            ..base
+            border: Border::default().rounded(4),
+            ..button::Style::default()
         }
     }
 }
