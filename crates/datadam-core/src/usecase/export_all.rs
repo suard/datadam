@@ -143,7 +143,7 @@ mod tests {
         let mut db = FakeDatabase::default();
         db.result = ResultSet {
             columns: vec![id],
-            rows: vec![vec![Cell::Text("1".into())], vec![Cell::Text("2".into())]],
+            rows: vec![vec![Cell::Text("1".into())], vec![Cell::Text("2".into())]].into(),
             ..ResultSet::default()
         };
         db

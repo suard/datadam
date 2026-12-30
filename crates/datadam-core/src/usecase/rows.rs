@@ -44,7 +44,7 @@ pub fn key_columns(structure: &TableStructure, rs: &ResultSet) -> Result<Vec<usi
 /// The primary key of row `row` of `rs`, given the key columns from
 /// [`key_columns`]. `None` when a key value is NULL or binary.
 pub fn row_key(rs: &ResultSet, keys: &[usize], row: usize) -> Option<RowKey> {
-    let cells = rs.rows.get(row)?;
+    let cells = rs.rows.row(row)?;
     keys.iter()
         .map(|&i| match cells.get(i)? {
             Cell::Text(v) => Some((rs.columns[i].name.clone(), v.clone())),
@@ -298,7 +298,7 @@ mod tests {
                     origin: None,
                 })
                 .collect(),
-            rows,
+            rows: rows.into(),
             ..ResultSet::default()
         }
     }

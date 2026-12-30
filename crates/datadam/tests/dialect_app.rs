@@ -52,7 +52,7 @@ fn orders_tab(app: &mut App, id: ConnId) -> u64 {
         sql: String::new(),
         result: Ok(vec![ResultSet {
             columns: vec![col("id"), col("customer")],
-            rows: vec![vec![Cell::Text("1".into()), Cell::Text(r"O'B\".into())]],
+            rows: vec![vec![Cell::Text("1".into()), Cell::Text(r"O'B\".into())]].into(),
             ..ResultSet::default()
         }]),
         lost_session: false,

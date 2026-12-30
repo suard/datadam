@@ -128,7 +128,7 @@ impl Live {
 
     async fn number(&self, sql: &str) -> Option<String> {
         let sets = self.server.execute(sql, None, 1).await.unwrap();
-        sets[0].rows.first().map(|row| row[0].to_clipboard())
+        sets[0].rows.row(0).map(|row| row[0].to_clipboard())
     }
 
     /// How many rows there are, for a connection that sees what is committed.

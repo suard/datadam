@@ -335,6 +335,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datadam_core::domain::Cell;
 
     fn export(rows: usize) -> Export {
         let rs = ResultSet {
@@ -345,7 +346,8 @@ mod tests {
             }],
             rows: (0..rows)
                 .map(|i| vec![Cell::Text(format!("é \"{i}\""))])
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
             ..ResultSet::default()
         };
         Export {

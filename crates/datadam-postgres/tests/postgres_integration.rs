@@ -74,7 +74,16 @@ fn shown(cells: &[Cell]) -> Vec<String> {
 
 /// The one value a query gives.
 async fn value(conn: &Conn, sql: &str, schema: Option<&str>) -> String {
-    shown(&run(conn, sql, schema).await.last().unwrap().rows[0]).remove(0)
+    shown(
+        run(conn, sql, schema)
+            .await
+            .last()
+            .unwrap()
+            .rows
+            .row(0)
+            .unwrap(),
+    )
+    .remove(0)
 }
 
 fn text(s: &str) -> EditValue {
@@ -181,8 +190,8 @@ async fn end_to_end() {
     let rs = run(&conn, &sql, None).await.remove(0);
     assert_eq!((rs.columns.len(), rs.rows.len()), (5, 2));
     assert_eq!(rs.affected_rows, 0, "a read affects nothing");
-    assert!(matches!(&rs.rows[0][1], Cell::Text(s) if s == "Émile"));
-    assert!(matches!(&rs.rows[1][2], Cell::Null));
+    assert!(matches!(&rs.rows.row(0).unwrap()[1], Cell::Text(s) if s == "Émile"));
+    assert!(matches!(&rs.rows.row(1).unwrap()[2], Cell::Null));
 
     // Binary column, chosen schema, truncation and multiple result sets.
     let sets = conn
@@ -195,7 +204,7 @@ async fn end_to_end() {
         .unwrap();
     assert_eq!(sets.len(), 2);
     assert!(
-        matches!(&sets[0].rows[0][0], Cell::Binary { len: 4, preview } if preview == "0xDEADBEEF")
+        matches!(&sets[0].rows.row(0).unwrap()[0], Cell::Binary { len: 4, preview } if preview == "0xDEADBEEF")
     );
     assert!(!sets[0].truncated && sets[1].truncated);
     assert_eq!(sets[1].rows.len(), 1);
@@ -400,7 +409,7 @@ async fn values_of_every_type_are_text() {
     )
     .await;
     assert_eq!(
-        shown(&sets[0].rows[0]),
+        shown(sets[0].rows.row(0).unwrap()),
         [
             "true",
             "false",
@@ -690,14 +699,14 @@ async fn names_are_quoted_when_the_server_needs_it() {
     let words = "SELECT word FROM pg_get_keywords()";
     let sets = conn.execute(words, Some(S), 5_000).await.unwrap();
     let mut wrong = Vec::new();
-    for row in &sets[0].rows {
+    for row in sets[0].rows.iter() {
         let word = shown(row).remove(0).to_string();
         let quoted = Dialect::Postgres.quote_ident(&word);
         let ident = Dialect::Postgres.ident(&word);
         let sql = format!("SELECT {ident} FROM (SELECT 42 AS {quoted}) t");
         let answer = conn.execute(&sql, Some(S), 10).await;
         let column =
-            answer.is_ok_and(|sets| sets[0].rows.first().is_some_and(|r| shown(r)[0] == "42"));
+            answer.is_ok_and(|sets| sets[0].rows.row(0).is_some_and(|r| shown(r)[0] == "42"));
         let sql = format!("CREATE TEMP TABLE {ident} (a int); DROP TABLE {ident}");
         let table = conn.execute(&sql, Some(S), 10).await.is_ok();
         if !(column && table) {
@@ -988,7 +997,7 @@ async fn a_transaction_keeps_the_isolation_level_it_was_given() {
         let last = async |sql: &str| {
             let sets = s.execute(sql, Some(S), 10).await;
             let sets = sets.unwrap_or_else(|e| panic!("{sql}: {e}"));
-            shown(&sets.last().unwrap().rows[0]).remove(0)
+            shown(sets.last().unwrap().rows.row(0).unwrap()).remove(0)
         };
         // Twice: the second time the schema was chosen before.
         for _ in 0..2 {
@@ -1053,7 +1062,7 @@ async fn a_failed_transaction_can_only_be_rolled_back() {
         .execute("ROLLBACK; SELECT count(*) FROM t", Some(S), 1)
         .await
         .unwrap();
-    assert_eq!(shown(&sets[1].rows[0]), ["0"]);
+    assert_eq!(shown(sets[1].rows.row(0).unwrap()), ["0"]);
 
     // The Commit button.
     fail().await;
@@ -1215,7 +1224,7 @@ async fn scripts_with_postgres_strings_run_as_written() {
     let values: Vec<_> = run(&conn, script, None)
         .await
         .iter()
-        .map(|s| shown(&s.rows[0]).remove(0))
+        .map(|s| shown(s.rows.row(0).unwrap()).remove(0))
         .collect();
     assert_eq!(values, ["a;b", " $$ ; ", "it's; x", r"a\", "5"]);
 }
@@ -1355,7 +1364,7 @@ async fn without_a_chosen_schema_the_servers_own_path_applies() {
     let last = async |s: &Arc<dyn Session>, sql: &str, schema: Option<&str>| {
         let sets = s.execute(sql, schema, 10).await;
         let sets = sets.unwrap_or_else(|e| panic!("{sql}: {e}"));
-        shown(&sets.last().unwrap().rows[0]).remove(0)
+        shown(sets.last().unwrap().rows.row(0).unwrap()).remove(0)
     };
 
     let s = new().await;
@@ -1497,9 +1506,9 @@ async fn discarding_everything_leaves_the_driver_working() {
             .await
             .unwrap_or_else(|e| panic!("{discard}: {e}"));
         let sets = s.execute(mine, None, 1).await.unwrap();
-        assert_eq!(shown(&sets[0].rows[0]), ["0"], "{discard}");
+        assert_eq!(shown(sets[0].rows.row(0).unwrap()), ["0"], "{discard}");
         let sets = s.execute("SHOW work_mem", None, 1).await.unwrap();
-        let reset = shown(&sets[0].rows[0]) != ["1MB"];
+        let reset = shown(sets[0].rows.row(0).unwrap()) != ["1MB"];
         assert_eq!(reset, discard == "DISCARD ALL");
     }
     // Inside a transaction the server has the last word.
@@ -1538,7 +1547,7 @@ async fn the_pool_leaks_nothing() {
     )
     .await;
     assert_eq!(
-        shown(&state[0].rows[0]),
+        shown(state[0].rows.row(0).unwrap()),
         [
             pid.as_str(),
             "true",
@@ -1578,7 +1587,7 @@ async fn many_calls_share_the_pool() {
             let conn = conn.clone();
             tokio::spawn(async move {
                 let sql = format!("SELECT {i}, pg_sleep(0.02)");
-                shown(&run(&conn, &sql, None).await[0].rows[0]).remove(0)
+                shown(run(&conn, &sql, None).await[0].rows.row(0).unwrap()).remove(0)
             })
         })
         .collect();
@@ -1598,7 +1607,7 @@ async fn text_that_is_not_utf8_shows_as_binary() {
         None,
     )
     .await;
-    let row = &sets[1].rows[0];
+    let row = &sets[1].rows.row(0).unwrap();
     // Marked as cut off, so an export leaves it out.
     assert!(
         matches!(&row[0], Cell::Binary { preview, .. } if preview.ends_with('…')),
@@ -1627,7 +1636,7 @@ async fn tls_checks_the_certificate_unless_told_not_to() {
     // The transaction status is followed inside TLS too.
     let s = conn.open_session().await.unwrap();
     let sets = s.execute(ssl, None, 1).await.unwrap();
-    assert_eq!(shown(&sets[0].rows[0]), ["true"]);
+    assert_eq!(shown(sets[0].rows.row(0).unwrap()), ["true"]);
     s.begin().await.unwrap();
     assert!(s.in_transaction().await.unwrap());
     s.execute("SELECT 1/0", None, 1).await.unwrap_err();
@@ -1857,7 +1866,7 @@ async fn no_limit_is_left(conn: &Conn) {
         .collect();
     for call in calls {
         let sets = call.await.unwrap().expect("no time limit is left");
-        assert_eq!(sets[0].rows[0][0].to_clipboard(), "0");
+        assert_eq!(sets[0].rows.row(0).unwrap()[0].to_clipboard(), "0");
     }
 }
 
@@ -2091,7 +2100,7 @@ async fn the_server_limits_the_rows() {
     let set = run("SELECT 1 AS a, 2 AS a, 'x', NULL, ROW(1, 2)").await;
     let names: Vec<_> = set.columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["a", "a", "?column?", "?column?", "row"]);
-    assert_eq!(shown(&set.rows[0])[..3], ["1", "2", "x"]);
+    assert_eq!(shown(set.rows.row(0).unwrap())[..3], ["1", "2", "x"]);
 
     let set = run("DELETE FROM t RETURNING id").await;
     assert_eq!((set.rows.len(), set.affected_rows), (3, 8));

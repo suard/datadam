@@ -166,7 +166,7 @@ fn an_export_of_a_query_quotes_its_made_up_table() {
             type_name: "int4".into(),
             origin: None,
         }],
-        rows: vec![vec![Cell::Text("1".into())]],
+        rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
     done(&mut app, tab, "SELECT 1", result, false);

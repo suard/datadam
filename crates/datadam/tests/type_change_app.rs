@@ -258,7 +258,7 @@ fn loaded_data_tab(app: &mut App, conn: ConnId) -> u64 {
             type_name: "INT".into(),
             origin: None::<ColumnOrigin>,
         }],
-        rows: vec![vec![Cell::Text("1".into())]],
+        rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
     let _ = app.update(Message::Worker(Response::QueryDone {

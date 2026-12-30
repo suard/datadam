@@ -52,7 +52,7 @@ fn load(app: &mut App, tab: u64) {
         sql: "SELECT".into(),
         result: Ok(vec![ResultSet {
             columns: vec![column],
-            rows: vec![vec![Cell::Text("7".into())]],
+            rows: vec![vec![Cell::Text("7".into())]].into(),
             truncated: false,
             affected_rows: 0,
             last_insert_id: None,

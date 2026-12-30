@@ -50,7 +50,7 @@ use datadam_core::domain::{
     AppConfig, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, FirstRows,
 };
 use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
+    ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, Sort, TableInfo, TableProps,
     TableRelations, TableStructure,
 };
 use datadam_core::usecase::export_all::{ExportJob, Exported};

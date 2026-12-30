@@ -40,7 +40,8 @@ fn result(rows: usize) -> ResultSet {
         columns: vec![col("a"), col("b")],
         rows: (0..rows)
             .map(|i| vec![Cell::Text(i.to_string()), Cell::Text("x".into())])
-            .collect(),
+            .collect::<Vec<_>>()
+            .into(),
         truncated: false,
         affected_rows: 0,
         last_insert_id: None,
@@ -398,7 +399,7 @@ fn the_header_row_reports_its_scroll() {
             origin: None,
         })
         .collect();
-    wide.rows = vec![(0..40).map(|_| Cell::Text("x".into())).collect()];
+    wide.rows = vec![(0..40).map(|_| Cell::Text("x".into())).collect()].into();
     finish(&mut app, tab, wide);
     let mut ui = iced_test::Simulator::with_size(
         datadam::ui::style::settings(),

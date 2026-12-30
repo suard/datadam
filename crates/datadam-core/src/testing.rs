@@ -476,8 +476,9 @@ impl Session for FakeSession {
                 TxEffect::None | TxEffect::Standalone => {}
             }
         }
-        for n in 1..=self.result.rows.len() {
-            first.offer(Instant::now(), &self.result.columns, &self.result.rows[..n]);
+        let rows: Vec<Vec<Cell>> = self.result.rows.iter().map(<[Cell]>::to_vec).collect();
+        for n in 1..=rows.len() {
+            first.offer(Instant::now(), &self.result.columns, &rows[..n]);
         }
         Ok(vec![self.result.clone()])
     }

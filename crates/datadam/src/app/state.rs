@@ -160,9 +160,6 @@ pub struct QueryState {
     pub finished: Option<Instant>,
     /// Client-side sort of the selected result (SQL tabs).
     pub sort: Option<Sort>,
-    /// Rows of the selected result in the order the server sent them, kept
-    /// while it is sorted so the sort can be undone.
-    pub(super) natural: Option<Vec<Vec<Cell>>>,
     /// Selected block of cells in the shown result.
     pub selection: Option<GridSelection>,
     /// [`App::settings_number`] when the last run was asked for, and that of
@@ -188,13 +185,6 @@ impl GridSelection {
     pub fn block(&self) -> Block {
         Block::spanning(self.anchor, self.focus)
     }
-}
-
-/// Sort on one result column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sort {
-    pub column: usize,
-    pub descending: bool,
 }
 
 /// Next step when a column header is clicked: ascending → descending → off.
@@ -323,28 +313,12 @@ impl QueryState {
         let Some(rs) = self.results.get_mut(i) else {
             return;
         };
-        let natural = self.natural.get_or_insert_with(|| rs.rows.clone());
-        let mut rows = natural.clone();
-        if let Some(s) = sort {
-            rows.sort_by(|a, b| {
-                let ord = match (a.get(s.column), b.get(s.column)) {
-                    (Some(x), Some(y)) => x.sort_cmp(y),
-                    _ => std::cmp::Ordering::Equal,
-                };
-                if s.descending { ord.reverse() } else { ord }
-            });
-        } else {
-            self.natural = None;
-        }
-        // A new one: an export may still be reading the old rows.
-        *rs = Arc::new(ResultSet {
-            rows,
-            columns: rs.columns.clone(),
-            truncated: rs.truncated,
-            affected_rows: rs.affected_rows,
-            last_insert_id: rs.last_insert_id,
-            elapsed: rs.elapsed,
-        });
+        let rows = match sort {
+            Some(sort) => rs.rows.sorted(sort),
+            None => rs.rows.unsorted(),
+        };
+        // An export that is still reading the old order keeps it.
+        Arc::make_mut(rs).rows = rows;
         self.sort = sort;
         self.changed();
     }
@@ -355,7 +329,6 @@ impl QueryState {
             self.sort_by(None);
         }
         self.sort = None;
-        self.natural = None;
     }
 
     pub fn selected_result(&self) -> Option<&Arc<ResultSet>> {
@@ -690,6 +663,7 @@ pub struct PendingRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datadam_core::domain::Cell;
 
     #[test]
     pub(super) fn selection_block_any_direction() {
@@ -716,7 +690,7 @@ mod tests {
                     type_name: "INT".into(),
                     origin: None,
                 }],
-                rows: vec![vec![Cell::Text("2".into())], vec![Cell::Text("1".into())]],
+                rows: vec![vec![Cell::Text("2".into())], vec![Cell::Text("1".into())]].into(),
                 truncated: false,
                 affected_rows: 0,
                 last_insert_id: None,
@@ -752,7 +726,7 @@ mod tests {
                     type_name: "INT".into(),
                     origin: None,
                 }],
-                rows: vec![vec![Cell::Text("1".into())]],
+                rows: vec![vec![Cell::Text("1".into())]].into(),
                 truncated: false,
                 affected_rows: 0,
                 last_insert_id: None,

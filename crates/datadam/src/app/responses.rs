@@ -561,7 +561,6 @@ impl App {
                         };
                         let n = sets.len();
                         query.sort = None;
-                        query.natural = None;
                         query.set_results(sets);
                         query.selection = selection;
                         query.error = None;

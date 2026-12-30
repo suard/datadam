@@ -52,7 +52,7 @@ fn app() -> (App, ConnId, u64) {
             type_name: "INT".into(),
             origin: None,
         }],
-        rows: vec![vec![Cell::Text("1".into())]],
+        rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
     let _ = app.update(Message::Worker(Response::QueryDone {

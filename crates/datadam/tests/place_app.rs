@@ -127,7 +127,7 @@ fn open_rows(app: &mut App, conn: ConnId, database: &str, table: &str, columns: 
     let _ = app.update(Message::Worker(Response::Structure(tab, Ok(structure))));
     let rows = ResultSet {
         columns: (0..columns).map(meta).collect(),
-        rows: vec![vec![Cell::Text("12".into()); columns]],
+        rows: vec![vec![Cell::Text("12".into()); columns]].into(),
         ..ResultSet::default()
     };
     answer(app, tab, Ok(vec![rows]));
@@ -1565,7 +1565,7 @@ fn one_row() -> ResultSet {
             type_name: "INT".into(),
             origin: None,
         }],
-        rows: vec![vec![Cell::Text("12".into())]],
+        rows: vec![vec![Cell::Text("12".into())]].into(),
         ..ResultSet::default()
     }
 }
@@ -1644,7 +1644,7 @@ fn relations_from_before_other_settings_say_so() {
             name: "column_1".into(),
             ..row.columns[0].clone()
         });
-        row.rows[0].push(Cell::Text("12".into()));
+        row.rows = vec![vec![Cell::Text("12".into()); 2]].into();
         answer(&mut app, rows, Ok(vec![row]));
         let new = open(&mut app, Action::ShowRelations(rows, 0));
         assert_ne!(new, relations);

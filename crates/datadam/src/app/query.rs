@@ -340,7 +340,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datadam_core::domain::Cell;
     use datadam_core::usecase::paging::FIRST_ROWS;
+
+    fn cells(rows: usize) -> Vec<Vec<Cell>> {
+        (0..rows).map(|n| vec![Cell::Text(n.to_string())]).collect()
+    }
 
     fn set(rows: usize) -> ResultSet {
         let column = |name: &str| ColumnMeta {
@@ -350,7 +355,7 @@ mod tests {
         };
         ResultSet {
             columns: vec![column("id")],
-            rows: (0..rows).map(|n| vec![Cell::Text(n.to_string())]).collect(),
+            rows: cells(rows).into(),
             ..ResultSet::default()
         }
     }
@@ -422,8 +427,7 @@ mod tests {
     }
 
     fn offer(first: &FirstRows, rows: usize) {
-        let set = set(rows);
-        first.offer(Instant::now(), &set.columns, &set.rows);
+        first.offer(Instant::now(), &set(0).columns, &cells(rows));
     }
 
     #[test]
@@ -517,8 +521,12 @@ mod tests {
     fn rows_that_changed_place_are_said_to() {
         let (mut app, tab) = first_page();
         scroll_to_row(&mut app, 900);
-        let mut other = set(2500);
-        other.rows.reverse();
+        let mut other = cells(2500);
+        other.reverse();
+        let other = ResultSet {
+            rows: other.into(),
+            ..set(0)
+        };
         let _ = app.update(done(tab, Ok(vec![other])));
         assert_eq!(app.toasts.last().unwrap().title, "The rows changed place");
     }

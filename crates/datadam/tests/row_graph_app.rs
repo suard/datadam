@@ -68,7 +68,7 @@ impl Shop {
         let mut shop = Self(FakeDatabase::with_flavor(flavor));
         shop.0.result = ResultSet {
             columns: columns(ORDER),
-            rows: vec![cells("1044|222|new"), cells("1045|~|open")],
+            rows: vec![cells("1044|222|new"), cells("1045|~|open")].into(),
             ..ResultSet::default()
         };
         let customer = || key("orders", "customer_id", "customer", "id");
@@ -1173,7 +1173,7 @@ fn own_manager() -> Shop {
     let mut shop = mariadb();
     let names = "id|manager_id|name";
     shop.0.result.columns = columns(names);
-    shop.0.result.rows = vec![cells("5|5|Grace")];
+    shop.0.result.rows = vec![cells("5|5|Grace")].into();
     let manager = || key("orders", "manager_id", "orders", "id");
     shop.keys("orders", "id", vec![manager()], vec![manager()]);
     shop.row("orders: id = 5", names, "5|5|Grace");
@@ -1193,7 +1193,7 @@ fn addresses(billing: &str, shipping: &str) -> Shop {
     let order = |id| format!("{id}|222|{billing}|{shipping}");
     let names = "id|customer_id|billing_address_id|shipping_address_id";
     shop.0.result.columns = columns(names);
-    shop.0.result.rows = vec![cells(&order(1044))];
+    shop.0.result.rows = vec![cells(&order(1044))].into();
     let to = |column, table| key("orders", column, table, "id");
     let keys = || {
         vec![
@@ -1311,7 +1311,7 @@ async fn names_of_three_keys_are_apart() {
             "5|222|222|222"
         };
         shop.0.result.columns = columns(names);
-        shop.0.result.rows = vec![cells(values)];
+        shop.0.result.rows = vec![cells(values)].into();
         let table = if to_itself { "orders" } else { "customer" };
         let to = |column: &str| key("orders", column, table, "id");
         let keys: Vec<_> = ["buyer_id", "payer_id", "receiver_id"].map(to).into();
@@ -1332,7 +1332,7 @@ async fn names_of_three_keys_are_apart_behind_other_blocks() {
     let mut shop = mariadb();
     let names = "id|agent_id|buyer_id|payer_id|receiver_id";
     shop.0.result.columns = columns(names);
-    shop.0.result.rows = vec![cells("5|7|222|222|222")];
+    shop.0.result.rows = vec![cells("5|7|222|222|222")].into();
     let to = |column, table| key("orders", column, table, "id");
     let three = ["buyer_id", "payer_id", "receiver_id"].map(|c| to(c, "customer"));
     let keys = [vec![to("agent_id", "agent")], three.to_vec()].concat();

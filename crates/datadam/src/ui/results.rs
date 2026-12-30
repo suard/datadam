@@ -6,14 +6,14 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Column, column, container, mouse_area, row, scrollable, space, text, tooltip};
 use iced::{Element, Fill, Font, Length, font, mouse};
 
-use crate::app::{Action, GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
+use crate::app::{Action, GridScroll, Menu, Message, grid_body_id, grid_header_id};
 use crate::ui::navigator::tip;
 use crate::ui::sort_icon::{self, sort_icon};
 use crate::ui::style;
 use crate::worker::TabId;
 use datadam_core::domain::export::Block;
 use datadam_core::domain::fk::ColumnLink;
-use datadam_core::domain::{Cell, ResultSet};
+use datadam_core::domain::{Cell, ResultSet, Sort};
 
 pub(crate) const ROW_HEIGHT: f32 = 24.0;
 /// Room kept free for the vertical scrollbar.
@@ -122,8 +122,8 @@ pub fn result_grid<'a>(
     let mut body = Column::new()
         .width(total_width)
         .push(space().height(first as f32 * ROW_HEIGHT));
-    for (idx, cells) in rs.rows[first..last].iter().enumerate() {
-        let idx = first + idx;
+    let shown = (first..last).filter_map(|idx| Some((idx, rs.rows.row(idx)?)));
+    for (idx, cells) in shown {
         let number = mouse_area(grid_cell(
             text((idx + 1).to_string())
                 .size(TEXT_SIZE)
@@ -286,18 +286,7 @@ pub(crate) fn column_widths(rs: &ResultSet, font: Font) -> Vec<f32> {
         .iter()
         .enumerate()
         .map(|(i, col)| {
-            let widest = rs
-                .rows
-                .iter()
-                .take(200)
-                .filter_map(|r| r.get(i))
-                .map(|c| match c {
-                    Cell::Null => 4,
-                    Cell::Text(s) => s.lines().next().unwrap_or("").chars().take(60).count(),
-                    Cell::Binary { .. } => 18,
-                })
-                .max()
-                .unwrap_or(0);
+            let widest = rs.rows.widest().get(i).copied().unwrap_or(0);
             let name = col.name.chars().count() as f32 * CHAR_WIDTH;
             let widest = (widest as f32 * char_width).max(name);
             (widest + 14.0 + SORT_ICON_GAP + sort_icon::WIDTH).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)

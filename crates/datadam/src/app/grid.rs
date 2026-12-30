@@ -293,7 +293,7 @@ impl App {
 
     pub fn cell_texts(&self, tab: TabId, row: usize, col: usize) -> Option<(String, String)> {
         let rs = self.tab(tab)?.kind.query()?.selected_result()?;
-        let cells = rs.rows.get(row)?;
+        let cells = rs.rows.row(row)?;
         Some((cells.get(col)?.to_clipboard(), row_to_tsv(cells)))
     }
 }

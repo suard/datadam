@@ -10,7 +10,7 @@ use iced::{Alignment, Element, Fill};
 
 use crate::app::{
     Action, ActivePane, App, CompletionMessage, ConnState, ConnStatus, CopyTarget, CountState,
-    DataTab, DbChoice, Doing, Load, Message, OpenCompletion, QueryState, Sort, SqlPane, SqlTab,
+    DataTab, DbChoice, Doing, Load, Message, OpenCompletion, QueryState, SqlPane, SqlTab,
     StructureTab, StructureView, Tab, TabKind, loaded_before, outdated_reason,
 };
 use crate::ui::anim::{self, Motion};
@@ -25,7 +25,7 @@ use crate::ui::results::result_grid;
 use crate::ui::text_width::{shorten_middle, text_width};
 use crate::ui::{completion, format, row_graph, style};
 use crate::worker::TabId;
-use datadam_core::domain::{ColumnInfo, IndexInfo, TableKind};
+use datadam_core::domain::{ColumnInfo, IndexInfo, Sort, TableKind};
 use datadam_core::domain::{ConnId, ConnectionMode, Dialect, DriverKind};
 use datadam_core::usecase::transaction::CommitMode;
 

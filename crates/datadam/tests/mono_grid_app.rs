@@ -35,7 +35,7 @@ fn window() -> Window {
     let row = |s: &str| vec![Cell::Text(s.into()), Cell::Null];
     let result = ResultSet {
         columns: ["value", "next"].map(column).into(),
-        rows: [NARROW, WIDE, LONG].map(row).into(),
+        rows: [NARROW, WIDE, LONG].map(row).to_vec().into(),
         ..ResultSet::default()
     };
     let _ = app.update(Message::Worker(Response::QueryDone {

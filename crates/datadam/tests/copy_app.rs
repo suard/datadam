@@ -43,7 +43,7 @@ fn app() -> (App, u64) {
         sql: String::new(),
         result: Ok(vec![ResultSet {
             columns: vec![col("id"), col("name")],
-            rows: vec![vec![text("2"), Cell::Null], vec![text("1"), text("a\tb")]],
+            rows: vec![vec![text("2"), Cell::Null], vec![text("1"), text("a\tb")]].into(),
             ..ResultSet::default()
         }]),
         lost_session: false,

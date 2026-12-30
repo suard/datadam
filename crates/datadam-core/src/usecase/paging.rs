@@ -64,7 +64,10 @@ impl Ran {
 /// the query ran again. Without an `ORDER BY` they can change place.
 pub fn goes_on(old: &[impl Borrow<ResultSet>], new: &[ResultSet]) -> bool {
     match (old, new) {
-        ([old], [new]) => new.rows.starts_with(&old.borrow().rows),
+        ([old], [new]) => {
+            let old = &old.borrow().rows;
+            old.len() <= new.rows.len() && old.iter().zip(new.rows.iter()).all(|(a, b)| a == b)
+        }
         _ => false,
     }
 }
@@ -80,7 +83,11 @@ mod tests {
 
     fn set(rows: &[&str], truncated: bool) -> ResultSet {
         ResultSet {
-            rows: rows.iter().map(|r| vec![Cell::Text((*r).into())]).collect(),
+            rows: rows
+                .iter()
+                .map(|r| vec![Cell::Text((*r).into())])
+                .collect::<Vec<_>>()
+                .into(),
             truncated,
             ..ResultSet::default()
         }

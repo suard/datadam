@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::DriverKind;
+use super::{DriverKind, Rows};
 
 /// One row read on its own: its columns and values.
 pub type PeekRow = (Vec<ColumnMeta>, Vec<Cell>);
@@ -81,7 +81,7 @@ pub struct ForeignKey {
 #[derive(Clone, Debug, Default)]
 pub struct ResultSet {
     pub columns: Vec<ColumnMeta>,
-    pub rows: Vec<Vec<Cell>>,
+    pub rows: Rows,
     /// `true` if there were more rows than `max_rows`.
     pub truncated: bool,
     pub affected_rows: u64,
@@ -118,9 +118,12 @@ impl FirstRows {
         let long = || !self.offered.load(Ordering::Relaxed) && since.elapsed() >= Self::LONG;
         if rows.len() == Self::COUNT || long() {
             self.offered.store(true, Ordering::Relaxed);
+            let rows = Rows::from(rows.to_vec());
+            // Here, and not on the thread that shows them.
+            rows.widest();
             *self.set.lock().unwrap() = Some(ResultSet {
                 columns: columns.to_vec(),
-                rows: rows.to_vec(),
+                rows,
                 ..ResultSet::default()
             });
         }

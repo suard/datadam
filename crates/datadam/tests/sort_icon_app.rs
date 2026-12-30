@@ -33,7 +33,7 @@ fn window() -> (Window, u64) {
     };
     let result = ResultSet {
         columns: ["first", LONG, "last"].map(column).into(),
-        rows: vec![vec![Cell::Text("1".into()); 3]; 3],
+        rows: vec![vec![Cell::Text("1".into()); 3]; 3].into(),
         ..ResultSet::default()
     };
     let _ = app.update(Message::Worker(Response::QueryDone {

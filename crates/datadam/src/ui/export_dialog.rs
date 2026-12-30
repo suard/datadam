@@ -309,7 +309,8 @@ mod tests {
             rows: vec![
                 vec![Cell::Text("1".into()), Cell::Text("Ada".into())],
                 vec![Cell::Text("2".into()), Cell::Null],
-            ],
+            ]
+            .into(),
             truncated: false,
             affected_rows: 0,
             last_insert_id: None,

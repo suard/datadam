@@ -868,7 +868,7 @@ async fn a_row_that_cannot_be_fetched_during_another_question_says_so() {
             type_name: "int".into(),
             origin: None,
         }],
-        rows: vec![vec![Cell::Text("1".into())]],
+        rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
     s.send(Message::Worker(Response::QueryDone {
@@ -1507,7 +1507,7 @@ fn one_row() -> ResultSet {
     };
     ResultSet {
         columns: vec![column("id"), column("code")],
-        rows: vec![vec![Cell::Text("12".into()), Cell::Text("7".into())]],
+        rows: vec![vec![Cell::Text("12".into()), Cell::Text("7".into())]].into(),
         ..ResultSet::default()
     }
 }

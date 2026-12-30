@@ -325,6 +325,15 @@ async fn load_schema(conn: &dyn Database, database: &str) -> Result<Arc<Schema>,
     Ok(Arc::new(Schema::new(tables, columns, keys)))
 }
 
+/// `sets` as they go to the app, which asks for the widest values when it draws
+/// the rows. They are worked out here, once.
+fn measured(sets: Vec<ResultSet>) -> Vec<ResultSet> {
+    for set in &sets {
+        set.rows.widest();
+    }
+    sets
+}
+
 type ConnMap = Arc<Mutex<HashMap<ConnId, Arc<dyn Database>>>>;
 
 /// The session of a SQL tab.
@@ -884,7 +893,8 @@ async fn handle(req: Request, env: Env) -> Response {
                 if begin {
                     s.begin().await?;
                 }
-                s.run(&sql, database.as_deref(), max_rows, &first).await
+                let sets = s.run(&sql, database.as_deref(), max_rows, &first).await?;
+                Ok(measured(sets))
             }
             .await;
             let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
@@ -976,7 +986,10 @@ async fn handle(req: Request, env: Env) -> Response {
                     let sql = c.select_table_sql(&database, &table, &filter, &order_by, limit);
                     let result =
                         match check_table_select(c.server_info().flavor.dialect(), &sql, mode) {
-                            Ok(()) => c.execute(&sql, None, limit).await.map_err(refused),
+                            Ok(()) => {
+                                let sets = c.execute(&sql, None, limit).await;
+                                sets.map(measured).map_err(refused)
+                            }
                             Err(e) => Err(e.into()),
                         };
                     (sql, result)

@@ -79,7 +79,7 @@ impl App {
             .query()?
             .selected_result()?
             .rows
-            .get(row)?;
+            .row(row)?;
         let link = self.links(tab).swap_remove_opt(col)?;
         let key = link.key(cells)?;
         Some((link, key))
