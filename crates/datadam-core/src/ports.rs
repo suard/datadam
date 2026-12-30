@@ -13,7 +13,7 @@ use crate::domain::{
     ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableInfo,
     TableProps, TableRelations, TableStructure, Version,
 };
-use crate::error::{ConfigError, DbError, SecretError, UpdateError};
+use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
 
 /// An open connection to a database server.
 #[async_trait]
@@ -111,7 +111,7 @@ pub trait Database: Send + Sync {
 /// Takes the rows of a query that is read in parts.
 pub trait RowSink: Send {
     /// The next rows. It comes at least once, also when there are none.
-    fn rows(&mut self, part: &ResultSet) -> Result<(), String>;
+    fn rows(&mut self, part: &ResultSet) -> Result<(), ExportError>;
 }
 
 /// Rows in one part for a [`RowSink`].
@@ -237,6 +237,22 @@ pub trait Installer: Send + Sync {
     fn clean_up(&self);
 }
 
+/// Where exports are written. Calls may block, but not for long: they only
+/// write to a local file, a part at a time.
+pub trait ExportFiles: Send + Sync {
+    /// Starts the file at `path`. One that is there already stays until
+    /// [`ExportFile::finish`].
+    fn create(&self, path: &Path) -> Result<Box<dyn ExportFile>, ExportError>;
+}
+
+/// An export that is being written. Dropped before it is finished, it leaves
+/// nothing behind.
+pub trait ExportFile: Send {
+    fn write(&mut self, text: &str) -> Result<(), ExportError>;
+    /// Gives the file its name, in one step.
+    fn finish(self: Box<Self>) -> Result<(), ExportError>;
+}
+
 /// Where the user's settings live. It is a small local file, so the app calls
 /// this directly.
 pub trait SettingsStore: Send + Sync {
@@ -255,4 +271,5 @@ pub struct Ports {
     pub releases: Arc<dyn ReleaseSource>,
     pub installer: Arc<dyn Installer>,
     pub settings: Arc<dyn SettingsStore>,
+    pub exports: Arc<dyn ExportFiles>,
 }

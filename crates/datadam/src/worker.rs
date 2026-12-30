@@ -4,14 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use datadam_core::domain::export::{Exporter, Format, Options};
 use datadam_core::domain::{
     Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo,
     TableProps, TableStructure,
@@ -20,8 +15,9 @@ use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sq
 use datadam_core::domain::{Progress, Release, Version};
 use datadam_core::error::{DbError, SecretError, UpdateError};
 use datadam_core::ports::{
-    Connector, Database, Installer, ReleaseSource, RowSink, SecretStore, Session,
+    Connector, Database, ExportFiles, Installer, ReleaseSource, SecretStore, Session,
 };
+use datadam_core::usecase::export_all::{ExportJob, Exported, export_all};
 use datadam_core::usecase::row_graph::{Answer, Lookup, LookupError, Wanted};
 use datadam_core::usecase::run::check_table_select;
 use datadam_core::usecase::update;
@@ -190,27 +186,6 @@ impl From<SecretError> for NoPassword {
     }
 }
 
-/// Exporting a whole result, and not only the rows that are loaded.
-#[derive(Debug, Clone)]
-pub struct ExportJob {
-    pub sql: String,
-    pub database: Option<String>,
-    pub format: Format,
-    pub options: Options,
-    /// `None` for the clipboard.
-    pub path: Option<PathBuf>,
-    /// Counts the rows, to show how far it is.
-    pub written: Arc<AtomicU64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Exported {
-    pub rows: u64,
-    pub path: Option<PathBuf>,
-    /// For the clipboard.
-    pub text: String,
-}
-
 #[derive(Debug, Clone)]
 pub enum Response {
     Connected(ConnId, Result<ServerInfo, String>),
@@ -330,6 +305,7 @@ pub struct Worker {
     secrets: Arc<dyn SecretStore>,
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
+    exports: Arc<dyn ExportFiles>,
     /// Held by the job that uses the update folder: one at a time, in order.
     installing: Arc<tokio::sync::Mutex<()>>,
 }
@@ -343,6 +319,7 @@ struct Env {
     secrets: Arc<dyn SecretStore>,
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
+    exports: Arc<dyn ExportFiles>,
     /// Held by the job that uses the update folder: one at a time, in order.
     installing: Arc<tokio::sync::Mutex<()>>,
 }
@@ -353,6 +330,7 @@ impl Worker {
         secrets: Arc<dyn SecretStore>,
         releases: Arc<dyn ReleaseSource>,
         installer: Arc<dyn Installer>,
+        exports: Arc<dyn ExportFiles>,
     ) -> Self {
         Self {
             conns: ConnMap::default(),
@@ -361,6 +339,7 @@ impl Worker {
             secrets,
             releases,
             installer,
+            exports,
             installing: Arc::default(),
         }
     }
@@ -375,6 +354,7 @@ impl Worker {
                 secrets: self.secrets.clone(),
                 releases: self.releases.clone(),
                 installer: self.installer.clone(),
+                exports: self.exports.clone(),
                 installing: self.installing.clone(),
             },
         )
@@ -661,75 +641,6 @@ async fn after_run<T>(
     (false, in_transaction)
 }
 
-/// Writes an export part by part.
-struct ExportSink<'a> {
-    exporter: Exporter,
-    to: Box<dyn Write + Send + 'a>,
-    written: &'a AtomicU64,
-}
-
-impl RowSink for ExportSink<'_> {
-    fn rows(&mut self, part: &ResultSet) -> Result<(), String> {
-        let text = self.exporter.part(part);
-        self.to
-            .write_all(text.as_bytes())
-            .map_err(|e| e.to_string())?;
-        let rows = part.rows.len() as u64;
-        self.written.fetch_add(rows, Ordering::Relaxed);
-        Ok(())
-    }
-}
-
-/// The file only gets its name when it is whole, so an export that fails does
-/// not leave half of one, or take the old one away.
-async fn export_all(session: &dyn Session, job: &ExportJob) -> Result<Exported, DbError> {
-    let failed = |e: std::io::Error| {
-        let file = job.path.as_ref().map(|p| format!("{}: ", p.display()));
-        DbError::Other(format!("{}{e}", file.unwrap_or_default()))
-    };
-    let mut text = Vec::new();
-    let part_file = job.path.as_ref().map(|path| {
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(".part");
-        path.with_file_name(name)
-    });
-    let written = async {
-        let to: Box<dyn Write + Send> = match &part_file {
-            Some(file) => Box::new(BufWriter::new(File::create(file).map_err(failed)?)),
-            None => Box::new(&mut text),
-        };
-        let mut sink = ExportSink {
-            exporter: Exporter::new(job.format, job.options.clone()),
-            to,
-            written: &job.written,
-        };
-        session
-            .read_all(&job.sql, job.database.as_deref(), &mut sink)
-            .await?;
-        let ExportSink {
-            exporter, mut to, ..
-        } = sink;
-        to.write_all(exporter.end().as_bytes()).map_err(failed)?;
-        to.flush().map_err(failed)?;
-        drop(to);
-        if let (Some(file), Some(path)) = (&part_file, &job.path) {
-            std::fs::rename(file, path).map_err(failed)?;
-        }
-        Ok::<(), DbError>(())
-    }
-    .await;
-    if let (Err(e), Some(file)) = (&written, &part_file) {
-        let _ = std::fs::remove_file(file);
-        return Err(e.clone());
-    }
-    written?;
-    Ok(Exported {
-        rows: job.written.load(Ordering::Relaxed),
-        path: job.path.clone(),
-        text: String::from_utf8(text).unwrap_or_default(),
-    })
-}
-
 async fn handle(req: Request, env: Env) -> Response {
     let Env {
         conns,
@@ -738,6 +649,7 @@ async fn handle(req: Request, env: Env) -> Response {
         secrets,
         releases,
         installer,
+        exports,
         installing,
     } = env;
     match req {
@@ -933,7 +845,7 @@ async fn handle(req: Request, env: Env) -> Response {
         } => {
             let result = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
-                export_all(&*s, &job).await
+                export_all(&*s, &*exports, &job).await
             }
             .await;
             let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
@@ -1089,9 +1001,10 @@ async fn handle(req: Request, env: Env) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datadam_core::domain::export::{Format, Options};
     use datadam_core::domain::{Blocked, DriverKind};
     use datadam_core::testing::{
-        FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, MemorySecrets,
+        FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, MemoryExports, MemorySecrets,
     };
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1201,6 +1114,7 @@ mod tests {
             Arc::new(MemorySecrets::default()),
             slow.clone(),
             slow.clone(),
+            Arc::new(MemoryExports::default()),
         );
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.spawn(worker.run(req));
@@ -1264,6 +1178,7 @@ mod tests {
             Arc::new(MemorySecrets::default()),
             Arc::new(FakeReleases::default()),
             installer.clone(),
+            Arc::new(MemoryExports::default()),
         );
         let (_, prepared) = tokio::join!(
             worker.run(Request::CleanUpUpdate { staged_too: true }),
@@ -1284,6 +1199,7 @@ mod tests {
             secrets.clone(),
             Arc::new(FakeReleases::default()),
             Arc::new(FakeInstaller::default()),
+            Arc::new(MemoryExports::default()),
         );
         (worker, connector, secrets)
     }
@@ -1700,47 +1616,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_export_that_fails_leaves_the_old_file() {
+    async fn an_export_goes_where_the_ports_say() {
         let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
+        let exports = Arc::new(MemoryExports::default());
+        let worker = Worker::new(
+            Arc::new(FakeConnector::to(db)),
+            Arc::new(MemorySecrets::default()),
+            Arc::new(FakeReleases::default()),
+            Arc::new(FakeInstaller::default()),
+            exports.clone(),
+        );
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
         connect(&worker, &cfg).await;
-        let folder = std::env::temp_dir().join(format!("datadam-export-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("t.csv");
-        std::fs::write(&path, "old").unwrap();
-        let export = async |path: PathBuf| {
-            let job = ExportJob {
-                sql: "SELECT 1".into(),
-                database: None,
-                format: Format::Json,
-                options: Options {
-                    header: true,
-                    table: String::new(),
-                    dialect: Dialect::MySql,
-                },
-                path: Some(path),
-                written: Arc::default(),
-            };
-            let request = Request::ExportAll {
-                conn: cfg.id,
-                tab: 1,
-                job,
-                not_on_new: None,
-            };
-            match worker.run(request).await {
-                Response::Exported { result, .. } => result,
-                other => panic!("{other:?}"),
-            }
+        let path = std::path::PathBuf::from("t.json");
+        let job = ExportJob {
+            sql: "SELECT 1".into(),
+            database: None,
+            format: Format::Json,
+            options: Options {
+                header: true,
+                table: String::new(),
+                dialect: Dialect::MySql,
+            },
+            path: Some(path.clone()),
+            written: Arc::default(),
         };
-        // The session is there from here on, so the error is that of the query.
-        export(path.clone()).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]\n");
-        assert!(export(folder.join("no/t.csv")).await.is_err());
-        *db.session_error.lock().unwrap() = Some(DbError::Query("no".into()));
-        assert!(export(path.clone()).await.is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]\n");
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
-        std::fs::remove_dir_all(&folder).unwrap();
+        let request = Request::ExportAll {
+            conn: cfg.id,
+            tab: 1,
+            job,
+            not_on_new: None,
+        };
+        let Response::Exported { result, .. } = worker.run(request).await else {
+            panic!("another answer");
+        };
+        assert_eq!(result.unwrap().path.as_ref(), Some(&path));
+        assert_eq!(exports.saved.lock().unwrap()[&path], "[]\n");
     }
 }

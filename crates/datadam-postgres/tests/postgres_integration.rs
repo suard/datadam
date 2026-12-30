@@ -20,7 +20,7 @@ use datadam_core::domain::{
     Cell, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect, DriverKind, EditValue,
     FirstRows, ForeignKey, ResultSet, RowEdit, RowKey, TableKind,
 };
-use datadam_core::error::DbError;
+use datadam_core::error::{DbError, ExportError};
 use datadam_core::ports::{Connector, Database, RowSink, Session};
 use datadam_postgres::PgConnector;
 
@@ -1935,7 +1935,7 @@ async fn the_server_limits_the_rows() {
     // An export gets all of them, in parts, up to a LIMIT of its own.
     struct Count(Vec<usize>);
     impl RowSink for Count {
-        fn rows(&mut self, part: &ResultSet) -> Result<(), String> {
+        fn rows(&mut self, part: &ResultSet) -> Result<(), ExportError> {
             assert_eq!(part.columns.len(), 1);
             self.0.push(part.rows.len());
             Ok(())

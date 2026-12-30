@@ -99,49 +99,6 @@ pub enum Doing {
     Export(Arc<AtomicU64>),
 }
 
-/// A run in an SQL tab.
-#[derive(Debug, Clone)]
-pub struct Ran {
-    pub sql: String,
-    pub database: Option<String>,
-    /// How many rows were asked for.
-    pub rows: usize,
-    /// It can be asked again without doing anything else.
-    pub again: bool,
-}
-
-/// The rows of a query to begin with. Scrolling gets more.
-pub const FIRST_ROWS: usize = 1_000;
-/// Each time this many times as many.
-const MORE_TIMES: usize = 10;
-/// What is kept of a result that can't be asked for again.
-pub(super) const ONLY_ONCE_ROWS: usize = 100_000;
-
-impl Ran {
-    pub(super) fn new(dialect: Dialect, sql: &str, database: Option<String>) -> Self {
-        let again = sql::can_read_again(dialect, sql);
-        let single = sql::split_statements(dialect, sql).len() == 1;
-        Self {
-            sql: sql.into(),
-            database,
-            rows: if again || !single {
-                FIRST_ROWS
-            } else {
-                ONLY_ONCE_ROWS
-            },
-            again,
-        }
-    }
-
-    /// With more rows, unless that would be too many to show.
-    pub(super) fn more(&self) -> Option<Self> {
-        (self.again && self.rows < MAX_ROW_LIMIT).then(|| Self {
-            rows: (self.rows * MORE_TIMES).min(MAX_ROW_LIMIT),
-            ..self.clone()
-        })
-    }
-}
-
 #[derive(Default)]
 pub struct QueryState {
     pub running: bool,
@@ -231,11 +188,8 @@ impl QueryState {
     /// The query of the results when there are rows that are not loaded, and it
     /// can be asked for them.
     pub fn unread(&self) -> Option<&Ran> {
-        let [set] = &self.results[..] else {
-            return None;
-        };
-        let ran = self.ran.as_ref().filter(|r| r.again)?;
-        (set.truncated && self.error.is_none()).then_some(ran)
+        let ran = self.ran.as_ref().filter(|_| self.error.is_none())?;
+        ran.has_unread(&self.results).then_some(ran)
     }
 
     /// What to ask when the end of the loaded rows comes near.

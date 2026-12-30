@@ -872,11 +872,11 @@ async fn read_all(
     while let Some(row) = result.next().await? {
         part.rows.push(convert_row(row, &raw_columns, false));
         if part.rows.len() == PART {
-            sink.rows(&part).map_err(anyhow::Error::msg)?;
+            sink.rows(&part).map_err(anyhow::Error::new)?;
             part.rows.clear();
         }
     }
-    sink.rows(&part).map_err(anyhow::Error::msg)
+    sink.rows(&part).map_err(anyhow::Error::new)
 }
 
 /// A connection of its own for one SQL tab, outside the pool, so nothing

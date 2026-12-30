@@ -42,7 +42,7 @@ use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::results::{result_to_tsv, row_to_tsv};
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
-use crate::worker::{ExportJob, Exported, Request, Response, SessionDatabase, TabId, Worker};
+use crate::worker::{Request, Response, SessionDatabase, TabId, Worker};
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::sql;
@@ -54,7 +54,9 @@ use datadam_core::domain::{
     TableRelations, TableStructure,
 };
 use datadam_core::ports::{ConfigStore, Ports};
+use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::fk_cache::FkCache;
+use datadam_core::usecase::paging::{MAX_ROWS, Ran, goes_on};
 use datadam_core::usecase::passwords::{self, KeychainChange};
 use datadam_core::usecase::rows;
 use datadam_core::usecase::run::{RunDecision, decide_run};
@@ -93,8 +95,6 @@ pub use row_graph::{RelationsMessage, RelationsTab, Spot};
 pub use state::*;
 
 pub const DEFAULT_DATA_LIMIT: usize = 200;
-
-const MAX_ROW_LIMIT: usize = 1_000_000;
 
 const MAX_LOG: usize = 500;
 
@@ -185,7 +185,7 @@ fn parse_limit(text: &str, default: usize) -> usize {
         .parse::<usize>()
         .ok()
         .filter(|n| *n > 0)
-        .map(|n| n.min(MAX_ROW_LIMIT))
+        .map(|n| n.min(MAX_ROWS))
         .unwrap_or(default)
 }
 
@@ -215,6 +215,7 @@ impl App {
                 ports.secrets,
                 ports.releases,
                 ports.installer,
+                ports.exports,
             ),
             tasks: Vec::new(),
             config: ports.config.load(),

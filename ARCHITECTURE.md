@@ -12,8 +12,9 @@ add a crate, a dependency or a new kind of I/O.
 - `datadam-mysql`: `Database` and `Connector` for MySQL and MariaDB.
 - `datadam-postgres`: `Database` and `Connector` for PostgreSQL.
 - `datadam-infra`: `SecretStore` (OS keychain, and on macOS a file of
-  encrypted passwords), `ConfigStore` and `SettingsStore` (JSON files), and
-  `ReleaseSource` and `Installer` (updating Datadam itself).
+  encrypted passwords), `ConfigStore` and `SettingsStore` (JSON files),
+  `ReleaseSource` and `Installer` (updating Datadam itself), and `ExportFiles`
+  (exports that are written while the query runs).
 - `datadam-release`: the tool that builds and signs a release, for CI and
   developers. Never part of what users get.
 - `datadam`: the iced app. It owns the UI state and wires the adapters in
@@ -74,6 +75,7 @@ first, and an update to this file.
 | change how the app on disk is replaced | `mac_app.rs` in `datadam-infra` |
 | change what is in a release | `datadam-release`, and `.github/workflows/release.yml` |
 | change how macOS asks Datadam to quit | `platform.rs` in `crates/datadam/src/`; what then happens is in `app/shell.rs` |
+| change how many rows a query loads, and when more | `usecase/paging.rs` in `datadam-core` |
 | add a setting | a field with a default on `Settings` in `domain/update.rs`; an older `settings.json` lacks it |
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect` |
 | add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector`, and an icon of our own in `ui/driver_icon.rs` |

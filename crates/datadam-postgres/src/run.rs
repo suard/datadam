@@ -264,12 +264,13 @@ pub async fn read_all(
         if let SimpleQueryMessage::Row(row) = message.map_err(db_error)? {
             part.rows.push(cells(&row, &shapes, Text::Whole));
             if part.rows.len() == PART {
-                sink.rows(&part).map_err(DbError::Other)?;
+                sink.rows(&part)
+                    .map_err(|e| DbError::Other(e.to_string()))?;
                 part.rows.clear();
             }
         }
     }
-    sink.rows(&part).map_err(DbError::Other)
+    sink.rows(&part).map_err(|e| DbError::Other(e.to_string()))
 }
 
 fn cells(row: &SimpleQueryRow, shapes: &[Shape], text: Text) -> Vec<Cell> {

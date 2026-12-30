@@ -276,10 +276,7 @@ impl App {
         q.doing = Doing::Run;
         let same = match result {
             Ok(sets) => {
-                let starts_same = match (&q.results[..], &sets[..]) {
-                    ([old], [new]) => new.rows.starts_with(&old.rows),
-                    _ => false,
-                };
+                let starts_same = goes_on(&q.results, &sets);
                 let selection = q.selection.filter(|_| starts_same);
                 q.set_results(sets);
                 q.selection = selection;
@@ -288,7 +285,7 @@ impl App {
             Err(e) => {
                 // What is there stays, and it is not asked again and again.
                 if let Some(ran) = &mut q.ran {
-                    ran.again = false;
+                    ran.give_up();
                 }
                 self.log(format!("Could not load more rows: {e}"));
                 self.toast(ToastKind::Error, "Could not load more rows", e);
@@ -335,6 +332,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datadam_core::usecase::paging::FIRST_ROWS;
 
     fn set(rows: usize) -> ResultSet {
         let column = |name: &str| ColumnMeta {
@@ -346,6 +344,29 @@ mod tests {
             columns: vec![column("id")],
             rows: (0..rows).map(|n| vec![Cell::Text(n.to_string())]).collect(),
             ..ResultSet::default()
+        }
+    }
+
+    #[test]
+    fn a_function_that_changes_something_is_not_asked_again() {
+        for (driver, grows) in [(DriverKind::MariaDb, true), (DriverKind::Postgres, false)] {
+            let mut app = App::new(datadam_core::testing::ports());
+            let cfg = ConnectionConfig::new(driver);
+            let conn = cfg.id;
+            app.config.upsert(cfg);
+            let _ = app.update(Message::Do(Action::OpenSql {
+                conn,
+                database: None,
+                sql: String::new(),
+            }));
+            let tab = app.active_tab.unwrap();
+            app.start_run(tab, conn, None, "SELECT nextval('s')".into());
+            let page = ResultSet {
+                truncated: true,
+                ..set(FIRST_ROWS)
+            };
+            let _ = app.update(done(tab, Ok(vec![page])));
+            assert_eq!(query(&app).grows(), grows, "{driver:?}");
         }
     }
 
@@ -497,23 +518,6 @@ mod tests {
         let q = query(&app);
         assert!(!q.running && q.error.is_none(), "it does not go on trying");
         assert_eq!(q.selected_result().unwrap().rows.len(), FIRST_ROWS);
-    }
-
-    #[test]
-    fn only_a_single_query_is_asked_again() {
-        let ran = |sql| Ran::new(Dialect::MySql, sql, None);
-        assert!(ran("SELECT * FROM t LIMIT 100000").more().is_some());
-        for sql in [
-            "SELECT 1; SELECT 2",
-            "DELETE FROM t RETURNING *",
-            "CALL p()",
-        ] {
-            assert!(ran(sql).more().is_none(), "{sql}");
-        }
-        assert_eq!(ran("CALL p()").rows, ONLY_ONCE_ROWS);
-        // Not past what the screen can take.
-        let last = std::iter::successors(Some(ran("SELECT 1")), Ran::more).last();
-        assert_eq!(last.unwrap().rows, MAX_ROW_LIMIT);
     }
 
     #[test]

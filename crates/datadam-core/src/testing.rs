@@ -15,10 +15,10 @@ use crate::domain::{
     PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings,
     TableInfo, TableProps, TableRelations, TableStructure, Version,
 };
-use crate::error::{ConfigError, DbError, SecretError, UpdateError};
+use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
 use crate::ports::{
-    ConfigStore, Connector, Database, Installer, Ports, ReleaseSource, RowSink, SecretStore,
-    Session, SettingsStore,
+    ConfigStore, Connector, Database, ExportFile, ExportFiles, Installer, Ports, ReleaseSource,
+    RowSink, SecretStore, Session, SettingsStore,
 };
 
 /// Fakes for every port: no saved connections, no saved passwords, no server
@@ -31,6 +31,7 @@ pub fn ports() -> Ports {
         releases: Arc::new(FakeReleases::default()),
         installer: Arc::new(FakeInstaller::blocked(Blocked::NotBundled)),
         settings: Arc::new(MemorySettings::default()),
+        exports: Arc::new(MemoryExports::default()),
     }
 }
 
@@ -52,6 +53,40 @@ impl ConfigStore for MemoryConfig {
 
     fn location(&self) -> Option<String> {
         None
+    }
+}
+
+/// Finished exports in memory.
+#[derive(Default)]
+pub struct MemoryExports {
+    pub saved: Arc<Mutex<HashMap<PathBuf, String>>>,
+}
+
+impl ExportFiles for MemoryExports {
+    fn create(&self, path: &Path) -> Result<Box<dyn ExportFile>, ExportError> {
+        Ok(Box::new(MemoryExport {
+            saved: self.saved.clone(),
+            path: path.to_path_buf(),
+            text: String::new(),
+        }))
+    }
+}
+
+struct MemoryExport {
+    saved: Arc<Mutex<HashMap<PathBuf, String>>>,
+    path: PathBuf,
+    text: String,
+}
+
+impl ExportFile for MemoryExport {
+    fn write(&mut self, text: &str) -> Result<(), ExportError> {
+        self.text += text;
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), ExportError> {
+        self.saved.lock().unwrap().insert(self.path, self.text);
+        Ok(())
     }
 }
 
@@ -434,7 +469,8 @@ impl Session for FakeSession {
         sink: &mut dyn RowSink,
     ) -> Result<(), DbError> {
         self.log(sql)?;
-        sink.rows(&self.result).map_err(DbError::Other)
+        sink.rows(&self.result)
+            .map_err(|e| DbError::Other(e.to_string()))
     }
 
     async fn begin(&self) -> Result<(), DbError> {
