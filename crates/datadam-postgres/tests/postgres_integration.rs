@@ -15,7 +15,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use datadam_core::domain::failure::explain;
+use datadam_core::domain::Script;
+use datadam_core::domain::failure::Failure;
 use datadam_core::domain::sql;
 use datadam_core::domain::{
     Cell, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect, DriverKind, EditValue,
@@ -2027,7 +2028,9 @@ async fn mistakes_are_found_in_the_sql() {
         let DbError::Query(e) = e else {
             panic!("{sql}: {e:?}");
         };
-        let explained = explain(Dialect::Postgres, sql, &e);
+        let script = off_ui(|off| Script::analyse(Dialect::Postgres, sql, off));
+        let failure = off_ui(|off| Failure::new(script.into(), e.clone(), off));
+        let explained = failure.explained;
         let place = explained.place.clone().map(|place| &sql[place]);
         assert_eq!(place, Some(marked), "{sql}: {e}");
         let said = explained.tip.unwrap_or_default();

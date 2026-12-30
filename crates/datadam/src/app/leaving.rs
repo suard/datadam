@@ -19,8 +19,9 @@ pub(super) enum Leaving {
 #[derive(Default)]
 pub(super) struct ExportsOut {
     count: usize,
-    /// Set once the user does not want to wait for them. It stops the exports
-    /// of loaded rows, which got it when they started.
+    /// Set once the user does not want to wait for them. Each export got it
+    /// when it started: it stops those of loaded rows, and the failure of one
+    /// that has it set is only logged.
     stop: Arc<AtomicBool>,
 }
 

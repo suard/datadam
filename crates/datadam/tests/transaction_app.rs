@@ -1,10 +1,13 @@
 //! Transactions per SQL tab (manual-commit mode), driven through
 //! `App::update` with worker responses fed in directly.
 
+use std::sync::Arc;
+
 use datadam::app::{Action, App, Message, SqlTab, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, Dialect, DriverKind, ServerInfo};
-use datadam_core::testing::{failure, script};
+use datadam_core::ports::Ports;
+use datadam_core::testing::{FakeConnector, FakeDatabase, failure, script};
 use datadam_core::usecase::transaction::CommitMode;
 
 mod window;
@@ -374,3 +377,71 @@ fn a_transaction_without_changes_says_it_is_open() {
     assert!(ui.find("Transaction open").is_ok());
     assert!(ui.find("Commit").is_ok());
 }
+
+/// Whether this is the answer to a run.
+fn is_run_answer(message: &Message) -> bool {
+    format!("{message:?}").contains("QueryDone")
+}
+
+/// Handles the answers, and those that follow, except the one to a run.
+async fn answer_all(app: &mut App, task: iced::Task<Message>) -> Option<Message> {
+    let mut held = None;
+    let mut answers = window::run(task).await.messages;
+    while !answers.is_empty() {
+        let answer = answers.remove(0);
+        if is_run_answer(&answer) {
+            held = Some(answer);
+        } else {
+            answers.extend(window::run(app.update(answer)).await.messages);
+        }
+    }
+    held
+}
+
+/// The answer of a run can still be under way when the connection closes.
+#[tokio::test]
+async fn an_answer_from_before_a_disconnect_says_nothing_of_a_transaction() {
+    for reconnect in [false, true] {
+        let db = Arc::new(FakeDatabase::default());
+        let mut app = app_with(Ports {
+            connector: Arc::new(FakeConnector::to(db.clone())),
+            ..datadam_core::testing::ports()
+        });
+        let mut c = ConnectionConfig::new(DriverKind::MariaDb);
+        c.password = "secret".into();
+        c.mode = ConnectionMode::Normal;
+        let conn = c.id;
+        app.config.upsert(c);
+        // Opening it connects.
+        let task = app.update(Message::Do(Action::OpenSql {
+            conn,
+            database: None,
+            sql: WRITE.into(),
+        }));
+        answer_all(&mut app, task).await;
+        let tab = app.active_tab.unwrap();
+        let task = app.update(Message::Run { tab, script: true });
+        let held = answer_all(&mut app, task).await.expect("the run");
+
+        let _ = app.update(Message::Do(Action::Disconnect(conn)));
+        let task = app.update(Message::ConfirmDiscard);
+        answer_all(&mut app, task).await;
+        if reconnect {
+            let task = app.update(Message::Do(Action::RefreshDatabases(conn)));
+            answer_all(&mut app, task).await;
+        }
+        let task = app.update(held);
+        answer_all(&mut app, task).await;
+        assert!(!sql(&app, tab).tx.open, "{reconnect}");
+        assert!(!sql(&app, tab).query.running);
+
+        db.executed.lock().unwrap().clear();
+        let task = app.update(Message::Run { tab, script: true });
+        let done = answer_all(&mut app, task).await.expect("the run");
+        let _ = app.update(done);
+        assert_eq!(*db.executed.lock().unwrap(), ["START TRANSACTION", WRITE]);
+        assert!(sql(&app, tab).tx.open);
+    }
+}
+
+const WRITE: &str = "UPDATE t SET a = 1 WHERE id = 1";

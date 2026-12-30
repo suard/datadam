@@ -114,6 +114,8 @@ pub struct QueryState {
     pub(super) ran: Option<Ran>,
     /// Shared with the exports that are still running.
     pub results: Vec<Arc<ResultSet>>,
+    /// The databases that their columns come from.
+    pub(super) databases: Vec<String>,
     pub selected: usize,
     pub error: Option<Failure>,
     /// The first line of what ran last.
@@ -234,13 +236,13 @@ impl QueryState {
         if matches!(self.doing, Doing::Rest) {
             // More of the same rows.
             let selection = self.selection;
-            self.set_results(vec![Arc::new(set)]);
+            self.set_results(vec![set].into());
             self.selection = selection;
         } else {
             self.selected = 0;
             self.scroll = GridScroll::default();
             self.finished = Some(now);
-            self.set_results(vec![Arc::new(set)]);
+            self.set_results(vec![set].into());
         }
         self.doing = Doing::Rest;
         true
@@ -259,8 +261,9 @@ impl QueryState {
     }
 
     /// Replaces the results with those of a finished run.
-    pub(super) fn set_results(&mut self, sets: Vec<Arc<ResultSet>>) {
-        self.results = sets;
+    pub(super) fn set_results(&mut self, results: Results) {
+        self.results = results.sets;
+        self.databases = results.databases;
         self.sort = None;
         self.applied = None;
         self.loaded_with = self.asked_with;
@@ -779,7 +782,7 @@ mod tests {
         seen.push(q.generation);
         q.show_result(0);
         seen.push(q.generation);
-        q.set_results(Vec::new());
+        q.set_results(Results::default());
         seen.push(q.generation);
         let mut unique = seen.clone();
         unique.dedup();

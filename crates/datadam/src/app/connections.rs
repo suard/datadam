@@ -80,6 +80,12 @@ impl App {
         self.settings_changes.get(&id).copied().unwrap_or_default()
     }
 
+    /// The sessions a connection has now, to keep with what is asked of one.
+    pub(super) fn sessions_of(&self, id: ConnId) -> (ConnId, u64) {
+        let ended = self.sessions_ended.get(&id);
+        (id, ended.copied().unwrap_or_default())
+    }
+
     pub fn mode(&self, id: ConnId) -> ConnectionMode {
         self.config.get(id).map(|c| c.mode).unwrap_or_default()
     }
@@ -141,6 +147,13 @@ impl App {
                         label: label.clone(),
                         response,
                     }
+                })
+            }
+            Request::Execute { conn, .. } | Request::ExportAll { conn, .. } => {
+                let sessions = self.sessions_of(*conn);
+                Task::perform(self.worker.run(req), move |response| Message::RunAnswered {
+                    sessions,
+                    response,
                 })
             }
             _ => Task::perform(self.worker.run(req), Message::Worker),
@@ -341,7 +354,7 @@ impl App {
                 {
                     query.running = false;
                     if !matches!(std::mem::take(&mut query.doing), Doing::Run) {
-                        query.set_results(Vec::new());
+                        query.set_results(Results::default());
                     }
                     query.error = Some(Failure::plain(sql.clone(), err.into()));
                 }

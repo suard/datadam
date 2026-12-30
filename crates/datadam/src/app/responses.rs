@@ -212,6 +212,22 @@ impl App {
     }
 
     pub(super) fn handle_response(&mut self, resp: Response) {
+        self.handle_answer(resp, true);
+    }
+
+    /// The answer to a run; `sessions` is what `sessions_of` said when it was
+    /// sent.
+    pub(super) fn run_answered(
+        &mut self,
+        sessions: (ConnId, u64),
+        resp: Response,
+    ) -> Task<Message> {
+        self.handle_answer(resp, self.sessions_of(sessions.0) == sessions);
+        self.go_on_leaving()
+    }
+
+    /// `current`: what the answer says of a session still holds.
+    fn handle_answer(&mut self, resp: Response, current: bool) {
         match resp {
             Response::UpdateChecked(result) => self.update_checked(result),
             Response::UpdatePrepared(result) => self.update_prepared(result),
@@ -491,7 +507,8 @@ impl App {
                 lost_session,
                 in_transaction,
             } => {
-                self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
+                let session = current.then_some((lost_session, in_transaction));
+                self.follow_transaction(tab, &sql, result.is_ok(), session);
                 self.exported(tab, copy, result, false);
             }
             Response::Sorted {
@@ -513,7 +530,9 @@ impl App {
                 in_transaction,
                 session_database,
             } => {
-                self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
+                let session = current.then_some((lost_session, in_transaction));
+                self.follow_transaction(tab, &sql, result.is_ok(), session);
+                let session_database = session_database.filter(|_| current);
                 let now = self.motion.now;
                 let active = self.active_tab == Some(tab);
                 let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
@@ -565,7 +584,7 @@ impl App {
                             format!("{} row(s) affected", results.affected)
                         };
                         let n = results.sets.len();
-                        query.set_results(results.sets);
+                        query.set_results(results);
                         query.selection = selection;
                         query.error = None;
                         (
@@ -581,7 +600,7 @@ impl App {
                         let log_line = format!("[{label}] {}", failure.full_text());
                         let summary = failure.summary();
                         query.error = Some(*failure);
-                        query.set_results(Vec::new());
+                        query.set_results(Results::default());
                         (
                             log_line,
                             (ToastKind::Error, format!("Failed: {label}"), summary),

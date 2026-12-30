@@ -111,14 +111,8 @@ impl App {
     pub(super) fn load_fks_for_tab(&mut self, tab: TabId) {
         let Some(t) = self.tab(tab) else { return };
         let conn = t.conn;
-        let databases: Vec<String> = t
-            .kind
-            .query()
-            .into_iter()
-            .flat_map(|q| &q.results)
-            .flat_map(|rs| &rs.columns)
-            .filter_map(|c| c.origin.as_ref().map(|o| o.database.clone()))
-            .collect();
+        let databases = t.kind.query().map(|q| q.databases.clone());
+        let databases = databases.unwrap_or_default();
         self.load_fks(conn, databases);
     }
 

@@ -3,8 +3,7 @@
 //! with Commit or Rollback. Reads alone never start one: with InnoDB a
 //! transaction pins a snapshot, so later reads would show stale data.
 
-use crate::domain::sql::TxEffect;
-use crate::domain::{ConnectionMode, Dialect, Script, StatementFacts};
+use crate::domain::{ConnectionMode, Script};
 
 /// Whether a SQL tab commits every statement or waits for the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,20 +63,7 @@ impl Transaction {
         if commit != CommitMode::Manual || !mode.allows_writes() || self.open {
             return false;
         }
-        for stmt in script.statements() {
-            if stmt.needs_transaction {
-                return true;
-            }
-            if stmt.configures_transactions {
-                return false;
-            }
-            match stmt.transaction_effect {
-                TxEffect::None if stmt.changes_data => return true,
-                TxEffect::None => {}
-                _ => return false,
-            }
-        }
-        false
+        script.transaction().begins
     }
 
     /// Follows a finished run.
@@ -98,8 +84,7 @@ impl Transaction {
                 // off, or the user's BEGIN before the failing statement.
                 self.open = true;
                 self.statements = if run.ok {
-                    let statements = run.script.statements();
-                    statements.iter().filter(|s| s.changes_data).count()
+                    run.script.transaction().data_changes
                 } else {
                     0
                 };
@@ -149,37 +134,13 @@ impl Transaction {
         self.statements = 0;
     }
 
-    /// Follows a script that ran in full, statement by statement.
+    /// Follows a script that ran in full.
     fn follow_script(&mut self, script: &Script) -> Option<TxNotice> {
-        let mut committed_by = None;
-        for stmt in script.statements() {
-            match stmt.transaction_effect {
-                // PostgreSQL only warns about a second BEGIN.
-                TxEffect::Begin if self.open && script.dialect() == Dialect::Postgres => {}
-                TxEffect::Begin => {
-                    // Starting a transaction commits the one that is open.
-                    if self.open {
-                        committed_by = Some(stmt);
-                    }
-                    self.start();
-                }
-                TxEffect::Commit | TxEffect::Rollback => self.end(),
-                TxEffect::ImplicitCommit => {
-                    if self.open {
-                        committed_by = Some(stmt);
-                    }
-                    self.end();
-                }
-                // Refused inside a transaction, so none was open.
-                TxEffect::Standalone => {}
-                TxEffect::None => {
-                    if self.open && stmt.changes_data {
-                        self.statements += 1;
-                    }
-                }
-            }
-        }
-        committed_by.map(|stmt| implicit(script, stmt))
+        let done = script.transaction().followed(self.open);
+        let counted = if done.restarted { 0 } else { self.statements };
+        self.open = done.open;
+        self.statements = counted + done.statements;
+        done.committed_by.map(|at| implicit(script, at))
     }
 }
 
@@ -187,21 +148,18 @@ impl Transaction {
 /// script commits even when it fails; a COMMIT or ROLLBACK of the user's
 /// needs no word; otherwise the server rolled it back.
 fn ended_by_failed_run(script: &Script, was_open: bool) -> Option<TxNotice> {
-    let mut ended_by_user = false;
-    for stmt in script.statements() {
-        match stmt.transaction_effect {
-            TxEffect::ImplicitCommit => return was_open.then(|| implicit(script, stmt)),
-            TxEffect::Commit | TxEffect::Rollback => ended_by_user = true,
-            _ => {}
-        }
+    let summary = script.transaction();
+    if let Some(at) = summary.implicit_commit {
+        return was_open.then(|| implicit(script, at));
     }
-    (was_open && !ended_by_user).then_some(TxNotice::RolledBack)
+    (was_open && !summary.ends_one).then_some(TxNotice::RolledBack)
 }
 
 /// More of a statement than any notification shows.
 const NAMED_CHARS: usize = 1_000;
 
-fn implicit(script: &Script, statement: &StatementFacts) -> TxNotice {
+fn implicit(script: &Script, at: usize) -> TxNotice {
+    let statement = &script.statements()[at];
     // It can be megabytes long, and this is made on the UI thread.
     let statement = script.statement(statement).chars().take(NAMED_CHARS);
     TxNotice::ImplicitCommit {
@@ -212,6 +170,8 @@ fn implicit(script: &Script, statement: &StatementFacts) -> TxNotice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::Dialect;
+    use crate::domain::sql::TxEffect;
     use ConnectionMode::{Cautious, Normal, ReadOnly};
 
     impl Transaction {
@@ -235,6 +195,61 @@ mod tests {
         };
         assert_eq!(statement.chars().count(), NAMED_CHARS);
         assert!(long.starts_with(&statement));
+    }
+
+    /// What the summary of a script stands for: each statement in turn.
+    fn walk(mut tx: Transaction, script: &Script) -> (Transaction, Option<usize>) {
+        let mut committed_by = None;
+        for (at, stmt) in script.statements().iter().enumerate() {
+            match stmt.transaction_effect {
+                TxEffect::Begin if tx.open && script.dialect() == Dialect::Postgres => {}
+                TxEffect::Begin => {
+                    committed_by = if tx.open { Some(at) } else { committed_by };
+                    tx.start();
+                }
+                TxEffect::Commit | TxEffect::Rollback => tx.end(),
+                TxEffect::ImplicitCommit => {
+                    committed_by = if tx.open { Some(at) } else { committed_by };
+                    tx.end();
+                }
+                TxEffect::Standalone => {}
+                TxEffect::None => tx.statements += usize::from(tx.open && stmt.changes_data),
+            }
+        }
+        (tx, committed_by)
+    }
+
+    /// Every script of up to four of these statements.
+    #[test]
+    fn a_script_is_followed_as_its_statements_one_by_one() {
+        const PARTS: [&str; 7] = [
+            "BEGIN",
+            "COMMIT",
+            "ALTER TABLE t ADD c INT",
+            "UPDATE t SET a = 1",
+            "SELECT 1",
+            "SET autocommit = 0",
+            "VACUUM",
+        ];
+        let mut scripts = vec![String::new()];
+        for from in 0..1 + 7 + 49 + 343 {
+            for part in PARTS {
+                scripts.push(format!("{}{part};", scripts[from]));
+            }
+        }
+        for dialect in [Dialect::MySql, Dialect::Postgres] {
+            for sql in &scripts {
+                let script = crate::testing::script(dialect, sql);
+                for before in [closed(), open(3)] {
+                    let mut tx = before.clone();
+                    let notice = tx.follow_script(&script);
+                    let (expect, committed_by) = walk(before, &script);
+                    assert_eq!(tx, expect, "{sql}");
+                    let expect = committed_by.map(|at| implicit(&script, at));
+                    assert_eq!(notice, expect, "{sql}");
+                }
+            }
+        }
     }
 
     fn closed() -> Transaction {
@@ -506,6 +521,7 @@ mod tests {
 mod postgres_tests {
     use super::tests::read;
     use super::*;
+    use crate::domain::Dialect;
 
     fn begins(script: &str) -> bool {
         Transaction::default().begins_before(

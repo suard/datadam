@@ -137,7 +137,7 @@ fn said_text(error: &ServerError) -> String {
 }
 
 /// Explains why the server refused `sql`.
-pub fn explain(dialect: Dialect, sql: &str, error: &ServerError) -> Explained {
+fn explain(dialect: Dialect, sql: &str, error: &ServerError) -> Explained {
     let code = error.code.as_deref().unwrap_or_default();
     let title = match dialect {
         Dialect::MySql => mysql_title(code),

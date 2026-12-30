@@ -53,7 +53,14 @@ pub fn view(failure: &Failure, flash: f32) -> Element<'_, Message> {
         ]
         .spacing(8)
     });
-    container(column![title, text(cut_short(&e.text)), snippet, tip].spacing(8))
+    // The server's message and its detail are one text; each is cut on its own.
+    let message = &failure.said.message;
+    let detail = e.text.strip_prefix(message.as_str());
+    let said = match detail.and_then(|rest| rest.strip_prefix('\n')) {
+        Some(detail) => format!("{}\n{}", cut_short(message), cut_short(detail)).into(),
+        None => cut_short(&e.text),
+    };
+    container(column![title, text(said), snippet, tip].spacing(8))
         .padding(12)
         .width(Fill)
         .style(style::error_box(flash))

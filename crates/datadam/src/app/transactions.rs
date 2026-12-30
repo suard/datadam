@@ -135,14 +135,15 @@ impl App {
         }
     }
 
-    /// Follows a finished run of a SQL tab in its transaction state.
+    /// Follows a finished run of a SQL tab in its transaction state. `session`
+    /// says whether its session was lost, and whether a transaction is open on
+    /// it; `None` when that session has ended since.
     pub(super) fn follow_transaction(
         &mut self,
         tab: TabId,
         script: &Script,
         ok: bool,
-        lost: bool,
-        in_transaction: Option<bool>,
+        session: Option<(bool, Option<bool>)>,
     ) {
         let Some(t) = self.tab(tab) else {
             return;
@@ -152,6 +153,12 @@ impl App {
             return;
         };
         let TabKind::Sql(s) = &mut t.kind else {
+            return;
+        };
+        s.tables_changed |= script.changes_tables();
+        // `end_transactions_of` has seen to the rest.
+        let Some((lost, in_transaction)) = session else {
+            self.reload_changed_names(tab);
             return;
         };
         let began = std::mem::take(&mut s.began);
@@ -167,7 +174,6 @@ impl App {
                 in_transaction,
             })
         };
-        s.tables_changed |= script.changes_tables();
         self.reload_changed_names(tab);
         if lost && was_open {
             self.log(format!(
@@ -215,6 +221,7 @@ impl App {
 
     /// The connection's sessions are gone, and their transactions with them.
     pub(super) fn end_transactions_of(&mut self, conn: ConnId) {
+        *self.sessions_ended.entry(conn).or_default() += 1;
         for t in self.tabs.iter_mut().filter(|t| t.conn == conn) {
             if let TabKind::Sql(s) = &mut t.kind {
                 s.tx.end();

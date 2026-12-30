@@ -235,6 +235,15 @@ pub enum Message {
     ExportAnswered {
         /// What stops it.
         stop: Arc<AtomicBool>,
+        /// As in `RunAnswered`; `None` for loaded rows, which need no session.
+        sessions: Option<(ConnId, u64)>,
+        response: Response,
+    },
+    /// The answer to a run on a tab's session.
+    RunAnswered {
+        /// The connection, and how many times its sessions had ended when it
+        /// was asked.
+        sessions: (ConnId, u64),
         response: Response,
     },
     /// Do not wait for the exports that are still going on.

@@ -143,6 +143,9 @@ pub struct App {
     password_changes: HashMap<ConnId, u64>,
     /// How many times a connection got settings that need a new session.
     settings_changes: HashMap<ConnId, u64>,
+    /// How many times a connection's sessions ended. An answer to what was
+    /// asked before says nothing of the sessions there are now.
+    sessions_ended: HashMap<ConnId, u64>,
     pub confirm_run: Option<PendingRun>,
     /// The number of the last analysis of SQL that was asked for.
     analyses: u64,
@@ -259,6 +262,7 @@ impl App {
             lost_passwords: HashSet::new(),
             password_changes: HashMap::new(),
             settings_changes: HashMap::new(),
+            sessions_ended: HashMap::new(),
             confirm_run: None,
             analyses: 0,
             confirm_discard: None,
@@ -461,7 +465,12 @@ impl App {
             Message::OpenExport(tab) => self.open_export_dialog(tab),
             Message::Export(msg) => self.export_message(msg),
             Message::ExportLoadedTo(export) => self.export_loaded(export),
-            Message::ExportAnswered { stop, response } => self.export_answered(&stop, response),
+            Message::ExportAnswered {
+                stop,
+                sessions,
+                response,
+            } => self.export_answered(&stop, sessions, response),
+            Message::RunAnswered { sessions, response } => self.run_answered(sessions, response),
             Message::QuitAnyway => self.quit_anyway(),
             Message::PaneResized(e) => self.resize_panes(e),
             Message::Toggle(node) => self.on_toggle(node),

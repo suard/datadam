@@ -1,6 +1,7 @@
 //! What a run gave, summed up for the app: it does not go through the results
 //! itself.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datadam_core::domain::{OffUi, ResultSet, Rows};
@@ -16,6 +17,8 @@ pub struct Results {
     pub affected: u64,
     pub has_rows: bool,
     pub truncated: bool,
+    /// The databases that the columns come from, each once.
+    pub databases: Vec<String>,
     /// The rows that were there are still the first ones. `true` without
     /// `after`.
     pub goes_on: bool,
@@ -30,10 +33,18 @@ impl From<Vec<ResultSet>> for Results {
             affected: sets.iter().map(|s| s.affected_rows).sum(),
             has_rows: first.is_some(),
             truncated: sets.iter().any(|s| s.truncated),
+            databases: databases(&sets),
             goes_on: true,
             sets: sets.into_iter().map(Arc::new).collect(),
         }
     }
+}
+
+fn databases(sets: &[ResultSet]) -> Vec<String> {
+    let columns = sets.iter().flat_map(|s| &s.columns);
+    let mut seen = HashSet::new();
+    let found = columns.filter_map(|c| Some(&c.origin.as_ref()?.database));
+    found.filter(|d| seen.insert(*d)).cloned().collect()
 }
 
 impl Results {
@@ -45,7 +56,7 @@ impl Results {
 
 #[cfg(test)]
 mod tests {
-    use datadam_core::domain::{Cell, ColumnMeta};
+    use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin};
     use datadam_core::testing::with_off_ui;
 
     use super::*;
@@ -90,6 +101,28 @@ mod tests {
         assert_eq!(results.shown, 1);
         assert!(!results.has_rows && !results.truncated);
         assert_eq!(Results::from(vec![]).shown, 0);
+    }
+
+    #[test]
+    fn each_database_of_the_columns_is_named_once() {
+        let from = |database: Option<&str>| ColumnMeta {
+            name: "a".into(),
+            type_name: "TEXT".into(),
+            origin: database.map(|database| ColumnOrigin {
+                database: database.into(),
+                table: "t".into(),
+                column: "a".into(),
+            }),
+        };
+        let set = |databases: &[Option<&str>]| ResultSet {
+            columns: databases.iter().map(|d| from(*d)).collect(),
+            ..ResultSet::default()
+        };
+        let sets = vec![
+            set(&[Some("shop"), None, Some("shop")]),
+            set(&[Some("stock"), Some("shop")]),
+        ];
+        assert_eq!(Results::from(sets).databases, ["shop", "stock"]);
     }
 
     #[test]

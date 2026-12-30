@@ -84,7 +84,7 @@ first, and an update to this file.
    `Failure` with the lines of SQL to draw): finding the mistake splits all of the
    SQL, so `Failure::new` needs an `&OffUi`. An error that Datadam says itself
    has no place in the SQL: `Failure::plain` reads none of it, and the app may
-   make one. Of a text of the server the view draws at most 4,000 characters.
+   make one. Of a text of the server the error view draws at most 4,000 characters.
 6. **Only `main.rs` picks the adapters.** The worker receives them as
    `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
    holds no port. `DriverConnector` in the worker picks a database adapter by the

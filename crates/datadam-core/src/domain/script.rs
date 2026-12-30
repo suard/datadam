@@ -15,8 +15,114 @@ pub struct Script {
     text: Arc<str>,
     dialect: Dialect,
     statements: Vec<StatementFacts>,
+    transaction: TxSummary,
+    changes_tables: bool,
     can_read_again: bool,
     may_change_database: bool,
+}
+
+/// What all the statements together do to a transaction. The app asks that of
+/// a script of any length, so it is summed up here and not when asked.
+#[derive(Debug)]
+pub(crate) struct TxSummary {
+    /// The first statement that matters changes data, so a tab that commits by
+    /// hand starts a transaction before it.
+    pub begins: bool,
+    /// How many statements change data.
+    pub data_changes: usize,
+    /// What the script does when it runs in full: `[0]` without a transaction
+    /// open before it, `[1]` with one.
+    followed: [Followed; 2],
+    /// The first statement that commits implicitly.
+    pub implicit_commit: Option<usize>,
+    /// It has a `COMMIT` or `ROLLBACK`.
+    pub ends_one: bool,
+}
+
+/// A transaction after a script that ran in full.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Followed {
+    pub open: bool,
+    /// One was started or ended, so what was counted before is gone.
+    pub restarted: bool,
+    /// Statements that changed data in it, since `restarted`.
+    pub statements: usize,
+    /// The last statement that committed one that was open.
+    pub committed_by: Option<usize>,
+}
+
+impl TxSummary {
+    fn of(dialect: Dialect, statements: &[StatementFacts]) -> Self {
+        let effect = |which: fn(TxEffect) -> bool| {
+            statements.iter().position(|s| which(s.transaction_effect))
+        };
+        let first = statements.iter().find(|s| {
+            s.needs_transaction
+                || s.configures_transactions
+                || s.changes_data
+                || s.transaction_effect != TxEffect::None
+        });
+        Self {
+            begins: first.is_some_and(|s| {
+                s.needs_transaction
+                    || !s.configures_transactions && s.transaction_effect == TxEffect::None
+            }),
+            data_changes: statements.iter().filter(|s| s.changes_data).count(),
+            followed: [false, true].map(|open| Followed::of(dialect, statements, open)),
+            implicit_commit: effect(|e| e == TxEffect::ImplicitCommit),
+            ends_one: effect(|e| matches!(e, TxEffect::Commit | TxEffect::Rollback)).is_some(),
+        }
+    }
+
+    pub fn followed(&self, was_open: bool) -> Followed {
+        self.followed[usize::from(was_open)]
+    }
+}
+
+impl Followed {
+    /// Follows the script statement by statement.
+    fn of(dialect: Dialect, statements: &[StatementFacts], was_open: bool) -> Self {
+        let mut tx = Self {
+            open: was_open,
+            restarted: false,
+            statements: 0,
+            committed_by: None,
+        };
+        for (at, stmt) in statements.iter().enumerate() {
+            match stmt.transaction_effect {
+                // PostgreSQL only warns about a second BEGIN.
+                TxEffect::Begin if tx.open && dialect == Dialect::Postgres => {}
+                TxEffect::Begin => {
+                    // Starting a transaction commits the one that is open.
+                    if tx.open {
+                        tx.committed_by = Some(at);
+                    }
+                    tx.restart(true);
+                }
+                TxEffect::Commit | TxEffect::Rollback => tx.restart(false),
+                TxEffect::ImplicitCommit => {
+                    if tx.open {
+                        tx.committed_by = Some(at);
+                    }
+                    tx.restart(false);
+                }
+                // Refused inside a transaction, so none was open.
+                TxEffect::Standalone => {}
+                TxEffect::None => {
+                    if tx.open && stmt.changes_data {
+                        tx.statements += 1;
+                    }
+                }
+            }
+        }
+        tx
+    }
+
+    fn restart(&mut self, open: bool) {
+        self.open = open;
+        self.restarted = true;
+        self.statements = 0;
+    }
 }
 
 /// What the functions of the same name in [`sql`] say about one statement.
@@ -52,10 +158,13 @@ impl Script {
             }
         };
         let ranges = sql::split_statements(dialect, sql);
+        let statements: Vec<_> = ranges.into_iter().map(facts).collect();
         Self {
             text: sql.into(),
             dialect,
-            statements: ranges.into_iter().map(facts).collect(),
+            transaction: TxSummary::of(dialect, &statements),
+            changes_tables: statements.iter().any(|s| s.changes_tables),
+            statements,
             can_read_again: sql::can_read_again(dialect, sql),
             may_change_database: sql::may_change_database(sql),
         }
@@ -67,6 +176,8 @@ impl Script {
             text: "".into(),
             dialect,
             statements: Vec::new(),
+            transaction: TxSummary::of(dialect, &[]),
+            changes_tables: false,
             can_read_again: false,
             may_change_database: false,
         })
@@ -96,12 +207,16 @@ impl Script {
 
     /// Whether it can change which tables there are, or their columns.
     pub fn changes_tables(&self) -> bool {
-        self.statements.iter().any(|s| s.changes_tables)
+        self.changes_tables
     }
 
     /// Whether it is one query that can simply be asked again.
     pub(crate) fn can_read_again(&self) -> bool {
         self.can_read_again
+    }
+
+    pub(crate) fn transaction(&self) -> &TxSummary {
+        &self.transaction
     }
 
     pub(crate) fn dialect(&self) -> Dialect {

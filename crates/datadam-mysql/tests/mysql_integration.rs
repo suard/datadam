@@ -14,7 +14,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use datadam_core::domain::failure::explain;
+use datadam_core::domain::Script;
+use datadam_core::domain::failure::Failure;
 use datadam_core::domain::{
     Cell, ColumnOrigin, Dialect, EditValue, FirstRows, ForeignKey, ResultSet, RowEdit, RowKey,
     TableKind,
@@ -1442,7 +1443,9 @@ async fn mistakes_are_found_in_the_sql() {
             panic!("{sql}: {e:?}");
         };
         assert!(!e.message.contains("ERROR"), "{sql}: {e}");
-        let explained = explain(DriverKind::MySql.dialect(), sql, &e);
+        let script = off_ui(|off| Script::analyse(DriverKind::MySql.dialect(), sql, off));
+        let failure = off_ui(|off| Failure::new(script.into(), e.clone(), off));
+        let explained = failure.explained;
         let place = explained.place.clone().map(|place| &sql[place]);
         assert_eq!(place, Some(marked), "{sql}: {e}");
         let said = explained.tip.unwrap_or_default();

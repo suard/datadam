@@ -430,10 +430,11 @@ impl App {
         q.doing = Doing::Run;
         let goes_on = match result {
             Ok(results) => {
-                let selection = q.selection.filter(|_| results.goes_on);
-                q.set_results(results.sets);
+                let goes_on = results.goes_on;
+                let selection = q.selection.filter(|_| goes_on);
+                q.set_results(results);
                 q.selection = selection;
-                results.goes_on
+                goes_on
             }
             Err(failure) => {
                 let e = failure.said;

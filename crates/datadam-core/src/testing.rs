@@ -234,6 +234,10 @@ pub struct FakeDatabase {
     pub database_questions: Arc<Mutex<usize>>,
     /// When set, closing never ends, as with a server that stopped answering.
     pub close_hangs: Arc<AtomicBool>,
+    /// While set, `in_transaction` panics, as a bug in a driver would.
+    pub probe_panics: Arc<AtomicBool>,
+    /// While set, closing a session panics.
+    pub close_panics: Arc<AtomicBool>,
     /// The answers of `table_relations`.
     pub relations: Answers<TableRelations>,
     /// The answers of `fetch_referenced`.
@@ -280,6 +284,8 @@ impl FakeDatabase {
             current_database: Arc::new(Mutex::new(Ok(None))),
             database_questions: Arc::default(),
             close_hangs: Arc::default(),
+            probe_panics: Arc::default(),
+            close_panics: Arc::default(),
             relations: Arc::default(),
             referenced: Arc::default(),
             referring: Arc::default(),
@@ -445,6 +451,8 @@ impl Database for FakeDatabase {
             current_database: self.current_database.clone(),
             database_questions: self.database_questions.clone(),
             close_hangs: self.close_hangs.clone(),
+            probe_panics: self.probe_panics.clone(),
+            close_panics: self.close_panics.clone(),
         }))
     }
 }
@@ -460,6 +468,8 @@ struct FakeSession {
     current_database: Arc<Mutex<Result<Option<String>, DbError>>>,
     database_questions: Arc<Mutex<usize>>,
     close_hangs: Arc<AtomicBool>,
+    probe_panics: Arc<AtomicBool>,
+    close_panics: Arc<AtomicBool>,
 }
 
 async fn hang_if(hangs: &AtomicBool) {
@@ -539,6 +549,7 @@ impl Session for FakeSession {
     }
 
     async fn in_transaction(&self) -> Result<bool, DbError> {
+        assert!(!self.probe_panics.load(Ordering::SeqCst), "on purpose");
         if let Some(e) = self.probe_error.lock().unwrap().take() {
             return Err(e);
         }
@@ -552,6 +563,7 @@ impl Session for FakeSession {
 
     async fn close(&self) -> Result<(), DbError> {
         hang_if(&self.close_hangs).await;
+        assert!(!self.close_panics.load(Ordering::SeqCst), "on purpose");
         self.log("CLOSE")?;
         self.set_in_transaction(false);
         Ok(())

@@ -565,6 +565,10 @@ async fn with_keychain_password(
     Ok(cfg)
 }
 
+fn unreachable<T>(result: &Result<T, DbError>) -> bool {
+    matches!(result, Err(DbError::Unreachable(_)))
+}
+
 fn err(e: DbError) -> String {
     e.to_string()
 }
@@ -779,15 +783,11 @@ async fn row_lookup(db: Result<Arc<dyn Database>, String>, lookup: &Lookup) -> A
     }
 }
 
-/// Whether the session was lost in a run, which closes it, and whether a
-/// transaction is open on it now.
-async fn after_run<T>(
-    sessions: &SessionMap,
-    tab: TabId,
-    result: &Result<T, DbError>,
-) -> (bool, Option<bool>) {
+/// Whether the session was lost in a run that ended with the server
+/// `unreachable`, which closes it, and whether a transaction is open on it now.
+async fn after_run(sessions: &SessionMap, tab: TabId, unreachable: bool) -> (bool, Option<bool>) {
     let is_open = || sessions.lock().unwrap().open.contains_key(&tab);
-    if matches!(result, Err(DbError::Unreachable(_))) && is_open() {
+    if unreachable && is_open() {
         close_sessions(sessions, |t, _| t == tab).await;
         return (true, Some(false));
     }
@@ -1000,16 +1000,7 @@ async fn handle(req: Request, env: Env) -> Response {
                 Ok(Results::from(for_app(sets, &bin)))
             }
             .await;
-            let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
-            let session_database = session_database(
-                &conns,
-                &sessions,
-                (conn, tab),
-                database.as_deref(),
-                &sql,
-                result.is_ok(),
-            )
-            .await;
+            let (ok, unreachable) = (result.is_ok(), unreachable(&result));
             let result = match result {
                 Ok(results) => Ok(match after {
                     Some(old) => jobs::follow(old, results).await,
@@ -1017,6 +1008,18 @@ async fn handle(req: Request, env: Env) -> Response {
                 }),
                 Err(e) => Err(jobs::explain(sql.clone(), refused(e)).await),
             };
+            // Asked last: explaining takes a while, and the connection can
+            // close meanwhile.
+            let (lost_session, in_transaction) = after_run(&sessions, tab, unreachable).await;
+            let session_database = session_database(
+                &conns,
+                &sessions,
+                (conn, tab),
+                database.as_deref(),
+                &sql,
+                ok,
+            )
+            .await;
             Response::QueryDone {
                 tab,
                 sql,
@@ -1075,21 +1078,29 @@ async fn handle(req: Request, env: Env) -> Response {
                 export_all(&*s, &*exports, &job).await
             };
             // The app counts the exports that are out, also for quitting: there
-            // is an answer after a panic too.
-            let (result, (lost_session, in_transaction)) =
-                match AssertUnwindSafe(export).catch_unwind().await {
-                    Ok(result) => {
-                        let after = after_run(&sessions, tab, &result).await;
-                        (result, after)
-                    }
-                    Err(_) => {
-                        // Its session may be halfway through reading.
-                        let lost = sessions.lock().unwrap().open.contains_key(&tab);
-                        close_sessions(&sessions, |t, _| t == tab).await;
-                        let why = "Something went wrong in Datadam";
-                        (Err(DbError::Other(why.into())), (lost, Some(false)))
-                    }
-                };
+            // is an answer also when the driver panics, here or about the
+            // session afterwards.
+            let result = AssertUnwindSafe(export).catch_unwind().await.ok();
+            let open = sessions.lock().unwrap().open.contains_key(&tab);
+            let after = match &result {
+                Some(result) => {
+                    let after = after_run(&sessions, tab, unreachable(result));
+                    AssertUnwindSafe(after).catch_unwind().await.ok()
+                }
+                None => None,
+            };
+            let (lost_session, in_transaction) = match after {
+                Some(after) => after,
+                None => {
+                    // Its session may be halfway through reading. It is
+                    // forgotten before it is closed, which may panic too.
+                    let close = close_sessions(&sessions, |t, _| t == tab);
+                    let _ = AssertUnwindSafe(close).catch_unwind().await;
+                    (open, Some(false))
+                }
+            };
+            let result = result
+                .unwrap_or_else(|| Err(DbError::Other("Something went wrong in Datadam".into())));
             Response::Exported {
                 tab,
                 sql: job.sql,
@@ -1274,6 +1285,7 @@ mod tests {
     };
     use std::path::Path;
     use std::sync::atomic::Ordering;
+    use std::task::Poll;
     use std::time::Instant;
 
     /// An installer whose clean-up takes a while, and that refuses to begin
@@ -2025,6 +2037,95 @@ mod tests {
         assert_eq!(marked, ["FORM"]);
     }
 
+    /// Explaining an error takes a while for a long script, and the user can
+    /// disconnect meanwhile.
+    #[tokio::test]
+    async fn a_disconnect_during_the_explaining_leaves_no_session_to_tell_of() {
+        for reconnect in [false, true] {
+            let db = Arc::new(FakeDatabase::default());
+            let (worker, _, _) = worker(&db);
+            let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+            connect(&worker, &cfg).await;
+            worker.run(execute(cfg.id, 1, "BEGIN", false)).await;
+            *db.session_error.lock().unwrap() = Some(DbError::Query("no".into()));
+            let long = "SELECT 1; ".repeat(100_000);
+            let mut run = std::pin::pin!(worker.run(execute(cfg.id, 1, &long, false)));
+            let first = std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
+            assert!(first.is_pending(), "it explains");
+            worker.run(Request::Disconnect(cfg.id)).await;
+            if reconnect {
+                connect(&worker, &cfg).await;
+            }
+            let Response::QueryDone {
+                result: Err(_),
+                in_transaction,
+                session_database,
+                ..
+            } = run.await
+            else {
+                panic!("another answer");
+            };
+            assert_eq!(in_transaction, Some(false), "{reconnect}");
+            assert_eq!(session_database, Some(SessionDatabase::FromSettings));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_panics_after_an_export_still_gives_an_answer() {
+        for (probe, close) in [(true, false), (false, true), (true, true)] {
+            let db = Arc::new(FakeDatabase::default());
+            let exports = Arc::new(MemoryExports::default());
+            let (bad, good): (Arc<dyn ExportFiles>, Arc<dyn ExportFiles>) =
+                (Arc::new(Panicking), exports.clone());
+            let worker = Worker::new(Ports {
+                connector: Arc::new(FakeConnector::to(db.clone())),
+                // Closing only comes up after a panic or a lost session.
+                exports: if probe { good } else { bad },
+                ..ports()
+            });
+            let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+            connect(&worker, &cfg).await;
+            db.probe_panics.store(probe, Ordering::SeqCst);
+            db.close_panics.store(close, Ordering::SeqCst);
+            let Response::Exported {
+                result,
+                lost_session,
+                in_transaction,
+                ..
+            } = worker.run(export_all_of(cfg.id)).await
+            else {
+                panic!("another answer");
+            };
+            // What was written is said, also when asking about the session fails.
+            assert_eq!(result.is_ok(), probe, "{probe} {close}");
+            assert!(lost_session);
+            assert_eq!(in_transaction, Some(false));
+        }
+    }
+
+    fn export_all_of(conn: ConnId) -> Request {
+        let job = ExportJob {
+            sql: script(Dialect::MySql, "SELECT 1"),
+            database: None,
+            format: Format::Csv,
+            options: Options {
+                header: true,
+                null: "",
+                table: String::new(),
+                dialect: Dialect::MySql,
+            },
+            path: Some("t.csv".into()),
+            written: Arc::default(),
+        };
+        Request::ExportAll {
+            conn,
+            tab: 1,
+            job,
+            copy: None,
+            not_on_new: None,
+        }
+    }
+
     /// Export files that panic, as a bug would.
     struct Panicking;
 
@@ -2049,32 +2150,12 @@ mod tests {
         });
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
         connect(&worker, &cfg).await;
-        let job = ExportJob {
-            sql: script(Dialect::MySql, "SELECT 1"),
-            database: None,
-            format: Format::Csv,
-            options: Options {
-                header: true,
-                null: "",
-                table: String::new(),
-                dialect: Dialect::MySql,
-            },
-            path: Some("t.csv".into()),
-            written: Arc::default(),
-        };
-        let request = Request::ExportAll {
-            conn: cfg.id,
-            tab: 1,
-            job,
-            copy: None,
-            not_on_new: None,
-        };
         let Response::Exported {
             result,
             lost_session,
             in_transaction,
             ..
-        } = worker.run(request).await
+        } = worker.run(export_all_of(cfg.id)).await
         else {
             panic!("another answer");
         };

@@ -127,6 +127,7 @@ impl App {
         });
         Task::perform(answer, move |response| Message::ExportAnswered {
             stop: stop.clone(),
+            sessions: None,
             response,
         })
     }
@@ -136,6 +137,7 @@ impl App {
     pub(super) fn export_answered(
         &mut self,
         stop: &AtomicBool,
+        sessions: Option<(ConnId, u64)>,
         response: Response,
     ) -> Task<Message> {
         let stopped = stop.load(Ordering::Relaxed);
@@ -149,7 +151,9 @@ impl App {
                 lost_session,
                 in_transaction,
             } => {
-                self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
+                let current = sessions.is_some_and(|s| self.sessions_of(s.0) == s);
+                let session = current.then_some((lost_session, in_transaction));
+                self.follow_transaction(tab, &sql, result.is_ok(), session);
                 self.exported(tab, copy, result, stopped);
             }
             other => self.handle_response(other),
@@ -301,9 +305,11 @@ impl App {
             return Task::none();
         }
         let stop = self.exports.started();
+        let sessions = Some(self.sessions_of(conn));
         let answer = self.worker.run(request);
         Task::perform(answer, move |response| Message::ExportAnswered {
             stop: stop.clone(),
+            sessions,
             response,
         })
     }

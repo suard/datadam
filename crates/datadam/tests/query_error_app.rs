@@ -113,6 +113,7 @@ fn postgres_errors_are_read_as_postgres() {
 /// Longer than what is drawn of one text.
 fn long_error() -> ServerError {
     ServerError {
+        detail: Some("ö".repeat(10_000)),
         hint: Some("ü".repeat(10_000)),
         ..ServerError::from("é".repeat(10_000))
     }
@@ -122,12 +123,22 @@ fn long_error() -> ServerError {
 fn a_long_error_is_cut_on_screen() {
     let window = failed(DriverKind::MySql, "SELECT 1", long_error());
     let texts = window.texts();
-    for c in ["é", "ü"] {
-        let cut = format!("{}…", c.repeat(4_000));
-        assert!(texts.contains(&cut), "{c}");
-        // The log below has all of it.
-        assert!(!texts.contains(&c.repeat(10_000)), "{c}");
-    }
+    let cut = |c: &str| format!("{}…", c.repeat(4_000));
+    // Each on its own: a long message does not hide the detail.
+    let said = format!("{}\n{}", cut("é"), cut("ö"));
+    assert!(texts.contains(&said));
+    assert!(texts.contains(&cut("ü")));
+}
+
+#[test]
+fn a_message_and_a_detail_are_each_cut_on_their_own() {
+    let (message, detail) = ("é".repeat(2_500), "ö".repeat(2_500));
+    let e = ServerError {
+        detail: Some(detail.clone()),
+        ..ServerError::from(message.as_str())
+    };
+    let window = failed(DriverKind::MySql, "SELECT 1", e);
+    assert!(window.texts().contains(&format!("{message}\n{detail}")));
 }
 
 #[test]
