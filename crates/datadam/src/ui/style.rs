@@ -481,6 +481,14 @@ pub fn grid_header(theme: &Theme) -> container::Style {
     }
 }
 
+/// The row numbers of a result grid, which the other columns scroll behind.
+pub fn grid_numbers(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(theme.palette().background)),
+        ..container::Style::default()
+    }
+}
+
 /// Every other row of a result grid.
 pub fn stripe(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();

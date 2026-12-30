@@ -4,16 +4,17 @@
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, column, container, mouse_area, row, scrollable, space, text, tooltip};
-use iced::{Element, Fill, Font, Length, font, mouse};
+use iced::{Alignment, Element, Fill, Font, Length, font, mouse};
 
 use crate::app::{Action, GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
+use crate::ui::frozen::frozen;
 use crate::ui::navigator::tip;
 use crate::ui::sort_icon::{self, sort_icon};
 use crate::ui::style;
 use crate::worker::TabId;
 use datadam_core::domain::export::Block;
 use datadam_core::domain::fk::ColumnLink;
-use datadam_core::domain::{Cell, ResultSet};
+use datadam_core::domain::{Cell, ColumnMeta, ResultSet};
 
 pub(crate) const ROW_HEIGHT: f32 = 24.0;
 /// Room kept free for the vertical scrollbar.
@@ -53,59 +54,61 @@ pub fn result_grid<'a>(
 
     let widths = column_widths(rs, font);
     // Header and stripes reach the right edge, even when the columns don't.
-    let total_width = (NUMBER_WIDTH + widths.iter().sum::<f32>()).max(available - SCROLLBAR_ROOM);
+    let cells_width = widths
+        .iter()
+        .sum::<f32>()
+        .max(available - SCROLLBAR_ROOM - NUMBER_WIDTH);
+    let sides: Vec<Alignment> = rs.columns.iter().map(side).collect();
 
-    let header = row(std::iter::once(grid_cell(
-        text("#").size(TEXT_SIZE).style(style::weak_text).into(),
-        NUMBER_WIDTH,
-    ))
-    .chain(
-        rs.columns
-            .iter()
-            .zip(&widths)
-            .enumerate()
-            .map(|(i, (col, &w))| {
-                let dir = sort.filter(|s| s.column == i).map(|s| s.descending);
-                let next = match dir {
-                    None => "ascending",
-                    Some(false) => "descending",
-                    Some(true) => "off",
-                };
-                let label = row![
-                    // A long name ends before the icon.
-                    container(
-                        text(&col.name)
-                            .size(TEXT_SIZE)
-                            .font(style::BOLD)
-                            .wrapping(Wrapping::None),
-                    )
-                    .width(Fill)
-                    .clip(true),
-                    sort_icon(dir),
-                ]
-                .spacing(SORT_ICON_GAP);
-                tooltip(
-                    mouse_area(grid_cell(label.into(), w))
-                        .on_press(Message::SortColumn(tab, i))
-                        .interaction(mouse::Interaction::Pointer),
-                    tip(format!(
-                        "{}\n{}\nClick to sort {next}",
-                        col.name, col.type_name
-                    )),
-                    tooltip::Position::Bottom,
+    let sign = text("#").size(TEXT_SIZE).style(style::weak_text);
+    let sign = container(grid_cell(sign.into(), NUMBER_WIDTH, Alignment::Center))
+        .style(style::grid_header);
+    let header = row(rs
+        .columns
+        .iter()
+        .zip(&widths)
+        .enumerate()
+        .map(|(i, (col, &w))| {
+            let dir = sort.filter(|s| s.column == i).map(|s| s.descending);
+            let next = match dir {
+                None => "ascending",
+                Some(false) => "descending",
+                Some(true) => "off",
+            };
+            let label = row![
+                // A long name ends before the icon.
+                container(
+                    text(&col.name)
+                        .size(TEXT_SIZE)
+                        .font(style::BOLD)
+                        .wrapping(Wrapping::None),
                 )
-                .into()
-            }),
-    ));
-    let header = scrollable(
-        container(header)
-            .style(style::grid_header)
-            .width(total_width),
-    )
-    .id(grid_header_id(tab))
-    .direction(Direction::Horizontal(Scrollbar::hidden()))
-    .on_scroll(move |viewport| Message::GridHeaderScrolled(tab, viewport.absolute_offset().x))
-    .width(Fill);
+                .width(Fill)
+                .align_x(sides[i])
+                .clip(true),
+                sort_icon(dir),
+            ]
+            .spacing(SORT_ICON_GAP);
+            tooltip(
+                mouse_area(grid_cell(label.into(), w, Alignment::Start))
+                    .on_press(Message::SortColumn(tab, i))
+                    .interaction(mouse::Interaction::Pointer),
+                tip(format!(
+                    "{}\n{}\nClick to sort {next}",
+                    col.name, col.type_name
+                )),
+                tooltip::Position::Bottom,
+            )
+            .into()
+        }));
+    let header = container(header)
+        .style(style::grid_header)
+        .width(cells_width);
+    let header = scrollable(frozen(sign, header))
+        .id(grid_header_id(tab))
+        .direction(Direction::Horizontal(Scrollbar::hidden()))
+        .on_scroll(move |viewport| Message::GridHeaderScrolled(tab, viewport.absolute_offset().x))
+        .width(Fill);
 
     // Virtual scrolling: spacers stand in for the rows outside the viewport.
     let total = rs.rows.len();
@@ -119,9 +122,11 @@ pub fn result_grid<'a>(
         .min(total);
     let last = (first + (viewport / ROW_HEIGHT) as usize + 2 * OVERSCAN).min(total);
 
-    let mut body = Column::new()
-        .width(total_width)
-        .push(space().height(first as f32 * ROW_HEIGHT));
+    let above = first as f32 * ROW_HEIGHT;
+    let mut numbers = Column::new()
+        .width(NUMBER_WIDTH)
+        .push(space().height(above));
+    let mut body = Column::new().width(cells_width).push(space().height(above));
     for (idx, cells) in rs.rows[first..last].iter().enumerate() {
         let idx = first + idx;
         let number = mouse_area(grid_cell(
@@ -131,27 +136,34 @@ pub fn result_grid<'a>(
                 .style(style::weak_text)
                 .into(),
             NUMBER_WIDTH,
+            Alignment::Center,
         ))
         .on_press(Message::RowPress { tab, row: idx })
         .interaction(mouse::Interaction::Pointer);
-        let line =
-            row(
-                std::iter::once(number.into()).chain(cells.iter().zip(&widths).enumerate().map(
-                    |(col, (cell, &w))| {
-                        let selected = selection.as_ref().is_some_and(|b| b.contains(idx, col));
-                        let linked = links.get(col).is_some_and(Option::is_some);
-                        cell_view(tab, idx, col, cell, w, font, editable, selected, linked)
-                    },
-                )),
-            );
-        let line = container(line).width(total_width);
-        body = body.push(if idx % 2 == 1 {
-            line.style(style::stripe)
+        let line = row(cells
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(col, (cell, &w))| {
+                let selected = selection.as_ref().is_some_and(|b| b.contains(idx, col));
+                let linked = links.get(col).is_some_and(Option::is_some);
+                cell_view(
+                    tab, idx, col, cell, w, sides[col], font, editable, selected, linked,
+                )
+            }));
+        let number = container(number);
+        let line = container(line).width(cells_width);
+        let (number, line) = if idx % 2 == 1 {
+            (number.style(style::stripe), line.style(style::stripe))
         } else {
-            line
-        });
+            (number, line)
+        };
+        numbers = numbers.push(number);
+        body = body.push(line);
     }
-    body = body.push(space().height((total - last) as f32 * ROW_HEIGHT));
+    let below = (total - last) as f32 * ROW_HEIGHT;
+    let numbers = container(numbers.push(space().height(below))).style(style::grid_numbers);
+    let body = frozen(numbers, body.push(space().height(below)));
 
     let body = scrollable(body)
         .id(grid_body_id(tab))
@@ -166,8 +178,19 @@ pub fn result_grid<'a>(
     column![header, body].into()
 }
 
-fn grid_cell(content: Element<'_, Message>, width: f32) -> Element<'_, Message> {
+/// Numbers at the right, so that their digits line up; the rest at the left.
+fn side(column: &ColumnMeta) -> Alignment {
+    if column.is_numeric() {
+        Alignment::End
+    } else {
+        Alignment::Start
+    }
+}
+
+/// Content that does not fit starts at the left on every `side`.
+fn grid_cell(content: Element<'_, Message>, width: f32, side: Alignment) -> Element<'_, Message> {
     container(content)
+        .align_x(side)
         .width(Length::Fixed(width))
         .height(ROW_HEIGHT)
         .padding([3, 6])
@@ -227,6 +250,7 @@ fn cell_view(
     col: usize,
     cell: &Cell,
     width: f32,
+    side: Alignment,
     font: Font,
     editable: bool,
     selected: bool,
@@ -245,7 +269,7 @@ fn cell_view(
     // A foreign key value gets a ↗ that shows the row it refers to.
     let content = if linked && matches!(cell, Cell::Text(_)) {
         row![
-            container(content).width(Fill).clip(true),
+            container(content).width(Fill).align_x(side).clip(true),
             mouse_area(text("↗").size(TEXT_SIZE).style(style::accent_text))
                 .on_press(Message::PeekCell { tab, row, col })
                 .interaction(mouse::Interaction::Pointer),
@@ -255,7 +279,7 @@ fn cell_view(
     } else {
         content
     };
-    let content = grid_cell(content, width);
+    let content = grid_cell(content, width, side);
     let content: Element<'_, Message> = if selected {
         container(content).style(style::selected_cell).into()
     } else {

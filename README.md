@@ -165,7 +165,8 @@ page, put it in Applications, and do step 3 as well.
   exactly), data and index size, next auto increment, engine, collation and dates, as far as
   the server keeps them. The data viewer shows the estimate next to the number of loaded rows.
 - **Result grid** with virtual scrolling, NULL display, BLOB preview and copying
-  (cell, row or everything as TSV).
+  (cell, row or everything as TSV). Numbers are at the right and other values at the left; the
+  row numbers stay in view when you scroll to the right.
 - **Select cells like a spreadsheet**: click, drag or Shift+click a block; click a row number
   for the whole row; Cmd/Ctrl+A selects everything, Esc clears it. Cmd/Ctrl+C copies the
   selection as TSV (pastes into Excel or Numbers).
