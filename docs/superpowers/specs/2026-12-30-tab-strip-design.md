@@ -18,8 +18,9 @@ in PhpStorm.
 - A fade of 24 px at an end behind which there are more tabs.
 - Tabs that are not active have no border. The active one looks as before.
 - The mouse wheel scrolls the tabs, without Shift.
-- The active tab scrolls into view when it becomes active or wider, or when the strip gets another
-  width; not otherwise, so the user can scroll away from it.
+- The active tab scrolls into view when it becomes active or wider, when the strip gets another
+  width, or when the user opens it again. It stays in view when tabs before it close. Not otherwise,
+  so the user can scroll away from it.
 - 4 px between the tabs, and no extra space below them.
 - The ✕ of a tab that is not active is muted until the mouse is over the tab.
   Under the mouse its button is darker than the tab, on every tab.

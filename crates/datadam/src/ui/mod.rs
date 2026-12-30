@@ -213,7 +213,11 @@ fn center_pane(app: &App) -> Element<'_, Message> {
     });
     let active = app.active_tab.and_then(|id| {
         let at = app.tabs.iter().position(|t| t.id == id)?;
-        Some((at, id))
+        Some(tab_strip::Active {
+            at,
+            id,
+            shown: app.tab_shown,
+        })
     });
     let tab_bar = tab_strip::tab_strip(tabs.collect(), active, app.motion.enabled);
 

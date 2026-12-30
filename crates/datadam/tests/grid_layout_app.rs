@@ -9,6 +9,7 @@ use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, Resul
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::{Point, Rectangle, Size, Theme};
 use iced_test::futures::futures::executor::block_on;
+use iced_test::selector::Candidate;
 use window::Window;
 
 /// Wide enough for the row numbers.
@@ -193,4 +194,75 @@ fn a_click_on_a_row_number_in_a_scrolled_grid_selects_the_row() {
     window.click_at(Point::new(column.center_x(), column.y + ROW_HEIGHT / 2.0));
     let sorts = |m: &Message| matches!(m, Message::SortColumn(..));
     assert!(!window.sent.iter().any(sorts), "{:?}", window.sent);
+}
+
+/// The rows of the grid in the window, and how large everything in them is.
+fn grid(window: &mut Window, tab: u64) -> (Rectangle, Size) {
+    let mut found = None;
+    let wanted = grid_body_id(tab);
+    window.select(|candidate: Candidate<'_>| {
+        if let Candidate::Scrollable {
+            id,
+            bounds,
+            content_bounds,
+            ..
+        } = candidate
+            && id == Some(&wanted)
+        {
+            found = Some((bounds, content_bounds.size()));
+        }
+        None
+    });
+    found.expect("a grid")
+}
+
+/// The width of a scrollbar of iced.
+const SCROLLBAR: f32 = 10.0;
+
+#[test]
+fn the_last_column_can_be_scrolled_clear_of_the_scrollbar() {
+    let names: Vec<String> = (0..20).map(|i| format!("column_{i}")).collect();
+    let mut columns: Vec<_> = names.iter().map(|n| (n.as_str(), "VAR_STRING")).collect();
+    columns.push(("note", "VAR_STRING"));
+    columns.push(("amount", "LONGLONG"));
+    let row = |i: usize| {
+        let mut cells = vec![text("WWWWWWWW"); 20];
+        cells.extend([text(&format!("n{i}")), text(&(126_000 + i).to_string())]);
+        cells
+    };
+    let (mut window, tab) = window(&columns, (0..300).map(row).collect());
+    let (bounds, content) = grid(&mut window, tab);
+    assert!(content.width > bounds.width && content.height > bounds.height);
+    scroll_right(&mut window, tab, 1.0e6);
+
+    let value = window.visible("126003").expect("the last column");
+    assert!(value.width > 40.0, "all of its digits: {value:?}");
+    let clear = right(bounds) - SCROLLBAR;
+    assert!(right(value) <= clear, "{value:?} ends before {clear}");
+    // Not farther than needed, and the header goes along.
+    assert!(right(value) > clear - 20.0, "{value:?}");
+    let (name, cell) = (window.visible("note"), window.visible("n3"));
+    assert_eq!(name.map(|r| r.x), cell.map(|r| r.x));
+}
+
+#[test]
+fn columns_that_fit_do_not_scroll() {
+    let columns = [("a", "VAR_STRING"), ("b", "VAR_STRING"), ("c", "LONGLONG")];
+    let rows = vec![vec![text(&"x".repeat(30)), text(&"y".repeat(30)), text("4711")]; 100];
+    let (mut window, tab) = window(&columns, rows);
+    let (bounds, _) = grid(&mut window, tab);
+    let value = window.visible("4711").expect("the last column");
+    let columns = right(value) + PADDING - bounds.x;
+    // Windows in which they fit easily, just, and not anymore.
+    let mut seen = [false; 2];
+    for width in 900..1100 {
+        window.size.width = width as f32;
+        let (bounds, content) = grid(&mut window, tab);
+        let room = bounds.width - columns;
+        // Next to the vertical scrollbar.
+        let scrolls = content.width > bounds.width + 0.01;
+        assert_eq!(scrolls, room < 14.0 - 0.01, "with {room} beside them");
+        seen[usize::from(scrolls)] = true;
+    }
+    assert_eq!(seen, [true; 2]);
 }

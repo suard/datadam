@@ -184,9 +184,35 @@ impl App {
                 animations: self.motion.enabled,
             },
         };
-        if let Err(e) = self.settings_store.save(&settings) {
-            self.log(format!("Saving the settings failed: {e}"));
+        match self.settings_store.save(&settings) {
+            Ok(None) => {}
+            Ok(Some(kept)) => {
+                self.log(format!(
+                    "The settings that could not be read are kept as {kept}"
+                ));
+            }
+            Err(e) => self.log(format!("Saving the settings failed: {e}")),
         }
+    }
+
+    /// Once, at the start.
+    pub(super) fn say_settings_problem(&mut self, problem: &SettingsProblem) {
+        let (title, body) = match problem {
+            SettingsProblem::Unreadable(why) => {
+                self.log(format!("The settings could not be read: {why}"));
+                let body = "Datadam starts with the standard settings, also for updates. Once you \
+                            change one, your old file is kept under another name in the same \
+                            folder.";
+                ("Your settings could not be read", body.to_string())
+            }
+            SettingsProblem::Values(names) => {
+                let names = names.join(", ");
+                let body = format!("Datadam uses the standard value for: {names}.");
+                self.log(format!("Not understood in the settings: {names}"));
+                ("Not all settings could be read", body)
+            }
+        };
+        self.toast(ToastKind::Error, title, body);
     }
 
     /// The font of a result.

@@ -9,9 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::domain::{
-    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, FirstRows, ForeignKey, PeekRow, Progress,
-    ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableColumn,
-    TableInfo, TableProps, TableRelations, TableStructure, Version,
+    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, FirstRows, ForeignKey, FoundSettings,
+    PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings,
+    TableColumn, TableInfo, TableProps, TableRelations, TableStructure, Version,
 };
 use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
 
@@ -280,10 +280,12 @@ pub trait ExportFile: Send {
 /// Where the user's settings live. It is a small local file, so the app calls
 /// this directly.
 pub trait SettingsStore: Send + Sync {
-    /// The saved settings; the defaults when there are none or they can't be
+    /// The saved settings, with the default for what is not there or can't be
     /// read.
-    fn load(&self) -> Settings;
-    fn save(&self, settings: &Settings) -> Result<(), ConfigError>;
+    fn load(&self) -> FoundSettings;
+    /// Settings that could not be read are not lost: the answer is where they
+    /// are now.
+    fn save(&self, settings: &Settings) -> Result<Option<String>, ConfigError>;
 }
 
 /// The adapters the app runs with.

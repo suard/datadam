@@ -174,7 +174,7 @@ impl App {
         });
         if let Some(t) = existing {
             let id = t.id;
-            self.active_tab = Some(id);
+            self.show_tab(id);
             if let Some(filter) = filter {
                 self.load_with(id, |d| d.filter.set(&filter));
             }

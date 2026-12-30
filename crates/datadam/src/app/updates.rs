@@ -57,7 +57,7 @@ pub struct Updates {
 /// window from opening.
 pub fn before_start(ports: &Ports) -> Option<UpdateMessage> {
     let installer = &*ports.installer;
-    let settings = ports.settings.load().updates;
+    let settings = ports.settings.load().settings.updates;
     let step = caught(|| at_start(installer, &settings, version())).unwrap_or_else(|| {
         // As after any other failure: not again at every start.
         let _ = caught(|| installer.clean_up());
