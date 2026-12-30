@@ -29,6 +29,7 @@ pub mod row_editor;
 mod row_field;
 pub mod row_graph;
 pub mod scroll_at;
+pub mod shaped_words;
 pub mod sort_icon;
 pub mod style;
 pub mod tab_strip;

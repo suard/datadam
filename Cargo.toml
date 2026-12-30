@@ -21,6 +21,8 @@ anyhow = "1.0.105"
 async-trait = "0.1.92"
 base64 = "0.22"
 bytes = "1.11"
+# The version that iced uses, to turn on a feature that iced leaves off.
+cosmic-text = { version = "0.15", features = ["shape-run-cache"] }
 deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
 directories = "6.0.0"
 flate2 = "1.1"

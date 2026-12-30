@@ -9,6 +9,9 @@ datadam-infra.workspace = true
 datadam-mysql.workspace = true
 datadam-postgres.workspace = true
 datadam-worker.workspace = true
+# Only for its feature: without it the font of every emoji in view is looked up
+# again each time a grid scrolls. See `ui::shaped_words`.
+cosmic-text.workspace = true
 iced.workspace = true
 jiff.workspace = true
 rfd.workspace = true
