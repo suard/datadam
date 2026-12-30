@@ -166,6 +166,8 @@ impl App {
                 table,
                 filter: filter.unwrap_or_default(),
                 loaded_filter: String::new(),
+                loaded_order_by: String::new(),
+                loaded_limit: String::new(),
                 order_by: String::new(),
                 sort: None,
                 limit: DEFAULT_DATA_LIMIT.to_string(),
@@ -180,7 +182,8 @@ impl App {
     /// is not there or can be from another server: rows are changed by the key
     /// that it gives.
     pub(super) fn reload_data(&mut self, tab: TabId) {
-        self.load_data(tab, Doing::Run);
+        let sorts = self.data_tab(tab).is_some_and(DataTab::only_order_changed);
+        self.load_data(tab, if sorts { Doing::Sort } else { Doing::Run });
     }
 
     /// Like [`Self::reload_data`]; `doing` tells whether the rows that are
@@ -217,6 +220,8 @@ impl App {
         d.query.start();
         d.query.doing = doing;
         d.loaded_filter = d.filter.clone();
+        d.loaded_order_by = d.order_by.clone();
+        d.loaded_limit = d.limit.clone();
         let rows = Request::SelectTable {
             conn,
             tab,

@@ -241,3 +241,42 @@ fn a_refresh_still_shows_that_it_runs() {
     let _ = window.app.update(Message::Do(Action::ReloadData(tab)));
     assert!(window.shows(WORKING));
 }
+
+/// Typed in the field above the grid, instead of a click on a header.
+#[test]
+fn the_rows_stay_when_another_order_is_typed() {
+    let (mut window, tab) = window();
+    let reload = || Message::Do(Action::ReloadData(tab));
+    let _ = window.app.update(Message::OrderBy(tab, "id DESC".into()));
+    let _ = window.app.update(reload());
+    assert!(data(&window, tab).query.running);
+    assert!(!window.shows(WORKING) && window.shows("old value 0 0"));
+    let _ = window.app.update(answer(tab, Ok(rows("new"))));
+    assert!(data(&window, tab).query.finished.is_none(), "no animation");
+
+    // The same order again is a refresh.
+    let _ = window.app.update(reload());
+    assert!(window.shows(WORKING));
+    let _ = window.app.update(answer(tab, Ok(rows("new"))));
+
+    // With another filter or limit these are other rows.
+    for other in [
+        Message::Filter(tab, "id > 10".into()),
+        Message::Limit(tab, "50".into()),
+    ] {
+        let order = format!("{} ASC", data(&window, tab).order_by);
+        let _ = window.app.update(Message::OrderBy(tab, order));
+        let _ = window.app.update(other);
+        let _ = window.app.update(reload());
+        assert!(window.shows(WORKING));
+        let _ = window.app.update(answer(tab, Ok(rows("new"))));
+    }
+
+    // After a mistake there are no rows to keep.
+    let _ = window.app.update(Message::OrderBy(tab, "idd".into()));
+    let _ = window.app.update(reload());
+    let _ = window.app.update(answer(tab, Err("no such column".into())));
+    let _ = window.app.update(Message::OrderBy(tab, "id".into()));
+    let _ = window.app.update(reload());
+    assert!(window.shows(WORKING));
+}

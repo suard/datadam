@@ -412,6 +412,9 @@ pub struct DataTab {
     pub filter: String,
     /// The filter of the last load; `filter` may have been typed in since.
     pub(super) loaded_filter: String,
+    /// The same for `order_by` and `limit`.
+    pub(super) loaded_order_by: String,
+    pub(super) loaded_limit: String,
     pub order_by: String,
     /// Column (by name) and direction picked by clicking a header; `None` when
     /// ORDER BY was typed by hand or is empty.
@@ -449,6 +452,15 @@ impl DataTab {
 
     pub fn editable(&self) -> bool {
         self.key_columns().is_ok()
+    }
+
+    /// Whether a load now gives the rows that are shown in another order, as
+    /// far as the fields above them tell.
+    pub(super) fn only_order_changed(&self) -> bool {
+        self.query.selected_result().is_some()
+            && self.order_by != self.loaded_order_by
+            && self.filter == self.loaded_filter
+            && self.limit == self.loaded_limit
     }
 
     /// The primary key of a shown row.
