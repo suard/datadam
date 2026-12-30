@@ -28,6 +28,8 @@ pub struct Exported {
     pub path: Option<PathBuf>,
     /// For the clipboard.
     pub text: String,
+    /// The number of characters of `text`.
+    pub chars: usize,
 }
 
 enum Target {
@@ -97,6 +99,7 @@ pub async fn export_all(
     Ok(Exported {
         rows: job.written.load(Ordering::Relaxed),
         path: job.path.clone(),
+        chars: text.chars().count(),
         text,
     })
 }
@@ -144,7 +147,7 @@ mod tests {
         let mut db = FakeDatabase::default();
         db.result = ResultSet {
             columns: vec![id],
-            rows: vec![vec![Cell::Text("1".into())], vec![Cell::Text("2".into())]].into(),
+            rows: vec![vec![Cell::Text("é".into())], vec![Cell::Text("2".into())]].into(),
             ..ResultSet::default()
         };
         db
@@ -156,6 +159,8 @@ mod tests {
         let session = now(db.open_session()).unwrap();
         let copied = now(export_all(&*session, &files, &job(None))).unwrap();
         assert_eq!((copied.rows, copied.path), (2, None));
+        assert_eq!(copied.text, "id\né\n2\n");
+        assert_eq!(copied.chars, 7);
         assert!(files.saved.lock().unwrap().is_empty());
 
         let saved = now(export_all(&*session, &files, &job(Some("t.csv")))).unwrap();

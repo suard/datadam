@@ -5,7 +5,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
-use super::Cell;
+use super::{Bin, Cell};
 
 /// Proof of not being on the UI thread: going through all rows of a result
 /// needs one, as there can be a million. Only [`off_ui`] makes it.
@@ -41,6 +41,15 @@ struct Data {
     widest: OnceLock<Vec<usize>>,
     /// Per column, whether a value in it is binary.
     binary: Vec<bool>,
+    bin: OnceLock<Bin>,
+}
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        if let Some(bin) = self.bin.get() {
+            bin.free(std::mem::take(&mut self.rows));
+        }
+    }
 }
 
 /// Sort on one result column.
@@ -70,6 +79,7 @@ impl From<Vec<Vec<Cell>>> for Rows {
             rows,
             widest: OnceLock::new(),
             binary,
+            bin: OnceLock::new(),
         };
         Self {
             data: Arc::new(data),
@@ -89,6 +99,12 @@ impl fmt::Debug for Rows {
 }
 
 impl Rows {
+    /// Has the rows freed through `bin` once nobody uses them any more, neither
+    /// here nor in a clone or another order.
+    pub fn free_on(&mut self, bin: &Bin) {
+        self.data.bin.get_or_init(|| bin.clone());
+    }
+
     pub fn len(&self) -> usize {
         self.data.rows.len()
     }

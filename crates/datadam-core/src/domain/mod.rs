@@ -1,6 +1,7 @@
 //! The domain: plain data and pure rules. Nothing in here talks to the outside
 //! world (no UI, no database driver, no keychain, no file system).
 
+mod bin;
 pub mod connection;
 pub mod dialect;
 pub mod edit;
@@ -16,6 +17,7 @@ pub mod schema;
 pub mod sql;
 pub mod update;
 
+pub use bin::Bin;
 pub use connection::*;
 pub use dialect::Dialect;
 pub use edit::{EditValue, RowEdit, RowKey};

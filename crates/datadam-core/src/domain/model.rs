@@ -1,10 +1,10 @@
 //! Data the database port returns: result sets, cells, schema details.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::{DriverKind, Rows};
+use super::{Bin, DriverKind, Rows};
 
 /// One row read on its own: its columns and values.
 pub type PeekRow = (Vec<ColumnMeta>, Vec<Cell>);
@@ -101,6 +101,7 @@ impl ResultSet {
 pub struct FirstRows {
     set: Mutex<Option<ResultSet>>,
     offered: AtomicBool,
+    bin: OnceLock<Bin>,
 }
 
 impl FirstRows {
@@ -108,6 +109,11 @@ impl FirstRows {
     pub const COUNT: usize = 200;
     /// A server that finds a row now and then: show what is there by now.
     const LONG: Duration = Duration::from_millis(500);
+
+    /// Has the rows that are offered freed through `bin`: see [`Rows::free_on`].
+    pub fn free_on(&self, bin: &Bin) {
+        self.bin.get_or_init(|| bin.clone());
+    }
 
     /// For every row that came in, with all rows of its result so far. `since`
     /// is when the run started.
@@ -118,7 +124,10 @@ impl FirstRows {
         let long = || !self.offered.load(Ordering::Relaxed) && since.elapsed() >= Self::LONG;
         if rows.len() == Self::COUNT || long() {
             self.offered.store(true, Ordering::Relaxed);
-            let rows = Rows::from(rows.to_vec());
+            let mut rows = Rows::from(rows.to_vec());
+            if let Some(bin) = self.bin.get() {
+                rows.free_on(bin);
+            }
             // Here, and not on the thread that shows them.
             rows.widest();
             *self.set.lock().unwrap() = Some(ResultSet {

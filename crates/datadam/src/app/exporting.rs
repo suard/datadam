@@ -1,61 +1,24 @@
-//! Exporting a result: the export dialog, saving the file, and copying rows.
+//! Exporting a result: the export dialog, saving to a file, and copying rows.
 //! The text of a big result takes a while, so it is never made here: the
-//! worker makes what is copied, and a file is written on a thread of its own.
+//! worker makes it, and writes the files.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::ui::format::thousands;
-use datadam_core::domain::off_ui;
 
-/// What to save. Shares the rows, so they stay as they were when the user
-/// asked for it, whatever the tab shows by the time it is written.
-pub(super) struct Export {
-    pub rs: Arc<ResultSet>,
-    pub block: Block,
-    pub format: export::Format,
-    pub options: export::Options,
-}
-
-impl Export {
-    /// Writes piece by piece: the whole text never has to be in memory.
-    #[allow(
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        reason = "the app still writes exported files itself, not the worker"
-    )]
-    fn write(&self, path: &Path) -> std::io::Result<()> {
-        let mut file = std::fs::File::create(path)?;
-        off_ui(|off| {
-            let sink = |piece: &str| file.write_all(piece.as_bytes());
-            export::export_to(&self.rs, &self.block, self.format, &self.options, sink, off)
-        })
-    }
-}
-
-/// Asks where to save an export and writes it there. `Ok(None)`: cancelled.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the app still saves an export on a thread of its own, not the worker"
-)]
-async fn save_export(export: Export, file_name: String) -> Result<Option<PathBuf>, String> {
-    let format = export.format;
-    let Some(file) = rfd::AsyncFileDialog::new()
-        .set_file_name(&file_name)
+/// Asks where to save an export. `None`: cancelled.
+fn ask_file(
+    file_name: &str,
+    format: export::Format,
+) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
+    // Opened here: macOS wants that on the main thread.
+    let file = rfd::AsyncFileDialog::new()
+        .set_file_name(file_name)
         .add_filter(format.label(), &[format.extension()])
-        .save_file()
-        .await
-    else {
-        return Ok(None);
-    };
-    let path = file.path().to_path_buf();
-    let target = path.clone();
-    tokio::task::spawn_blocking(move || export.write(&target))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Some(path))
+        .save_file();
+    async { Some(file.await?.path().to_path_buf()) }
 }
 
 impl App {
@@ -107,16 +70,98 @@ impl App {
                 self.start_whole_export(tab, file_name, format, options)
             }
             ExportAction::Save(file_name) => {
-                let export = Export {
-                    rs: rs.clone(),
+                let export = LoadedExport {
+                    result: rs.clone(),
                     block: dialog.block().clone(),
                     format: dialog.format,
                     options: dialog.options(),
+                    path: PathBuf::new(),
                 };
                 self.export_dialog = None;
-                Task::perform(save_export(export, file_name), Message::ExportSaved)
+                if self.refuses_export() {
+                    return Task::none();
+                }
+                let ask = ask_file(&file_name, export.format);
+                Task::perform(ask, move |path| {
+                    let export = path.map(|path| LoadedExport {
+                        path,
+                        ..export.clone()
+                    });
+                    Message::ExportLoadedTo(export.map(Box::new))
+                })
             }
         }
+    }
+
+    /// Whether it is too late to start an export to a file. Says so.
+    fn refuses_export(&mut self) -> bool {
+        let closing = self.is_leaving();
+        if closing {
+            let why = "Datadam is about to close.";
+            self.toast(ToastKind::Error, "Nothing was exported", why);
+        }
+        closing
+    }
+
+    /// Writes loaded rows to the file that was chosen.
+    pub(super) fn export_loaded(&mut self, export: Option<Box<LoadedExport>>) -> Task<Message> {
+        let Some(export) = export.filter(|_| !self.refuses_export()) else {
+            return Task::none();
+        };
+        let LoadedExport {
+            result,
+            block,
+            format,
+            options,
+            path,
+        } = *export;
+        self.log(format!("Exporting to {}", path.display()));
+        let stop = self.exports.started();
+        let answer = self.worker.run(Request::ExportLoaded {
+            result,
+            block,
+            format,
+            options,
+            path,
+            stop: stop.clone(),
+        });
+        Task::perform(answer, move |response| Message::ExportAnswered {
+            stop: stop.clone(),
+            response,
+        })
+    }
+
+    /// One that the user did not want to wait for is not heard of again, unless
+    /// it was done already.
+    pub(super) fn export_answered(
+        &mut self,
+        stop: &AtomicBool,
+        response: Response,
+    ) -> Task<Message> {
+        if stop.load(Ordering::Relaxed) && matches!(response, Response::ExportedLoaded(Err(_))) {
+            self.exports.ended();
+            return self.go_on_leaving();
+        }
+        self.on_response(response)
+    }
+
+    pub(super) fn exported_loaded(&mut self, result: Result<PathBuf, String>) {
+        self.exports.ended();
+        match result {
+            Ok(path) => {
+                self.log(format!("Exported to {}", path.display()));
+                self.toast(ToastKind::Success, "Exported", path.display().to_string());
+            }
+            Err(e) => {
+                self.export_failed(e);
+                self.give_up_leaving();
+            }
+        }
+    }
+
+    fn export_failed(&mut self, e: String) {
+        self.log(format!("Export failed: {e}"));
+        self.toast(ToastKind::Error, "Export failed", e);
     }
 
     /// Copies a text once the worker has made it; `target` is the button that
@@ -186,15 +231,15 @@ impl App {
         let Some(file_name) = file_name else {
             return self.export_all(tab, Some(Box::new(job)));
         };
-        let ask = rfd::AsyncFileDialog::new()
-            .set_file_name(&file_name)
-            .add_filter(format.label(), &[format.extension()])
-            .save_file();
-        Task::perform(ask, move |file| Message::ExportTo {
+        if self.refuses_export() {
+            return Task::none();
+        }
+        let ask = ask_file(&file_name, format);
+        Task::perform(ask, move |path| Message::ExportTo {
             tab,
-            job: file.map(|file| {
+            job: path.map(|path| {
                 Box::new(ExportJob {
-                    path: Some(file.path().to_path_buf()),
+                    path: Some(path),
                     ..job.clone()
                 })
             }),
@@ -205,6 +250,10 @@ impl App {
         let Some(job) = job else {
             return Task::none();
         };
+        let to_file = job.path.is_some();
+        if to_file && self.refuses_export() {
+            return Task::none();
+        }
         // While the user chose a file the tab can have gone on.
         let query = self.tab(tab).and_then(|t| t.kind.query());
         let same = query
@@ -219,7 +268,10 @@ impl App {
             q.start_beside(Doing::Export(job.written.clone()));
         }
         // A file is no copy: what is being copied goes on.
-        let copy = job.path.is_none().then(|| self.next_copy(None));
+        let copy = (!to_file).then(|| self.next_copy(None));
+        if to_file {
+            self.exports.started();
+        }
         self.send(Request::ExportAll {
             conn,
             tab,
@@ -230,27 +282,34 @@ impl App {
         Task::none()
     }
 
+    /// The answer to [`Self::export_all`]; `copy` is `None` for a file.
     pub(super) fn exported(
         &mut self,
         tab: TabId,
         copy: Option<u64>,
         result: Result<Exported, String>,
-    ) -> Task<Message> {
+    ) {
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
             q.running = false;
             q.doing = Doing::Run;
+        }
+        let to_file = copy.is_none();
+        if to_file {
+            self.exports.ended();
         }
         match result {
             Ok(Exported {
                 rows,
                 path: None,
                 text,
+                chars,
             }) => {
                 // The user copied something else in the meantime.
                 if copy != Some(self.copies) {
-                    return Task::none();
+                    return;
                 }
-                self.write_copy(text, &format!("{} row(s)", thousands(rows)))
+                self.copied_to_clipboard(&format!("{} row(s)", thousands(rows)), chars);
+                self.tasks.push(iced::clipboard::write(text));
             }
             Ok(Exported {
                 rows,
@@ -261,28 +320,16 @@ impl App {
                 self.log(format!("Exported {rows} row(s) to {}", path.display()));
                 let body = format!("{rows} row(s) · {}", path.display());
                 self.toast(ToastKind::Success, "Exported", body);
-                Task::none()
             }
-            Err(e) => self.export_saved(Err(e)),
-        }
-    }
-
-    pub(super) fn export_saved(
-        &mut self,
-        result: Result<Option<PathBuf>, String>,
-    ) -> Task<Message> {
-        match result {
-            Ok(None) => {}
-            Ok(Some(path)) => {
-                self.log(format!("Exported to {}", path.display()));
-                self.toast(ToastKind::Success, "Exported", path.display().to_string());
-            }
+            // Quitting can be what it failed of.
+            Err(_) if to_file && self.exports.skipped() => {}
             Err(e) => {
-                self.log(format!("Export failed: {e}"));
-                self.toast(ToastKind::Error, "Export failed", e);
+                self.export_failed(e);
+                if to_file {
+                    self.give_up_leaving();
+                }
             }
         }
-        Task::none()
     }
 
     pub(super) fn open_export(&mut self, tab: TabId) {
@@ -317,67 +364,5 @@ impl App {
             return None;
         }
         Some((dialog, q.selected_result()?))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use datadam_core::domain::Cell;
-    use datadam_core::testing::with_off_ui;
-
-    fn export(rows: usize) -> Export {
-        let rs = ResultSet {
-            columns: vec![ColumnMeta {
-                name: "a".into(),
-                type_name: "TEXT".into(),
-                origin: None,
-            }],
-            rows: (0..rows)
-                .map(|i| vec![Cell::Text(format!("é \"{i}\""))])
-                .collect::<Vec<_>>()
-                .into(),
-            ..ResultSet::default()
-        };
-        Export {
-            block: Block::all(&rs),
-            rs: Arc::new(rs),
-            format: export::Format::Csv,
-            options: export::Options {
-                header: true,
-                null: "",
-                table: String::new(),
-                dialect: Dialect::MySql,
-            },
-        }
-    }
-
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "checks the file that was written"
-    )]
-    #[test]
-    fn a_saved_file_has_the_same_text_as_a_copy() {
-        let dir = std::env::temp_dir().join(format!("datadam-export-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.csv");
-        std::fs::write(&path, "x".repeat(10_000)).unwrap();
-        // The first replaces a longer file, the last is written by threads.
-        for rows in [0, 3, 120_000] {
-            let export = export(rows);
-            export.write(&path).unwrap();
-            let text = with_off_ui(|off| {
-                export::export(
-                    &export.rs,
-                    &export.block,
-                    export.format,
-                    &export.options,
-                    off,
-                )
-            });
-            assert!(std::fs::read_to_string(&path).unwrap() == text);
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(export(3).write(&path).is_err(), "the folder is gone");
     }
 }

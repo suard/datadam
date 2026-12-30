@@ -8,11 +8,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use datadam_core::domain::export::{Block, Format, Options};
 use datadam_core::domain::{
-    AppConfig, Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Rows, Schema,
+    AppConfig, Bin, Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Rows, Schema,
     ServerError, ServerInfo, Settings, Sort, TableInfo, TableProps, TableStructure,
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sql};
@@ -29,6 +32,7 @@ use datadam_core::usecase::update;
 
 use futures_util::future::join_all;
 
+use jobs::Loaded;
 use saving::Saving;
 
 mod connector;
@@ -88,8 +92,16 @@ pub enum Request {
         database: String,
         table: String,
     },
-    /// Runs SQL from a SQL tab on that tab's own session (opened on first
-    /// use); with `begin` a transaction is started first.
+    /// Writes loaded rows to a file. They are those of the request, whatever the
+    /// tab shows by then. Setting `stop` ends it with an error.
+    ExportLoaded {
+        result: Arc<ResultSet>,
+        block: Block,
+        format: Format,
+        options: Options,
+        path: PathBuf,
+        stop: Arc<AtomicBool>,
+    },
     /// Runs one query again and writes all its rows.
     ExportAll {
         conn: ConnId,
@@ -99,6 +111,8 @@ pub enum Request {
         copy: Option<u64>,
         not_on_new: Option<String>,
     },
+    /// Runs SQL from a SQL tab on that tab's own session (opened on first
+    /// use); with `begin` a transaction is started first.
     Execute {
         conn: ConnId,
         tab: TabId,
@@ -288,6 +302,9 @@ pub enum Response {
         /// With its number of characters.
         text: Result<(String, usize), String>,
     },
+    /// The file that was written.
+    ExportedLoaded(Result<PathBuf, String>),
+    /// The answer to `ExportAll`.
     Exported {
         tab: TabId,
         sql: String,
@@ -357,21 +374,38 @@ pub enum SessionDatabase {
     Unknown,
 }
 
-async fn load_schema(conn: &dyn Database, database: &str) -> Result<Arc<Schema>, DbError> {
+async fn load_schema(
+    conn: &dyn Database,
+    database: &str,
+    bin: &Bin,
+) -> Result<Arc<Schema>, DbError> {
     let tables = conn.list_tables(database).await?;
     let columns = conn.columns(database).await?;
     // Without the keys there are still names to suggest.
     let keys = conn.foreign_keys(database).await.unwrap_or_default();
-    Ok(Arc::new(Schema::new(tables, columns, keys)))
+    let mut schema = Schema::new(tables, columns, keys);
+    schema.free_on(bin);
+    Ok(Arc::new(schema))
 }
 
-/// `sets` as they go to the app, which asks for the widest values when it draws
-/// the rows. They are worked out here, once.
-fn measured(sets: Vec<ResultSet>) -> Vec<ResultSet> {
-    for set in &sets {
+/// `sets` as they go to the app. It asks for the widest values when it draws the
+/// rows: they are worked out here, once. And the rows go to `bin` in the end.
+fn for_app(mut sets: Vec<ResultSet>, bin: &Bin) -> Vec<ResultSet> {
+    for set in &mut sets {
         set.rows.widest();
+        set.rows.free_on(bin);
     }
     sets
+}
+
+/// Starts the thread that frees what the app is done with.
+fn freeing() -> Bin {
+    let (bin, thrown_away) = Bin::new();
+    // Without the thread nobody receives, and all is freed in place.
+    let _ = std::thread::Builder::new()
+        .name("freeing".into())
+        .spawn(move || thrown_away.into_iter().for_each(drop));
+    bin
 }
 
 type ConnMap = Arc<Mutex<HashMap<ConnId, Arc<dyn Database>>>>;
@@ -409,6 +443,7 @@ pub struct Worker {
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
     exports: Arc<dyn ExportFiles>,
+    bin: Bin,
     saving: Saving,
     /// Held by the job that uses the update folder: one at a time, in order.
     installing: Arc<tokio::sync::Mutex<()>>,
@@ -424,6 +459,7 @@ struct Env {
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
     exports: Arc<dyn ExportFiles>,
+    bin: Bin,
     saving: Saving,
     /// Held by the job that uses the update folder: one at a time, in order.
     installing: Arc<tokio::sync::Mutex<()>>,
@@ -439,6 +475,7 @@ impl Worker {
             releases: ports.releases,
             installer: ports.installer,
             exports: ports.exports,
+            bin: freeing(),
             saving: Saving::new(ports.config, ports.settings),
             installing: Arc::default(),
         }
@@ -455,6 +492,7 @@ impl Worker {
                 releases: self.releases.clone(),
                 installer: self.installer.clone(),
                 exports: self.exports.clone(),
+                bin: self.bin.clone(),
                 saving: self.saving.clone(),
                 installing: self.installing.clone(),
             },
@@ -480,20 +518,13 @@ async fn updating<T: Send + 'static>(
         .unwrap_or_else(|_| Err(update_panicked()))
 }
 
-/// Like [`updating`], for calls that wait for the network. On a thread of its
-/// own, which dies with the process: the runtime would wait for it, and keep
-/// a Datadam that was quit alive until the network gives up.
+/// Like [`updating`], for calls that wait for the network: quitting does not wait
+/// until that gives up.
 async fn downloading<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, UpdateError> + Send + 'static,
 ) -> Result<T, UpdateError> {
-    let (answer, answered) = tokio::sync::oneshot::channel();
-    // A panic, or no thread at all, drops `answer`.
-    let _ = std::thread::Builder::new()
-        .name("update".into())
-        .spawn(move || {
-            let _ = answer.send(f());
-        });
-    answered.await.unwrap_or_else(|_| Err(update_panicked()))
+    let done = jobs::on_own_thread("update", f).await;
+    done.unwrap_or_else(|| Err(update_panicked()))
 }
 
 /// What the user hears when an update call panicked.
@@ -759,6 +790,7 @@ async fn handle(req: Request, env: Env) -> Response {
         releases,
         installer,
         exports,
+        bin,
         saving,
         installing,
     } = env;
@@ -929,20 +961,21 @@ async fn handle(req: Request, env: Env) -> Response {
             first,
             after,
         } => {
+            first.free_on(&bin);
             let result = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
                 if begin {
                     s.begin().await?;
                 }
                 let sets = s.run(&sql, database.as_deref(), max_rows, &first).await?;
-                Ok(measured(sets))
+                Ok(for_app(sets, &bin))
             }
             .await;
             let goes_on = match (after, &result) {
                 (Some(old), Ok(new)) => {
                     let new = new.clone();
                     // Without an answer they may have changed place.
-                    let same = jobs::run(move |off| goes_on(&old, &new, off)).await;
+                    let same = jobs::run("compare", move |off| goes_on(&old, &new, off)).await;
                     same.unwrap_or(false)
                 }
                 _ => true,
@@ -987,6 +1020,23 @@ async fn handle(req: Request, env: Env) -> Response {
             label,
             text: jobs::make_text(what).await,
         },
+        Request::ExportLoaded {
+            result,
+            block,
+            format,
+            options,
+            path,
+            stop,
+        } => {
+            let export = Loaded {
+                result,
+                block,
+                format,
+                options,
+                path,
+            };
+            Response::ExportedLoaded(jobs::export_loaded(exports, export, stop).await)
+        }
         Request::ExportAll {
             conn,
             tab,
@@ -1061,7 +1111,7 @@ async fn handle(req: Request, env: Env) -> Response {
                         match check_table_select(c.server_info().flavor.dialect(), &sql, mode) {
                             Ok(()) => {
                                 let sets = c.execute(&sql, None, limit).await;
-                                sets.map(measured).map_err(refused)
+                                sets.map(|sets| for_app(sets, &bin)).map_err(refused)
                             }
                             Err(e) => Err(e.into()),
                         };
@@ -1114,7 +1164,7 @@ async fn handle(req: Request, env: Env) -> Response {
             database,
         } => {
             let result = match get(&conns, conn) {
-                Ok(c) => load_schema(&*c, &database).await.map_err(err),
+                Ok(c) => load_schema(&*c, &database, &bin).await.map_err(err),
                 Err(e) => Err(e),
             };
             Response::SchemaLoaded {
@@ -1173,13 +1223,12 @@ async fn handle(req: Request, env: Env) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datadam_core::domain::export::{Format, Options};
     use datadam_core::domain::{Blocked, DriverKind, TableColumn, TableKind};
     use datadam_core::testing::{
         FakeConnector, FakeDatabase, FakeInstaller, MemoryExports, MemorySecrets,
     };
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::path::Path;
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     /// An installer whose clean-up takes a while, and that refuses to begin
@@ -1865,6 +1914,39 @@ mod tests {
                 panic!("another answer");
             };
             assert_eq!(goes_on, expect);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_app_gets_is_freed_on_the_other_thread() {
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        let table = Request::SelectTable {
+            conn: cfg.id,
+            tab: 1,
+            database: "shop".into(),
+            table: "orders".into(),
+            filter: String::new(),
+            order_by: String::new(),
+            limit: 10,
+            mode: ConnectionMode::Normal,
+        };
+        let names = Request::LoadSchema {
+            conn: cfg.id,
+            round: 1,
+            database: "shop".into(),
+        };
+        for request in [execute(cfg.id, 1, "SELECT 1", false), table, names] {
+            let what = format!("{request:?}");
+            let (mut worker, connector, _) = worker(&Arc::new(FakeDatabase::default()));
+            let (bin, freed) = Bin::new();
+            worker.bin = bin;
+            connect(&worker, &cfg).await;
+            let answer = worker.run(request).await;
+            // The fake database has the same rows.
+            drop((worker, connector));
+            assert!(freed.try_recv().is_err(), "{what}");
+            drop(answer);
+            assert_eq!(freed.iter().count(), 1, "{what}");
         }
     }
 

@@ -34,6 +34,11 @@ impl App {
     /// Closes the window on top: the last one that [`ui::view`] draws. One that
     /// is busy stays, and so does what is below it.
     pub(super) fn escape(&mut self) -> Task<Message> {
+        // Only its button ends the waiting for an export. The question about
+        // quitting is above that.
+        if self.finishing_export() && self.confirm_discard != Some(PendingDiscard::Quit) {
+            return Task::none();
+        }
         if self.completion.is_some() {
             self.dismiss_completion();
         } else if self.confirm_discard.is_some() {
@@ -204,6 +209,7 @@ impl App {
                 .is_some_and(|d| matches!(d.test, TestState::Running))
             || self.updates.is_busy()
             || self.completion.as_ref().is_some_and(|c| c.loading)
+            || self.finishing_export()
     }
 
     /// Keeps frames coming for a one-shot animation of `ms` milliseconds.
@@ -219,8 +225,9 @@ impl App {
         body: impl Into<String>,
     ) {
         let mut body: String = body.into();
-        if body.chars().count() > 220 {
-            body = body.chars().take(220).collect::<String>() + "…";
+        if let Some((end, _)) = body.char_indices().nth(220) {
+            body.truncate(end);
+            body.push('…');
         }
         let ttl = match kind {
             ToastKind::Error => Duration::from_secs(8),
@@ -283,7 +290,8 @@ impl App {
 
     pub(super) fn copy(&mut self, text: String, what: &str) -> Task<Message> {
         self.next_copy(None);
-        self.write_copy(text, what)
+        self.copied_to_clipboard(what, text.chars().count());
+        iced::clipboard::write(text)
     }
 
     /// The number of a new copy, which wins from all before it; `target` is the
@@ -292,12 +300,6 @@ impl App {
         self.copies += 1;
         self.copy_target = target;
         self.copies
-    }
-
-    /// Writes the text of the last copy.
-    pub(super) fn write_copy(&mut self, text: String, what: &str) -> Task<Message> {
-        self.copied_to_clipboard(what, text.chars().count());
-        iced::clipboard::write(text)
     }
 
     pub(super) fn copied_to_clipboard(&mut self, what: &str, chars: usize) {
@@ -317,13 +319,13 @@ impl App {
     }
 
     /// Like the close button, but Datadam may be hidden, minimized or behind
-    /// other windows, where nobody would see the question.
+    /// other windows, where nobody would see the question, or what it waits for.
     pub(super) fn system_quit(&mut self, logout: Option<Logout>) -> Task<Message> {
         if logout.is_some() {
             self.logout = logout;
         }
         let quit = self.request_quit();
-        if self.confirm_discard != Some(PendingDiscard::Quit) {
+        if self.confirm_discard != Some(PendingDiscard::Quit) && !self.finishing_export() {
             return quit;
         }
         crate::platform::come_forward();

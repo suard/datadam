@@ -479,6 +479,7 @@ impl App {
                 let label = self.edit_label(conn, &edit);
                 self.edit_done(&label, tab, &edit, result);
             }
+            Response::ExportedLoaded(result) => self.exported_loaded(result),
             Response::Exported {
                 tab,
                 sql,
@@ -488,8 +489,7 @@ impl App {
                 in_transaction,
             } => {
                 self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
-                let task = self.exported(tab, copy, result);
-                self.tasks.push(task);
+                self.exported(tab, copy, result);
             }
             Response::Sorted {
                 tab,

@@ -117,9 +117,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if let Some(open) = &app.menu {
         layers = layers.push(popup_menu(app, open));
     }
-    // Quitting can be asked at any moment, so its question is on top.
-    if let Some(what) = app.confirm_discard {
-        layers = layers.push(modal(confirm_discard(app, what), 1.0));
+    // Quitting can be asked at any moment, so its question is on top. Any other
+    // question waits below what says that Datadam is about to close.
+    let question = app
+        .confirm_discard
+        .map(|what| modal(confirm_discard(app, what), 1.0));
+    let finishing = app
+        .finishing_export()
+        .then(|| modal(finishing_export(app), 1.0));
+    let last = match app.confirm_discard {
+        Some(PendingDiscard::Quit) => [finishing, question],
+        _ => [question, finishing],
+    };
+    for layer in last.into_iter().flatten() {
+        layers = layers.push(layer);
     }
     widgets::track_pointer(&app.pointer, layers)
 }
@@ -539,6 +550,30 @@ fn confirm_discard<'a>(app: &'a App, what: PendingDiscard) -> Element<'a, Messag
         .width(560)
         .style(style::popup);
     focus::question(dialog, app.discards_asked)
+}
+
+/// Says what quitting, or a restart for an update, waits for.
+fn finishing_export(app: &App) -> Element<'_, Message> {
+    /// Enter that was held for the question before this must not press the
+    /// button, so this is another one than all questions.
+    const NUMBER: u64 = u64::MAX;
+    let line = row![
+        anim::spinner(16.0, app.motion),
+        text("Finishing export…").font(style::BOLD),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let quit = focus::button(
+        button("Quit anyway")
+            .style(style::secondary)
+            .on_press(Message::QuitAnyway),
+        Some(Message::QuitAnyway),
+    );
+    let dialog = container(column![line, row![space().width(Fill), quit]].spacing(16))
+        .padding(16)
+        .width(320)
+        .style(style::popup);
+    focus::question(dialog, NUMBER)
 }
 
 /// A dialog over a dimmed backdrop. `shown` (0 → 1) fades the backdrop in

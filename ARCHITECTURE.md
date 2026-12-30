@@ -14,7 +14,7 @@ add a crate, a dependency or a new kind of I/O.
 - `datadam-infra`: `SecretStore` (OS keychain, and on macOS a file of
   encrypted passwords), `ConfigStore` and `SettingsStore` (JSON files),
   `ReleaseSource` and `Installer` (updating Datadam itself), and `ExportFiles`
-  (exports that are written while the query runs).
+  (exports, each in a temporary file until it is whole).
 - `datadam-worker`: the worker. It owns the ports, does the app's I/O and its
   long jobs on results off the UI thread (`Request` in, `Response` out) and
   reads what the app starts with.
@@ -48,20 +48,26 @@ first, and an update to this file.
    only turns the outcome into UI state.
 5. **`App::update` is the only place UI state changes.** Message handlers live
    in `crates/datadam/src/app/`, one module per topic. I/O never runs in
-   `update`: it goes to the worker and comes back as a message. Quitting, and
+   `update`: it goes to the worker and comes back as a message. The app has no
+   tokio, so it can't wait for a future or start a task itself. Quitting, and
    restarting for an update, wait until the files that are being saved are on
-   disk (`app/leaving.rs`). Before the window opens `main.rs` calls
+   disk, and for exports to a file unless the user chooses "Quit anyway"
+   (`app/leaving.rs`). An export that fails meanwhile gives up the quitting.
+   A sort or a copy is not waited for: the jobs of the worker run on threads that
+   die with the process (`on_own_thread`). Before the window opens `main.rs` calls
    `before_start`, which installs a version that waits, and `Start::load`, which
    reads what the app starts with. Both may block. `crates/datadam/clippy.toml`
    refuses the usual blocking calls in the app; an `#[allow]` there says why.
    Nor does `update` or `view` go through all rows of a result: there can be a
    million. What does, such as `Rows::iter`, `Rows::sorted` and `export`, needs an
    `&OffUi`, so in `update` and `view` it does not compile. `off_ui` makes one:
-   for the jobs of the worker (`jobs.rs`), for each part of an export of all rows
-   (`usecase/export_all.rs` in the core, which the worker runs), and for saving a
-   loaded result (`save_export` in `app/exporting.rs`, on a blocking thread).
-   `clippy.toml` refuses `off_ui` in the rest of the app. Do not add a way around
-   it, nor a loop with `Rows::row` over all rows.
+   for the jobs of the worker (`jobs.rs`), and for each part of an export of all
+   rows (`usecase/export_all.rs` in the core, which the worker runs).
+   `clippy.toml` refuses `off_ui` in the app. Do not add a way around it, nor a
+   loop with `Rows::row` over all rows. Freeing many rows takes long too, and the
+   last one to use them is often the app. So the worker gives rows and the names
+   of a database a `Bin` (`free_on`) before they leave it: that sends the data to
+   a thread that frees it.
 6. **Only `main.rs` picks the adapters.** The worker receives them as
    `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
    holds no port. `DriverConnector` in the worker picks a database adapter by the
@@ -82,7 +88,7 @@ first, and an update to this file.
 | ask the database something new | a method on `Database` in `ports.rs`, implemented in `datadam-mysql` and `datadam-postgres`, faked in `testing.rs` |
 | talk to a new outside system | a new port in `ports.rs`, an adapter in `datadam-infra` (or a new crate), wired in `main.rs` |
 | do I/O or other blocking work for the app | a `Request` and its `Response` in `datadam-worker` |
-| sort, copy or compare rows, or anything else that takes longer with more rows | a job in `jobs.rs` of `datadam-worker`; what is needed in every frame is worked out when the `Rows` are made |
+| sort, copy, export or compare rows, or anything else that takes longer with more rows | a job in `jobs.rs` of `datadam-worker`; what is needed in every frame is worked out when the `Rows` are made |
 | change what is on screen | `crates/datadam/src/ui/` |
 | react to a click or key | the topic module in `crates/datadam/src/app/` |
 | change when Datadam checks, downloads, installs or restarts for an update | `usecase/update.rs` in `datadam-core` |

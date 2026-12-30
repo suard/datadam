@@ -66,12 +66,15 @@ impl ConfigStore for MemoryConfig {
 #[derive(Default)]
 pub struct MemoryExports {
     pub saved: Arc<Mutex<HashMap<PathBuf, String>>>,
+    /// While set, an export can't be finished.
+    pub error: Arc<Mutex<Option<ExportError>>>,
 }
 
 impl ExportFiles for MemoryExports {
     fn create(&self, path: &Path) -> Result<Box<dyn ExportFile>, ExportError> {
         Ok(Box::new(MemoryExport {
             saved: self.saved.clone(),
+            error: self.error.clone(),
             path: path.to_path_buf(),
             text: String::new(),
         }))
@@ -80,6 +83,7 @@ impl ExportFiles for MemoryExports {
 
 struct MemoryExport {
     saved: Arc<Mutex<HashMap<PathBuf, String>>>,
+    error: Arc<Mutex<Option<ExportError>>>,
     path: PathBuf,
     text: String,
 }
@@ -91,6 +95,9 @@ impl ExportFile for MemoryExport {
     }
 
     fn finish(self: Box<Self>) -> Result<(), ExportError> {
+        if let Some(e) = self.error.lock().unwrap().clone() {
+            return Err(e);
+        }
         self.saved.lock().unwrap().insert(self.path, self.text);
         Ok(())
     }

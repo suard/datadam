@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::domain::{ForeignKey, TableInfo, TableKind};
+use crate::domain::{Bin, ForeignKey, TableInfo, TableKind};
 
 /// A column as [`crate::ports::Database::columns`] gives it, with its table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +35,17 @@ pub struct Schema {
     pub foreign_keys: Vec<ForeignKey>,
     /// Where each table is, by its name in lower case.
     by_name: HashMap<String, Vec<usize>>,
+    bin: Option<Bin>,
+}
+
+impl Drop for Schema {
+    fn drop(&mut self) {
+        if let Some(bin) = self.bin.take() {
+            let tables = std::mem::take(&mut self.tables);
+            let keys = std::mem::take(&mut self.foreign_keys);
+            bin.free((tables, keys, std::mem::take(&mut self.by_name)));
+        }
+    }
 }
 
 impl Schema {
@@ -71,7 +82,13 @@ impl Schema {
             tables,
             foreign_keys,
             by_name,
+            bin: None,
         }
+    }
+
+    /// Has the names freed through `bin` when they go.
+    pub fn free_on(&mut self, bin: &Bin) {
+        self.bin = Some(bin.clone());
     }
 
     /// The table with this name, or else one that differs only in case.

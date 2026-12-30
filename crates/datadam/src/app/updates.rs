@@ -249,11 +249,13 @@ impl App {
             Ok(()) => {
                 self.updates.relaunched = true;
                 if self.held_back(PendingDiscard::Quit) {
+                    self.stay();
                     return Task::none();
                 }
                 self.quit()
             }
             Err(e) => {
+                self.stay();
                 let next = self.updates.updater.relaunch_failed(e);
                 self.log_failed_update();
                 self.follow_update(next);

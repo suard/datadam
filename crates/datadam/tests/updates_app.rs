@@ -6,15 +6,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use datadam::app::updates::UpdateMessage;
-use datadam::app::{Action, App, Menu, Message, OpenMenu, PendingDiscard, TabKind};
+use datadam::app::{Action, App, LoadedExport, Menu, Message, OpenMenu, PendingDiscard, TabKind};
 use datadam::version;
 use datadam::worker::{Response, before_start};
+use datadam_core::domain::export::{Block, Format, Options};
 use datadam_core::domain::{
-    Blocked, ConnectionConfig, DriverKind, Progress, Release, ServerInfo, Settings, Version,
+    Blocked, ConnectionConfig, Dialect, DriverKind, Progress, Release, ResultSet, ServerInfo,
+    Settings, Version,
 };
-use datadam_core::error::UpdateError;
+use datadam_core::error::{ExportError, UpdateError};
 use datadam_core::ports::{Installer, Ports, ReleaseSource};
-use datadam_core::testing::{FakeInstaller, FakeReleases, InstallerCall, MemorySettings};
+use datadam_core::testing::{
+    FakeInstaller, FakeReleases, InstallerCall, MemoryExports, MemorySettings,
+};
 use datadam_core::usecase::update::State;
 use iced::{Point, Task};
 use iced_test::futures::futures::StreamExt;
@@ -48,6 +52,7 @@ struct Setup {
     releases: Arc<FakeReleases>,
     installer: Arc<FakeInstaller>,
     settings: Arc<MemorySettings>,
+    exports: Arc<MemoryExports>,
 }
 
 /// An app that can update, with `release()` published. Without animations: a
@@ -58,7 +63,9 @@ fn setup_with(settings: Settings, blocked: Option<Blocked>) -> Setup {
     *installer.blocked.lock().unwrap() = blocked;
     let store = Arc::new(MemorySettings::default());
     *store.saved.lock().unwrap() = settings;
+    let exports = Arc::new(MemoryExports::default());
     let ports = Ports {
+        exports: exports.clone(),
         releases: releases.clone(),
         installer: installer.clone(),
         settings: store.clone(),
@@ -72,6 +79,7 @@ fn setup_with(settings: Settings, blocked: Option<Blocked>) -> Setup {
         releases,
         installer,
         settings: store,
+        exports,
     }
 }
 
@@ -1128,6 +1136,128 @@ async fn a_restart_waits_for_a_save() {
     assert!(settle(&mut s.app, save).await);
     assert_eq!(calls(&s), [InstallerCall::Relaunch]);
     assert!(!s.settings.saved.lock().unwrap().check_updates);
+}
+
+/// The user chose a file for a result.
+fn export(app: &mut App) -> Task<Message> {
+    let result = Arc::new(ResultSet::default());
+    app.update(Message::ExportLoadedTo(Some(Box::new(LoadedExport {
+        block: Block::all(&result),
+        result,
+        format: Format::Json,
+        options: Options {
+            header: true,
+            null: "",
+            table: String::new(),
+            dialect: Dialect::MySql,
+        },
+        path: "t.json".into(),
+    }))))
+}
+
+fn exported(s: &Setup) -> bool {
+    !s.exports.saved.lock().unwrap().is_empty()
+}
+
+const FINISHING: &str = "Finishing export…";
+
+#[tokio::test]
+async fn a_restart_waits_for_an_export() {
+    let mut s = installed();
+    let writing = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(calls(&s).is_empty() && shows(&s.app, FINISHING));
+    // Nor does another one start meanwhile.
+    let refused = export(&mut s.app);
+    settle(&mut s.app, refused).await;
+    assert!(!exported(&s));
+    assert!(settle(&mut s.app, writing).await);
+    assert!(exported(&s));
+    assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+}
+
+#[tokio::test]
+async fn a_failed_export_gives_up_the_restart() {
+    let mut s = installed();
+    *s.exports.error.lock().unwrap() = Some(ExportError("disk full".into()));
+    let writing = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(!settle(&mut s.app, writing).await);
+    assert!(calls(&s).is_empty() && !shows(&s.app, FINISHING));
+    assert_eq!(s.app.toasts.last().unwrap().title, "Export failed");
+    assert_strip(
+        &s.app,
+        "Datadam 99.0.0 is installed. Restart to use it.",
+        &["Restart now", "Later"],
+    );
+    assert!(press(&mut s.app, "Restart now").await);
+    assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+}
+
+/// The quit takes the place of the restart, and is then given up too.
+#[tokio::test]
+async fn a_failed_export_after_a_restart_and_a_quit_leaves_both_to_choose() {
+    let mut s = installed();
+    *s.exports.error.lock().unwrap() = Some(ExportError("disk full".into()));
+    let writing = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    let quit = s.app.update(Message::CloseRequested);
+    assert!(!settle(&mut s.app, quit).await);
+    assert!(!settle(&mut s.app, writing).await);
+    assert!(press(&mut s.app, "Restart now").await);
+    assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+}
+
+#[tokio::test]
+async fn restarting_anyway_does_not_wait_for_an_export() {
+    let mut s = installed();
+    let writing = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(press(&mut s.app, "Quit anyway").await);
+    assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+    assert!(!settle(&mut s.app, writing).await);
+    assert!(!exported(&s));
+}
+
+/// This version stays, so exports are waited for as before.
+#[tokio::test]
+async fn a_restart_that_fails_after_all_leaves_exports_as_they_were() {
+    let mut s = installed();
+    let error = UpdateError::Install("No permission".into());
+    *s.installer.failing.lock().unwrap() = Some((InstallerCall::Relaunch, error));
+    let stopped = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(!press(&mut s.app, "Quit anyway").await);
+    s.app.toasts.clear();
+    assert!(!settle(&mut s.app, stopped).await);
+    assert!(s.app.toasts.is_empty(), "it was stopped by the user");
+
+    let writing = export(&mut s.app);
+    let quit = s.app.update(Message::CloseRequested);
+    assert!(!settle(&mut s.app, quit).await);
+    assert!(shows(&s.app, FINISHING));
+    assert!(settle(&mut s.app, writing).await);
+    assert!(exported(&s));
+}
+
+/// A restart that waits, and then a quit that would lose a transaction.
+#[tokio::test]
+async fn the_question_to_quit_is_above_the_waiting() {
+    let mut s = installed();
+    let tab = open_transaction(&mut s.app);
+    let _ = s.app.update(Message::EndTransaction { tab, commit: true });
+    commit(&mut s.app, tab);
+    let _writing = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    // A script that still ran left it open.
+    write_in(&mut s.app, tab);
+    let _ = s.app.update(Message::CloseRequested);
+    assert_eq!(s.app.confirm_discard, Some(PendingDiscard::Quit));
+    let cancel = click(&s.app, "Cancel");
+    assert!(matches!(cancel[..], [Message::CancelDiscard]), "{cancel:?}");
+    let _ = s.app.update(Message::Escape);
+    assert_eq!(s.app.confirm_discard, None);
+    assert!(shows(&s.app, FINISHING));
 }
 
 /// Quitting while a restart waits for a save quits, and starts nothing.

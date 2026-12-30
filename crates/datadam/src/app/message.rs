@@ -1,5 +1,8 @@
 //! Messages: everything the UI and the worker tell the app.
 
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
 use super::*;
 
 /// Things the UI can ask for that change connections or tabs.
@@ -36,6 +39,17 @@ pub enum Action {
     DeleteRow(TabId, usize),
     ActivateTab(TabId),
     CloseTab(TabId),
+}
+
+/// Loaded rows to save. Shares them, so they stay as they were when the user
+/// asked for it, whatever the tab shows by the time they are written.
+#[derive(Debug, Clone)]
+pub struct LoadedExport {
+    pub result: Arc<ResultSet>,
+    pub block: Block,
+    pub format: export::Format,
+    pub options: export::Options,
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -215,8 +229,16 @@ pub enum Message {
         job: Option<Box<ExportJob>>,
     },
     Export(ExportMessage),
-    /// The export file was written (`None`: the save dialog was cancelled).
-    ExportSaved(Result<Option<std::path::PathBuf>, String>),
+    /// Where to save loaded rows was chosen; `None` is cancelled.
+    ExportLoadedTo(Option<Box<LoadedExport>>),
+    /// The answer to an export of loaded rows.
+    ExportAnswered {
+        /// What stops it.
+        stop: Arc<AtomicBool>,
+        response: Response,
+    },
+    /// Do not wait for the exports that are still going on.
+    QuitAnyway,
     /// Run the SQL in `App::confirm_run` (after the user confirmed).
     ConfirmRun,
     CancelRun,

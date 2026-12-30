@@ -85,7 +85,7 @@ pub mod updates;
 
 use grid::{TakeAt, reset_grid_scroll};
 use keys::shortcut;
-use leaving::Leaving;
+use leaving::{ExportsOut, Leaving};
 use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
 
@@ -156,6 +156,8 @@ pub struct App {
     save_number: u64,
     /// The saves that were asked for and not answered yet.
     saves_out: usize,
+    /// The exports that leaving waits for.
+    exports: ExportsOut,
     /// Shift/Cmd state, for Shift+click in the result grid.
     modifiers: keyboard::Modifiers,
     /// Whether the first `update` came: what macOS needs once the application
@@ -260,6 +262,7 @@ impl App {
             leaving: None,
             save_number: 0,
             saves_out: 0,
+            exports: ExportsOut::default(),
             modifiers: keyboard::Modifiers::default(),
             log: Vec::new(),
             panes,
@@ -451,7 +454,9 @@ impl App {
             Message::PeekOpenTable => self.peek_open_table(),
             Message::OpenExport(tab) => self.open_export_dialog(tab),
             Message::Export(msg) => self.export_message(msg),
-            Message::ExportSaved(result) => self.export_saved(result),
+            Message::ExportLoadedTo(export) => self.export_loaded(export),
+            Message::ExportAnswered { stop, response } => self.export_answered(&stop, response),
+            Message::QuitAnyway => self.quit_anyway(),
             Message::PaneResized(e) => self.resize_panes(e),
             Message::Toggle(node) => self.on_toggle(node),
             Message::Select(node) => self.on_select(node),

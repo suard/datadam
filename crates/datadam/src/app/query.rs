@@ -573,6 +573,7 @@ mod tests {
                 rows: 5000,
                 path: None,
                 text: "id".into(),
+                chars: 2,
             }),
             lost_session: false,
             in_transaction: None,

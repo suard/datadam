@@ -1,6 +1,8 @@
 //! Quitting, and starting the new version after an update: both end this
 //! Datadam, so they wait for what is still out.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 
 /// How this Datadam is about to end.
@@ -13,12 +15,48 @@ pub(super) enum Leaving {
     Exit,
 }
 
+/// The exports to a file that were asked for and not answered yet.
+#[derive(Default)]
+pub(super) struct ExportsOut {
+    count: usize,
+    /// Set once the user does not want to wait for them. It stops the exports
+    /// of loaded rows, which got it when they started.
+    stop: Arc<AtomicBool>,
+}
+
+impl ExportsOut {
+    /// One more. Gives what stops it.
+    pub fn started(&mut self) -> Arc<AtomicBool> {
+        self.count += 1;
+        self.stop.clone()
+    }
+
+    pub fn ended(&mut self) {
+        self.count = self.count.saturating_sub(1);
+    }
+
+    /// Whether the user does not want to wait for them.
+    pub fn skipped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn hold_up(&self) -> bool {
+        self.count > 0 && !self.skipped()
+    }
+}
+
 impl App {
     /// Goes on with it now, or once nothing is out that has to finish first.
     pub(super) fn leave(&mut self, how: Leaving) -> Task<Message> {
-        // Whoever quits does not get a new version started as well.
-        if how == Leaving::Relaunch && self.quitting {
-            return Task::none();
+        if self.quitting {
+            // Whoever quits does not get a new version started as well.
+            if how == Leaving::Relaunch {
+                self.updates.relaunching = false;
+                return Task::none();
+            }
+            if self.leaving == Some(Leaving::Relaunch) {
+                self.updates.relaunching = false;
+            }
         }
         self.leaving = Some(how);
         self.go_on_leaving()
@@ -26,7 +64,7 @@ impl App {
 
     /// After each answer that leaving can wait for.
     pub(super) fn go_on_leaving(&mut self) -> Task<Message> {
-        if self.saves_out > 0 {
+        if self.saves_out > 0 || self.exports.hold_up() {
             return Task::none();
         }
         match self.leaving.take() {
@@ -37,6 +75,44 @@ impl App {
             }
             Some(Leaving::Exit) => self.exit(),
             None => Task::none(),
+        }
+    }
+
+    /// Whether nothing should start any more that leaving would wait for.
+    pub(super) fn is_leaving(&self) -> bool {
+        self.quitting || self.leaving.is_some() || self.exports.skipped()
+    }
+
+    /// Whether leaving waits for an export: a layer above the window says so.
+    pub fn finishing_export(&self) -> bool {
+        self.leaving.is_some() && self.exports.hold_up()
+    }
+
+    /// Goes on with leaving without the exports. A save is still waited for.
+    pub(super) fn quit_anyway(&mut self) -> Task<Message> {
+        if !self.finishing_export() {
+            return Task::none();
+        }
+        self.exports.stop.store(true, Ordering::Relaxed);
+        self.go_on_leaving()
+    }
+
+    /// Datadam stays for now, with the error of an export in view. What is
+    /// closed already can't be given up.
+    pub(super) fn give_up_leaving(&mut self) {
+        match self.leaving {
+            Some(Leaving::Quit) => self.quitting = false,
+            Some(Leaving::Relaunch) => self.updates.relaunching = false,
+            Some(Leaving::Exit) | None => return,
+        }
+        self.leaving = None;
+    }
+
+    /// The new version did not take over, so this one goes on: from now on it
+    /// waits for exports again, unless it is quitting.
+    pub(super) fn stay(&mut self) {
+        if !self.quitting && self.exports.skipped() {
+            self.exports.stop = Arc::default();
         }
     }
 
