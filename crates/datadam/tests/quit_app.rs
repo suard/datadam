@@ -163,7 +163,6 @@ impl Setup {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn cmd_q_asks_about_an_open_transaction() {
     let mut s = setup_with_transaction();
     assert!(!s.send(Message::QuitRequested(None)).await);
@@ -179,7 +178,6 @@ async fn cmd_q_asks_about_an_open_transaction() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn cmd_q_without_a_transaction_installs_what_waits_and_quits() {
     let mut s = setup();
     s.stage().await;
@@ -188,7 +186,6 @@ async fn cmd_q_without_a_transaction_installs_what_waits_and_quits() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn cancelling_the_question_cancels_the_logout() {
     for cancel in [Message::CancelDiscard, Message::Escape] {
         let mut s = setup_with_transaction();
@@ -207,7 +204,6 @@ async fn cancelling_the_question_cancels_the_logout() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_logout_goes_on_after_agreeing() {
     let mut s = setup_with_transaction();
     s.stage().await;
@@ -219,7 +215,6 @@ async fn a_logout_goes_on_after_agreeing() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_logout_without_a_transaction_is_not_held_up() {
     let mut s = setup();
     s.stage().await;
@@ -231,7 +226,6 @@ async fn a_logout_without_a_transaction_is_not_held_up() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn asking_to_quit_twice_asks_one_question() {
     let mut s = setup_with_transaction();
     for message in [
@@ -250,7 +244,6 @@ async fn asking_to_quit_twice_asks_one_question() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn quitting_twice_quits_once() {
     let mut s = setup();
     s.stage().await;
@@ -267,7 +260,6 @@ async fn quitting_twice_quits_once() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_question_to_quit_is_above_everything_else() {
     let mut s = setup_with_transaction();
     let _ = s
@@ -285,7 +277,6 @@ async fn the_question_to_quit_is_above_everything_else() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_question_to_quit_is_above_an_open_submenu() {
     let new_connection = Message::OpenSubmenu {
         menu: Menu::NewConnection,

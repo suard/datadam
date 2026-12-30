@@ -361,7 +361,6 @@ fn without_a_name_the_server_is_not_repeated() {
 
 /// Also with its tabs and a window open.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_changed_connection_shows_at_once() {
     let (mut app, conn) = with(MySql, "Bob-db", Normal);
     open_rows(&mut app, conn, "shop", "klant", 2);
@@ -597,7 +596,6 @@ fn width_of(content: &str) -> f32 {
 /// What is said about a row that was changed names the connection, also when
 /// another tab is in front or its own tab is gone.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_changed_row_is_told_with_the_connection() {
     let key = || datadam_core::domain::RowKey(vec![("id".into(), "12".into())]);
     let (database, table) = (|| "public".to_string(), || "klant".to_string());
@@ -788,7 +786,6 @@ fn the_questions_before_a_run_name_the_database() {
 
 /// With nothing chosen: where the session is, or that nobody knows.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_question_before_a_run_says_where_the_session_is() {
     let mut live = Live::new(MySql, Some("shop")).await;
     let unknown = Err(DbError::Query("question failed".into()));
@@ -1184,7 +1181,6 @@ impl Live {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_typed_use_is_shown() {
     for driver in [MySql, MariaDb] {
         let mut live = Live::new(driver, Some("shop")).await;
@@ -1200,7 +1196,6 @@ async fn a_typed_use_is_shown() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn none_after_a_choice_shows_where_the_session_still_is() {
     let mut live = Live::new(MySql, None).await;
     live.choose(Some("shop")).await;
@@ -1230,7 +1225,6 @@ async fn none_after_a_choice_shows_where_the_session_still_is() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn no_database_says_so() {
     let mut live = Live::new(MariaDb, None).await;
     assert_eq!(live.path(), "› no database", "before any run");
@@ -1243,7 +1237,6 @@ async fn no_database_says_so() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_failed_question_is_no_error_of_the_run() {
     let mut live = Live::new(MySql, Some("shop")).await;
     let failed = || Err(DbError::Query("question failed".into()));
@@ -1263,7 +1256,6 @@ async fn a_failed_question_is_no_error_of_the_run() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_new_session_starts_over() {
     let lost = || Some(DbError::Unreachable("gone".into()));
     // Lost in a run.
@@ -1305,7 +1297,6 @@ async fn a_new_session_starts_over() {
 
 /// The server closed the session while nobody used it.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_session_that_is_gone_runs_nothing_where_the_bar_did_not_say() {
     const CHANGE: &str = "DELETE FROM klant WHERE id = 12";
     let back = "The server closed this tab's session, so it is back in shop. \
@@ -1364,7 +1355,6 @@ async fn a_session_that_is_gone_runs_nothing_where_the_bar_did_not_say() {
 
 /// The run brings a new session there by itself.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_session_that_is_gone_goes_on_in_the_chosen_database() {
     let mut live = Live::new(MySql, Some("shop")).await;
     live.run("USE archive", Ok(Some("archive"))).await;
@@ -1381,7 +1371,6 @@ async fn a_session_that_is_gone_goes_on_in_the_chosen_database() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn with_a_database_chosen_nothing_is_asked() {
     let mut live = Live::new(MySql, None).await;
     live.choose(Some("shop")).await;
@@ -1392,7 +1381,6 @@ async fn with_a_database_chosen_nothing_is_asked() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn postgres_is_not_asked() {
     let mut live = Live::new(Postgres, Some("shop")).await;
     live.run("SET search_path TO crm", Ok(Some("crm"))).await;
@@ -1402,7 +1390,6 @@ async fn postgres_is_not_asked() {
 
 /// A run that is refused never reaches the session.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_refused_run_changes_nothing() {
     let mut live = Live::new(MySql, Some("shop")).await;
     live.run("USE archive", Ok(Some("archive"))).await;
@@ -1684,7 +1671,6 @@ fn old_rows_that_are_read_only_say_so_too() {
 
 /// What was sent to one server is not told with the name of another.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_changed_row_is_told_with_the_name_it_was_sent_with() {
     for delete in [false, true] {
         let server = Arc::new(FakeDatabase::with_flavor(Postgres));

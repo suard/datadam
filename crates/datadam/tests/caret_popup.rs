@@ -72,8 +72,8 @@ fn view<'a>(
 }
 
 impl Host {
-    #[allow(clippy::disallowed_methods, reason = "a test waits for its renderer")]
     /// An editor with this text and the caret at the end of it.
+    #[allow(clippy::disallowed_methods, reason = "a test waits for its renderer")]
     fn new(sql: &str, word: &'static str, top: f32) -> Self {
         let settings = style::settings();
         let (font, size) = (settings.default_font, settings.default_text_size);

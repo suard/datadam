@@ -217,20 +217,17 @@ async fn runs_nothing_in_another_database(end: End) {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_killed_session_runs_nothing_in_another_database() {
     runs_nothing_in_another_database(End::Kill).await;
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_session_that_was_idle_too_long_runs_nothing_in_another_database() {
     runs_nothing_in_another_database(End::IdleTooLong).await;
 }
 
 /// It goes to the same place as before: nobody has to hear about it.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_new_session_in_the_same_database_goes_on() {
     for end in [End::Kill, End::IdleTooLong] {
         for chosen in [false, true] {

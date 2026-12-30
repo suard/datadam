@@ -98,7 +98,6 @@ fn assert_says_connect_again(error: &str) {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn nothing_runs_on_a_server_of_the_type_from_before() {
     let (mut app, id, servers) = app();
     // To MySQL this has no WHERE, to PostgreSQL it does.
@@ -151,7 +150,6 @@ fn a_run_while_the_connection_closes_does_not_stay_waiting() {
 
 /// What the user was told had failed must not run after all.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_run_that_failed_to_connect_is_not_sent_by_the_next_connect() {
     let (mut app, id, servers) = app();
     let (tab, _) = open_sql(&mut app, id, "DELETE FROM t WHERE id = 1");

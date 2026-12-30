@@ -170,7 +170,6 @@ fn type_text(window: &mut Window, text: &str) {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn escape_goes_back_from_the_question_to_the_settings() {
     // With the button of the question it is the same.
     for button in [None, Some("Cancel")] {
@@ -206,7 +205,6 @@ async fn escape_goes_back_from_the_question_to_the_settings() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_sql_editor_gets_the_keyboard_back_after_the_question() {
     for submit in [false, true] {
         let (app, conn, tab) = app();

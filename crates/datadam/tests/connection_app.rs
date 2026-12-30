@@ -172,7 +172,6 @@ impl Setup {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn deleting_with_an_open_transaction_asks_first() {
     let mut s = setup();
     let tab = s.run(s.shop, UPDATE).await;
@@ -189,7 +188,6 @@ async fn deleting_with_an_open_transaction_asks_first() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_question_counts_the_transactions_of_all_its_tabs() {
     let mut s = setup();
     let first = s.run(s.shop, UPDATE).await;
@@ -205,7 +203,6 @@ async fn the_question_counts_the_transactions_of_all_its_tabs() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_first_write_that_still_runs_asks_too() {
     let mut s = setup();
     let tab = s.run(s.shop, "SELECT 1").await;
@@ -221,7 +218,6 @@ async fn a_first_write_that_still_runs_asks_too() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn cancel_and_escape_keep_everything_and_commit_still_works() {
     let mut s = setup();
     let tab = s.run(s.shop, UPDATE).await;
@@ -244,7 +240,6 @@ async fn cancel_and_escape_keep_everything_and_commit_still_works() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn agreeing_rolls_back_and_deletes() {
     let mut s = setup();
     let kept = s.run(s.blog(), "SELECT 1").await;
@@ -259,7 +254,6 @@ async fn agreeing_rolls_back_and_deletes() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn deleting_without_an_open_transaction_does_not_ask() {
     let mut s = setup();
     s.run(s.shop, "SELECT 1").await;
@@ -272,7 +266,6 @@ async fn deleting_without_an_open_transaction_does_not_ask() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_question_to_quit_replaces_this_one() {
     let mut s = setup();
     let tab = s.run(s.shop, UPDATE).await;
@@ -325,7 +318,6 @@ fn another_server() -> [DialogMessage; 3] {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn saving_with_an_open_transaction_asks_first() {
     let mut s = setup();
     let tab = s.run(s.shop, UPDATE).await;
@@ -344,7 +336,6 @@ async fn saving_with_an_open_transaction_asks_first() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn cancel_and_escape_go_back_to_the_form_as_it_was() {
     let mut s = setup();
     let tab = s.run(s.shop, UPDATE).await;
@@ -376,7 +367,6 @@ async fn cancel_and_escape_go_back_to_the_form_as_it_was() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn agreeing_saves_what_was_typed_and_disconnects() {
     let mut s = setup();
     let tab = s.run(s.shop, UPDATE).await;
@@ -398,7 +388,6 @@ async fn agreeing_saves_what_was_typed_and_disconnects() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn saving_what_needs_no_new_session_keeps_the_transaction() {
     for change in [
         None,
@@ -422,7 +411,6 @@ async fn saving_what_needs_no_new_session_keeps_the_transaction() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn saving_without_an_open_transaction_disconnects_at_once() {
     let mut s = setup();
     s.run(s.shop, "SELECT 1").await;
@@ -436,7 +424,6 @@ async fn saving_without_an_open_transaction_disconnects_at_once() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn cancelling_a_quit_during_the_question_leaves_the_form() {
     let mut s = setup();
     let tab = s.run(s.shop, UPDATE).await;
@@ -465,7 +452,6 @@ fn run_while_connecting(s: &mut Setup, sql: &str) -> (u64, Task<Message>) {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_server_from_before_the_saved_settings_is_not_used() {
     for change in [
         DialogMessage::Host("db2.example".into()),
@@ -501,7 +487,6 @@ async fn a_server_from_before_the_saved_settings_is_not_used() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_change_the_server_does_not_see_keeps_the_new_connection() {
     let mut s = setup();
     let (tab, connecting) = run_while_connecting(&mut s, UPDATE);
@@ -513,7 +498,6 @@ async fn a_change_the_server_does_not_see_keeps_the_new_connection() {
 
 /// Disconnect does not stop a connect, so its answer can come during the next.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_answer_of_an_older_connect_is_not_taken_for_the_new_one() {
     let mut s = setup();
     let connect = Action::Connect(s.shop);
@@ -532,7 +516,6 @@ async fn the_answer_of_an_older_connect_is_not_taken_for_the_new_one() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_connection_deleted_while_connecting_is_closed() {
     let mut s = setup();
     let before = Arc::strong_count(&s.database);
@@ -548,7 +531,6 @@ async fn a_connection_deleted_while_connecting_is_closed() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_password_typed_and_emptied_again_keeps_the_saved_one() {
     let mut s = setup();
     let tab = s.run(s.shop, UPDATE).await;
@@ -562,7 +544,6 @@ async fn a_password_typed_and_emptied_again_keeps_the_saved_one() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn turning_off_saving_removes_the_password() {
     let mut s = setup();
     s.edit(&[DialogMessage::SavePassword(false)]).await;
@@ -621,7 +602,6 @@ impl Setup {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_lost_password_is_asked_for() {
     let mut s = setup();
     s.lose(s.shop);
@@ -637,7 +617,6 @@ async fn a_lost_password_is_asked_for() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn saving_the_settings_stores_the_session_password_after_a_loss() {
     let mut s = setup();
     s.lose(s.shop);
@@ -651,7 +630,6 @@ async fn saving_the_settings_stores_the_session_password_after_a_loss() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn saving_the_settings_without_a_loss_stores_nothing() {
     let mut s = setup();
     // The keychain is locked: the password in it is still good.
@@ -669,7 +647,6 @@ async fn saving_the_settings_without_a_loss_stores_nothing() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn saving_the_settings_after_a_loss_without_a_password_stores_nothing() {
     let mut s = setup();
     s.lose(s.shop);
@@ -686,7 +663,6 @@ async fn saving_the_settings_after_a_loss_without_a_password_stores_nothing() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_field_does_not_say_saved_after_a_loss() {
     let mut s = setup();
     s.edit(&[]).await;
@@ -704,7 +680,6 @@ async fn the_field_does_not_say_saved_after_a_loss() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_loss_while_the_settings_are_open_counts_too() {
     let mut s = setup();
     s.lose(s.shop);
@@ -719,7 +694,6 @@ async fn a_loss_while_the_settings_are_open_counts_too() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_loss_of_one_connection_is_not_that_of_another() {
     let mut s = setup();
     s.lose(s.blog());
@@ -730,7 +704,6 @@ async fn a_loss_of_one_connection_is_not_that_of_another() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_password_that_could_not_be_saved_is_still_lost() {
     let mut s = setup();
     s.lose(s.shop);
@@ -747,7 +720,6 @@ async fn a_password_that_could_not_be_saved_is_still_lost() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn testing_a_lost_password_asks_for_it() {
     // Also when the app does not know yet that it is lost.
     for known in [false, true] {
@@ -768,7 +740,6 @@ async fn testing_a_lost_password_asks_for_it() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_second_question_does_not_replace_the_first() {
     for saved in [true, false] {
         let mut s = setup();
@@ -813,7 +784,6 @@ async fn a_second_question_does_not_replace_the_first() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn connections_that_connect_together_ask_one_question() {
     let mut s = setup();
     let blog = s.blog();
@@ -846,7 +816,6 @@ async fn connections_that_connect_together_ask_one_question() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_connection_that_asks_again_replaces_its_own_question() {
     let mut s = setup();
     s.lose(s.shop);
@@ -859,7 +828,6 @@ async fn a_connection_that_asks_again_replaces_its_own_question() {
 
 /// The row editor opens only after it asked for its row.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_row_that_cannot_be_fetched_during_another_question_says_so() {
     let mut s = setup();
     let blog = s.blog();
@@ -944,7 +912,6 @@ const CHANGED: &str =
     "The settings of Shop changed while it was connecting. Nothing was run; connect again.";
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_loss_from_before_a_password_was_saved_does_not_count() {
     // Also when it is the same password as before, and when the store has not
     // said yet that it saved it.
@@ -983,7 +950,6 @@ async fn a_loss_from_before_a_password_was_saved_does_not_count() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_loss_with_older_settings_asks_only_at_the_next_connect() {
     let mut s = setup();
     s.lose(s.shop);
@@ -1007,7 +973,6 @@ async fn a_loss_with_older_settings_asks_only_at_the_next_connect() {
 /// What the user typed as the password would go to the other server, and so
 /// would the SQL that was still waiting for the one before it.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn waiting_sql_does_not_run_on_another_server_after_a_refusal() {
     let locked = SecretError::Unavailable("locked".into());
     for error in [refused(), locked] {
@@ -1041,7 +1006,6 @@ async fn waiting_sql_does_not_run_on_another_server_after_a_refusal() {
 
 /// Disconnect does not stop a connect, so there can be a newer one already.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_late_loss_leaves_the_newer_connection_alone() {
     let mut s = setup();
     let sent = s.saved();
@@ -1058,7 +1022,6 @@ async fn a_late_loss_leaves_the_newer_connection_alone() {
 
 /// The question of another connection comes while the form is scrolled down.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn the_name_is_in_view_after_the_password_question() {
     for answer in [Message::Escape, Message::PromptSubmit] {
         let s = setup();
@@ -1126,7 +1089,6 @@ impl Setup {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_password_whose_save_was_refused_is_saved_by_the_next_save() {
     // Without a saved password so far, and with an older one.
     for older in [false, true] {
@@ -1155,7 +1117,6 @@ async fn a_password_whose_save_was_refused_is_saved_by_the_next_save() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn an_older_save_does_not_hide_that_the_newer_one_failed() {
     let mut s = setup();
     s.edit(&[DialogMessage::Password("first".into())]).await;
@@ -1174,7 +1135,6 @@ async fn an_older_save_does_not_hide_that_the_newer_one_failed() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn two_connections_that_are_refused_together_are_both_told() {
     let mut s = setup();
     s.refuse_saves(true);
@@ -1204,7 +1164,6 @@ async fn two_connections_that_are_refused_together_are_both_told() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_failed_removal_says_that_the_password_was_not_removed() {
     // Saving is turned off, or the connection is deleted.
     for delete in [false, true] {
@@ -1235,7 +1194,6 @@ async fn a_failed_removal_says_that_the_password_was_not_removed() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_password_that_could_not_be_removed_is_still_saved() {
     let mut s = setup();
     s.damage_the_file();
@@ -1248,7 +1206,6 @@ async fn a_password_that_could_not_be_removed_is_still_saved() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_failed_save_that_no_longer_matters_says_nothing() {
     for delete in [false, true] {
         let mut s = setup();
@@ -1292,7 +1249,6 @@ impl Setup {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_password_that_is_not_found_is_asked_for() {
     let mut s = Setup::nothing_saved();
     s.edit(&[]).await;
@@ -1317,7 +1273,6 @@ async fn a_password_that_is_not_found_is_asked_for() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn an_account_without_a_password_is_asked_once() {
     for lost in [false, true] {
         let mut s = Setup::nothing_saved();
@@ -1342,7 +1297,6 @@ async fn an_account_without_a_password_is_asked_once() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn an_empty_answer_is_not_remembered_when_the_connection_fails() {
     let mut s = Setup::nothing_saved();
     s.connector = Arc::new(FakeConnector::refusing());
@@ -1356,7 +1310,6 @@ async fn an_empty_answer_is_not_remembered_when_the_connection_fails() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn an_empty_answer_is_not_remembered_when_saving_is_off() {
     let mut s = Setup::nothing_saved();
     s.do_not_save(s.shop);
@@ -1377,7 +1330,6 @@ async fn an_empty_answer_is_not_remembered_when_saving_is_off() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn no_password_is_forgotten_with_the_setting_and_the_connection() {
     for delete in [false, true] {
         let mut s = Setup::nothing_saved();
@@ -1401,7 +1353,6 @@ async fn no_password_is_forgotten_with_the_setting_and_the_connection() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn testing_without_a_password_says_that_there_is_none() {
     let none = format!("{NOTHING_SAVED}; type the password to test");
     let mut s = Setup::nothing_saved();
@@ -1424,7 +1375,6 @@ async fn testing_without_a_password_says_that_there_is_none() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_new_connection_with_an_empty_field_is_asked_once() {
     let mut s = setup();
     let new = Action::NewConnection(DriverKind::MariaDb);
@@ -1458,7 +1408,6 @@ fn refused() -> SecretError {
 
 /// Nobody knows then what is stored, so it has to stay.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn an_empty_answer_after_a_refusal_keeps_the_saved_password() {
     let locked = SecretError::Unavailable("locked".into());
     for error in [refused(), locked] {
@@ -1481,7 +1430,6 @@ async fn an_empty_answer_after_a_refusal_keeps_the_saved_password() {
 
 /// The last reason counts: it says most about what is stored now.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_question_that_is_asked_again_has_the_reason_of_the_last_time() {
     // Nothing was found, and then macOS refuses. Another Datadam may have
     // saved a password in between.
@@ -1507,7 +1455,6 @@ async fn a_question_that_is_asked_again_has_the_reason_of_the_last_time() {
 
 /// Without "Save password" nobody looked whether there is one.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn turning_saving_on_while_connecting_remembers_no_empty_answer() {
     let mut s = setup();
     s.do_not_save(s.shop);
@@ -1655,7 +1602,6 @@ impl Setup {
 
 /// The rows of one server must not lead to a change on another.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn rows_from_before_other_settings_cannot_be_changed() {
     let (mut s, tab) = setup_with_rows().await;
     s.move_to_production().await;
@@ -1679,7 +1625,6 @@ async fn rows_from_before_other_settings_cannot_be_changed() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn every_change_that_needs_a_new_session_counts_and_no_other() {
     for (change, blocks) in [
         (DialogMessage::Password("changed".into()), true),
@@ -1706,7 +1651,6 @@ async fn every_change_that_needs_a_new_session_counts_and_no_other() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn rows_of_other_connections_and_new_tabs_can_be_changed() {
     let (mut s, tab) = setup_with_rows().await;
     let elsewhere = s.open_rows(s.blog()).await;
@@ -1719,7 +1663,6 @@ async fn rows_of_other_connections_and_new_tabs_can_be_changed() {
 
 /// The table can have another key on the other server.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_refresh_after_other_settings_reads_the_key_again() {
     let (mut s, tab) = setup_with_rows().await;
     s.move_to_production().await;
@@ -1732,7 +1675,6 @@ async fn a_refresh_after_other_settings_reads_the_key_again() {
 
 /// Without rows it is the structure alone that can be from another server.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_refresh_reads_the_key_again_when_there_are_no_rows() {
     let (mut s, tab) = setup_with_rows().await;
     s.send(rows_answer(tab, Err("no such column".into()))).await;
@@ -1747,7 +1689,6 @@ async fn a_refresh_reads_the_key_again_when_there_are_no_rows() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_refresh_reads_a_structure_that_failed_again() {
     let (mut s, tab) = setup_with_rows().await;
     let failed = Response::Structure(tab, Err("timed out".into()));
@@ -1758,7 +1699,6 @@ async fn a_refresh_reads_a_structure_that_failed_again() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn an_answer_from_before_other_settings_does_not_count() {
     let (mut s, tab) = setup_with_rows().await;
     // The server has not answered yet.
@@ -1773,7 +1713,6 @@ async fn an_answer_from_before_other_settings_does_not_count() {
 /// The structure is asked for when the tab opens, and can take longer than
 /// the rows.
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_structure_from_before_other_settings_does_not_count() {
     let (mut s, first) = setup_with_rows().await;
     s.send(Message::Do(Action::CloseTab(first))).await;
@@ -1812,7 +1751,6 @@ async fn a_structure_from_before_other_settings_does_not_count() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods, reason = "the test's own runtime")]
 async fn a_refresh_that_fails_leaves_the_rows_as_they_were() {
     let (mut s, tab) = setup_with_rows().await;
     s.move_to_production().await;

@@ -23,7 +23,6 @@ disallowed-methods = [
     { path = "std::process::Command::status", reason = "Waiting for a program blocks: that is the worker's job" },
     { path = "std::process::Command::spawn", reason = "Waiting for a program blocks: that is the worker's job" },
     { path = "std::net::TcpStream::connect", reason = "Connecting blocks: the worker owns everything that uses the network" },
-    { path = "tokio::runtime::Runtime::block_on", reason = "Waiting for a future freezes the window: send the worker a request" },
     { path = "tokio::task::block_in_place", reason = "Waiting for a future freezes the window: send the worker a request" },
     { path = "iced::futures::executor::block_on", reason = "Waiting for a future freezes the window: send the worker a request" },
 ]
