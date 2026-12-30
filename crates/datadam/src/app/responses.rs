@@ -45,8 +45,8 @@ impl App {
             self.refuse_connection(id, changed());
             return Task::none();
         }
-        if outdated && matches!(&response, Response::NeedPassword(_, why) if why.is_certain()) {
-            self.ignore_loss(id, changed());
+        if outdated && matches!(&response, Response::NeedPassword(..)) {
+            self.ignore_need(id, changed());
             return Task::none();
         }
         if usable && no_password && saved.save_password {
@@ -55,10 +55,12 @@ impl App {
         self.on_response(response)
     }
 
-    /// The password was lost or not found for older settings, which says
-    /// nothing about the ones saved now. Only a connection that still waits for
-    /// the answer has to hear it: after a Disconnect there can be a newer one.
-    fn ignore_loss(&mut self, id: ConnId, reason: String) {
+    /// The password for older settings could not be read, which says nothing
+    /// about the ones saved now. Asking for it here would send what is typed,
+    /// and the SQL that waits, to another server. Only a connection that still
+    /// waits for the answer has to hear it: after a Disconnect there can be a
+    /// newer one.
+    fn ignore_need(&mut self, id: ConnId, reason: String) {
         let now = self.motion.now;
         let state = self.conns.entry(id).or_default();
         if !matches!(state.status, ConnStatus::Connecting) {

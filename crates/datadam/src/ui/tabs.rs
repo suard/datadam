@@ -11,13 +11,16 @@ use iced::{Alignment, Element, Fill};
 use crate::app::{
     Action, ActivePane, App, ConnState, ConnStatus, CopyTarget, CountState, DataTab, DbChoice,
     Load, Message, QueryState, Sort, SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind,
+    outdated_reason,
 };
 use crate::ui::anim::{self, Motion};
 use crate::ui::driver_icon::driver_icon;
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
 use crate::ui::pane_click::pane_click;
+use crate::ui::place::one_line;
 use crate::ui::results::result_grid;
+use crate::ui::text_width::shorten;
 use crate::ui::{format, row_graph, style};
 use crate::worker::TabId;
 use datadam_core::domain::{ColumnInfo, IndexInfo, TableKind};
@@ -373,6 +376,23 @@ fn edit_controls<'a>(app: &App, id: TabId, t: &'a DataTab) -> Element<'a, Messag
     }
 }
 
+/// Says that the rows are from before other settings, on a line of its own:
+/// next to the filters there is no room to read it.
+fn outdated_line<'a>(app: &App, id: TabId) -> Option<Element<'a, Message>> {
+    /// The most room for the connection's name.
+    const NAME: f32 = 160.0;
+    let conn = app.tab(id)?.conn;
+    if !app.rows_outdated(id) || !app.mode(conn).allows_writes() {
+        return None;
+    }
+    let name = one_line(&app.conn_name(conn));
+    let (name, _) = shorten(&name, NAME, style::size::SMALL, style::SANS);
+    let reason = text(outdated_reason(&name))
+        .size(style::size::SMALL)
+        .style(style::caution_text);
+    Some(reason.into())
+}
+
 fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
     let reload = Message::Do(Action::ReloadData(id));
     let busy = t.query.running;
@@ -397,12 +417,19 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
         button(busy_label(busy, "⟳ Refresh", "Loading…", app.motion))
             .on_press_maybe((!busy).then_some(reload)),
         space().width(Fill),
-        edit_controls(app, id, t),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+    let outdated = outdated_line(app, id);
+    let filters = match outdated {
+        Some(_) => filters,
+        None => filters.push(edit_controls(app, id, t)),
+    };
 
-    let mut content = column![filters, anim::progress_line(busy, app.motion)].spacing(6);
+    let mut content = column![filters]
+        .push(outdated)
+        .push(anim::progress_line(busy, app.motion))
+        .spacing(6);
     if !t.query.last_sql.is_empty() {
         content = content.push(
             text(&t.query.last_sql)

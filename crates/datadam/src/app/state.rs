@@ -101,6 +101,10 @@ pub struct QueryState {
     pub(super) natural: Option<Vec<Vec<Cell>>>,
     /// Selected block of cells in the shown result.
     pub selection: Option<GridSelection>,
+    /// [`App::settings_number`] when the last run was asked for, and that of
+    /// the run the results are from (data tabs).
+    pub(super) asked_with: u64,
+    pub(super) loaded_with: u64,
     /// Changes whenever the shown rows change (new run, result, sort), so
     /// anything holding row/column positions can tell it is out of date.
     pub generation: u64,
@@ -168,6 +172,7 @@ impl QueryState {
     /// Replaces the results with those of a finished run.
     pub(super) fn set_results(&mut self, sets: Vec<ResultSet>) {
         self.results = sets;
+        self.loaded_with = self.asked_with;
         self.changed();
     }
 
@@ -253,6 +258,13 @@ pub struct DataTab {
 }
 
 impl DataTab {
+    /// Whether what the tab shows, or waits for, is from before the settings
+    /// that have this number: it can be from another server.
+    pub(super) fn is_outdated(&self, settings: u64) -> bool {
+        let shown = !self.query.results.is_empty();
+        self.query.asked_with != settings || (shown && self.query.loaded_with != settings)
+    }
+
     /// Indexes (in the shown result) of the primary key columns, or why rows
     /// of this table can't be edited.
     pub fn key_columns(&self) -> Result<Vec<usize>, String> {

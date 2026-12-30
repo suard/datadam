@@ -68,30 +68,37 @@ pub struct MySqlConnection {
     info: ServerInfo,
 }
 
+/// How the driver connects with the settings of `cfg`.
+fn options(cfg: &ConnectionConfig) -> Opts {
+    let mut builder = OptsBuilder::default()
+        .ip_or_hostname(cfg.host.clone())
+        .tcp_port(cfg.port)
+        .user(Some(cfg.user.clone()))
+        .pass(Some(cfg.password.clone()).filter(|p| !p.is_empty()))
+        .db_name(cfg.database.clone().filter(|d| !d.is_empty()))
+        // On by default: it then goes on with whatever server has a socket on
+        // this computer at the path that the one in the settings names.
+        .prefer_socket(false)
+        .pool_opts(
+            PoolOpts::default()
+                .with_constraints(PoolConstraints::new(0, 8).expect("valid pool limits")),
+        );
+    if cfg.mode == ConnectionMode::ReadOnly {
+        // Run on every new pooled connection and again after each reset,
+        // so the server refuses writes the SQL check might have missed.
+        builder = builder.setup(vec!["SET SESSION TRANSACTION READ ONLY"]);
+    }
+    if cfg.use_tls {
+        builder = builder.ssl_opts(Some(
+            SslOpts::default().with_danger_accept_invalid_certs(cfg.tls_accept_invalid_certs),
+        ));
+    }
+    Opts::from(builder)
+}
+
 impl MySqlConnection {
     pub async fn connect(cfg: &ConnectionConfig) -> Result<Self> {
-        let mut builder = OptsBuilder::default()
-            .ip_or_hostname(cfg.host.clone())
-            .tcp_port(cfg.port)
-            .user(Some(cfg.user.clone()))
-            .pass(Some(cfg.password.clone()).filter(|p| !p.is_empty()))
-            .db_name(cfg.database.clone().filter(|d| !d.is_empty()))
-            .pool_opts(
-                PoolOpts::default()
-                    .with_constraints(PoolConstraints::new(0, 8).expect("valid pool limits")),
-            );
-        if cfg.mode == ConnectionMode::ReadOnly {
-            // Run on every new pooled connection and again after each reset,
-            // so the server refuses writes the SQL check might have missed.
-            builder = builder.setup(vec!["SET SESSION TRANSACTION READ ONLY"]);
-        }
-        if cfg.use_tls {
-            builder = builder.ssl_opts(Some(
-                SslOpts::default().with_danger_accept_invalid_certs(cfg.tls_accept_invalid_certs),
-            ));
-        }
-
-        let opts = Opts::from(builder);
+        let opts = options(cfg);
         let pool = Pool::new(opts.clone());
         let version: String = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let mut conn = pool.get_conn().await?;
@@ -915,6 +922,22 @@ mod tests {
         let cfg = ConnectionConfig::new(DriverKind::Postgres);
         let refused = MySqlConnector.connect(&cfg).await.err();
         assert!(matches!(refused, Some(DbError::Other(_))), "{refused:?}");
+    }
+
+    #[test]
+    fn connects_to_the_host_and_port_of_the_settings_only() {
+        for host in ["localhost", "127.0.0.1", "db.example.com"] {
+            for use_tls in [false, true] {
+                let mut cfg = ConnectionConfig::new(DriverKind::MySql);
+                cfg.host = host.into();
+                cfg.port = 3307;
+                cfg.use_tls = use_tls;
+                let opts = options(&cfg);
+                assert_eq!((opts.ip_or_hostname(), opts.tcp_port()), (host, 3307));
+                assert!(!opts.prefer_socket(), "{host}");
+                assert_eq!(opts.socket(), None);
+            }
+        }
     }
 
     #[test]

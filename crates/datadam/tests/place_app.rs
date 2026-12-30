@@ -533,6 +533,60 @@ fn every_window_names_the_connection() {
     }
 }
 
+/// It says why the buttons are gone, so it has to be readable.
+#[test]
+fn the_reason_why_old_rows_cannot_be_changed_is_in_view() {
+    for size in [SIZE, SMALLEST] {
+        for name in ["Bob-db".to_string()].into_iter().chain(long_names()) {
+            let (mut app, conn) = with(MySql, &name, Normal);
+            let tab = open_rows(&mut app, conn, "shop", "klant", 2);
+            let _ = app.update(Message::Do(Action::EditConnection(conn)));
+            for change in [
+                DialogMessage::Host("production.example.com".into()),
+                DialogMessage::Save,
+            ] {
+                let _ = app.update(Message::Dialog(change));
+            }
+            assert!(app.rows_editable(tab).is_err());
+            // Without the message that it was saved.
+            app.toasts.clear();
+            let mut window = Window::new(app, size);
+            let texts = window.texts();
+            let start = "Loaded before the settings of ";
+            let reason = texts.iter().find(|t| t.starts_with(start));
+            let reason = reason.expect("the reason").clone();
+            assert!(reason.ends_with(" changed; refresh first"), "{reason}");
+            inside(&mut window, &reason, Rectangle::with_size(Size::from(size)));
+            let seen = window.visible(&reason).unwrap();
+            let needed = width_of(&reason);
+            assert!(seen.width >= needed - 1.0, "{size:?}: {seen:?}, {needed}");
+            // In the smallest window the filters leave no room for the button;
+            // Enter in one of them refreshes too.
+            if size == SIZE {
+                inside(&mut window, "⟳ Refresh", Rectangle::with_size(size.into()));
+            }
+        }
+    }
+}
+
+/// How wide a small text is when it has all the room.
+fn width_of(content: &str) -> f32 {
+    use iced::advanced::text::Paragraph as _;
+    use iced::advanced::{graphics::text::Paragraph, text};
+    let paragraph = Paragraph::with_text(text::Text {
+        content,
+        bounds: Size::INFINITE,
+        size: datadam::ui::style::size::SMALL.into(),
+        line_height: text::LineHeight::default(),
+        font: datadam::ui::style::SANS,
+        align_x: text::Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+    });
+    paragraph.min_width()
+}
+
 /// Names of one very long word and of many words.
 fn long_names() -> [String; 2] {
     ["x".repeat(400), "production of the shop ".repeat(20)]

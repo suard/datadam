@@ -153,6 +153,8 @@ fn answer<T: Clone + Default>(answers: &Answers<T>, wanted: &str) -> Result<T, D
 pub struct FakeDatabase {
     info: ServerInfo,
     pub result: ResultSet,
+    /// What `table_structure` answers, for every table.
+    pub structure: Arc<Mutex<TableStructure>>,
     pub executed: Arc<Mutex<Vec<String>>>,
     /// Sessions opened so far.
     pub sessions: Arc<Mutex<usize>>,
@@ -202,6 +204,11 @@ impl FakeDatabase {
                 flavor,
             },
             result: ResultSet::default(),
+            structure: Arc::new(Mutex::new(TableStructure {
+                columns: Vec::new(),
+                indexes: Vec::new(),
+                ddl: String::new(),
+            })),
             executed: Arc::default(),
             sessions: Arc::default(),
             session_error: Arc::default(),
@@ -243,11 +250,7 @@ impl Database for FakeDatabase {
         _database: &str,
         _table: &str,
     ) -> Result<TableStructure, DbError> {
-        Ok(TableStructure {
-            columns: Vec::new(),
-            indexes: Vec::new(),
-            ddl: String::new(),
-        })
+        Ok(self.structure.lock().unwrap().clone())
     }
 
     async fn execute(

@@ -439,7 +439,8 @@ impl Operation for ScrollTo {
 }
 
 /// Scrolls the focused stop into view when it moved, or when it is another one,
-/// since it was last `shown`. So the user can still scroll away from it.
+/// since it was last `shown`. So the user can still scroll away from it, until
+/// a key is used there.
 fn show_focus(shown: &mut Option<Place>, mut operate: impl FnMut(&mut dyn Operation)) {
     let mut locate = Locate::default();
     operate(&mut locate);
@@ -539,6 +540,7 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let was_captured = shell.is_event_captured();
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -581,6 +583,27 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
                 &mut locate,
             );
             tree.state.downcast_mut::<State>().shown = locate.place().map(|(place, _)| place);
+        }
+
+        // A key that the focused stop uses can change it, so the user has to
+        // see it, also after scrolling away from it.
+        if let (
+            Role::Scope { .. },
+            Event::Keyboard(keyboard::Event::KeyPressed { .. }) | Event::InputMethod(_),
+        ) = (&self.role, event)
+            && shell.is_event_captured()
+            && !was_captured
+        {
+            let shown = &mut tree.state.downcast_mut::<State>().shown;
+            *shown = None;
+            show_focus(shown, |operation| {
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    operation,
+                );
+            });
         }
 
         if shell.is_event_captured() {

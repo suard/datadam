@@ -74,6 +74,12 @@ impl App {
             .unwrap_or_else(|| format!("#{id}"))
     }
 
+    /// Goes up when the connection gets settings that need a new session. What
+    /// was asked for with another number can be from another server.
+    pub(super) fn settings_number(&self, id: ConnId) -> u64 {
+        self.settings_changes.get(&id).copied().unwrap_or_default()
+    }
+
     pub fn mode(&self, id: ConnId) -> ConnectionMode {
         self.config.get(id).map(|c| c.mode).unwrap_or_default()
     }
@@ -94,8 +100,22 @@ impl App {
 
     /// Queues a request for the worker; it runs when `update` returns.
     pub(super) fn send(&mut self, req: Request) {
-        self.tasks
-            .push(Task::perform(self.worker.run(req), Message::Worker));
+        let structure_of = match &req {
+            Request::LoadStructure { conn, .. } => Some(*conn),
+            _ => None,
+        };
+        let answer = self.worker.run(req);
+        self.tasks.push(match structure_of {
+            Some(conn) => {
+                let asked_with = self.settings_number(conn);
+                Task::perform(answer, move |response| Message::StructureAnswered {
+                    conn,
+                    asked_with,
+                    response,
+                })
+            }
+            None => Task::perform(answer, Message::Worker),
+        });
     }
 
     /// Sends a request for a connection; connects first if needed.
@@ -343,8 +363,9 @@ impl App {
         let session = old.map(|c| c.password.clone());
         let keychain = passwords::on_dialog_saved(&mut cfg, typed, was_saving, session);
         // New settings only apply after reconnecting.
-        let disconnects = self.conns.get(&id).is_some_and(ConnState::is_connected)
-            && old.is_none_or(|old| cfg.needs_new_session(old));
+        let new_session = old.is_none_or(|old| cfg.needs_new_session(old));
+        let connected = self.conns.get(&id).is_some_and(ConnState::is_connected);
+        let disconnects = connected && new_session;
         if disconnects && !agreed && self.ask_before_discard(PendingDiscard::Save(id)) {
             return;
         }
@@ -352,6 +373,9 @@ impl App {
             KeychainChange::Keep => {}
             KeychainChange::Store(p) => self.change_password(id, Some(p)),
             KeychainChange::Remove => self.change_password(id, None),
+        }
+        if new_session {
+            *self.settings_changes.entry(id).or_default() += 1;
         }
         let name = cfg.display_name();
         self.config.upsert(cfg);

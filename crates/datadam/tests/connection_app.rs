@@ -6,7 +6,7 @@ mod window;
 
 use std::sync::Arc;
 
-use datadam::app::{Action, App, ConnStatus, Load, Message, PendingDiscard, TabKind};
+use datadam::app::{Action, App, ConnStatus, Load, Menu, Message, PendingDiscard, TabKind};
 use datadam::ui::connection_dialog::{DialogMessage, TestState};
 use datadam::ui::row_editor::Status;
 use datadam::worker::{NoPassword, Response};
@@ -33,7 +33,11 @@ struct Setup {
 
 /// An app with two saved connections, "Shop" and "Blog", and their passwords.
 fn setup() -> Setup {
-    let database = Arc::new(FakeDatabase::default());
+    setup_on(FakeDatabase::default())
+}
+
+fn setup_on(database: FakeDatabase) -> Setup {
+    let database = Arc::new(database);
     let secrets = Arc::new(MemorySecrets::default());
     let config = Arc::new(MemoryConfig::default());
     let mut shop = 0;
@@ -965,6 +969,40 @@ async fn a_loss_with_older_settings_asks_only_at_the_next_connect() {
     assert!(!s.shows(SAVED));
 }
 
+/// What the user typed as the password would go to the other server, and so
+/// would the SQL that was still waiting for the one before it.
+#[tokio::test]
+async fn waiting_sql_does_not_run_on_another_server_after_a_refusal() {
+    let locked = SecretError::Unavailable("locked".into());
+    for error in [refused(), locked] {
+        let mut s = setup();
+        s.edit(&[DialogMessage::Host("test.example.com".into())])
+            .await;
+        s.save().await;
+        s.reading_fails(Some(error));
+        let (tab, connecting) = run_while_connecting(&mut s, UPDATE);
+        s.edit(&[
+            DialogMessage::Host("production.example.com".into()),
+            DialogMessage::Mode(ConnectionMode::Cautious),
+        ])
+        .await;
+        s.save().await;
+        s.settle(connecting).await;
+        s.answer("typed").await;
+        assert!(s.database.executed.lock().unwrap().is_empty());
+        assert_eq!(s.query_error(tab), Some(CHANGED));
+        assert!(!s.is_connected());
+
+        // The next connect asks, for the server that is saved now.
+        s.connect(s.shop).await;
+        assert_eq!(s.asked(), Some((s.shop, "")));
+        s.answer("typed").await;
+        assert!(s.is_connected() && !s.sent(UPDATE));
+        let connects = s.connector.connects.lock().unwrap();
+        assert_eq!(connects.last().unwrap().host, "production.example.com");
+    }
+}
+
 /// Disconnect does not stop a connect, so there can be a newer one already.
 #[tokio::test]
 async fn a_late_loss_leaves_the_newer_connection_alone() {
@@ -1395,4 +1433,300 @@ async fn turning_saving_on_while_connecting_remembers_no_empty_answer() {
     s.settle(connecting).await;
     assert!(s.is_connected());
     assert_eq!(s.password(), "secret");
+}
+
+const OLD_ROWS: &str = "Loaded before the settings of Shop changed; refresh first";
+
+/// A table with the columns `id` and `code`, of which one is the key.
+fn structure(key: &str) -> TableStructure {
+    let column = |name: &str| ColumnInfo {
+        name: name.into(),
+        column_type: "int".into(),
+        nullable: false,
+        key: if name == key {
+            "PRI".into()
+        } else {
+            String::new()
+        },
+        default: None,
+        extra: String::new(),
+        comment: String::new(),
+    };
+    TableStructure {
+        columns: vec![column("id"), column("code")],
+        indexes: vec![IndexInfo {
+            name: "PRIMARY".into(),
+            columns: vec![key.into()],
+            unique: true,
+            primary: true,
+            index_type: "BTREE".into(),
+        }],
+        ddl: String::new(),
+    }
+}
+
+/// The row `id = 12, code = 7`.
+fn one_row() -> ResultSet {
+    let column = |name: &str| ColumnMeta {
+        name: name.into(),
+        type_name: "int".into(),
+        origin: None,
+    };
+    ResultSet {
+        columns: vec![column("id"), column("code")],
+        rows: vec![vec![Cell::Text("12".into()), Cell::Text("7".into())]],
+        ..ResultSet::default()
+    }
+}
+
+fn rows_answer(tab: u64, result: Result<Vec<ResultSet>, String>) -> Message {
+    Message::Worker(Response::QueryDone {
+        tab,
+        sql: String::new(),
+        result,
+        lost_session: false,
+        in_transaction: None,
+        session_database: None,
+    })
+}
+
+/// Shop is on `test.example.com`, with the rows of a table in view.
+async fn setup_with_rows() -> (Setup, u64) {
+    let mut database = FakeDatabase::default();
+    database.result = one_row();
+    *database.structure.lock().unwrap() = structure("id");
+    let mut s = setup_on(database);
+    s.edit(&[to_host("test.example.com")]).await;
+    s.save().await;
+    let tab = s.open_rows(s.shop).await;
+    assert!(s.rows_can_change(tab).await);
+    (s, tab)
+}
+
+fn to_host(host: &str) -> DialogMessage {
+    DialogMessage::Host(host.into())
+}
+
+impl Setup {
+    async fn open_rows(&mut self, conn: ConnId) -> u64 {
+        let open = Action::OpenData {
+            conn,
+            database: "shop".into(),
+            table: "orders".into(),
+        };
+        self.send(Message::Do(open)).await;
+        self.app.active_tab.unwrap()
+    }
+
+    async fn move_to_production(&mut self) {
+        self.edit(&[to_host("production.example.com")]).await;
+        self.save().await;
+    }
+
+    /// Whether the row of this tab can be added to, edited, duplicated and
+    /// deleted: all of them, or none.
+    async fn rows_can_change(&mut self, tab: u64) -> bool {
+        assert!(self.app.row_editor.is_none() && self.app.confirm_delete.is_none());
+        let mut can = Vec::new();
+        for action in [
+            Action::AddRow(tab),
+            Action::EditRow(tab, 0),
+            Action::DuplicateRow(tab, 0),
+            Action::DeleteRow(tab, 0),
+        ] {
+            self.send(Message::Do(action)).await;
+            let editor = self.app.row_editor.take().is_some();
+            can.push(editor || self.app.confirm_delete.take().is_some());
+        }
+        let cell = Menu::Cell {
+            tab,
+            row: 0,
+            col: 0,
+        };
+        self.send(Message::ShowMenu(cell)).await;
+        for entry in ["Edit row…", "Duplicate row…", "Delete row"] {
+            can.push(self.shows(entry));
+        }
+        assert!(self.shows("Copy value"));
+        self.send(Message::Escape).await;
+        can.push(self.shows("+ Add row"));
+        assert!(can.iter().all(|c| *c == can[0]), "{can:?}");
+        can[0]
+    }
+
+    fn reason(&self, tab: u64) -> String {
+        self.app.rows_editable(tab).expect_err("a reason")
+    }
+
+    fn rows(&self, tab: u64) -> usize {
+        let query = &self.app.data_tab(tab).unwrap().query;
+        query.selected_result().map_or(0, |r| r.rows.len())
+    }
+
+    async fn refresh(&mut self, tab: u64) {
+        self.send(Message::Do(Action::ReloadData(tab))).await;
+    }
+}
+
+/// The rows of one server must not lead to a change on another.
+#[tokio::test]
+async fn rows_from_before_other_settings_cannot_be_changed() {
+    let (mut s, tab) = setup_with_rows().await;
+    s.move_to_production().await;
+    for connected in [false, true] {
+        if connected {
+            s.connect(s.shop).await;
+        }
+        assert_eq!(s.is_connected(), connected);
+        assert!(!s.rows_can_change(tab).await);
+        assert!(s.shows(OLD_ROWS));
+        // They are still there to read.
+        assert_eq!(s.rows(tab), 1);
+        assert!(s.shows("12"));
+    }
+
+    s.refresh(tab).await;
+    assert!(s.rows_can_change(tab).await);
+    assert!(!s.shows(OLD_ROWS));
+    let connects = s.connector.connects.lock().unwrap();
+    assert_eq!(connects.last().unwrap().host, "production.example.com");
+}
+
+#[tokio::test]
+async fn every_change_that_needs_a_new_session_counts_and_no_other() {
+    for (change, blocks) in [
+        (DialogMessage::Password("changed".into()), true),
+        (DialogMessage::Port("3307".into()), true),
+        (DialogMessage::Name("Shop".into()), false),
+        (DialogMessage::Mode(ConnectionMode::Cautious), false),
+    ] {
+        for connected in [true, false] {
+            let (mut s, tab) = setup_with_rows().await;
+            if !connected {
+                s.send(Message::Do(Action::Disconnect(s.shop))).await;
+            }
+            s.edit(std::slice::from_ref(&change)).await;
+            s.save().await;
+            assert_eq!(s.rows_can_change(tab).await, !blocks, "{change:?}");
+        }
+    }
+    // Back to what it was is a change too: nobody looked at what is there now.
+    let (mut s, tab) = setup_with_rows().await;
+    s.move_to_production().await;
+    s.edit(&[to_host("test.example.com")]).await;
+    s.save().await;
+    assert_eq!(s.reason(tab), OLD_ROWS);
+}
+
+#[tokio::test]
+async fn rows_of_other_connections_and_new_tabs_can_be_changed() {
+    let (mut s, tab) = setup_with_rows().await;
+    let elsewhere = s.open_rows(s.blog()).await;
+    s.move_to_production().await;
+    assert!(s.rows_can_change(elsewhere).await);
+    s.send(Message::Do(Action::CloseTab(tab))).await;
+    let fresh = s.open_rows(s.shop).await;
+    assert!(s.rows_can_change(fresh).await);
+}
+
+/// The table can have another key on the other server.
+#[tokio::test]
+async fn a_refresh_after_other_settings_reads_the_key_again() {
+    let (mut s, tab) = setup_with_rows().await;
+    s.move_to_production().await;
+    *s.database.structure.lock().unwrap() = structure("code");
+    s.refresh(tab).await;
+    s.send(Message::Do(Action::DeleteRow(tab, 0))).await;
+    let (_, key, _) = s.app.confirm_delete.as_ref().expect("the question");
+    assert_eq!(key.label(), "code = 7");
+}
+
+/// Without rows it is the structure alone that can be from another server.
+#[tokio::test]
+async fn a_refresh_reads_the_key_again_when_there_are_no_rows() {
+    let (mut s, tab) = setup_with_rows().await;
+    s.send(rows_answer(tab, Err("no such column".into()))).await;
+    assert_eq!(s.rows(tab), 0);
+    s.move_to_production().await;
+    assert_eq!(s.reason(tab), OLD_ROWS);
+    *s.database.structure.lock().unwrap() = structure("code");
+    s.refresh(tab).await;
+    s.send(Message::Do(Action::DeleteRow(tab, 0))).await;
+    let (_, key, _) = s.app.confirm_delete.as_ref().expect("the question");
+    assert_eq!(key.label(), "code = 7");
+}
+
+#[tokio::test]
+async fn a_refresh_reads_a_structure_that_failed_again() {
+    let (mut s, tab) = setup_with_rows().await;
+    let failed = Response::Structure(tab, Err("timed out".into()));
+    s.send(Message::Worker(failed)).await;
+    assert!(s.reason(tab).contains("timed out"));
+    s.refresh(tab).await;
+    assert!(s.rows_can_change(tab).await);
+}
+
+#[tokio::test]
+async fn an_answer_from_before_other_settings_does_not_count() {
+    let (mut s, tab) = setup_with_rows().await;
+    // The server has not answered yet.
+    let _loading = s.app.update(Message::Do(Action::ReloadData(tab)));
+    s.move_to_production().await;
+    s.send(rows_answer(tab, Ok(vec![one_row()]))).await;
+    assert_eq!((s.rows(tab), s.reason(tab)), (1, OLD_ROWS.into()));
+    s.refresh(tab).await;
+    assert!(s.rows_can_change(tab).await);
+}
+
+/// The structure is asked for when the tab opens, and can take longer than
+/// the rows.
+#[tokio::test]
+async fn a_structure_from_before_other_settings_does_not_count() {
+    let (mut s, first) = setup_with_rows().await;
+    s.send(Message::Do(Action::CloseTab(first))).await;
+    let open = Action::OpenData {
+        conn: s.shop,
+        database: "shop".into(),
+        table: "orders".into(),
+    };
+    let asked = s.app.update(Message::Do(open));
+    let tab = s.app.active_tab.unwrap();
+    // What the first server answers, held up on the way back.
+    let mut answers = Vec::new();
+    let mut actions = task::into_stream(asked).unwrap();
+    while let Some(action) = actions.next().await {
+        if let RuntimeAction::Output(message) = action {
+            answers.push(message);
+        }
+    }
+    let (rows, structures): (Vec<_>, Vec<_>) = answers
+        .into_iter()
+        .partition(|m| matches!(m, Message::Worker(Response::QueryDone { .. })));
+    assert_eq!(structures.len(), 1);
+    for message in rows {
+        s.send(message).await;
+    }
+
+    s.move_to_production().await;
+    *s.database.structure.lock().unwrap() = structure("code");
+    s.refresh(tab).await;
+    for message in structures {
+        s.send(message).await;
+    }
+    s.send(Message::Do(Action::DeleteRow(tab, 0))).await;
+    let (_, key, _) = s.app.confirm_delete.as_ref().expect("the question");
+    assert_eq!(key.label(), "code = 7");
+}
+
+#[tokio::test]
+async fn a_refresh_that_fails_leaves_the_rows_as_they_were() {
+    let (mut s, tab) = setup_with_rows().await;
+    s.move_to_production().await;
+    s.lose(s.shop);
+    s.refresh(tab).await;
+    s.send(Message::PromptCancel).await;
+    assert_eq!((s.rows(tab), s.reason(tab)), (1, OLD_ROWS.into()));
+    s.refresh(tab).await;
+    s.answer("typed").await;
+    assert!(s.rows_can_change(tab).await);
 }
