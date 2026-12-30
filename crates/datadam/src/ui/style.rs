@@ -481,6 +481,21 @@ pub fn grid_header(theme: &Theme) -> container::Style {
     }
 }
 
+/// A button in that row, which lights up a little under the mouse.
+pub fn header_button(theme: &Theme, status: button::Status) -> button::Style {
+    let palette = theme.extended_palette();
+    let lit = match status {
+        button::Status::Active | button::Status::Disabled => None,
+        button::Status::Hovered => Some(palette.background.strong.color),
+        button::Status::Pressed => Some(palette.background.stronger.color),
+    };
+    button::Style {
+        background: lit.map(Background::Color),
+        text_color: palette.background.weak.text,
+        ..button::Style::default()
+    }
+}
+
 /// Every other row of a result grid.
 pub fn stripe(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();

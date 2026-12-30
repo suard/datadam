@@ -4,11 +4,11 @@
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, column, container, mouse_area, row, scrollable, space, text, tooltip};
-use iced::{Element, Fill, Font, Length, font, mouse};
+use iced::{Alignment, Element, Fill, Font, Length, Padding, font, mouse};
 
 use crate::app::{Action, GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
 use crate::ui::navigator::tip;
-use crate::ui::sort_icon::{self, sort_icon};
+use crate::ui::sort_icon::sort_button;
 use crate::ui::style;
 use crate::worker::TabId;
 use datadam_core::domain::export::Block;
@@ -24,8 +24,10 @@ const CHAR_WIDTH: f32 = 8.0;
 /// Every character of [`style::MONO`] is 0.6 of its size wide.
 const MONO_CHAR_WIDTH: f32 = 0.6 * TEXT_SIZE;
 const MIN_COL_WIDTH: f32 = 60.0;
-/// Between a column name and its sort icon.
-const SORT_ICON_GAP: f32 = 4.0;
+/// Left of a column name.
+const NAME_PADDING: f32 = 6.0;
+/// Between a column name and its sort button, which is a square.
+const SORT_BUTTON_GAP: f32 = 4.0;
 const MAX_COL_WIDTH: f32 = 360.0;
 /// Rows drawn above and below the visible area, so fast scrolling looks smooth.
 const OVERSCAN: usize = 10;
@@ -72,7 +74,7 @@ pub fn result_grid<'a>(
                     Some(true) => "off",
                 };
                 let label = row![
-                    // A long name ends before the icon.
+                    // A long name ends before the button.
                     container(
                         text(&col.name)
                             .size(TEXT_SIZE)
@@ -81,11 +83,17 @@ pub fn result_grid<'a>(
                     )
                     .width(Fill)
                     .clip(true),
-                    sort_icon(dir),
+                    sort_button(dir, ROW_HEIGHT, Message::SortColumn(tab, i)),
                 ]
-                .spacing(SORT_ICON_GAP);
+                .spacing(SORT_BUTTON_GAP)
+                .align_y(Alignment::Center);
+                let cell = container(label)
+                    .width(w)
+                    .height(ROW_HEIGHT)
+                    .padding(Padding::ZERO.left(NAME_PADDING))
+                    .clip(true);
                 tooltip(
-                    mouse_area(grid_cell(label.into(), w))
+                    mouse_area(cell)
                         .on_press(Message::SortColumn(tab, i))
                         .interaction(mouse::Interaction::Pointer),
                     tip(format!(
@@ -300,7 +308,8 @@ pub(crate) fn column_widths(rs: &ResultSet, font: Font) -> Vec<f32> {
                 .unwrap_or(0);
             let name = col.name.chars().count() as f32 * CHAR_WIDTH;
             let widest = (widest as f32 * char_width).max(name);
-            (widest + 14.0 + SORT_ICON_GAP + sort_icon::WIDTH).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
+            (widest + 2.0 + NAME_PADDING + SORT_BUTTON_GAP + ROW_HEIGHT)
+                .clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
         })
         .collect()
 }

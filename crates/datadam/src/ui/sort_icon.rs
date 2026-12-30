@@ -1,24 +1,34 @@
-//! The icon in a column header that shows how the rows are sorted. Drawn, as
-//! the triangles of a font differ in size and height.
+//! The button in a column header, with an icon that shows how the rows are
+//! sorted. Drawn, as the triangles of a font differ in size and height.
 
 use iced::mouse;
+use iced::widget::button;
 use iced::widget::canvas::{Canvas, Frame, Geometry, Path, Program};
-use iced::{Element, Point, Rectangle, Renderer, Theme};
+use iced::{Element, Fill, Point, Rectangle, Renderer, Theme};
 
 use crate::ui::style;
 
-pub const WIDTH: f32 = 10.0;
-const HEIGHT: f32 = 18.0;
 const TRIANGLE_WIDTH: f32 = 8.0;
 const TRIANGLE_HEIGHT: f32 = 4.5;
 /// Between the triangles.
 const GAP: f32 = 2.5;
 
-/// `descending` is `None` for a column that is not sorted: both triangles.
-pub fn sort_icon<'a, M: 'a>(descending: Option<bool>) -> Element<'a, M> {
-    Canvas::new(SortIcon { descending })
-        .width(WIDTH)
-        .height(HEIGHT)
+/// A square button with sides of `size`. `descending` is `None` for a column
+/// that is not sorted: both triangles.
+pub fn sort_button<'a, M: Clone + 'a>(
+    descending: Option<bool>,
+    size: f32,
+    on_press: M,
+) -> Element<'a, M> {
+    let icon = Canvas::new(SortIcon { descending })
+        .width(Fill)
+        .height(Fill);
+    button(icon)
+        .width(size)
+        .height(size)
+        .padding(0)
+        .style(style::header_button)
+        .on_press(on_press)
         .into()
 }
 
@@ -48,7 +58,12 @@ impl<M> Program<M> for SortIcon {
             if self.descending.is_some_and(|d| d != descending) {
                 continue;
             }
-            let base = center.y + side * GAP / 2.0;
+            // One triangle is in the middle, two are around it.
+            let from_center = match self.descending {
+                Some(_) => -TRIANGLE_HEIGHT / 2.0,
+                None => GAP / 2.0,
+            };
+            let base = center.y + side * from_center;
             let triangle = Path::new(|b| {
                 b.move_to(Point::new(center.x - TRIANGLE_WIDTH / 2.0, base));
                 b.line_to(Point::new(center.x + TRIANGLE_WIDTH / 2.0, base));
