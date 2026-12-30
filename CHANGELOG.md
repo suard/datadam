@@ -10,7 +10,7 @@ The SQL editor helps you write, and big results are there at once.
 
 - Suggestions while you type: tables, columns, functions and keywords that fit, with whole joins from your foreign keys. Tab inserts. Enter does too once you chose one with the arrow keys; otherwise it is a new line. Ctrl+Space opens the list. (by Tim Fennis)
 - Undo and redo in the SQL editor, word by word. (by Tim Fennis)
-- The first 1,000 rows of a query show at once, and more come while you scroll. For that the query runs again, so Datadam only does it when that is sure to change nothing, and never by itself in an open transaction. (by Tim Fennis)
+- The first 1,000 rows of a query show at once, and more come while you scroll. This replaces Max rows. To get more the query runs again, so Datadam only does it when that is sure to change nothing, and never by itself in an open transaction. (by Tim Fennis)
 - Copy all and Export take all rows of a query, also those that are not loaded yet. When the query can't run again, they take the loaded rows and say so. (by Tim Fennis)
 - Copying and exporting a big result is fast, and you can go on working. A file you replace stays as it was when the export fails. (by Tim Fennis)
 - When the server refuses your SQL, Datadam marks where the mistake is, and gives a tip for common ones. (by Tim Fennis)
