@@ -277,19 +277,65 @@ pub fn tokenize_line(dialect: Dialect, line: &str, state: LexState) -> (Vec<Toke
 }
 
 fn tokenize_with_state(dialect: Dialect, text: &str) -> (Vec<Token>, LexState) {
-    match dialect {
-        Dialect::MySql => tokenize_mysql(text),
-        Dialect::Postgres => tokenize_postgres(text),
+    let mut lexer = Lexer::new(dialect, text);
+    let mut tokens = Vec::new();
+    for mut token in &mut lexer {
+        if token.kind == TokenKind::Word && is_keyword(dialect, &text[token.range.clone()]) {
+            token.kind = TokenKind::Keyword;
+        }
+        tokens.push(token);
+    }
+    (tokens, lexer.state)
+}
+
+/// Reads tokens one by one. A keyword comes as a [`TokenKind::Word`]: looking
+/// every word up takes longer than everything else.
+pub(crate) struct Lexer<'a> {
+    dialect: Dialect,
+    text: &'a str,
+    at: usize,
+    state: LexState,
+    /// A PostgreSQL `E'...'` string goes on in a next `'...'` when only
+    /// whitespace with a newline and `--` comments are in between.
+    after_escape_string: bool,
+    newline_since: bool,
+}
+
+impl Iterator for Lexer<'_> {
+    type Item = Token;
+
+    // Without these it takes twice as long: a script can have a million tokens.
+    #[inline(always)]
+    fn next(&mut self) -> Option<Token> {
+        (self.at < self.text.len()).then(|| match self.dialect {
+            Dialect::MySql => self.next_mysql(),
+            Dialect::Postgres => self.next_postgres(),
+        })
     }
 }
 
-fn tokenize_mysql(text: &str) -> (Vec<Token>, LexState) {
-    let bytes = text.as_bytes();
-    let mut tokens = Vec::new();
-    let mut end_state = LexState::Normal;
-    let mut i = 0;
+impl<'a> Lexer<'a> {
+    pub(crate) fn new(dialect: Dialect, text: &'a str) -> Self {
+        Self {
+            dialect,
+            text,
+            at: 0,
+            state: LexState::Normal,
+            after_escape_string: false,
+            newline_since: false,
+        }
+    }
 
-    while i < bytes.len() {
+    /// What the last token leaves open, once there are no more.
+    pub(crate) fn into_state(self) -> LexState {
+        self.state
+    }
+
+    #[inline(always)]
+    fn next_mysql(&mut self) -> Token {
+        let text = self.text;
+        let bytes = text.as_bytes();
+        let mut i = self.at;
         let start = i;
         let c = bytes[i];
         let next = bytes.get(i + 1).copied();
@@ -316,7 +362,7 @@ fn tokenize_mysql(text: &str) -> (Vec<Token>, LexState) {
                     Some(p) => i = i + 2 + p + 2,
                     None => {
                         i = text.len();
-                        end_state = LexState::BlockComment;
+                        self.state = LexState::BlockComment;
                     }
                 }
                 TokenKind::Comment
@@ -344,7 +390,7 @@ fn tokenize_mysql(text: &str) -> (Vec<Token>, LexState) {
                 }
                 i = i.min(bytes.len());
                 if !closed {
-                    end_state = LexState::Quoted(quote);
+                    self.state = LexState::Quoted(quote);
                 }
                 if quote == b'`' {
                     TokenKind::QuotedIdent
@@ -363,20 +409,10 @@ fn tokenize_mysql(text: &str) -> (Vec<Token>, LexState) {
                 TokenKind::Semicolon
             }
             c if c.is_ascii_alphabetic() || c == b'_' || c == b'@' || c >= 0x80 => {
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || bytes[i] == b'_'
-                        || bytes[i] == b'$'
-                        || bytes[i] == b'@'
-                        || bytes[i] >= 0x80)
-                {
+                while i < bytes.len() && IN_MYSQL_WORD[bytes[i] as usize] {
                     i += 1;
                 }
-                if is_keyword(Dialect::MySql, &text[start..i]) {
-                    TokenKind::Keyword
-                } else {
-                    TokenKind::Word
-                }
+                TokenKind::Word
             }
             _ => {
                 // A single (possibly multi-byte) character.
@@ -384,32 +420,25 @@ fn tokenize_mysql(text: &str) -> (Vec<Token>, LexState) {
                 TokenKind::Punct
             }
         };
-        tokens.push(Token {
+        self.at = i;
+        Token {
             kind,
             range: start..i,
-        });
+        }
     }
-    (tokens, end_state)
-}
 
-fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
-    let bytes = text.as_bytes();
-    let mut tokens = Vec::new();
-    let mut end_state = LexState::Normal;
-    // An `E'...'` string goes on in a next `'...'` when only whitespace with
-    // a newline and `--` comments are in between.
-    let mut after_escape_string = false;
-    let mut newline_since = false;
-    let mut i = 0;
-
-    while i < bytes.len() {
+    #[inline(always)]
+    fn next_postgres(&mut self) -> Token {
+        let text = self.text;
+        let bytes = text.as_bytes();
+        let mut i = self.at;
         let start = i;
         let c = bytes[i];
         let next = bytes.get(i + 1).copied();
         let kind = match c {
             b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => {
                 while i < bytes.len() && matches!(bytes[i], b' ' | b'\t'..=b'\r') {
-                    newline_since |= matches!(bytes[i], b'\r' | b'\n');
+                    self.newline_since |= matches!(bytes[i], b'\r' | b'\n');
                     i += 1;
                 }
                 TokenKind::Whitespace
@@ -423,16 +452,16 @@ fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
                 i = end;
                 match depth {
                     0 => {}
-                    1 => end_state = LexState::BlockComment,
-                    _ => end_state = LexState::NestedComment(depth),
+                    1 => self.state = LexState::BlockComment,
+                    _ => self.state = LexState::NestedComment(depth),
                 }
-                after_escape_string = false;
+                self.after_escape_string = false;
                 TokenKind::Comment
             }
             b'\'' | b'"' | b'e' | b'E' if c == b'\'' || c == b'"' || next == Some(b'\'') => {
                 let escapes = match c {
                     b'"' => false,
-                    b'\'' => after_escape_string && newline_since,
+                    b'\'' => self.after_escape_string && self.newline_since,
                     _ => true,
                 };
                 let quote = if c == b'"' { b'"' } else { b'\'' };
@@ -440,14 +469,14 @@ fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
                 let (end, closed) = quoted_end(bytes, open, quote, escapes);
                 i = end;
                 if !closed {
-                    end_state = if escapes {
+                    self.state = if escapes {
                         LexState::EscapeQuoted
                     } else {
                         LexState::Quoted(quote)
                     };
                 }
-                after_escape_string = escapes;
-                newline_since = false;
+                self.after_escape_string = escapes;
+                self.newline_since = false;
                 if quote == b'"' {
                     TokenKind::QuotedIdent
                 } else {
@@ -462,7 +491,7 @@ fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
                     Some(p) => i = body + p + delimiter.len(),
                     None => {
                         i = text.len();
-                        end_state = LexState::DollarQuoted(tag.to_string());
+                        self.state = LexState::DollarQuoted(tag.to_string());
                     }
                 }
                 TokenKind::String
@@ -476,16 +505,10 @@ fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
                 TokenKind::Semicolon
             }
             c if is_word_start(c) => {
-                while i < bytes.len()
-                    && (is_word_start(bytes[i]) || bytes[i].is_ascii_digit() || bytes[i] == b'$')
-                {
+                while i < bytes.len() && IN_POSTGRES_WORD[bytes[i] as usize] {
                     i += 1;
                 }
-                if is_keyword(Dialect::Postgres, &text[start..i]) {
-                    TokenKind::Keyword
-                } else {
-                    TokenKind::Word
-                }
+                TokenKind::Word
             }
             _ => {
                 // Always one byte: anything above ASCII is part of a word.
@@ -497,18 +520,36 @@ fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
             kind,
             TokenKind::Whitespace | TokenKind::Comment | TokenKind::String
         ) {
-            after_escape_string = false;
+            self.after_escape_string = false;
         }
-        tokens.push(Token {
+        self.at = i;
+        Token {
             kind,
             range: start..i,
-        });
+        }
     }
-    (tokens, end_state)
 }
 
+/// The bytes that a word can go on with. A table, as this is asked for most bytes
+/// of a script.
+const IN_MYSQL_WORD: [bool; 256] = {
+    let mut table = IN_POSTGRES_WORD;
+    table[b'@' as usize] = true;
+    table
+};
+const IN_POSTGRES_WORD: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < table.len() {
+        let byte = b as u8;
+        table[b] = is_word_start(byte) || byte.is_ascii_digit() || byte == b'$';
+        b += 1;
+    }
+    table
+};
+
 /// Whether PostgreSQL lets a word start with this byte.
-fn is_word_start(b: u8) -> bool {
+const fn is_word_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
 }
 

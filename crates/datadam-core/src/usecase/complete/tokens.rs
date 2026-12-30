@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::domain::Dialect;
-use crate::domain::sql::{self, LexState, Token, TokenKind};
+use crate::domain::sql::{LexState, Lexer, Token, TokenKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -18,13 +18,26 @@ pub(super) enum Kind {
     Caret,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tok<'a> {
     pub kind: Kind,
     pub text: &'a str,
 }
 
-impl Tok<'_> {
+impl<'a> Tok<'a> {
+    /// `None` for what means nothing.
+    fn of(token: &Token, text: &'a str) -> Option<Self> {
+        let kind = match token.kind {
+            TokenKind::Whitespace | TokenKind::Comment => return None,
+            TokenKind::String | TokenKind::Number => Kind::Value,
+            TokenKind::QuotedIdent => Kind::Quoted,
+            TokenKind::Keyword | TokenKind::Word => Kind::Word,
+            TokenKind::Semicolon | TokenKind::Punct => Kind::Sign,
+        };
+        let text = &text[token.range.clone()];
+        Some(Self { kind, text })
+    }
+
     pub fn is(&self, word: &str) -> bool {
         self.kind == Kind::Word && self.text.eq_ignore_ascii_case(word)
     }
@@ -66,13 +79,14 @@ pub(super) struct Word {
 }
 
 /// What is inside a pair of parentheses, or the whole statement (the first).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Group {
     /// The `(`; `None` for the whole statement.
     pub open: Option<usize>,
     pub parent: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Statement<'a> {
     pub toks: Vec<Tok<'a>>,
     /// In the order of their `(`, so a parent comes before what is in it.
@@ -106,6 +120,18 @@ const ENDS_GROUP: &[&str] = &[
     "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "JOIN", "VALUES", "SELECT", "SET",
 ];
 
+/// After these a blank line does not end the statement.
+const GOES_ON: &[&str] = &[
+    "UNION",
+    "ALL",
+    "EXCEPT",
+    "INTERSECT",
+    "DISTINCT",
+    "AS",
+    "EXPLAIN",
+    "ANALYZE",
+];
+
 const STARTS_STATEMENT: &[&str] = &[
     "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "TRUNCATE", "WITH", "SHOW",
     "EXPLAIN",
@@ -113,40 +139,51 @@ const STARTS_STATEMENT: &[&str] = &[
 
 /// Reads the statement at the caret. `None` where nothing can be suggested:
 /// in a string, a comment or a number.
+///
+/// This runs on every key, also in a script of megabytes. Whether the caret is
+/// in a string shows only from the start of the text, so all of it up to the
+/// caret is read, but tokens are kept of the statement at the caret alone.
 pub(super) fn read(dialect: Dialect, text: &str, caret: usize) -> Option<Statement<'_>> {
     let head = text.get(..caret)?;
     let tail = &text[caret..];
-    let (mut before, state) = sql::tokenize_line(dialect, head, LexState::Normal);
+    let Before {
+        start,
+        words,
+        last,
+        state,
+    } = Before::read(dialect, head);
     let quote = match dialect {
         Dialect::MySql => b'`',
         Dialect::Postgres => b'"',
     };
     let word = match state {
-        LexState::Normal => word_at(&mut before, head, tail)?,
-        LexState::Quoted(q) if q == quote => quoted_word(&mut before, head, tail, q as char)?,
+        LexState::Normal => word_at(last.as_ref(), head, tail)?,
+        LexState::Quoted(q) if q == quote => quoted_word(&last?, head, tail, q as char)?,
         _ => return None,
     };
     let rest = &text[word.range.end..];
-    let (after, _) = sql::tokenize_line(dialect, rest, LexState::Normal);
 
-    let lowercase = before
+    let lowercase = words
         .iter()
-        .enumerate()
         .rev()
-        .filter(|(_, t)| matches!(t.kind, TokenKind::Keyword | TokenKind::Word))
-        .filter(|(i, _)| *i == 0 || &head[before[i - 1].range.clone()] != ".")
-        .map(|(_, t)| &head[t.range.clone()])
+        .filter(|w| w.start < word.range.start)
+        .map(|w| &head[w.clone()])
         .find(|w| dialect.is_reserved(w))
         .is_some_and(|w| !w.contains(|c: char| c.is_ascii_uppercase()));
-    let before_paren = rest.starts_with('(');
 
-    let mut toks = last_statement(&before, head);
+    // Up to the caret and not to the word: `a--` would end with a comment, and in
+    // `a--b` there is none.
+    let before = &head[start..];
+    let mut toks: Vec<Tok<'_>> = Lexer::new(dialect, before)
+        .take_while(|t| start + t.range.start < word.range.start)
+        .filter_map(|t| Tok::of(&t, before))
+        .collect();
     let caret_at = toks.len();
     toks.push(Tok {
         kind: Kind::Caret,
         text: "",
     });
-    first_statement(&after, rest, &mut toks);
+    first_statement(dialect, rest, &mut toks);
     let mut statement = Statement {
         opens: vec![None; toks.len()],
         toks,
@@ -158,7 +195,7 @@ pub(super) fn read(dialect: Dialect, text: &str, caret: usize) -> Option<Stateme
         caret_group: 0,
         word,
         lowercase,
-        before_paren,
+        before_paren: rest.starts_with('('),
     };
     statement.pair(caret_at);
     Some(statement)
@@ -168,15 +205,15 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()
 }
 
-/// Takes the word that touches the caret off `before`.
-fn word_at(before: &mut Vec<Token>, head: &str, tail: &str) -> Option<Word> {
+/// The word that touches the caret, if `last` is one: the token before the caret.
+fn word_at(last: Option<&Token>, head: &str, tail: &str) -> Option<Word> {
     let caret = head.len();
     let nothing = Word {
         range: caret..caret,
         typed: String::new(),
         quoted: false,
     };
-    let Some(last) = before.last() else {
+    let Some(last) = last else {
         return Some(nothing);
     };
     let text = &head[last.range.clone()];
@@ -188,7 +225,6 @@ fn word_at(before: &mut Vec<Token>, head: &str, tail: &str) -> Option<Word> {
                 typed: text.to_string(),
                 quoted: false,
             };
-            before.pop();
             (!text.contains('@')).then_some(word)
         }
         // These end where the line ends, so the caret is still in it.
@@ -198,8 +234,8 @@ fn word_at(before: &mut Vec<Token>, head: &str, tail: &str) -> Option<Word> {
     }
 }
 
-fn quoted_word(before: &mut Vec<Token>, head: &str, tail: &str, quote: char) -> Option<Word> {
-    let open = before.pop()?.range.start;
+fn quoted_word(last: &Token, head: &str, tail: &str, quote: char) -> Option<Word> {
+    let open = last.range.start;
     let typed = head.get(open + 1..)?;
     if typed.contains('\n') {
         // Far more likely a quote that somebody forgot to close.
@@ -219,71 +255,97 @@ fn quoted_word(before: &mut Vec<Token>, head: &str, tail: &str, quote: char) -> 
     })
 }
 
-/// Turns the tokens that mean something into words and signs, and says for
-/// each whether a blank line comes before it.
-fn meaningful<'a>(tokens: &[Token], text: &'a str) -> Vec<(Tok<'a>, bool)> {
-    let mut out = Vec::new();
-    let mut blank = false;
-    for t in tokens {
-        let text = &text[t.range.clone()];
-        let kind = match t.kind {
-            TokenKind::Whitespace => {
-                blank |= text.matches('\n').count() > 1;
-                continue;
+fn is_blank_line(token: &Token, text: &str) -> bool {
+    let newlines = |t: &str| t.bytes().filter(|b| *b == b'\n').count();
+    token.kind == TokenKind::Whitespace
+        && token.range.len() > 1
+        && newlines(&text[token.range.clone()]) > 1
+}
+
+/// Whether a new statement starts here, after a blank line, although there is no
+/// `;` before it. `previous` is what comes before the blank line.
+fn starts_new(tok: &Tok<'_>, previous: Option<&Tok<'_>>) -> bool {
+    let goes_on = |t: &Tok<'_>| t.is_any(GOES_ON) || t.is_sign("(") || t.is_sign(")");
+    tok.is_any(STARTS_STATEMENT) && !previous.is_some_and(goes_on)
+}
+
+/// What the text before the caret says about the statement there.
+struct Before {
+    /// Where that statement starts.
+    start: usize,
+    /// The words of all statements, but not the `b` of `a.b`.
+    words: Vec<Range<usize>>,
+    last: Option<Token>,
+    state: LexState,
+}
+
+impl Before {
+    fn read(dialect: Dialect, head: &str) -> Self {
+        let mut lexer = Lexer::new(dialect, head);
+        // At the first token that means something: comments before it can be long.
+        let mut start = head.len();
+        let mut words = Vec::new();
+        let mut last: Option<Token> = None;
+        // The last one that means something, in this statement.
+        let mut previous: Option<Token> = None;
+        let mut blank = false;
+        let mut starts_at = None;
+        for token in &mut lexer {
+            // Not before there is more: it can be the word that is being typed.
+            start = starts_at.take().unwrap_or(start);
+            match token.kind {
+                TokenKind::Whitespace => blank |= is_blank_line(&token, head),
+                TokenKind::Comment => {}
+                TokenKind::Semicolon => {
+                    start = head.len();
+                    previous = None;
+                }
+                kind => {
+                    let after_dot = |t: &Token| {
+                        t.kind == TokenKind::Punct && head[t.range.start..].starts_with('.')
+                    };
+                    if kind == TokenKind::Word && !last.as_ref().is_some_and(after_dot) {
+                        words.push(token.range.clone());
+                    }
+                    if previous.is_none() {
+                        start = token.range.start;
+                    }
+                    if std::mem::take(&mut blank)
+                        && let Some(tok) = Tok::of(&token, head)
+                        && starts_new(&tok, previous.and_then(|t| Tok::of(&t, head)).as_ref())
+                    {
+                        starts_at = Some(token.range.start);
+                    }
+                    previous = Some(token.clone());
+                }
             }
-            TokenKind::Comment => continue,
-            TokenKind::String | TokenKind::Number => Kind::Value,
-            TokenKind::QuotedIdent => Kind::Quoted,
-            TokenKind::Keyword | TokenKind::Word => Kind::Word,
-            TokenKind::Semicolon | TokenKind::Punct => Kind::Sign,
-        };
-        out.push((Tok { kind, text }, std::mem::take(&mut blank)));
+            last = Some(token);
+        }
+        Self {
+            start,
+            words,
+            last,
+            state: lexer.into_state(),
+        }
     }
-    out
 }
 
-/// Whether a new statement starts here although there is no `;` before it.
-fn starts_new(list: &[(Tok<'_>, bool)], at: usize) -> bool {
-    let (tok, blank) = list[at];
-    let goes_on = |t: &Tok<'_>| {
-        t.is_any(&[
-            "UNION",
-            "ALL",
-            "EXCEPT",
-            "INTERSECT",
-            "DISTINCT",
-            "AS",
-            "EXPLAIN",
-            "ANALYZE",
-        ]) || t.is_sign("(")
-            || t.is_sign(")")
-    };
-    blank && tok.is_any(STARTS_STATEMENT) && at.checked_sub(1).is_none_or(|i| !goes_on(&list[i].0))
-}
-
-fn last_statement<'a>(tokens: &[Token], text: &'a str) -> Vec<Tok<'a>> {
-    let from = tokens
-        .iter()
-        .rposition(|t| t.kind == TokenKind::Semicolon)
-        .map_or(0, |i| i + 1);
-    let list = meaningful(&tokens[from..], text);
-    let start = (0..list.len())
-        .rev()
-        .find(|i| starts_new(&list, *i))
-        .unwrap_or(0);
-    list[start..].iter().map(|(t, _)| *t).collect()
-}
-
-fn first_statement<'a>(tokens: &[Token], text: &'a str, out: &mut Vec<Tok<'a>>) {
-    let to = tokens
-        .iter()
-        .position(|t| t.kind == TokenKind::Semicolon)
-        .unwrap_or(tokens.len());
-    let list = meaningful(&tokens[..to], text);
-    let end = (0..list.len())
-        .find(|i| starts_new(&list, *i))
-        .unwrap_or(list.len());
-    out.extend(list[..end].iter().map(|(t, _)| *t));
+/// Adds the tokens of `text` up to where the first statement ends.
+fn first_statement<'a>(dialect: Dialect, text: &'a str, toks: &mut Vec<Tok<'a>>) {
+    let from = toks.len();
+    let mut blank = false;
+    for token in Lexer::new(dialect, text) {
+        if token.kind == TokenKind::Semicolon {
+            return;
+        }
+        blank |= is_blank_line(&token, text);
+        if let Some(tok) = Tok::of(&token, text) {
+            if std::mem::take(&mut blank) && starts_new(&tok, toks[from..].last()) {
+                return;
+            }
+            toks.push(tok);
+        }
+    }
 }
 
 impl<'a> Statement<'a> {
@@ -359,6 +421,9 @@ impl<'a> Statement<'a> {
         self.nodes[group].get(node).and_then(|i| self.opens[*i])
     }
 }
+
+#[cfg(test)]
+mod whole;
 
 #[cfg(test)]
 mod tests {

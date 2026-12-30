@@ -1,6 +1,8 @@
 //! The words a server does not take as a name without quotes. The integration
 //! tests of the adapters check these lists against real servers.
 
+use std::sync::LazyLock;
+
 use super::Dialect;
 
 /// MySQL 8.4 and MariaDB 11 together.
@@ -43,14 +45,40 @@ LOCALTIME LOCALTIMESTAMP NATURAL NOT NOTNULL NULL OFFSET ON ONLY OR ORDER OUTER 
 PRIMARY REFERENCES RETURNING RIGHT SELECT SESSION_USER SIMILAR SOME SYMMETRIC SYSTEM_USER TABLE \
 TABLESAMPLE THEN TO TRAILING TRUE UNION UNIQUE USER USING VARIADIC VERBOSE WHEN WHERE WINDOW WITH";
 
+/// The words of a list by [`slot`]. The suggestions look up every word before the
+/// caret until one is reserved, on every key.
+type Slots = Vec<Vec<&'static str>>;
+
+/// Few words have the same length and first letter. `None` for what is in no list.
+fn slot(word: &str) -> Option<usize> {
+    let first = word.bytes().next().filter(u8::is_ascii_alphabetic)?;
+    Some(word.len() * 32 + usize::from(first & 31))
+}
+
+fn slots(list: &'static str) -> Slots {
+    let mut slots = Slots::new();
+    for word in list.split(' ') {
+        let slot = slot(word).expect("starts with a letter");
+        if slots.len() <= slot {
+            slots.resize(slot + 1, Vec::new());
+        }
+        slots[slot].push(word);
+    }
+    slots
+}
+
 impl Dialect {
     /// Whether a name like this needs quotes, in any case.
     pub fn is_reserved(self, word: &str) -> bool {
-        let words = match self {
-            Dialect::MySql => MYSQL,
-            Dialect::Postgres => POSTGRES,
+        static MYSQL_SLOTS: LazyLock<Slots> = LazyLock::new(|| slots(MYSQL));
+        static POSTGRES_SLOTS: LazyLock<Slots> = LazyLock::new(|| slots(POSTGRES));
+        let slots = match self {
+            Dialect::MySql => &MYSQL_SLOTS,
+            Dialect::Postgres => &POSTGRES_SLOTS,
         };
-        words.split(' ').any(|w| w.eq_ignore_ascii_case(word))
+        slot(word)
+            .and_then(|slot| slots.get(slot))
+            .is_some_and(|words| words.iter().any(|w| w.eq_ignore_ascii_case(word)))
     }
 
     /// An identifier as a person would write it: in quotes only when it has to
@@ -74,6 +102,24 @@ impl Dialect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_words_of_the_list_are_reserved_and_no_others() {
+        for (dialect, list) in [(Dialect::MySql, MYSQL), (Dialect::Postgres, POSTGRES)] {
+            let in_list = |word: &str| list.split(' ').any(|w| w.eq_ignore_ascii_case(word));
+            for word in format!("{MYSQL} {POSTGRES}").split(' ') {
+                assert_eq!(dialect.is_reserved(word), in_list(word), "{word}");
+                assert_eq!(dialect.is_reserved(&word.to_lowercase()), in_list(word));
+                let longer = format!("{word}S");
+                for other in [&word[1..], &word[..word.len() - 1], &longer] {
+                    assert_eq!(dialect.is_reserved(other), in_list(other), "{other}");
+                }
+            }
+            for word in ["", "é", "sélect", "_", "1", "@from", "FROM WHERE", "from "] {
+                assert!(!dialect.is_reserved(word), "{word}");
+            }
+        }
+    }
 
     #[test]
     fn a_name_gets_quotes_only_when_it_has_to() {
