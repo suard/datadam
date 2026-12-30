@@ -11,6 +11,7 @@ pub mod format;
 pub mod highlight;
 pub mod navigator;
 pub mod pane_click;
+pub mod place;
 pub mod results;
 pub mod row_editor;
 pub mod row_graph;
@@ -77,10 +78,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
     if let Some(editor) = &app.row_editor {
         let shown = app.motion.progress(app.row_editor_opened, 260);
-        layers = layers.push(modal(
-            editor.view(app.motion).map(Message::RowEditor),
-            shown,
-        ));
+        let on = app.tab(editor.tab).map(|t| app.named(t.conn));
+        let view = editor.view(
+            app.motion,
+            on.unwrap_or_default(),
+            app.pointer.bounds().height,
+        );
+        layers = layers.push(modal(view.map(Message::RowEditor), shown));
         if let Some(picker) = editor.picker_view() {
             let shown = app.motion.progress(editor.picker_opened, 260);
             layers = layers.push(modal(picker.map(Message::RowEditor), shown));
@@ -147,46 +151,9 @@ fn center_pane(app: &App) -> Element<'_, Message> {
     }
     let tab_bar = scrollable(
         row(app.tabs.iter().map(|tab| {
-            let active = app.active_tab == Some(tab.id);
-            // A spinner while the tab waits for the database, and a dot for
-            // results that arrived while the tab was in the background.
-            let mut title = row![].spacing(6).align_y(Alignment::Center);
-            if tab.kind.is_busy() {
-                title = title.push(anim::spinner(12.0, app.motion));
-            } else if tab.unseen {
-                let pulse = app.motion.pulse(1200);
-                title = title.push(
-                    text("●")
-                        .size(style::size::SMALL)
-                        .style(move |t| style::faded(style::success_text(t), 0.5 + 0.5 * pulse)),
-                );
-            }
-            title = title.push(text(&tab.title).size(style::size::BODY));
-            match app.mode(tab.conn) {
-                ConnectionMode::ReadOnly => {
-                    title = title.push(text("🔒").size(style::size::SMALL));
-                }
-                ConnectionMode::Cautious => {
-                    title = title.push(
-                        text("⚠")
-                            .size(style::size::SMALL)
-                            .style(style::caution_text),
-                    );
-                }
-                ConnectionMode::Normal => {}
-            }
-            // The close button sits inside the tab.
-            let close = button(text("✕").size(style::size::SMALL))
-                .style(style::flat)
-                .padding([1, 4])
-                .on_press(Message::Do(Action::CloseTab(tab.id)));
-            let label = button(title.push(close))
-                .style(style::tab(active))
-                .padding(iced::Padding::from([4, 6]).left(10))
-                .on_press(Message::Do(Action::ActivateTab(tab.id)));
             // New tabs grow into place.
             let grow = app.motion.progress(Some(tab.opened), 250);
-            let label = float(label).scale(anim::lerp(0.7, 1.0, grow));
+            let label = float(place::tab_button(app, tab)).scale(anim::lerp(0.7, 1.0, grow));
             mouse_area(label)
                 .on_middle_press(Message::Do(Action::CloseTab(tab.id)))
                 .into()
@@ -196,13 +163,15 @@ fn center_pane(app: &App) -> Element<'_, Message> {
     )
     .horizontal();
 
-    let content = app
-        .active_tab
-        .and_then(|id| app.tab(id))
-        .map(|tab| tabs::view(app, tab, app.conns.get(&tab.conn)))
-        .unwrap_or_else(|| space().into());
+    let (bar, content) = match app.active_tab.and_then(|id| app.tab(id)) {
+        Some(tab) => (
+            place::bar(app, tab),
+            tabs::view(app, tab, app.conns.get(&tab.conn)),
+        ),
+        None => (space().into(), space().into()),
+    };
 
-    column![tab_bar, rule::horizontal(1), content]
+    column![tab_bar, rule::horizontal(1), bar, content]
         .spacing(6)
         .into()
 }
@@ -266,19 +235,28 @@ fn password_prompt(prompt: &crate::app::PasswordPrompt) -> Element<'_, Message> 
 
 /// Asks before a row is deleted.
 fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> Element<'a, Message> {
-    let table = app
+    const WIDTH: f32 = 420.0;
+    let room = WIDTH - 2.0 * QUESTION_PADDING;
+    let limited = |s: &str| place::limited(s, 2, room, style::size::BODY, style::SANS);
+    let tab = app
         .confirm_delete
         .as_ref()
-        .and_then(|(tab, ..)| app.data_tab(*tab))
-        .map(|d| format!("{}.{}", d.database, d.table))
-        .unwrap_or_default();
-    // On a cautious connection the confirmation is orange and names it.
-    let cautious = app
-        .confirm_delete
-        .as_ref()
-        .and_then(|(tab, ..)| app.tab(*tab))
-        .filter(|t| app.mode(t.conn) == ConnectionMode::Cautious)
-        .map(|t| app.conn_name(t.conn));
+        .and_then(|(tab, ..)| app.tab(*tab));
+    let sentence = tab.map(|tab| {
+        let table = match &tab.kind {
+            crate::app::TabKind::Data(d) => format!("{}.{}", d.database, d.table),
+            _ => String::new(),
+        };
+        // In parts, so that a long one does not take the room of the others.
+        let before = vec![
+            limited(&format!("Row {}", key.label())),
+            text("will be deleted from"),
+            limited(&table),
+            text("on"),
+        ];
+        place::on_connection(before, app.named(tab.conn), ".", room)
+    });
+    let cautious = tab.is_some_and(|t| app.mode(t.conn) == ConnectionMode::Cautious);
     let busy = app.deleting;
     let delete_label: Element<'a, Message> = if busy {
         row![anim::spinner(14.0, app.motion), text("Deleting…")]
@@ -288,36 +266,50 @@ fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> El
     } else {
         text("Delete").into()
     };
-    let content = column![
+    let body = column![
         text("Delete row?")
             .size(style::size::TITLE)
             .font(style::BOLD),
         anim::progress_line(busy, app.motion),
-        text(format!("Row {} will be deleted from {table}.", key.label())),
-        match &cautious {
-            Some(name) => caution_note(format!("This changes data on {name}.")),
-            None => space().height(0).into(),
-        },
+        sentence,
+        cautious.then(|| caution_note("This changes data.".into())),
         text("This can't be undone.").style(style::weak_text),
-        row![
-            space().width(Fill),
-            button(delete_label)
-                .style(if cautious.is_some() {
-                    style::caution_button
-                } else {
-                    button::danger
-                })
-                .on_press_maybe((!busy).then_some(Message::ConfirmDelete)),
-            button("Cancel")
-                .style(style::secondary)
-                .on_press_maybe((!busy).then_some(Message::CancelDelete)),
-        ]
-        .spacing(8),
     ]
     .spacing(10);
-    container(content)
-        .padding(16)
-        .width(420)
+    let buttons = row![
+        space().width(Fill),
+        button(delete_label)
+            .style(if cautious {
+                style::caution_button
+            } else {
+                button::danger
+            })
+            .on_press_maybe((!busy).then_some(Message::ConfirmDelete)),
+        button("Cancel")
+            .style(style::secondary)
+            .on_press_maybe((!busy).then_some(Message::CancelDelete)),
+    ]
+    .spacing(8);
+    question(app, body.into(), buttons.into(), WIDTH)
+}
+
+const QUESTION_PADDING: f32 = 16.0;
+
+/// A question before data changes. What does not fit in the window scrolls, so
+/// the buttons are always in view.
+fn question<'a>(
+    app: &App,
+    body: Element<'a, Message>,
+    buttons: Element<'a, Message>,
+    width: f32,
+) -> Element<'a, Message> {
+    // The buttons, the space around them and some of the window around it.
+    const BUTTONS: f32 = 100.0;
+    let window = app.pointer.bounds().height;
+    let body = container(scrollable(body).spacing(8)).max_height((window - BUTTONS).max(BUTTONS));
+    container(column![body, buttons].spacing(10))
+        .padding(QUESTION_PADDING)
+        .width(width)
         .style(style::popup)
         .into()
 }
@@ -337,14 +329,19 @@ const CONFIRM_RUN_SHOWN: usize = 5;
 /// Asks before SQL runs that changes data on a cautious connection, or that
 /// has an `UPDATE` or `DELETE` without a `WHERE` (on any connection).
 fn confirm_run<'a>(app: &'a App, run: &'a PendingRun) -> Element<'a, Message> {
-    let name = app.conn_name(run.conn);
+    const WIDTH: f32 = 560.0;
     let unbounded = !run.unbounded.is_empty();
     let title = if unbounded {
         "Change every row?"
     } else {
         "Change data?"
     };
-    let mut content = column![text(title).size(style::size::TITLE).font(style::BOLD)].spacing(10);
+    let room = WIDTH - 2.0 * QUESTION_PADDING;
+    let mut content = column![
+        text(title).size(style::size::TITLE).font(style::BOLD),
+        place::on_connection(vec![text("On")], app.named(run.conn), "", room),
+    ]
+    .spacing(10);
     if unbounded {
         let note = match run.unbounded.len() {
             1 => "No WHERE: this statement changes or deletes every row in its table.".to_string(),
@@ -356,13 +353,10 @@ fn confirm_run<'a>(app: &'a App, run: &'a PendingRun) -> Element<'a, Message> {
             .push(caution_note(note))
             .push(statement_list(&run.unbounded));
     }
-    // A cautious connection always names the connection, and lists the
-    // writing statements unless they are all in the list above already. On a
+    // A cautious connection lists the writing statements unless they are all in the list above already. On a
     // normal connection `writes` holds only the unbounded ones.
     if app.mode(run.conn) == ConnectionMode::Cautious {
-        content = content.push(caution_note(format!(
-            "You are about to change data on {name}."
-        )));
+        content = content.push(caution_note("You are about to change data.".into()));
         if run.writes.len() > run.unbounded.len() {
             let count = match run.writes.len() {
                 1 => "This statement may change data:".to_string(),
@@ -371,23 +365,17 @@ fn confirm_run<'a>(app: &'a App, run: &'a PendingRun) -> Element<'a, Message> {
             content = content.push(text(count)).push(statement_list(&run.writes));
         }
     }
-    content = content.push(
-        row![
-            space().width(Fill),
-            button("Run anyway")
-                .style(style::caution_button)
-                .on_press(Message::ConfirmRun),
-            button("Cancel")
-                .style(style::secondary)
-                .on_press(Message::CancelRun),
-        ]
-        .spacing(8),
-    );
-    container(content)
-        .padding(16)
-        .width(560)
-        .style(style::popup)
-        .into()
+    let buttons = row![
+        space().width(Fill),
+        button("Run anyway")
+            .style(style::caution_button)
+            .on_press(Message::ConfirmRun),
+        button("Cancel")
+            .style(style::secondary)
+            .on_press(Message::CancelRun),
+    ]
+    .spacing(8);
+    question(app, content.into(), buttons.into(), WIDTH)
 }
 
 /// SQL statements on one line each, the first `CONFIRM_RUN_SHOWN` of them.
@@ -470,7 +458,7 @@ fn confirm_discard<'a>(app: &'a App, what: PendingDiscard) -> Element<'a, Messag
                 1 => "1 statement".to_string(),
                 n => format!("{n} statements"),
             };
-            let line = format!("{} · {count}", t.title);
+            let line = format!("{} · {count}", app.tab_label(t));
             list = list.push(breaking(line).size(style::size::SMALL));
         }
         let list = container(list).padding(8).width(Fill).style(style::pane);

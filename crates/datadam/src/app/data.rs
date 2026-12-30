@@ -168,10 +168,6 @@ impl App {
         let Some(columns) = d.columns() else {
             return;
         };
-        let cautious = self
-            .mode(conn)
-            .confirms_writes()
-            .then(|| self.conn_name(conn));
         let editor = RowEditor::new(
             tab,
             d.database.clone(),
@@ -180,7 +176,7 @@ impl App {
             columns,
             mode,
         )
-        .with_caution(cautious);
+        .with_caution(self.mode(conn).confirms_writes());
         if let Some(key) = editor.fetch_key() {
             let req = Request::FetchRow {
                 conn,

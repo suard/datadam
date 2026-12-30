@@ -101,7 +101,7 @@ fn an_orange_warning_is_readable() {
             discard,
             "⚠ A transaction is still open. Its changes are lost unless you commit first.",
         ),
-        (run, "⚠ You are about to change data on Shop."),
+        (run, "⚠ You are about to change data."),
     ] {
         let mut window = Window::new(app, SIZE);
         for theme in [Theme::Light, Theme::Dark] {
@@ -302,7 +302,7 @@ fn without_a_transaction_any_more_there_is_no_warning() {
         let texts = window.texts();
         for text in &texts {
             assert!(!text.contains("still open"), "{action}: {text}");
-            assert!(!text.starts_with("SQL: Shop ·"), "{action}: {text}");
+            assert!(!text.starts_with("SQL · Shop ·"), "{action}: {text}");
         }
         assert!(!window.shows(action) && window.shows(plain), "{texts:?}");
         // The focus stays where it was.

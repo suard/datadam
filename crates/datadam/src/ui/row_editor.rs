@@ -14,6 +14,7 @@ use iced::{Alignment, Element, Fill, Length};
 use crate::ui::anim::{self, Motion};
 use crate::ui::date_picker::{self, DatePicker, PickerMessage};
 use crate::ui::navigator::tip;
+use crate::ui::place::{self, Named};
 use crate::ui::style;
 use crate::worker::TabId;
 use datadam_core::domain::{Cell, ColumnInfo, Dialect, EditValue, RowEdit, RowKey};
@@ -83,8 +84,8 @@ pub struct RowEditor {
     pub status: Status,
     /// When the last error appeared (it shakes).
     pub failed_at: Option<Instant>,
-    /// Name of a cautious connection: saving asks for confirmation first.
-    cautious: Option<String>,
+    /// On a cautious connection: saving asks for confirmation first.
+    cautious: bool,
     /// Save was pressed on a cautious connection; waiting for "Save anyway".
     confirming: bool,
     /// The date or time popup of one field.
@@ -123,6 +124,9 @@ const DIALOG_WIDTH: f32 = 640.0;
 const DIALOG_MAX_HEIGHT: f32 = 640.0;
 /// Height of the field list above which it scrolls instead of growing.
 const FIELDS_FIT: f32 = 360.0;
+/// What is above and below the fields when everything is shown.
+const AROUND_FIELDS: f32 = 370.0;
+const PADDING: f32 = 16.0;
 const PREVIEW_MAX_HEIGHT: f32 = 90.0;
 /// Rough height of one field: name and type next to an input, or a
 /// multi-line editor.
@@ -180,16 +184,16 @@ impl RowEditor {
                 Status::Ready
             },
             failed_at: None,
-            cautious: None,
+            cautious: false,
             confirming: false,
             picker: None,
             picker_opened: None,
         }
     }
 
-    /// Asks for confirmation before saving, naming the connection.
-    pub fn with_caution(mut self, connection: Option<String>) -> Self {
-        self.cautious = connection;
+    /// Asks for confirmation before saving.
+    pub fn with_caution(mut self, cautious: bool) -> Self {
+        self.cautious = cautious;
         self
     }
 
@@ -428,7 +432,7 @@ impl RowEditor {
                 if matches!(self.status, Status::Ready | Status::Failed(_))
                     && let Some(edit) = self.edit()
                 {
-                    if self.cautious.is_some() && !self.confirming {
+                    if self.cautious && !self.confirming {
                         self.confirming = true;
                         return RowEditorAction::None;
                     }
@@ -443,18 +447,28 @@ impl RowEditor {
         RowEditorAction::None
     }
 
-    pub fn view(&self, motion: Motion) -> Element<'_, RowEditorMessage> {
+    /// The dialog, for a row on the connection `on`, in a window of this
+    /// height.
+    pub fn view(&self, motion: Motion, on: Named, window: f32) -> Element<'_, RowEditorMessage> {
         let title = match &self.mode {
             Mode::Edit(key) => format!("Edit row {}", key.label()),
             Mode::Insert { from: Some(key) } => format!("Duplicate row {}", key.label()),
             Mode::Insert { from: None } => "Add row".to_string(),
         };
-        let subtitle = text(format!("{}.{}", self.database, self.table))
-            .size(style::size::SMALL)
-            .font(style::MONO)
-            .style(style::weak_text);
+        let room = DIALOG_WIDTH - 2.0 * PADDING;
+        let title = place::limited(&title, 2, room, style::size::TITLE, style::BOLD);
+        let table = format!("{}.{}", self.database, self.table);
+        let table = place::limited(&table, 2, room, style::size::SMALL, style::MONO);
+        let subtitle = place::on_connection(
+            vec![table.style(style::weak_text), text("on")],
+            on,
+            "",
+            room,
+        );
         let busy = matches!(self.status, Status::Loading | Status::Saving);
 
+        // In a small window the buttons have to stay in view.
+        let fit = FIELDS_FIT.min(window - AROUND_FIELDS);
         let body: Element<'_, RowEditorMessage> = match &self.status {
             Status::Loading => row![anim::spinner(16.0, motion), text("Loading row…")]
                 .spacing(8)
@@ -468,7 +482,7 @@ impl RowEditor {
                     .spacing(10)
                     .padding(iced::Padding::ZERO.right(14)),
             )
-            .height(if self.fields_height() > FIELDS_FIT {
+            .height(if self.fields_height() > fit {
                 Length::Fill
             } else {
                 Length::Shrink
@@ -521,11 +535,9 @@ impl RowEditor {
             Mode::Edit(_) => "Save",
             Mode::Insert { .. } => "Add row",
         };
-        let buttons: Element<'_, RowEditorMessage> = match (&self.cautious, self.confirming) {
-            (Some(name), true) => column![
-                super::caution_note(format!(
-                    "You are about to change data on {name}. Check the SQL above."
-                )),
+        let buttons: Element<'_, RowEditorMessage> = if self.confirming {
+            column![
+                super::caution_note("You are about to change data. Check the SQL above.".into()),
                 row![
                     space().width(Fill),
                     button(text(format!("{save_label} anyway")))
@@ -538,8 +550,9 @@ impl RowEditor {
                 .spacing(8),
             ]
             .spacing(10)
-            .into(),
-            _ => row![
+            .into()
+        } else {
+            row![
                 space().width(Fill),
                 button(save_label).on_press_maybe(edit.is_some().then_some(RowEditorMessage::Save)),
                 button("Cancel")
@@ -547,15 +560,11 @@ impl RowEditor {
                     .on_press(RowEditorMessage::Cancel),
             ]
             .spacing(8)
-            .into(),
+            .into()
         };
 
         let form = column![
-            column![
-                text(title).size(style::size::TITLE).font(style::BOLD),
-                subtitle
-            ]
-            .spacing(2),
+            column![title, subtitle].spacing(2),
             anim::progress_line(busy, motion),
             body,
             status,
@@ -566,7 +575,7 @@ impl RowEditor {
         .spacing(10);
 
         container(form)
-            .padding(16)
+            .padding(PADDING)
             .width(Length::Fixed(DIALOG_WIDTH))
             .max_height(DIALOG_MAX_HEIGHT)
             .style(style::popup)
@@ -858,7 +867,7 @@ mod tests {
 
     #[test]
     fn cautious_connection_asks_before_saving() {
-        let mut e = editor(Mode::Insert { from: None }).with_caution(Some("Prod".into()));
+        let mut e = editor(Mode::Insert { from: None }).with_caution(true);
         e.update(RowEditorMessage::Line(1, "Bob".into()));
         assert!(matches!(
             e.update(RowEditorMessage::Save),
@@ -1154,7 +1163,7 @@ mod tests {
             Ok((0..40).map(|i| Cell::Text(i.to_string())).collect()),
             Instant::now(),
         );
-        let view = iced::widget::center(e.view(Motion::new(false)));
+        let view = iced::widget::center(e.view(Motion::new(false), Named::default(), 800.0));
         let mut ui =
             iced_test::Simulator::with_size(crate::ui::style::settings(), (1280.0, 800.0), view);
         for label in ["Save", "Cancel"] {

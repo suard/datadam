@@ -238,10 +238,6 @@ fn sql_tab<'a>(
             .push(transaction_controls(id, t, motion));
     }
 
-    if let Some(badge) = conn_mode.and_then(style::mode_badge) {
-        toolbar = toolbar.push(rule::vertical(1)).push(badge);
-    }
-
     match conn.map(|c| &c.status) {
         Some(ConnStatus::Failed(e)) => {
             toolbar = toolbar.push(tooltip(
@@ -360,10 +356,7 @@ fn data_sort(t: &DataTab) -> Option<Sort> {
 
 /// "+ Add row", or why rows of this table can't be edited.
 fn edit_controls<'a>(app: &App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
-    let badge = app
-        .tab(id)
-        .and_then(|tab| style::mode_badge(app.mode(tab.conn)));
-    let controls: Element<'a, Message> = match app.rows_editable(id) {
+    match app.rows_editable(id) {
         Ok(_) => tooltip(
             button(text("+ Add row"))
                 .style(style::secondary)
@@ -377,13 +370,6 @@ fn edit_controls<'a>(app: &App, id: TabId, t: &'a DataTab) -> Element<'a, Messag
             .style(style::weak_text)
             .wrapping(text::Wrapping::None)
             .into(),
-    };
-    match badge {
-        Some(badge) => row![badge, controls]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into(),
-        None => controls,
     }
 }
 

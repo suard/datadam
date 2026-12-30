@@ -148,10 +148,40 @@ impl ConnectionConfig {
     }
 
     pub fn display_name(&self) -> String {
-        if self.name.trim().is_empty() {
-            format!("{}@{}:{}", self.user, self.host, self.port)
-        } else {
+        if self.has_name() {
             self.name.clone()
+        } else {
+            format!("{}@{}", self.user, self.address())
+        }
+    }
+
+    /// Without one, [`Self::display_name`] has the user and the server.
+    pub fn has_name(&self) -> bool {
+        !self.name.trim().is_empty()
+    }
+
+    pub fn address(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    /// The one database that a PostgreSQL connection is to: without a choice
+    /// the server takes the one named after the user. `None` for MySQL and
+    /// MariaDB, where a connection reaches them all.
+    pub fn server_database(&self) -> Option<&str> {
+        match self.driver {
+            DriverKind::MySql | DriverKind::MariaDb => None,
+            DriverKind::Postgres => {
+                let chosen = self.database.as_deref().filter(|d| !d.is_empty());
+                Some(chosen.unwrap_or(&self.user))
+            }
+        }
+    }
+
+    /// The server in words, with the database that belongs to it.
+    pub fn server(&self) -> String {
+        match self.server_database() {
+            Some(database) => format!("{database} on {}", self.address()),
+            None => self.address(),
         }
     }
 
@@ -287,6 +317,25 @@ mod tests {
         assert_eq!(schema(DriverKind::MySql).as_deref(), Some("shop"));
         assert_eq!(schema(DriverKind::MariaDb).as_deref(), Some("shop"));
         assert_eq!(schema(DriverKind::Postgres), None);
+    }
+
+    #[test]
+    fn a_postgres_server_is_named_with_its_database() {
+        let server = |driver, database: Option<&str>| {
+            let mut cfg = ConnectionConfig::new(driver);
+            cfg.host = "db.example.com".into();
+            cfg.user = "bob".into();
+            cfg.database = database.map(str::to_string);
+            cfg.server()
+        };
+        let postgres = |database| server(DriverKind::Postgres, database);
+        assert_eq!(postgres(Some("shop")), "shop on db.example.com:5432");
+        // The server takes the name of the user then.
+        assert_eq!(postgres(None), "bob on db.example.com:5432");
+        assert_eq!(postgres(Some("")), "bob on db.example.com:5432");
+        for driver in [DriverKind::MySql, DriverKind::MariaDb] {
+            assert_eq!(server(driver, Some("shop")), "db.example.com:3306");
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use iced::{Background, Border, Color, Element};
 use crate::ui::style;
 use datadam_core::domain::DriverKind;
 
-const WIDTH: f32 = 24.0;
+pub const WIDTH: f32 = 24.0;
 const HEIGHT: f32 = 18.0;
 
 pub fn driver_icon<'a, M: 'a>(kind: DriverKind) -> Element<'a, M> {
