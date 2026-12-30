@@ -109,6 +109,8 @@ impl App {
             open.at = at;
             open.focus = focus;
             open.submenu = None;
+            open.over = None;
+            open.resting = focus.then(|| self.pointer.position());
         }
         Task::none()
     }
@@ -132,9 +134,29 @@ impl App {
         Task::none()
     }
 
+    pub(super) fn hover_submenu(&mut self, menu: Menu) -> Task<Message> {
+        let at = self.pointer.position();
+        if self.menu.as_ref().is_some_and(|m| m.resting == Some(at)) {
+            return Task::none();
+        }
+        self.open_submenu(menu, false)
+    }
+
     pub(super) fn close_submenu(&mut self) -> Task<Message> {
         if let Some(open) = &mut self.menu {
             open.submenu = None;
+        }
+        Task::none()
+    }
+
+    pub(super) fn over_menu_entry(&mut self, index: usize, on: bool) -> Task<Message> {
+        if let Some(open) = &mut self.menu {
+            if on {
+                open.over = Some(index);
+            } else if open.over == Some(index) {
+                // Otherwise the mouse is on another entry already.
+                open.over = None;
+            }
         }
         Task::none()
     }
@@ -277,6 +299,8 @@ impl App {
             opened: self.motion.now,
             focus: false,
             submenu: None,
+            over: None,
+            resting: None,
         });
         self.animate(200);
     }

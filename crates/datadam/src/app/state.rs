@@ -587,6 +587,11 @@ pub struct OpenMenu {
     /// Opened with the keyboard, which then goes on in it.
     pub focus: bool,
     pub submenu: Option<OpenSubmenu>,
+    /// In a menu that leads to a submenu: which other entry the mouse is on.
+    pub over: Option<usize>,
+    /// Where the mouse was when a key put this menu under it. It opens no
+    /// submenu until it moves.
+    pub resting: Option<Point>,
 }
 
 /// The menu next to the entry of [`OpenMenu`] that leads to it.

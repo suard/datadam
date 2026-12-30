@@ -242,8 +242,24 @@ impl Window {
         self.send(iced_test::simulator::tap_key(key, None).collect());
     }
 
-    /// The window as it looks now, with `scale` pixels to a point.
+    /// The next frame. Widgets also see the mouse then, without it moving.
+    pub fn redraw(&mut self) {
+        let now = std::time::Instant::now();
+        self.send(vec![Event::Window(window::Event::RedrawRequested(now))]);
+    }
+
+    /// The window as it looks now, with `scale` pixels to a point. What only
+    /// looks at the mouse while it is drawn does not see it.
     pub fn pixels(&mut self, theme: &iced::Theme, scale: f32) -> Pixels {
+        self.draw(theme, scale, mouse::Cursor::Unavailable)
+    }
+
+    /// The same, with the mouse where it is.
+    pub fn pixels_with_mouse(&mut self, theme: &iced::Theme) -> Pixels {
+        self.draw(theme, 1.0, self.cursor)
+    }
+
+    fn draw(&mut self, theme: &iced::Theme, scale: f32, cursor: mouse::Cursor) -> Pixels {
         let mut ui = UserInterface::build(
             self.app.view(),
             self.size,
@@ -261,12 +277,7 @@ impl Window {
         );
         let text_color = theme.palette().text;
         let style = iced::advanced::renderer::Style { text_color };
-        ui.draw(
-            &mut self.renderer,
-            theme,
-            &style,
-            mouse::Cursor::Unavailable,
-        );
+        ui.draw(&mut self.renderer, theme, &style, cursor);
         self.cache = ui.into_cache();
         let size = self.size * scale;
         let size = Size::new(size.width as u32, size.height as u32);

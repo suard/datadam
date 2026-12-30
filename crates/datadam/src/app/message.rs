@@ -108,7 +108,14 @@ pub enum Message {
         menu: Menu,
         focus: bool,
     },
+    /// The mouse is on the entry that leads to this submenu.
+    HoverSubmenu(Menu),
     CloseSubmenu,
+    /// The mouse came on (or left) this entry of a menu that leads to a submenu.
+    OverMenuEntry {
+        index: usize,
+        on: bool,
+    },
     SetTheme(ThemeChoice),
     /// Copies text; the second field says what, for the notification.
     Copy(String, String),

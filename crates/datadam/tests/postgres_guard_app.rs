@@ -142,6 +142,8 @@ fn select_in_sql_editor_quotes_the_table() {
         opened: std::time::Instant::now(),
         focus: false,
         submenu: None,
+        over: None,
+        resting: None,
     });
     let mut ui = iced_test::Simulator::with_size(
         datadam::ui::style::settings(),
