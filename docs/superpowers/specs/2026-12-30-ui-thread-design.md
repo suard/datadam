@@ -164,10 +164,14 @@ its lines, up to 4,000 characters; beyond that it ends with an "…" **(call)**.
 ### 5. Text in editors
 
 One helper is the only way to put text in a `Content`. It pastes pieces of 16 kB, cut at a character
-and never within `\r\n`, then puts the cursor at the start (or after a paste by the user, at its end).
+and never within `\r\n` or `\n\r`, then puts the cursor at the start (or after a paste by the user, at its end).
 
 - Up to 256 kB goes in within one `update`. More continues with the next message. Until it is complete
   the editor takes no edits and can't be run **(call)**.
+- A new editor gets at most 4 kB before it has been on screen once: until then it has no height, and iced
+  shapes every line. The rest follows right after, so a larger text appears a frame later.
+- An edit that would move or remove very many lines, such as deleting all of a large text, starts from an
+  empty editor instead, which the new text then goes into in pieces.
 - Undo remembers a paste as one step, and undo and redo put large text back in pieces too. The history
   holds the whole text at once; only the editor follows in pieces.
 - Used for the SQL editor, the DDL, the export preview, the fields of the row editor, and a paste by
