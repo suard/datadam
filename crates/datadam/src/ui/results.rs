@@ -8,6 +8,7 @@ use iced::{Element, Fill, Length, mouse};
 
 use crate::app::{Action, GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
 use crate::ui::navigator::tip;
+use crate::ui::sort_icon::{self, sort_icon};
 use crate::ui::style;
 use crate::worker::TabId;
 use datadam_core::domain::export::Block;
@@ -21,8 +22,8 @@ pub(crate) const NUMBER_WIDTH: f32 = 52.0;
 const TEXT_SIZE: f32 = style::size::BODY;
 const CHAR_WIDTH: f32 = 8.0;
 const MIN_COL_WIDTH: f32 = 60.0;
-/// Room for the sort arrow next to a column name.
-const SORT_ARROW_WIDTH: f32 = 14.0;
+/// Between a column name and its sort icon.
+const SORT_ICON_GAP: f32 = 4.0;
 const MAX_COL_WIDTH: f32 = 360.0;
 /// Rows drawn above and below the visible area, so fast scrolling looks smooth.
 const OVERSCAN: usize = 10;
@@ -62,22 +63,24 @@ pub fn result_grid<'a>(
             .enumerate()
             .map(|(i, (col, &w))| {
                 let dir = sort.filter(|s| s.column == i).map(|s| s.descending);
-                let (arrow, next) = match dir {
-                    None => ("", "ascending"),
-                    Some(false) => ("↑", "descending"),
-                    Some(true) => ("↓", "off"),
+                let next = match dir {
+                    None => "ascending",
+                    Some(false) => "descending",
+                    Some(true) => "off",
                 };
                 let label = row![
-                    text(&col.name)
-                        .size(TEXT_SIZE)
-                        .font(style::BOLD)
-                        .wrapping(Wrapping::None),
-                    text(arrow)
-                        .size(TEXT_SIZE)
-                        .font(style::BOLD)
-                        .style(style::accent_text),
+                    // A long name ends before the icon.
+                    container(
+                        text(&col.name)
+                            .size(TEXT_SIZE)
+                            .font(style::BOLD)
+                            .wrapping(Wrapping::None),
+                    )
+                    .width(Fill)
+                    .clip(true),
+                    sort_icon(dir),
                 ]
-                .spacing(4);
+                .spacing(SORT_ICON_GAP);
                 tooltip(
                     mouse_area(grid_cell(label.into(), w))
                         .on_press(Message::SortColumn(tab, i))
@@ -279,7 +282,7 @@ pub(crate) fn column_widths(rs: &ResultSet) -> Vec<f32> {
                 .max()
                 .unwrap_or(0)
                 .max(col.name.chars().count());
-            (widest as f32 * CHAR_WIDTH + 14.0 + SORT_ARROW_WIDTH)
+            (widest as f32 * CHAR_WIDTH + 14.0 + SORT_ICON_GAP + sort_icon::WIDTH)
                 .clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
         })
         .collect()
