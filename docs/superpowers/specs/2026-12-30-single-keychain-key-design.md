@@ -69,7 +69,9 @@ text. The id is not secret.
 ```
 
 One file belongs to one key: `key_id` says which. `incomplete` means that an earlier file was lost,
-so a missing entry may be a lost password. An entry can be `null`: known to have no password.
+so a missing entry may be a lost password. An entry can be `null`: the password was removed, so
+nothing is saved, and it is not lost. An account that has no password gets an ordinary entry with an
+empty text.
 
 Each password is encrypted by itself with AES-256-GCM from `ring` **(call)**, with a new random
 12-byte nonce at every write. The additional data is the text
@@ -97,7 +99,8 @@ password, and the result checked by looking again, because the crate's `delete` 
    tries again.
 2. Otherwise the entry in the file: get the key, decrypt, done.
 3. Neither: normally "no saved password", as now. But if the file is `incomplete`, or there is no
-   file while the key exists, the answer is `Lost`. A `null` entry always means "none".
+   file while the key exists, the answer is `Lost`. A `null` entry always means "no saved
+   password", so Datadam asks.
 
 The old item wins **(call)** because an old item beside an entry normally means that someone went
 back to 0.3.0 and saved a newer password there.
@@ -112,13 +115,16 @@ give a row of questions about connections the human may not be using.
 
 - **Save:** write the entry, then remove an old item if there is one. If that removal fails, report
   that the password was not saved, because the old item would win.
-- **Remove** (connection deleted, *Save password* turned off, or an empty password): remove the
-  entry, then the old item, which can be newer. So stopping halfway leaves the newest password, never
-  an older one. In an `incomplete` file the entry becomes `null`. Never needs the key, so never asks.
-  If one step fails, still do the other, and report it as now.
+- **Remove** (connection deleted or *Save password* turned off): remove the entry, then the old
+  item, which can be newer. So stopping halfway leaves the newest password, never an older one.
+  In an `incomplete` file the entry becomes `null`. Never needs the key, so never asks. If one step
+  fails, still do the other, and report it as now.
 - **The latest request wins.** A save or move that waited for a question looks, under the lock,
   whether the same connection was saved or removed in the meantime, and then writes nothing. So a
   deleted connection's password cannot come back.
+- **An empty password** is saved like any other, so Datadam does not ask again. An empty answer to
+  the question is saved only when the server accepts it, and only when nothing was saved or the
+  password was lost. After a refusal or another error a real password may still be there.
 
 ### The key
 

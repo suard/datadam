@@ -889,7 +889,7 @@ impl Setup {
     async fn answer_without(&mut self, sent: &ConnectionConfig, why: NoPassword) {
         self.send(Message::ConnectAnswered {
             sent: Box::new(sent.clone()),
-            from_keychain: true,
+            no_password: false,
             response: Response::NeedPassword(sent.id, why),
         })
         .await;
@@ -1322,4 +1322,76 @@ async fn a_new_connection_with_an_empty_field_is_asked_once() {
     s.connect(s.shop).await;
     assert_eq!(s.asked(), None);
     assert!(s.is_connected());
+}
+
+impl Setup {
+    /// What reading a password fails with from now on.
+    fn reading_fails(&self, error: Option<SecretError>) {
+        *self.secrets.get_error.lock().unwrap() = error;
+    }
+}
+
+fn refused() -> SecretError {
+    SecretError::Other("The user denied access".into())
+}
+
+/// Nobody knows then what is stored, so it has to stay.
+#[tokio::test]
+async fn an_empty_answer_after_a_refusal_keeps_the_saved_password() {
+    let locked = SecretError::Unavailable("locked".into());
+    for error in [refused(), locked] {
+        let mut s = setup();
+        s.reading_fails(Some(error));
+        s.connect(s.shop).await;
+        s.answer("").await;
+        assert!(s.is_connected());
+        assert_eq!(s.password(), "secret");
+        s.edit(&[]).await;
+        assert!(s.shows(SAVED));
+
+        s.reading_fails(None);
+        s.restart();
+        s.connect(s.shop).await;
+        assert_eq!(s.asked(), None);
+        assert_eq!(s.sent_passwords(), ["", "secret"]);
+    }
+}
+
+/// The last reason counts: it says most about what is stored now.
+#[tokio::test]
+async fn a_question_that_is_asked_again_has_the_reason_of_the_last_time() {
+    // Nothing was found, and then macOS refuses. Another Datadam may have
+    // saved a password in between.
+    let mut s = Setup::nothing_saved();
+    s.connect(s.shop).await;
+    let saved = (s.shop, "secret".to_string());
+    s.secrets.passwords.lock().unwrap().extend([saved]);
+    s.reading_fails(Some(refused()));
+    s.connect(s.shop).await;
+    s.answer("").await;
+    assert!(s.is_connected());
+    assert_eq!(s.password(), "secret");
+
+    // The other way around there is certainly nothing.
+    let mut s = Setup::nothing_saved();
+    s.reading_fails(Some(refused()));
+    s.connect(s.shop).await;
+    s.reading_fails(None);
+    s.connect(s.shop).await;
+    s.answer("").await;
+    assert_eq!(s.remembered().as_deref(), Some(""));
+}
+
+/// Without "Save password" nobody looked whether there is one.
+#[tokio::test]
+async fn turning_saving_on_while_connecting_remembers_no_empty_answer() {
+    let mut s = setup();
+    s.do_not_save(s.shop);
+    s.connect(s.shop).await;
+    let connecting = s.app.update(Message::PromptSubmit);
+    s.edit(&[DialogMessage::SavePassword(true)]).await;
+    s.save().await;
+    s.settle(connecting).await;
+    assert!(s.is_connected());
+    assert_eq!(s.password(), "secret");
 }

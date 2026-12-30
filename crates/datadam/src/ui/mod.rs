@@ -1058,6 +1058,7 @@ mod tests {
             conn: 1,
             name: "prod".into(),
             reason: String::new(),
+            nothing_saved: false,
             input: String::new(),
             opened: std::time::Instant::now(),
         };

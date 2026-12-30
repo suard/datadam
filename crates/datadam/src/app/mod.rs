@@ -355,9 +355,9 @@ impl App {
             Message::Worker(resp) => self.on_response(resp),
             Message::ConnectAnswered {
                 sent,
-                from_keychain,
+                no_password,
                 response,
-            } => self.connect_answered(&sent, from_keychain, response),
+            } => self.connect_answered(&sent, no_password, response),
             Message::PasswordAnswered {
                 number,
                 name,

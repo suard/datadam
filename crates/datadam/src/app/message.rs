@@ -44,9 +44,9 @@ pub enum Message {
     /// The answer to a connect, with the settings that were sent with it.
     ConnectAnswered {
         sent: Box<ConnectionConfig>,
-        /// Whether the password was read from the keychain. If not, it is in
-        /// `sent`, and an empty one was typed as such.
-        from_keychain: bool,
+        /// Whether to remember that the account has no password, when the server
+        /// accepts this connect.
+        no_password: bool,
         response: Response,
     },
     /// The answer to saving or removing a password.

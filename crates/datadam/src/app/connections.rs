@@ -23,13 +23,14 @@ impl App {
                 return Task::none();
             };
             // Kept for this session only; never written to disk.
+            let no_password = p.nothing_saved && p.input.is_empty();
             cfg.password = p.input;
             self.config.upsert(cfg.clone());
             let now = self.motion.now;
             let state = self.conns.entry(id).or_default();
             state.set_status(ConnStatus::Connecting, now);
             self.log(format!("Connecting to {}…", cfg.display_name()));
-            self.send_connect(cfg, false);
+            self.send_connect(cfg, false, no_password);
         }
         Task::none()
     }
@@ -122,22 +123,23 @@ impl App {
             return;
         }
         if cfg.password.is_empty() && !cfg.save_password {
-            self.ask_password(id, "The password for this connection is not saved.".into());
+            let reason = "The password for this connection is not saved.";
+            self.ask_password(id, reason.into(), false);
             return;
         }
         state.set_status(ConnStatus::Connecting, self.motion.now);
         self.log(format!("Connecting to {}…", cfg.display_name()));
         let from_keychain = cfg.password.is_empty();
-        self.send_connect(cfg, from_keychain);
+        self.send_connect(cfg, from_keychain, false);
     }
 
-    fn send_connect(&mut self, cfg: ConnectionConfig, from_keychain: bool) {
+    fn send_connect(&mut self, cfg: ConnectionConfig, from_keychain: bool, no_password: bool) {
         let sent = Box::new(cfg.clone());
         let answer = self.worker.run(Request::Connect { cfg, from_keychain });
         self.tasks.push(Task::perform(answer, move |response| {
             Message::ConnectAnswered {
                 sent: sent.clone(),
-                from_keychain,
+                no_password,
                 response,
             }
         }));
@@ -145,7 +147,12 @@ impl App {
 
     /// Asks for a password, unless that of another connection is being asked
     /// for: what is typed there stays. Returns whether it asks.
-    pub(super) fn ask_password(&mut self, conn: ConnId, reason: String) -> bool {
+    pub(super) fn ask_password(
+        &mut self,
+        conn: ConnId,
+        reason: String,
+        nothing_saved: bool,
+    ) -> bool {
         if self
             .password_prompt
             .as_ref()
@@ -160,6 +167,7 @@ impl App {
             conn,
             name: self.conn_name(conn),
             reason,
+            nothing_saved,
             input: String::new(),
             opened: self.motion.now,
         });

@@ -409,6 +409,9 @@ pub struct PasswordPrompt {
     pub name: String,
     /// Why the password is asked.
     pub reason: String,
+    /// Whether there is certainly no saved password that can be used. Only then
+    /// an empty answer may be saved: it replaces what is there.
+    pub nothing_saved: bool,
     pub input: String,
     pub opened: Instant,
 }

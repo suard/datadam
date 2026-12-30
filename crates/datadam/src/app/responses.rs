@@ -16,7 +16,7 @@ impl App {
     pub(super) fn connect_answered(
         &mut self,
         sent: &ConnectionConfig,
-        from_keychain: bool,
+        no_password: bool,
         response: Response,
     ) -> Task<Message> {
         let id = sent.id;
@@ -49,8 +49,7 @@ impl App {
             self.ignore_loss(id, changed());
             return Task::none();
         }
-        // The human left the question empty, and the server is fine with that.
-        if usable && !from_keychain && sent.password.is_empty() && saved.save_password {
+        if usable && no_password && saved.save_password {
             self.change_password(id, Some(String::new()));
         }
         self.on_response(response)
@@ -227,6 +226,7 @@ impl App {
                 let asked = self.ask_password(
                     id,
                     format!("{reason}. The password is kept for this session only."),
+                    error.is_certain(),
                 );
                 self.log(if asked {
                     format!("{reason}; asking for the password")
