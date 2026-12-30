@@ -86,8 +86,9 @@ page, put it in Applications, and do step 3 as well.
 - **Keyboard control** of the connection dialog and popup menus: Tab, Shift+Tab, Up and Down
   move between fields, Left and Right choose the type and mode, Space ticks a checkbox, Enter
   saves (or presses the focused button) and Esc closes. In a menu Right or Enter opens a
-  submenu, such as File > New connection, and Left closes it. A question about open transactions
-  starts on Cancel; Tab goes to the other button, and Enter or Space presses it.
+  submenu, such as File > New connection, and Left closes it. In the menu bar Left and Right go to
+  the menu next to it. A question about open transactions starts on Cancel; Tab goes to the other
+  button, and Enter or Space presses it.
 - **Keyboard control of the main window**: Tab and Shift+Tab move between the navigator, the
   SQL editor and the result grid; the active pane has a coloured border (a click makes a pane
   active too). In the grid the arrow keys move the selected cell and Shift+arrow grows the

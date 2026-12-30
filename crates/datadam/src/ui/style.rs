@@ -217,6 +217,24 @@ pub fn flat(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A title in the menu bar, which is lit as a menu entry under the mouse.
+pub fn menu_title(lit: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let status = if lit {
+            button::Status::Hovered
+        } else {
+            button::Status::Active
+        };
+        let style = flat(theme, status);
+        container::Style {
+            text_color: Some(style.text_color),
+            background: style.background,
+            border: style.border,
+            ..container::Style::default()
+        }
+    }
+}
+
 /// Floating panels: menus, dialogs, tooltips.
 pub fn popup(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();

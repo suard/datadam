@@ -32,9 +32,20 @@ enum Role<'a, Message> {
     Scope { on_enter: Option<Message> },
     /// Moves the focus up and down between the entries inside it. Left sends
     /// `back`, which only a submenu has.
-    Menu { back: Option<Message> },
+    Menu {
+        back: Option<Message>,
+        beside: Option<Beside<Message>>,
+    },
     /// Keeps key presses from what is below it.
     Trap,
+}
+
+/// What Left and Right send in a menu of the menu bar: they go to the menu
+/// next to it.
+#[derive(Clone)]
+pub struct Beside<Message> {
+    pub left: Message,
+    pub right: Message,
 }
 
 struct Keys<'a, Message> {
@@ -94,6 +105,7 @@ pub fn entry<'a, Message: Clone + 'a>(
 pub fn submenu_entry<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
     message: Message,
+    starts_focused: bool,
     in_submenu: bool,
 ) -> Element<'a, Message> {
     let on_key = move |key| match key {
@@ -101,6 +113,7 @@ pub fn submenu_entry<'a, Message: Clone + 'a>(
         _ => Reaction::Pass,
     };
     Element::new(Keys {
+        starts_focused,
         ring_hidden: in_submenu,
         ..keys(content, stop_role(true, on_key))
     })
@@ -198,11 +211,18 @@ pub fn question<'a, Message: Clone + 'a>(
 /// The entries of a popup menu: Tab, Shift+Tab, Up and Down move the focus.
 /// With `back` it is a submenu, which Left closes. One that the mouse opened
 /// has no focus yet: Right, Space or Enter gives it to the first entry.
+/// Another menu can take its place; it has another `number`, so that it does
+/// not get the focus of the one before it.
 pub fn menu<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
     back: Option<Message>,
+    beside: Option<Beside<Message>>,
+    number: u64,
 ) -> Element<'a, Message> {
-    Element::new(keys(content, Role::Menu { back }))
+    Element::new(Keys {
+        question: number,
+        ..keys(content, Role::Menu { back, beside })
+    })
 }
 
 /// Captures the key presses `content` does not use, so they never reach the
@@ -684,7 +704,10 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
                 },
                 _ => return,
             },
-            Role::Menu { back: close } => {
+            Role::Menu {
+                back: close,
+                beside,
+            } => {
                 let mut operate = |operation: &mut dyn Operation| {
                     self.content.as_widget_mut().operate(
                         &mut tree.children[0],
@@ -693,17 +716,23 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
                         operation,
                     );
                 };
-                match (key, close) {
-                    (Named::Tab | Named::ArrowDown | Named::ArrowUp, _) => {
+                match (key, close, beside) {
+                    (Named::Tab | Named::ArrowDown | Named::ArrowUp, _, _) => {
                         move_focus(back || *key == Named::ArrowUp, operate);
                     }
-                    (Named::ArrowLeft, Some(close)) => shell.publish(close.clone()),
-                    (Named::ArrowRight | Named::Space | Named::Enter, Some(_)) => {
+                    (Named::ArrowLeft, Some(close), _) => shell.publish(close.clone()),
+                    (Named::ArrowRight | Named::Space | Named::Enter, Some(_), _) => {
                         let mut find = Find::default();
                         operate(&mut find);
                         if find.focused.is_none() {
                             move_focus(false, operate);
+                        } else if let (Named::ArrowRight, Some(beside)) = (key, beside) {
+                            shell.publish(beside.right.clone());
                         }
+                    }
+                    (Named::ArrowLeft, None, Some(beside)) => shell.publish(beside.left.clone()),
+                    (Named::ArrowRight, None, Some(beside)) => {
+                        shell.publish(beside.right.clone());
                     }
                     _ => return,
                 }

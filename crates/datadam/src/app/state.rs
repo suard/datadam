@@ -450,6 +450,8 @@ pub struct OpenMenu {
     pub menu: Menu,
     pub at: Point,
     pub opened: Instant,
+    /// Opened with the keyboard, which then goes on in it.
+    pub focus: bool,
     pub submenu: Option<OpenSubmenu>,
 }
 

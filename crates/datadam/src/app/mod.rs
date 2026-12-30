@@ -423,6 +423,7 @@ impl App {
             Message::Do(action) => self.on_action(action),
             Message::ShowMenu(menu) => self.show_menu(menu),
             Message::ShowMenuAt(menu, at) => self.show_menu_at(menu, at),
+            Message::MoveToMenu { menu, at, focus } => self.move_to_menu(menu, at, focus),
             Message::CloseMenu => self.close_menu(),
             Message::OpenSubmenu { menu, focus } => self.open_submenu(menu, focus),
             Message::CloseSubmenu => self.close_submenu(),

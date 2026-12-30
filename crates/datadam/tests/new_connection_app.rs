@@ -179,8 +179,7 @@ fn left_closes_only_the_submenu_and_goes_back_to_its_entry() {
     window.key(Named::ArrowLeft);
     assert!(!window.submenu_is_open());
     assert!(window.shows("Quit"));
-    // Once more does nothing, and Right opens it at the top again.
-    window.key(Named::ArrowLeft);
+    // Right opens it at the top again.
     window.key(Named::ArrowRight);
     assert!(window.submenu_is_open());
     window.key(Named::Enter);
