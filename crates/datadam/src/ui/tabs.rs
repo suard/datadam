@@ -320,7 +320,8 @@ fn completion_key(list: Option<&OpenCompletion>, press: &KeyPress) -> Option<Com
         key::Named::ArrowUp => Some(CompletionMessage::Move { down: false }),
         key::Named::PageDown => Some(CompletionMessage::Page { down: true }),
         key::Named::PageUp => Some(CompletionMessage::Page { down: false }),
-        key::Named::Tab | key::Named::Enter => Some(CompletionMessage::Insert),
+        key::Named::Tab => Some(CompletionMessage::Insert),
+        key::Named::Enter => list?.takes_enter().then_some(CompletionMessage::Insert),
         _ => None,
     }
 }
