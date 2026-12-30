@@ -14,6 +14,22 @@ pub struct Settings {
     pub view: ViewSettings,
 }
 
+/// The settings as they were found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FoundSettings {
+    pub settings: Settings,
+    pub problem: Option<SettingsProblem>,
+}
+
+/// Why saved settings are not used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsProblem {
+    /// None of them could be read, for this reason.
+    Unreadable(String),
+    /// The values with these names mean nothing. The others are used.
+    Values(Vec<String>),
+}
+
 /// The user's choices in the View menu.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

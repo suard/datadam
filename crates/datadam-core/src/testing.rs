@@ -12,8 +12,9 @@ use async_trait::async_trait;
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
     AppConfig, Blocked, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, FirstRows, ForeignKey,
-    PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, Schema, ServerInfo,
-    Settings, TableColumn, TableInfo, TableProps, TableRelations, TableStructure, Version,
+    FoundSettings, PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, Schema,
+    ServerInfo, Settings, TableColumn, TableInfo, TableProps, TableRelations, TableStructure,
+    Version,
 };
 use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
 use crate::ports::{
@@ -555,13 +556,16 @@ pub struct MemorySettings {
 }
 
 impl SettingsStore for MemorySettings {
-    fn load(&self) -> Settings {
-        self.saved.lock().unwrap().clone()
+    fn load(&self) -> FoundSettings {
+        FoundSettings {
+            settings: self.saved.lock().unwrap().clone(),
+            problem: None,
+        }
     }
 
-    fn save(&self, settings: &Settings) -> Result<(), ConfigError> {
+    fn save(&self, settings: &Settings) -> Result<Option<String>, ConfigError> {
         *self.saved.lock().unwrap() = settings.clone();
-        Ok(())
+        Ok(None)
     }
 }
 

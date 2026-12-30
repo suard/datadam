@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use datadam::app::updates::UpdateMessage;
 use datadam::app::{App, Message, ThemeChoice};
-use datadam_core::domain::Settings;
+use datadam_core::domain::{FoundSettings, Settings, SettingsProblem};
 use datadam_core::error::ConfigError;
 use datadam_core::ports::{Ports, SettingsStore};
 
@@ -69,13 +69,61 @@ fn choices_about_the_view_and_about_updating_keep_each_other() {
 struct ReadOnly;
 
 impl SettingsStore for ReadOnly {
-    fn load(&self) -> Settings {
-        Settings::default()
+    fn load(&self) -> FoundSettings {
+        FoundSettings::default()
     }
 
-    fn save(&self, _: &Settings) -> Result<(), ConfigError> {
+    fn save(&self, _: &Settings) -> Result<Option<String>, ConfigError> {
         Err(ConfigError::Write("disk full".into()))
     }
+}
+
+/// A file with something wrong in it, and where it is kept after a save.
+struct Wrong(SettingsProblem, Option<&'static str>);
+
+impl SettingsStore for Wrong {
+    fn load(&self) -> FoundSettings {
+        FoundSettings {
+            settings: Settings::default(),
+            problem: Some(self.0.clone()),
+        }
+    }
+
+    fn save(&self, _: &Settings) -> Result<Option<String>, ConfigError> {
+        Ok(self.1.map(String::from))
+    }
+}
+
+fn started_with(problem: SettingsProblem, kept: Option<&'static str>) -> App {
+    App::new(Ports {
+        settings: Arc::new(Wrong(problem, kept)),
+        ..ports()
+    })
+}
+
+#[test]
+fn settings_that_could_not_be_read_are_said_to_be_kept() {
+    let problem = SettingsProblem::Unreadable("settings.json: cut off".into());
+    let mut app = started_with(problem, Some("/config/old.json"));
+    assert_eq!(app.toasts.len(), 1);
+    let toast = &app.toasts[0];
+    assert_eq!(toast.title, "Your settings could not be read");
+    assert!(toast.body.contains("kept") && !toast.body.ends_with('…'));
+    let logged = |app: &App, text: &str| app.log.iter().any(|line| line.contains(text));
+    assert!(logged(&app, "settings.json: cut off"));
+
+    let _ = app.update(Message::SetTheme(ThemeChoice::Dark));
+    assert_eq!(app.toasts.len(), 1, "it is said once");
+    assert!(logged(&app, "kept as /config/old.json"));
+}
+
+#[test]
+fn a_value_that_means_nothing_is_named() {
+    let problem = SettingsProblem::Values(vec!["mono_grid".into()]);
+    let app = started_with(problem, None);
+    assert_eq!(app.toasts.len(), 1);
+    assert!(app.toasts[0].body.contains("mono_grid"));
+    assert!(App::new(ports()).toasts.is_empty(), "nothing is wrong here");
 }
 
 #[test]

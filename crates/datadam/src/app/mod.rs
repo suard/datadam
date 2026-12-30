@@ -55,7 +55,7 @@ use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
     TableRelations, TableStructure,
 };
-use datadam_core::domain::{Settings, ViewSettings};
+use datadam_core::domain::{FoundSettings, Settings, SettingsProblem, ViewSettings};
 use datadam_core::ports::{ConfigStore, ExportFiles, Ports, SettingsStore};
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::fk_cache::FkCache;
@@ -238,7 +238,7 @@ impl App {
                 b: Box::new(Configuration::Pane(MainPane::Log)),
             }),
         });
-        let settings = ports.settings.load();
+        let FoundSettings { settings, problem } = ports.settings.load();
         let updates = Updates::new(&ports, settings.updates);
         let mut app = Self {
             updates,
@@ -308,6 +308,9 @@ impl App {
         };
         if let Some(location) = app.config_store.location() {
             app.log(format!("Config: {location}"));
+        }
+        if let Some(problem) = problem {
+            app.say_settings_problem(&problem);
         }
         app
     }

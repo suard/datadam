@@ -25,5 +25,5 @@ pub use failure::ServerError;
 pub use model::*;
 pub use relations::*;
 pub use schema::{Schema, SchemaTable, TableColumn};
-pub use settings::{Settings, ThemeChoice, ViewSettings};
+pub use settings::{FoundSettings, Settings, SettingsProblem, ThemeChoice, ViewSettings};
 pub use update::{Blocked, InvalidVersion, Progress, Release, UpdateSettings, Version};

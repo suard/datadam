@@ -2,10 +2,9 @@
 //! in it: they live in the OS keychain (see [`crate::keychain`]), or on macOS
 //! encrypted in a file of their own (see [`crate::password_store`]).
 
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use datadam_core::domain::AppConfig;
 use datadam_core::error::ConfigError;
@@ -41,7 +40,10 @@ impl ConfigStore for FileConfigStore {
     fn save(&self, cfg: &AppConfig) -> Result<(), ConfigError> {
         let path = self.path.as_ref().ok_or(ConfigError::NoLocation)?;
         let save = || -> Result<()> {
-            set_aside_unreadable(path)?;
+            // The same read as `load`, so the two never disagree.
+            if private_file::read::<AppConfig>(path).is_err() {
+                private_file::set_aside(path)?;
+            }
             private_file::write(path, &serde_json::to_string_pretty(cfg)?)
         };
         save().map_err(|e| ConfigError::Write(format!("{e:#}")))
@@ -50,36 +52,6 @@ impl ConfigStore for FileConfigStore {
     fn location(&self) -> Option<String> {
         self.path.as_ref().map(|p| p.display().to_string())
     }
-}
-
-/// Renames a file that this version cannot read, so a save does not destroy
-/// the connections in it: it may be damaged, or written by a newer Datadam.
-fn set_aside_unreadable(path: &Path) -> Result<()> {
-    // The same read as `load`, so the two never disagree.
-    if private_file::read::<AppConfig>(path).is_ok() {
-        return Ok(());
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    // A rename replaces what is there: take the first second that is free.
-    let aside = (now..)
-        .map(|seconds| path.with_file_name(format!("connections-unreadable-{seconds}.json")))
-        .find(|aside| aside.symlink_metadata().is_err())
-        .context("No free name for the unreadable file")?;
-    std::fs::rename(path, &aside).with_context(|| {
-        format!(
-            "{} is unreadable and could not be renamed to {}",
-            path.display(),
-            aside.display()
-        )
-    })?;
-    eprintln!(
-        "Kept the unreadable {} as {}",
-        path.display(),
-        aside.display()
-    );
-    Ok(())
 }
 
 #[cfg(test)]
