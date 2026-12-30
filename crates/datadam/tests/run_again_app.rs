@@ -308,6 +308,14 @@ async fn a_closed_session_gives_no_rows_of_another_table() {
             assert_eq!(told, title);
             assert!(why.contains("session") && why.contains("closed"), "{why}");
             assert_eq!(s.loaded(), 1000);
+            // The next copy has what is loaded, and says why.
+            s.copy_all().await;
+            let (told, why) = s.told();
+            assert_eq!(told, "Copied to clipboard");
+            assert!(
+                why.contains("the session they came from was closed"),
+                "{why}"
+            );
             s.clean_up().await;
         }
     }
@@ -333,6 +341,10 @@ async fn a_function_that_writes_does_so_once() {
         s.copy_all().await;
         assert_eq!(s.told(), ("Copy failed", CHANGES_SOMETHING));
         // It is not tried again, not by scrolling either.
+        s.copy_all().await;
+        let (told, why) = s.told();
+        assert_eq!(told, "Copied to clipboard");
+        assert!(why.contains("the query changes something"), "{why}");
         assert!(!s.window.app.about_more(s.tab).contains("scroll"));
         s.scroll().await;
         assert_eq!((s.loaded(), s.number(logged).await), (1000, before));

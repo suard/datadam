@@ -4,6 +4,7 @@
 use std::borrow::Borrow;
 
 use crate::domain::{DriverKind, ResultSet, sql};
+use crate::error::OnlyOnce;
 
 /// The rows of a query to begin with. Scrolling gets more.
 pub const FIRST_ROWS: usize = 1_000;
@@ -23,6 +24,10 @@ pub struct Ran {
     pub rows: usize,
     /// Asking again does nothing else.
     again: bool,
+    /// Why it can't run again after all, once that turned out.
+    refused: Option<OnlyOnce>,
+    /// Scrolling does not ask for more: that failed.
+    stopped: bool,
 }
 
 impl Ran {
@@ -38,12 +43,19 @@ impl Ran {
                 ONLY_ONCE_ROWS
             },
             again,
+            refused: None,
+            stopped: false,
         }
     }
 
     /// Whether asking it again would do nothing else than give rows.
     pub fn can_repeat(&self) -> bool {
-        self.again
+        self.again && self.refused.is_none()
+    }
+
+    /// Why it can't run again after all.
+    pub fn refused(&self) -> Option<&OnlyOnce> {
+        self.refused.as_ref()
     }
 
     /// Which server it was is only sure once there was an answer.
@@ -53,7 +65,7 @@ impl Ran {
 
     /// With more rows, unless that would be too many to show.
     pub fn more(&self) -> Option<Self> {
-        (self.again && self.rows < MAX_ROWS).then(|| Self {
+        (self.can_repeat() && !self.stopped && self.rows < MAX_ROWS).then(|| Self {
             rows: (self.rows * MORE_TIMES).min(MAX_ROWS),
             ..self.clone()
         })
@@ -61,12 +73,18 @@ impl Ran {
 
     /// Whether `results`, which it gave, lack rows that it can be asked for.
     pub fn has_unread(&self, results: &[impl Borrow<ResultSet>]) -> bool {
-        self.again && matches!(results, [set] if set.borrow().truncated)
+        self.can_repeat() && matches!(results, [set] if set.borrow().truncated)
     }
 
-    /// Asking for more failed: it is not asked again and again.
-    pub fn give_up(&mut self) {
-        self.again = false;
+    /// It never runs again.
+    pub fn refuse(&mut self, why: OnlyOnce) {
+        self.refused = Some(why);
+    }
+
+    /// Asking for more failed: scrolling does not do so again and again. Who
+    /// asks for all rows can still try.
+    pub fn stop_growing(&mut self) {
+        self.stopped = true;
     }
 }
 
@@ -142,8 +160,10 @@ mod tests {
         assert!(!query.has_unread(&[whole]) && !query.has_unread(&[] as &[ResultSet]));
         assert!(!query.has_unread(&[cut.clone(), cut.clone()]));
         assert!(!ran("CALL p()").has_unread(std::slice::from_ref(&cut)));
-        query.give_up();
-        assert!(!query.has_unread(&[cut]) && query.more().is_none());
+        query.stop_growing();
+        assert!(query.has_unread(std::slice::from_ref(&cut)) && query.more().is_none());
+        query.refuse(OnlyOnce::ChangesSomething);
+        assert!(!query.has_unread(&[cut]) && !query.can_repeat());
     }
 
     #[test]

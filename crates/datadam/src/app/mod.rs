@@ -185,9 +185,11 @@ pub struct App {
     dismissed: Option<(TabId, usize)>,
     /// How often each suggestion was inserted.
     inserted: HashMap<String, u32>,
-    /// Number of the last copy: one that is ready after a newer one was asked
-    /// for must not replace it.
+    /// Number of the last copy that was asked for.
     copies: u64,
+    /// Number of the copy on the clipboard: an older one that is ready later
+    /// must not replace it.
+    on_clipboard: u64,
     /// The copies for which a query runs again, by its tab.
     whole_copies: HashMap<TabId, exporting::WholeCopy>,
     /// Where exports are saved.
@@ -231,6 +233,7 @@ impl App {
         let mut app = Self {
             updates,
             exports: ports.exports.clone(),
+            on_clipboard: 0,
             whole_copies: HashMap::new(),
             worker: Worker::new(
                 ports.connector,

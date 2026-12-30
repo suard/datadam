@@ -144,6 +144,10 @@ impl App {
         else {
             return Task::none();
         };
+        if self.busy_with_rows(tab) {
+            self.say_busy(tab);
+            return Task::none();
+        }
         let options = export::Options {
             header: true,
             null: "NULL",

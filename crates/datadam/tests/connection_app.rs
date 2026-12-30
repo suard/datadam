@@ -12,7 +12,7 @@ use datadam::ui::row_editor::Status;
 use datadam::worker::{NoPassword, Response};
 use datadam_core::domain::{Cell, ColumnInfo, ColumnMeta, IndexInfo, ResultSet, TableStructure};
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, DriverKind};
-use datadam_core::error::SecretError;
+use datadam_core::error::{DbError, SecretError};
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryConfig, MemorySecrets};
 use iced::Task;
@@ -1514,7 +1514,7 @@ fn rows_answer(tab: u64, result: Result<Vec<ResultSet>, String>) -> Message {
     Message::Worker(Response::QueryDone {
         tab,
         sql: String::new(),
-        result: result.map_err(Into::into),
+        result: result.map_err(DbError::Other),
         lost_session: false,
         in_transaction: None,
         session_database: None,

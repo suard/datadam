@@ -23,10 +23,8 @@ use datadam_core::domain::{
     RowEdit, RowKey, ServerError, ServerInfo, TableColumn, TableInfo, TableKind, TableProps,
     TableRelations, TableStructure,
 };
-use datadam_core::error::DbError;
-use datadam_core::ports::{
-    CHANGES_SOMETHING, Connector, Database, IN_TRANSACTION, PART, RowSink, Session,
-};
+use datadam_core::error::{DbError, OnlyOnce};
+use datadam_core::ports::{Connector, Database, IN_TRANSACTION, PART, RowSink, Session};
 
 /// A row of `information_schema.TABLES`: name, type, engine, rows, comment.
 type TableRow = (String, String, Option<String>, Option<u64>, Option<String>);
@@ -967,7 +965,7 @@ async fn again<T>(
     let ended = conn.query_drop("ROLLBACK AND NO CHAIN NO RELEASE").await;
     match result {
         Err(DbError::Query(e)) if e.code == Some(READ_ONLY_TRANSACTION.to_string()) => {
-            Err(DbError::Other(CHANGES_SOMETHING.into()))
+            Err(DbError::OnlyOnce(OnlyOnce::ChangesSomething))
         }
         result => {
             ended.map_err(ask)?;

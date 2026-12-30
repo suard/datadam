@@ -579,7 +579,7 @@ impl App {
                         )
                     }
                     Err(e) => {
-                        let failure = Failure::new(dialect, query.last_sql.clone(), e);
+                        let failure = Failure::new(dialect, query.last_sql.clone(), e.into());
                         let log_line = format!("[{label}] {}", failure.full_text());
                         let summary = failure.summary();
                         query.error = Some(failure);
