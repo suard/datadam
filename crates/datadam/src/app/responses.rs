@@ -30,20 +30,45 @@ impl App {
                 None => Task::none(),
             };
         };
-        if connected.is_some_and(|info| !self.speaks_another_dialect(id, info))
-            && saved.needs_new_session(sent)
-        {
-            let name = self.conn_name(id);
-            self.refuse_connection(
-                id,
-                format!(
-                    "The settings of {name} changed while it was connecting. \
-                     Nothing was run; connect again."
-                ),
-            );
+        // A password that was typed and saved in the meantime is one of them.
+        let outdated = saved.needs_new_session(sent);
+        let changed = || {
+            format!(
+                "The settings of {} changed while it was connecting. \
+                 Nothing was run; connect again.",
+                self.conn_name(id)
+            )
+        };
+        if outdated && connected.is_some_and(|info| !self.speaks_another_dialect(id, info)) {
+            self.refuse_connection(id, changed());
+            return Task::none();
+        }
+        if outdated && matches!(response, Response::NeedPassword(_, SecretError::Lost)) {
+            self.ignore_loss(id, changed());
             return Task::none();
         }
         self.on_response(response)
+    }
+
+    /// The password was lost for older settings, which says nothing about the
+    /// ones saved now. Only a connection that still waits for the answer has
+    /// to hear it: after a Disconnect there can be a newer one.
+    fn ignore_loss(&mut self, id: ConnId, reason: String) {
+        let now = self.motion.now;
+        let state = self.conns.entry(id).or_default();
+        if !matches!(state.status, ConnStatus::Connecting) {
+            return;
+        }
+        state.set_status(ConnStatus::Disconnected, now);
+        self.not_connected(id, reason);
+    }
+
+    /// Says why there is no connection, also to what waits for it.
+    fn not_connected(&mut self, id: ConnId, reason: String) {
+        self.log(reason.clone());
+        self.toast(ToastKind::Error, "Not connected", reason.clone());
+        self.animate(900);
+        self.fail_waiting(id, &reason);
     }
 
     fn refuse_dialect(&mut self, id: ConnId, info: &ServerInfo) {
@@ -64,10 +89,7 @@ impl App {
         let state = self.conns.entry(id).or_default();
         // It can be something else after a Disconnect.
         state.set_status(ConnStatus::Connecting, now);
-        self.log(reason.clone());
-        self.toast(ToastKind::Error, "Not connected", reason.clone());
-        self.animate(900);
-        self.fail_waiting(id, &reason);
+        self.not_connected(id, reason);
         self.send(Request::Disconnect(id));
     }
 

@@ -877,3 +877,90 @@ async fn a_row_that_cannot_be_fetched_during_another_question_says_so() {
     let editor = s.app.row_editor.as_ref().expect("the row editor");
     assert!(matches!(editor.status, Status::LoadFailed(_)));
 }
+
+impl Setup {
+    /// The store's answer to a connect with these settings: lost.
+    async fn answer_lost(&mut self, sent: &ConnectionConfig) {
+        let lost = Response::NeedPassword(sent.id, SecretError::Lost);
+        self.send(Message::ConnectAnswered(Box::new(sent.clone()), lost))
+            .await;
+    }
+
+    fn query_error(&self, tab: u64) -> Option<&str> {
+        let query = self.app.tab(tab).unwrap().kind.query().unwrap();
+        assert!(!query.running);
+        query.error.as_deref()
+    }
+}
+
+const CHANGED: &str =
+    "The settings of Shop changed while it was connecting. Nothing was run; connect again.";
+
+#[tokio::test]
+async fn a_loss_from_before_a_password_was_saved_does_not_count() {
+    // Also when it is the same password as before, and when the store has not
+    // said yet that it saved it.
+    for (password, stored) in [("new", true), ("secret", true), ("new", false)] {
+        let mut s = setup();
+        let sent = s.saved();
+        // The keychain has not answered yet.
+        let (tab, _connecting) = run_while_connecting(&mut s, UPDATE);
+        s.edit(&[DialogMessage::Password(password.into())]).await;
+        if stored {
+            s.save().await;
+            s.answer_lost(&sent).await;
+        } else {
+            let saving = s.app.update(Message::Dialog(DialogMessage::Save));
+            s.answer_lost(&sent).await;
+            s.settle(saving).await;
+        }
+        assert_eq!(s.asked(), None, "{password}, stored: {stored}");
+        assert_eq!(s.query_error(tab), Some(CHANGED));
+        assert!(matches!(s.status(s.shop), ConnStatus::Disconnected));
+        s.edit(&[DialogMessage::Name("Shop 2".into())]).await;
+        assert!(s.shows(SAVED));
+        s.save().await;
+        assert_eq!(s.password(), password);
+
+        s.connect(s.shop).await;
+        assert!(s.is_connected());
+        assert_eq!(s.sent_passwords(), [password]);
+    }
+}
+
+#[tokio::test]
+async fn a_loss_with_older_settings_asks_only_at_the_next_connect() {
+    let mut s = setup();
+    s.lose(s.shop);
+    let (tab, connecting) = run_while_connecting(&mut s, UPDATE);
+    s.edit(&[DialogMessage::Host("db2.example".into())]).await;
+    s.save().await;
+    s.settle(connecting).await;
+    assert_eq!(s.asked(), None);
+    assert_eq!(s.query_error(tab), Some(CHANGED));
+    s.edit(&[]).await;
+    assert!(s.shows(SAVED));
+    s.send(Message::Escape).await;
+
+    // It is lost for these settings too.
+    s.connect(s.shop).await;
+    assert_eq!(s.asked(), Some((s.shop, "")));
+    s.edit(&[]).await;
+    assert!(!s.shows(SAVED));
+}
+
+/// Disconnect does not stop a connect, so there can be a newer one already.
+#[tokio::test]
+async fn a_late_loss_leaves_the_newer_connection_alone() {
+    let mut s = setup();
+    let sent = s.saved();
+    let _connecting = s.app.update(Message::Do(Action::Connect(s.shop)));
+    s.send(Message::Do(Action::Disconnect(s.shop))).await;
+    s.edit(&[DialogMessage::Password("new".into())]).await;
+    s.save().await;
+    let tab = s.run(s.shop, UPDATE).await;
+    s.answer_lost(&sent).await;
+    assert_eq!(s.asked(), None);
+    assert!(s.is_connected() && s.in_transaction(tab));
+    assert_eq!(s.query_error(tab), None);
+}
