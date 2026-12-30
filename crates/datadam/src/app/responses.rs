@@ -538,11 +538,24 @@ impl App {
                 query.last_sql = sql;
                 // The user may be looking at the first rows already: they stay
                 // where they are, with the others below them.
-                let first = matches!(std::mem::take(&mut query.doing), Doing::Rest);
-                let seen = first && result.is_ok();
+                let doing = std::mem::take(&mut query.doing);
+                let seen = matches!(doing, Doing::Rest) && result.is_ok();
+                // The table was in view already: that is not worth an animation,
+                // and the user goes on at the same columns. With the same rows
+                // also at the same height.
+                let reloaded = match doing {
+                    Doing::Reload { same } if result.is_ok() => Some(same),
+                    _ => None,
+                };
                 let selection = query.selection.filter(|_| seen);
-                if !seen {
-                    query.finished = Some(now);
+                if let Some(same) = reloaded {
+                    if !same {
+                        query.scroll.y = 0.0;
+                    }
+                } else if !seen {
+                    // The rows of a table just appear: opening one is no news.
+                    let opened = matches!(doing, Doing::Load) && result.is_ok();
+                    query.finished = (!opened).then_some(now);
                     query.scroll = GridScroll::default();
                 }
                 let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
@@ -590,15 +603,30 @@ impl App {
                         )
                     }
                 };
-                if !seen {
-                    self.tasks.push(reset_grid_scroll(tab));
+                match reloaded {
+                    Some(true) => {}
+                    Some(false) => self.tasks.push(scroll_grid_to_top(tab)),
+                    None if seen => {}
+                    None => self.tasks.push(reset_grid_scroll(tab)),
+                }
+                // A menu of a cell is about the row that was there.
+                let of_cell =
+                    |m: &OpenMenu| matches!(m.menu, Menu::Cell { tab: t, .. } if t == tab);
+                if !seen && self.menu.as_ref().is_some_and(of_cell) {
+                    self.menu = None;
                 }
                 self.log(log_line);
-                if !(quiet && toast.0 == ToastKind::Success) {
+                if quiet && toast.0 == ToastKind::Success {
+                    // The rows are the news, not the line about them.
+                    self.log_at = None;
+                } else {
                     self.toast(toast.0, toast.1, toast.2);
                 }
                 self.animate(1200);
                 self.load_fks_for_tab(tab);
+                if self.data_tab(tab).is_some_and(|d| d.load_again) {
+                    self.reload_data(tab);
+                }
             }
         }
     }

@@ -87,7 +87,7 @@ mod structure;
 mod transactions;
 pub mod updates;
 
-use grid::{TakeAt, reset_grid_scroll};
+use grid::{TakeAt, reset_grid_scroll, scroll_grid_to_top};
 use keys::shortcut;
 use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
@@ -355,6 +355,7 @@ impl App {
             }
             self.launched = true;
         }
+        let in_view = self.active_tab;
         self.motion.now = match message {
             Message::Frame(at) => at,
             _ => Instant::now(),
@@ -387,6 +388,11 @@ impl App {
         let navigating = matches!(message, Message::Navigate { .. });
         let before = self.whereabouts();
         let task = self.handle(message);
+        let task = if self.active_tab == in_view {
+            task
+        } else {
+            Task::batch([self.restore_grid_scroll(), task])
+        };
         self.close_stale_completion();
         if !navigating {
             self.remember(before);

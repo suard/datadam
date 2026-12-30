@@ -21,7 +21,7 @@ use crate::ui::navigator::tip;
 use crate::ui::pane_click::pane_click;
 use crate::ui::place::one_line;
 use crate::ui::query_error;
-use crate::ui::results::result_grid;
+use crate::ui::results::{ROW_HEIGHT, result_grid};
 use crate::ui::text_width::{shorten_middle, text_width};
 use crate::ui::{completion, format, row_graph, style};
 use crate::worker::TabId;
@@ -413,12 +413,24 @@ fn data_sort(t: &DataTab) -> Option<Sort> {
 }
 
 /// "+ Add row", or why rows of this table can't be edited.
-fn edit_controls<'a>(app: &App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
-    match app.rows_editable(id) {
-        Ok(_) => tooltip(
+fn edit_controls<'a>(
+    app: &App,
+    id: TabId,
+    t: &DataTab,
+    writes: bool,
+    busy: bool,
+) -> Element<'a, Message> {
+    let editable = match app.rows_editable(id) {
+        Ok(()) => Ok(!busy),
+        // Most tables have a key: the button has its place already.
+        Err(_) if writes && t.awaits_key() => Ok(false),
+        Err(reason) => Err(reason),
+    };
+    match editable {
+        Ok(now) => tooltip(
             button(text("+ Add row"))
                 .style(style::secondary)
-                .on_press_maybe((!t.query.running).then_some(Message::Do(Action::AddRow(id)))),
+                .on_press_maybe(now.then_some(Message::Do(Action::AddRow(id)))),
             tip("Double-click a row to edit it; right-click for more"),
             tooltip::Position::Bottom,
         )
@@ -485,7 +497,9 @@ fn outdated_rows<'a>(app: &App, id: TabId, busy: bool) -> Option<Element<'a, Mes
 
 fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
     let reload = Message::Do(Action::ReloadData(id));
-    let busy = t.query.running;
+    let busy = t.query.shows_busy(app.motion.now);
+    // A wider button can make the row higher, and move the rows in view.
+    let loading = busy && !t.query.shows_rows();
     let filters = row![
         text("WHERE"),
         text_input("e.g. id > 10 AND name LIKE 'a%'", &t.filter)
@@ -504,13 +518,13 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
             .on_input(move |v| Message::Limit(id, v))
             .on_submit(reload.clone())
             .width(90),
-        button(busy_label(busy, "⟳ Refresh", "Loading…", app.motion))
+        button(busy_label(loading, "⟳ Refresh", "Loading…", app.motion))
             .on_press_maybe((!busy).then_some(reload)),
         space().width(Fill),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    let outdated = outdated_rows(app, id, busy);
+    let outdated = outdated_rows(app, id, t.query.running);
     // That line says why there is nothing to add then.
     let editable = app.rows_editable(id).is_ok();
     let writes = app
@@ -519,16 +533,18 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
     let filters = if outdated.is_some() && writes {
         filters
     } else {
-        filters.push(edit_controls(app, id, t))
+        filters.push(edit_controls(app, id, t, writes, busy))
     };
 
     let mut content = column![filters]
         .push(outdated)
         .push(anim::progress_line(busy, app.motion))
         .spacing(6);
-    if !t.query.last_sql.is_empty() {
+    let sql = t.query.last_sql.as_str();
+    if !sql.is_empty() || t.query.running {
+        // The line is there before the SQL is.
         content = content.push(
-            text(&t.query.last_sql)
+            text(if sql.is_empty() { " " } else { sql })
                 .size(style::size::SMALL)
                 .font(style::MONO)
                 .style(style::weak_text),
@@ -556,6 +572,21 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
 // Results (shared by the SQL editor and the data viewer)
 // ---------------------------------------------------------------------------
 
+/// The line above a grid.
+const RESULT_BAR: f32 = 28.0;
+
+/// The place of a grid that is about to come, so that nothing moves then.
+fn empty_grid<'a>() -> Element<'a, Message> {
+    let header = container(space()).width(Fill).height(ROW_HEIGHT);
+    column![
+        space().height(RESULT_BAR),
+        header.style(style::grid_header),
+        space().height(Fill),
+    ]
+    .spacing(4)
+    .into()
+}
+
 fn query_results<'a>(
     app: &'a App,
     id: TabId,
@@ -567,6 +598,9 @@ fn query_results<'a>(
 ) -> Element<'a, Message> {
     let motion = app.motion;
     if !q.shows_rows() {
+        if !q.shows_busy(motion.now) {
+            return empty_grid();
+        }
         // A big, calm "working" panel, so it is obvious the query runs.
         let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
         let pulse = motion.pulse(1400);
@@ -616,7 +650,7 @@ fn query_results<'a>(
     };
 
     let with_grid = move |bar: iced::widget::Row<'a, Message>| -> Element<'a, Message> {
-        let bar = container(bar.height(28))
+        let bar = container(bar.height(RESULT_BAR))
             .padding([0, 6])
             .width(Fill)
             .style(style::flash(flash));
@@ -636,7 +670,7 @@ fn query_results<'a>(
                 selection.clone(),
                 &links,
                 font,
-                size.width,
+                size,
             )
         }))
         .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
@@ -660,19 +694,26 @@ fn query_results<'a>(
     }
     // The numbers count up from zero, which makes a fresh result stand out.
     let count = motion.progress(q.finished, 600);
-    if q.running {
+    if q.shows_busy(motion.now) {
         let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
         let doing = match &q.doing {
             Doing::Export(rows) => {
                 let rows = rows.load(std::sync::atomic::Ordering::Relaxed);
                 format!("exporting all, {} so far", format::thousands(rows))
             }
+            Doing::Reload { .. } => "loading".into(),
             _ => "loading more".into(),
+        };
+        // A table tab has all that was asked for.
+        let part = if matches!(q.doing, Doing::Reload { .. }) {
+            ""
+        } else {
+            "First "
         };
         let bar = row![
             anim::spinner(14.0, motion),
             text(format!(
-                "First {} row(s)",
+                "{part}{} row(s)",
                 format::thousands(rs.rows.len() as u64)
             ))
             .font(style::BOLD),

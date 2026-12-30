@@ -223,7 +223,7 @@ impl App {
             Doing::Export(_) => "An export of its rows is not done yet.",
             Doing::More => "It is still loading more rows.",
             Doing::Rest => "The other rows are still coming in.",
-            Doing::Run => "What it runs is not done yet.",
+            Doing::Run | Doing::Load | Doing::Reload { .. } => "What it runs is not done yet.",
         };
         let body = format!("{doing} Try again after that.");
         self.toast(ToastKind::Info, "The tab is busy", body);

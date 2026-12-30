@@ -307,7 +307,9 @@ impl App {
                     if query.running =>
                 {
                     query.running = false;
-                    if !matches!(std::mem::take(&mut query.doing), Doing::Run) {
+                    // Those of an earlier run stay, a part of this one does not.
+                    let doing = std::mem::take(&mut query.doing);
+                    if !matches!(doing, Doing::Run | Doing::Load | Doing::Reload { .. }) {
                         query.set_results(Vec::new());
                     }
                     query.error = Some(Failure::new(dialect, String::new(), err.into()));

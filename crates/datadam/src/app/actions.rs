@@ -157,7 +157,7 @@ impl App {
             }
             Action::AddRow(tab) => self.open_row_editor(tab, Mode::Insert { from: None }),
             Action::DeleteRow(tab, row) => {
-                if self.rows_editable(tab).is_err() {
+                if !self.can_change_rows(tab) {
                     return;
                 }
                 if let Some(key) = self.data_tab(tab).and_then(|d| d.row_key(row)) {

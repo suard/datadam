@@ -129,6 +129,12 @@ impl App {
         d.key_columns().map(|_| ())
     }
 
+    /// Whether rows of a data tab can be changed now. Not while other rows are
+    /// on their way: they are pointed out by their place in the grid.
+    pub fn can_change_rows(&self, tab: TabId) -> bool {
+        self.rows_editable(tab).is_ok() && self.data_tab(tab).is_some_and(|d| !d.query.running)
+    }
+
     /// Opens (or shows) a table's data tab; `filter` replaces its WHERE.
     pub(super) fn open_data(
         &mut self,
@@ -160,6 +166,9 @@ impl App {
                 table,
                 filter: filter.unwrap_or_default(),
                 loaded_filter: String::new(),
+                loaded_order_by: String::new(),
+                loaded_limit: String::new(),
+                load_again: false,
                 order_by: String::new(),
                 sort: None,
                 limit: DEFAULT_DATA_LIMIT.to_string(),
@@ -172,7 +181,7 @@ impl App {
 
     /// Asks for the rows of a data tab again, and for the structure when that
     /// is not there or can be from another server: rows are changed by the key
-    /// that it gives.
+    /// that it gives. While a load is running, it waits for that one.
     pub(super) fn reload_data(&mut self, tab: TabId) {
         let Some(conn) = self.tab(tab).map(|t| t.conn) else {
             return;
@@ -186,6 +195,7 @@ impl App {
         else {
             return;
         };
+        d.load_again = d.query.running;
         if d.query.running {
             return;
         }
@@ -202,8 +212,12 @@ impl App {
             }
         });
         d.query.asked_with = settings;
+        let doing = d.next_load();
         d.query.start();
+        d.query.doing = doing;
         d.loaded_filter = d.filter.clone();
+        d.loaded_order_by = d.order_by.clone();
+        d.loaded_limit = d.limit.clone();
         let rows = Request::SelectTable {
             conn,
             tab,
@@ -247,7 +261,7 @@ impl App {
         let Some(t) = self.tab(tab) else { return };
         let conn = t.conn;
         let TabKind::Data(d) = &t.kind else { return };
-        if self.rows_editable(tab).is_err() {
+        if !self.can_change_rows(tab) {
             return;
         }
         let Some(columns) = d.columns() else {
