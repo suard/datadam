@@ -1,6 +1,8 @@
 //! The app's UI state: connections, tabs, query results, menus and toasts.
 
 use super::*;
+use datadam_core::domain::ServerError;
+use datadam_core::domain::failure::{Explained, explain};
 
 #[derive(Default)]
 pub enum Load<T> {
@@ -83,13 +85,49 @@ pub struct GridScroll {
     pub width: f32,
 }
 
+/// Why a run gave nothing.
+pub struct Failure {
+    pub sql: String,
+    pub said: ServerError,
+    pub explained: Explained,
+}
+
+impl Failure {
+    pub(super) fn new(dialect: Dialect, sql: String, said: ServerError) -> Self {
+        Self {
+            explained: explain(dialect, &sql, &said),
+            sql,
+            said,
+        }
+    }
+
+    /// All that the server said, for the log and to copy.
+    pub fn full_text(&self) -> String {
+        match &self.said.code {
+            Some(code) => format!("Error {code}: {}", self.said),
+            None => format!("Error: {}", self.said),
+        }
+    }
+
+    /// The short version, for a notification.
+    pub(super) fn summary(&self) -> String {
+        let Explained {
+            title, text, tip, ..
+        } = &self.explained;
+        match tip {
+            Some(tip) => format!("{title}. {tip}"),
+            None => format!("{title}. {text}"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct QueryState {
     pub running: bool,
     pub started: Option<Instant>,
     pub results: Vec<ResultSet>,
     pub selected: usize,
-    pub error: Option<String>,
+    pub error: Option<Failure>,
     pub last_sql: String,
     pub scroll: GridScroll,
     /// When the last run finished (flash, count-up, fade-in, shake).
@@ -154,6 +192,11 @@ impl QueryState {
         self.started = Some(Instant::now());
         self.error = None;
         self.changed();
+    }
+
+    /// What the last run failed with, as the server said it.
+    pub fn error_text(&self) -> Option<&str> {
+        self.error.as_ref().map(|e| e.said.message.as_str())
     }
 
     /// The shown rows changed: positions held elsewhere are no longer valid.

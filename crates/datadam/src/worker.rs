@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datadam_core::domain::{
-    Cell, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerInfo, TableInfo, TableProps,
-    TableStructure,
+    Cell, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, ServerError, ServerInfo, TableInfo,
+    TableProps, TableStructure,
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, sql};
 use datadam_core::domain::{Progress, Release, Version};
@@ -191,7 +191,7 @@ pub enum Response {
     QueryDone {
         tab: TabId,
         sql: String,
-        result: Result<Vec<ResultSet>, String>,
+        result: Result<Vec<ResultSet>, ServerError>,
         /// The tab's session dropped (and with it any open transaction); the
         /// next run opens a new one.
         lost_session: bool,
@@ -393,6 +393,14 @@ async fn with_keychain_password(
 
 fn err(e: DbError) -> String {
     e.to_string()
+}
+
+/// An error of the user's own SQL, with all that the server said.
+fn refused(e: DbError) -> ServerError {
+    match e {
+        DbError::Query(e) => e,
+        e => e.to_string().into(),
+    }
 }
 
 fn get(conns: &ConnMap, id: ConnId) -> Result<Arc<dyn Database>, String> {
@@ -797,7 +805,7 @@ async fn handle(req: Request, env: Env) -> Response {
             Response::QueryDone {
                 tab,
                 sql,
-                result: result.map_err(err),
+                result: result.map_err(refused),
                 lost_session,
                 in_transaction,
                 session_database,
@@ -853,12 +861,12 @@ async fn handle(req: Request, env: Env) -> Response {
                     let sql = c.select_table_sql(&database, &table, &filter, &order_by, limit);
                     let result =
                         match check_table_select(c.server_info().flavor.dialect(), &sql, mode) {
-                            Ok(()) => c.execute(&sql, None, limit).await.map_err(err),
-                            Err(e) => Err(e),
+                            Ok(()) => c.execute(&sql, None, limit).await.map_err(refused),
+                            Err(e) => Err(e.into()),
                         };
                     (sql, result)
                 }
-                Err(e) => (String::new(), Err(e)),
+                Err(e) => (String::new(), Err(e.into())),
             };
             Response::QueryDone {
                 tab,

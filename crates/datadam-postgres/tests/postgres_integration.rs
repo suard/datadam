@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use datadam_core::domain::failure::explain;
 use datadam_core::domain::sql;
 use datadam_core::domain::{
     Cell, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect, DriverKind, EditValue,
@@ -1890,4 +1891,54 @@ async fn a_time_limit_of_the_user_fails_the_transaction() {
     assert!(matches!(e, DbError::TimedOut(_)), "{e:?}");
     assert!(e.to_string().contains("can only be rolled back"), "{e}");
     s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mistakes_are_found_in_the_sql() {
+    const S: &str = "dd_mistakes";
+    let Some(conn) = schema(S).await else { return };
+    let setup = "CREATE TABLE category (id int PRIMARY KEY); \
+                 CREATE TABLE item (id int PRIMARY KEY, name text, category_id int)";
+    run(&conn, setup, Some(S)).await;
+    // The SQL, what is marked, and a part of the tip.
+    let cases = [
+        ("SELECT * FROM item WHERE id == 1", "==", "one ="),
+        // The place counts from the start of the script, and in characters.
+        (
+            "SELECT 'é€😀';\n\nSELECT 'é' AS a,\n  1 == 1",
+            "==",
+            "one =",
+        ),
+        ("SELECT id, name, FROM item", ",", "too many before FROM"),
+        ("SELECT * FORM item", "FORM", "FROM"),
+        ("SELECT * FROM item WHERE (id = 1", "(", "never closed"),
+        ("SELECT * FROM item WHERE name = 'ball", "'", "never closed"),
+        ("SELECT * FROM item WHERE", "", ""),
+        ("SELECT * FROM order WHERE id = 1", "order", "\"order\""),
+        ("SELECT i.nme FROM item i", "i.nme", "i.name"),
+        (
+            "SELECT * FROM item WHERE name = \"ball\"",
+            "\"ball\"",
+            "'ball'",
+        ),
+        ("SELECT * FROM itm", "itm", ""),
+        (
+            "SELECT id FROM item JOIN category ON category_id = category.id",
+            "id",
+            "table.column",
+        ),
+    ];
+    for (sql, marked, tip) in cases {
+        let e = conn.execute(sql, Some(S), 1).await.expect_err(sql);
+        let DbError::Query(e) = e else {
+            panic!("{sql}: {e:?}");
+        };
+        let explained = explain(Dialect::Postgres, sql, &e);
+        let place = explained.place.clone().map(|place| &sql[place]);
+        assert_eq!(place, Some(marked), "{sql}: {e}");
+        let said = explained.tip.unwrap_or_default();
+        assert_eq!(tip.is_empty(), said.is_empty(), "{sql}: {said}");
+        assert!(said.contains(tip), "{sql}: {said}");
+    }
+    drop_schema(&conn, S).await;
 }

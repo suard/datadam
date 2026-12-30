@@ -4,6 +4,7 @@
 
 use thiserror::Error;
 
+use crate::domain::failure::ServerError;
 use crate::domain::update::Version;
 
 /// A failure of the [`crate::ports::Database`] or
@@ -18,7 +19,7 @@ pub enum DbError {
     Unreachable(String),
     /// The server refused or failed a statement.
     #[error("{0}")]
-    Query(String),
+    Query(ServerError),
     /// The server stopped a statement at its time limit.
     #[error("{0}")]
     TimedOut(String),

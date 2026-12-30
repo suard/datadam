@@ -13,6 +13,7 @@ pub mod highlight;
 pub mod navigator;
 pub mod pane_click;
 pub mod place;
+pub mod query_error;
 pub mod results;
 pub mod row_editor;
 pub mod row_graph;

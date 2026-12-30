@@ -14,6 +14,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use datadam_core::domain::failure::explain;
 use datadam_core::domain::{Cell, ColumnOrigin, EditValue, ForeignKey, RowEdit, RowKey, TableKind};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::error::DbError;
@@ -1296,4 +1297,73 @@ async fn never_goes_to_another_server_through_a_socket() {
             .await
             .unwrap();
     }
+}
+
+/// MySQL and MariaDB differ in their words and in the place they give, so what
+/// is marked has to come from the server itself.
+#[tokio::test]
+async fn mistakes_are_found_in_the_sql() {
+    const DB: &str = "datadam_mistakes";
+    let Some(cfg) = config() else { return };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let setup = "DROP DATABASE IF EXISTS datadam_mistakes; CREATE DATABASE datadam_mistakes; \
+                 USE datadam_mistakes; CREATE TABLE category (id INT PRIMARY KEY); \
+                 CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(9) NOT NULL, \
+                 category_id INT, created DATETIME); INSERT INTO category VALUES (1)";
+    conn.execute(setup, None, 1).await.expect("setup");
+    let long = "x".repeat(90);
+    let long = format!("SELECT 1;\nSELECT id, name\nFORM item WHERE name = '{long}'");
+    // The SQL, what is marked, and a part of the tip.
+    let cases = [
+        (
+            "SELECT * FROM item WHERE YEAR(item.created) == YEAR(NOW())",
+            "==",
+            "one =",
+        ),
+        ("SELECT 'é€😀' AS a,\n  1 == 1", "==", "one ="),
+        (
+            "SELECT 1;\nSELECT *\nFROM item\nWHERE id == 1;\nSELECT 3",
+            "==",
+            "one =",
+        ),
+        ("SELECT id, name, FROM item", ",", "too many before FROM"),
+        ("SELCT * FROM item", "SELCT", "SELECT"),
+        ("SELECT * FROM item WEHRE id = 1", "WEHRE", "WHERE"),
+        (long.as_str(), "FORM", "FROM"),
+        ("SELECT * FROM item WHERE (id = 1", "(", "never closed"),
+        ("SELECT * FROM item WHERE name = 'ball", "'", "never closed"),
+        ("SELECT * FROM item WHERE", "", ""),
+        ("SELECT * FROM order WHERE id = 1", "order", "`order`"),
+        ("SELECT nme FROM item", "nme", ""),
+        ("SELECT id * 2 AS d FROM item WHERE d = 1", "d", "HAVING"),
+        ("SELECT i.nme FROM item i", "i.nme", ""),
+        ("SELECT * FROM itm", "itm", ""),
+        ("SELECT foo(id) FROM item", "foo", ""),
+        (
+            "SELECT id FROM item JOIN category ON category_id = category.id",
+            "id",
+            "table.column",
+        ),
+        ("INSERT INTO item (id, name) VALUES (6, NULL)", "name", ""),
+    ];
+    for (sql, marked, tip) in cases {
+        let e = conn.execute(sql, Some(DB), 1).await.expect_err(sql);
+        let DbError::Query(e) = e else {
+            panic!("{sql}: {e:?}");
+        };
+        assert!(!e.message.contains("ERROR"), "{sql}: {e}");
+        let explained = explain(DriverKind::MySql.dialect(), sql, &e);
+        let place = explained.place.clone().map(|place| &sql[place]);
+        assert_eq!(place, Some(marked), "{sql}: {e}");
+        let said = explained.tip.unwrap_or_default();
+        assert_eq!(tip.is_empty(), said.is_empty(), "{sql}: {said}");
+        assert!(said.contains(tip), "{sql}: {said}");
+    }
+    let sql = "INSERT INTO category VALUES (1)";
+    let e = conn.execute(sql, Some(DB), 1).await.unwrap_err();
+    let once = e.to_string().matches("Duplicate entry").count();
+    assert_eq!(once, 1, "{e}");
+    conn.execute("DROP DATABASE datadam_mistakes", None, 1)
+        .await
+        .unwrap();
 }

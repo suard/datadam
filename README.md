@@ -126,6 +126,9 @@ page, put it in Applications, and do step 3 as well.
     saving changes to it that need a new connection, or quitting with an open transaction
     asks first (and rolls back).
     Row edits in the data viewer are committed right away, outside the tab's transaction.
+- **Errors that point at the mistake**: when the server refuses your SQL, Datadam shows what kind of
+  mistake it is and marks it in the SQL, with a tip for common ones such as `==`, a comma too many, a
+  misspelled keyword or a quote that is not closed. Copy gives all that the server said.
 - **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`.
 - **Edit, add, duplicate and delete rows** in the data viewer: double-click a row (or
   right-click → Edit row…) to open it in a form, with a NULL checkbox per nullable column and

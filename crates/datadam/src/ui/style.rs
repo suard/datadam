@@ -478,9 +478,9 @@ pub fn error_box(flash: f32) -> impl Fn(&Theme) -> container::Style {
         let palette = theme.extended_palette();
         container::Style {
             background: Some(Background::Color(super::anim::mix(
-                palette.background.weak.color,
-                palette.danger.weak.color,
-                0.5 * flash,
+                palette.background.base.color,
+                palette.danger.base.color,
+                0.07 + 0.25 * flash,
             ))),
             border: Border {
                 color: palette.danger.base.color,
@@ -489,6 +489,30 @@ pub fn error_box(flash: f32) -> impl Fn(&Theme) -> container::Style {
             },
             ..container::Style::default()
         }
+    }
+}
+
+/// SQL inside an error box.
+pub fn code_box(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(Background::Color(palette.background.base.color)),
+        border: Border::default().rounded(4),
+        ..container::Style::default()
+    }
+}
+
+/// Behind the part of the SQL that is wrong.
+pub fn mistake(theme: &Theme) -> container::Style {
+    let danger = theme.extended_palette().danger.base.color;
+    container::Style {
+        background: Some(Background::Color(danger.scale_alpha(0.22))),
+        border: Border {
+            color: danger,
+            width: 1.0,
+            radius: 3.0.into(),
+        },
+        ..container::Style::default()
     }
 }
 

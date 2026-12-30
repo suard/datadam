@@ -19,6 +19,7 @@ use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
 use crate::ui::pane_click::pane_click;
 use crate::ui::place::one_line;
+use crate::ui::query_error;
 use crate::ui::results::result_grid;
 use crate::ui::text_width::shorten_middle;
 use crate::ui::{format, row_graph, style};
@@ -541,25 +542,18 @@ fn query_results<'a>(
 
     if let Some(e) = &q.error {
         let shake = motion.shake(q.finished, 500);
+        let dialect = app
+            .tab(id)
+            .map_or(Dialect::MySql, |tab| app.dialect(tab.conn));
         let error_flash = 1.0 - motion.progress(q.finished, 900);
-        return container(
-            container(
-                text(e)
-                    .font(style::MONO)
-                    .size(style::size::BODY)
-                    .style(style::error_text),
-            )
-            .padding(8)
-            .width(Fill)
-            .style(style::error_box(error_flash)),
-        )
-        .padding(iced::Padding {
-            top: 0.0,
-            bottom: 0.0,
-            left: 8.0 + shake,
-            right: 8.0 - shake,
-        })
-        .into();
+        return container(query_error::view(e, dialect, error_flash))
+            .padding(iced::Padding {
+                top: 0.0,
+                bottom: 0.0,
+                left: 8.0 + shake,
+                right: 8.0 - shake,
+            })
+            .into();
     }
     let Some(rs) = q.selected_result() else {
         return text("No results yet. Run a query to see its results here.")

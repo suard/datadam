@@ -123,7 +123,7 @@ impl Live {
 
     fn error(&self) -> Option<String> {
         let tab = self.window.app.tab(self.tab).unwrap();
-        tab.kind.query().unwrap().error.clone()
+        tab.kind.query().unwrap().error_text().map(Into::into)
     }
 
     async fn number(&self, sql: &str) -> Option<String> {

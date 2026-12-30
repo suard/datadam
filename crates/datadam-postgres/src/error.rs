@@ -4,8 +4,10 @@
 use std::error::Error as _;
 use std::io;
 
+use datadam_core::domain::ServerError;
 use datadam_core::error::DbError;
 use tokio_postgres::Error;
+use tokio_postgres::error::ErrorPosition;
 
 /// A user name or password the server refused.
 const INVALID_AUTHORIZATION: &str = "28";
@@ -17,7 +19,21 @@ const SHUTDOWN: [&str; 3] = ["57P01", "57P02", "57P03"];
 /// An error of an open connection.
 pub fn db_error(e: Error) -> DbError {
     if let Some(code) = e.code().map(|c| c.code().to_string()) {
-        return server_error(&code, message(&e));
+        return match (server_error(&code, message(&e)), e.as_db_error()) {
+            (DbError::Query(_), Some(db)) => DbError::Query(ServerError {
+                message: db.message().into(),
+                detail: db.detail().map(Into::into),
+                hint: db.hint().map(Into::into),
+                code: Some(code),
+                at: match db.position() {
+                    // It counts from 1.
+                    Some(ErrorPosition::Original(at)) => (*at as usize).checked_sub(1),
+                    // In a query of a function, which is not in the SQL.
+                    _ => None,
+                },
+            }),
+            (e, _) => e,
+        };
     }
     if e.is_closed() {
         return DbError::Unreachable("The connection to the server is closed".into());
@@ -38,7 +54,8 @@ pub fn connect_error(e: Error) -> DbError {
         return DbError::AccessDenied(message(&e));
     }
     match db_error(e) {
-        DbError::Query(m) | DbError::Other(m) => DbError::Unreachable(m),
+        DbError::Query(e) => DbError::Unreachable(e.to_string()),
+        DbError::Other(m) => DbError::Unreachable(m),
         e => e,
     }
 }
@@ -56,7 +73,7 @@ fn server_error(code: &str, message: String) -> DbError {
     } else if code == QUERY_CANCELED {
         DbError::TimedOut(message)
     } else {
-        DbError::Query(message)
+        DbError::Query(message.into())
     }
 }
 

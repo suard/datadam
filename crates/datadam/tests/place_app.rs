@@ -77,7 +77,7 @@ fn answer(app: &mut App, tab: u64, result: Result<Vec<ResultSet>, String>) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: "SELECT 1".into(),
-        result,
+        result: result.map_err(Into::into),
         lost_session: false,
         in_transaction: None,
         session_database: None,
@@ -1247,7 +1247,7 @@ async fn a_failed_question_is_no_error_of_the_run() {
     let datadam::app::TabKind::Sql(s) = &app.tab(live.tab).unwrap().kind else {
         panic!("an SQL tab");
     };
-    assert_eq!(s.query.error, None);
+    assert_eq!(s.query.error_text(), None);
     assert_eq!(s.query.results.len(), 1);
     let texts = live.window.texts();
     assert!(!texts.iter().any(|t| t.contains("question failed")));
@@ -1334,7 +1334,7 @@ async fn a_session_that_is_gone_runs_nothing_where_the_bar_did_not_say() {
             };
             let error = |live: &Live| {
                 let tab = live.window.app.tab(live.tab).unwrap();
-                tab.kind.query().unwrap().error.clone()
+                tab.kind.query().unwrap().error_text().map(String::from)
             };
             assert_eq!(error(&live).as_deref(), told);
             assert_eq!(ran(&live), usize::from(told.is_none()));

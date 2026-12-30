@@ -138,7 +138,7 @@ impl App {
                 self.handle_response(Response::QueryDone {
                     tab,
                     sql,
-                    result: Err(e),
+                    result: Err(e.into()),
                     lost_session: false,
                     in_transaction: None,
                     session_database: None,

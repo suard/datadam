@@ -74,7 +74,7 @@ fn a_read_only_connection_refuses_what_postgres_reads_as_a_write() {
     run(&mut app, tab, true);
     let query = &sql_tab(&app, tab).query;
     assert!(!query.running, "nothing is sent");
-    let error = query.error.as_deref().expect("refused");
+    let error = query.error_text().expect("refused");
     assert!(error.contains("DELETE FROM t"), "{error}");
 }
 
