@@ -227,6 +227,8 @@ docker run -d --name dd-mariadb -e MARIADB_ROOT_PASSWORD=secret -p 3307:3306 mar
 docker run -d --name dd-mysql   -e MYSQL_ROOT_PASSWORD=secret   -p 3308:3306 mysql:8.4
 DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
 DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
+# The app itself, when the server closes the session of a tab: also on both ports.
+DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test idle_session_app
 # One test needs a second server, and a first one with a socket path that is free on your computer
 # (`docker run … mysql:8.4 --socket=/tmp/dd-test-a.sock`): set DATADAM_TEST_OTHER_PORT for it too.
 

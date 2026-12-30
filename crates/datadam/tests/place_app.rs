@@ -1296,6 +1296,81 @@ async fn a_new_session_starts_over() {
     assert_eq!(live.path(), "› shop", "never opened");
 }
 
+/// The server closed the session while nobody used it.
+#[tokio::test]
+async fn a_session_that_is_gone_runs_nothing_where_the_bar_did_not_say() {
+    const CHANGE: &str = "DELETE FROM klant WHERE id = 12";
+    let back = "The server closed this tab's session, so it is back in shop. \
+                Nothing was run; run it again.";
+    let nowhere = "The server closed this tab's session, so it is in no database now. \
+                   Nothing was run; run it again.";
+    let unknown = || Err(DbError::Other("no answer".into()));
+    for mode in [Normal, Cautious] {
+        for (in_settings, was_in, told, after) in [
+            (Some("shop"), Ok(Some("archive")), Some(back), "› shop"),
+            (Some("shop"), unknown(), Some(back), "› shop"),
+            (Some("shop"), Ok(None), Some(back), "› shop"),
+            (Some("shop"), Ok(Some("shop")), None, "› shop"),
+            (None, Ok(Some("archive")), Some(nowhere), "› no database"),
+            (None, unknown(), Some(nowhere), "› no database"),
+            (None, Ok(None), None, "› no database"),
+        ] {
+            let mut live = Live::new(MariaDb, in_settings).await;
+            let mut settings = live.window.app.config.get(live.conn).unwrap().clone();
+            settings.mode = mode;
+            live.window.app.config.upsert(settings);
+            live.run("SELECT 1", was_in).await;
+            live.window.app.toasts.clear();
+            let gone = DbError::Unreachable("gone".into());
+            *live.server.probe_error.lock().unwrap() = Some(gone);
+            let now_in = Ok(in_settings);
+            live.run(CHANGE, now_in.clone()).await;
+            if live.window.app.confirm_run.is_some() {
+                live.window.update(Message::ConfirmRun).await;
+            }
+            let ran = |live: &Live| {
+                let executed = live.server.executed.lock().unwrap();
+                executed.iter().filter(|sql| *sql == CHANGE).count()
+            };
+            let error = |live: &Live| {
+                let tab = live.window.app.tab(live.tab).unwrap();
+                tab.kind.query().unwrap().error.clone()
+            };
+            assert_eq!(error(&live).as_deref(), told);
+            assert_eq!(ran(&live), usize::from(told.is_none()));
+            assert_eq!(live.path(), after);
+            if told.is_none() {
+                continue;
+            }
+            // That is all there is to tell: nothing was rolled back.
+            let toasts = &live.window.app.toasts;
+            assert_eq!(toasts.len(), 1, "{:?}", live.window.app.log);
+            live.run(CHANGE, now_in).await;
+            if live.window.app.confirm_run.is_some() {
+                live.window.update(Message::ConfirmRun).await;
+            }
+            assert_eq!((error(&live), ran(&live)), (None, 1));
+        }
+    }
+}
+
+/// The run brings a new session there by itself.
+#[tokio::test]
+async fn a_session_that_is_gone_goes_on_in_the_chosen_database() {
+    let mut live = Live::new(MySql, Some("shop")).await;
+    live.run("USE archive", Ok(Some("archive"))).await;
+    live.choose(Some("crm")).await;
+    *live.server.probe_error.lock().unwrap() = Some(DbError::Unreachable("gone".into()));
+    live.run("SELECT 2", Ok(Some("crm"))).await;
+    assert!(
+        live.server
+            .executed
+            .lock()
+            .unwrap()
+            .contains(&"SELECT 2".into())
+    );
+}
+
 #[tokio::test]
 async fn with_a_database_chosen_nothing_is_asked() {
     let mut live = Live::new(MySql, None).await;

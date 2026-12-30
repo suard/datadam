@@ -1107,18 +1107,58 @@ pub fn transaction_effect(dialect: Dialect, statement: &str) -> TxEffect {
     }
 }
 
-/// Whether `statement` may bring a MySQL or MariaDB session in another
-/// database, or in none. What is not certain counts as a yes.
-pub fn may_change_database(statement: &str) -> bool {
-    let words = top_level_words(Dialect::MySql, statement);
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+/// Whether a script may bring a MySQL or MariaDB session in another database,
+/// or in none. What is not certain counts as a yes: it looks at the bare words,
+/// also in strings and comments. What is a string depends on the server's
+/// `sql_mode`, and a string or a comment can hold SQL that runs.
+pub fn may_change_database(script: &str) -> bool {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    // Each word with what is behind it.
+    let words: Vec<(String, &str)> = script
+        .split(|c| !is_part(c))
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let end = word.as_ptr() as usize - script.as_ptr() as usize + word.len();
+            (word.to_ascii_uppercase(), script[end..].trim_start())
+        })
+        .collect();
+    let starts_with = |text: &str, word: &str| {
+        let start = text.get(..word.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(word))
+            && !text[word.len()..].starts_with(is_part)
+    };
+    let then_a_database = |i: usize| {
+        let after = &words[i + 1..];
+        after.iter().any(|(w, _)| w == "DATABASE" || w == "SCHEMA")
+    };
+    let may = |(i, (word, after)): (usize, &(String, &str))| match word.as_str() {
+        // An index hint names no database.
+        "USE" => !starts_with(after, "INDEX") && !starts_with(after, "KEY"),
+        "EXECUTE" | "CALL" | "SQL_MODE" => true,
+        // `CREATE OR REPLACE DATABASE` drops it first.
+        "DROP" | "REPLACE" => then_a_database(i),
+        // A block instead of a transaction: it can call a procedure without
+        // `CALL`.
+        "BEGIN" => !after.is_empty() && !after.starts_with(';') && !starts_with(after, "WORK"),
+        _ => false,
+    };
     // The server runs what is in such a comment.
-    let hidden = statement.contains("/*!") || statement.contains("/*M!");
-    hidden
-        || matches!(
-            words[..],
-            [] | ["USE" | "EXECUTE" | "CALL", ..] | ["DROP", "DATABASE" | "SCHEMA", ..]
-        )
+    let hidden = script.contains("/*!") || script.contains("/*M!");
+    hidden || words.iter().enumerate().any(may) || has_block(script)
+}
+
+/// Whether a statement is a block like `IF … END IF`, outside a procedure.
+fn has_block(script: &str) -> bool {
+    split_statements(Dialect::MySql, script)
+        .into_iter()
+        .any(|range| {
+            let words = top_level_words(Dialect::MySql, &script[range]);
+            let first = words.first().map(String::as_str);
+            matches!(
+                first,
+                Some("IF" | "CASE" | "LOOP" | "REPEAT" | "WHILE" | "FOR" | "DECLARE")
+            )
+        })
 }
 
 /// Never [`TxEffect::ImplicitCommit`]: PostgreSQL has DDL in transactions.
@@ -1250,12 +1290,37 @@ mod tests {
             "CALL p()",
             "DROP DATABASE shop",
             "drop schema if exists shop",
+            "DROP /* it */ DATABASE shop",
+            "CREATE OR REPLACE DATABASE shop",
+            // Hidden from who reads the first word of a statement.
+            "SET STATEMENT max_statement_time=5 FOR USE p_prod",
+            "BEGIN NOT ATOMIC EXECUTE IMMEDIATE 'USE p_prod'; END",
+            "IF 1 THEN EXECUTE IMMEDIATE 'USE p_prod'; END IF",
+            "IF 1 THEN DROP DATABASE shop; END IF",
+            // With the mode ORACLE this calls `p`.
+            "BEGIN p(); END",
+            "IF 1 THEN p(); END IF",
+            "SELECT 1; WHILE x DO p(); END WHILE",
+            // Here the server sees other strings than Datadam does.
+            "SET sql_mode='NO_BACKSLASH_ESCAPES'; SELECT '\\'; USE p_prod; SELECT 'a'",
+            "SELECT '\\'; USE p_prod; SELECT 'a'",
+            "SET sql_mode = 'ORACLE'",
+            "SELECT 'USE shop'",
+            "SELECT * FROM t USE/**/INDEX (a)",
+            "USE `index`",
         ] {
             assert!(may_change_database(sql), "{sql:?}");
         }
         for sql in [
             "SELECT * FROM t USE INDEX (a)",
-            "SELECT 'USE shop'",
+            "SELECT * FROM t use key for join (a)",
+            "SELECT used, user, call_id FROM t",
+            "SELECT DATABASE(); DROP TABLE t",
+            "SELECT CASE WHEN a THEN 1 END, IF(a, 1, 2) FROM t",
+            "BEGIN; UPDATE t SET a = 1; COMMIT",
+            "BEGIN WORK; REPLACE INTO t VALUES (1)",
+            "BEGIN",
+            "",
             "DROP TABLE t",
             "UPDATE t SET a = 1",
             "CREATE DATABASE shop",

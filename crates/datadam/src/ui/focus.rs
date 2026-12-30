@@ -527,6 +527,19 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
+        // It can have moved the focus. After that nothing has to be laid out
+        // again, so this can't wait for `layout`.
+        if let Role::Scope { .. } = self.role {
+            let shown = &mut tree.state.downcast_mut::<State>().shown;
+            show_focus(shown, |operation| {
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    operation,
+                );
+            });
+        }
     }
 
     fn update(

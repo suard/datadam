@@ -1248,6 +1248,13 @@ mod tests {
             });
             found[0]
         };
+        // Loads the fonts of the app, which other tests do too: not between the
+        // two that are compared.
+        let _ = iced_test::Simulator::with_size(
+            style::settings(),
+            SIZE,
+            iced::Element::<DialogMessage>::from(iced::widget::space()),
+        );
         let mut h = Harness::new();
         h.size = SMALLEST;
         h.dialog.test = TestState::Failed("No route to host. ".repeat(20));

@@ -28,6 +28,10 @@ pub struct Window {
     pub sent: Vec<Message>,
     /// What the app wants to have done, for a test to run or drop.
     pub tasks: Vec<Task<Message>>,
+    /// How much of the height of the widget with the focus was in view after
+    /// the last operation, such as moving the focus. Everything else here lays
+    /// out the window again; the real one waits with that for the next message.
+    pub focus_in_view: Option<f32>,
 }
 
 impl Window {
@@ -40,6 +44,7 @@ impl Window {
             cursor: mouse::Cursor::Unavailable,
             sent: Vec::new(),
             tasks: Vec::new(),
+            focus_in_view: None,
         };
         // The app knows the size of its window from the first frame on.
         window.move_to(Point::ORIGIN);
@@ -103,6 +108,20 @@ impl Window {
                 next = Some(chained);
             }
         }
+        let window = Rectangle::with_size(self.size);
+        let mut find = move |c: Candidate<'_>| match c {
+            Candidate::Focusable { bounds, state, .. } if state.is_focused() => {
+                let seen = c.visible_bounds().and_then(|v| v.intersection(&window));
+                Some(seen.map_or(0.0, |v| v.height) / bounds.height)
+            }
+            _ => None,
+        };
+        let mut find = Selector::find(&mut find);
+        ui.operate(&self.renderer, &mut black_box(&mut find));
+        self.focus_in_view = match find.finish() {
+            Outcome::Some(found) => found,
+            _ => None,
+        };
         self.cache = ui.into_cache();
     }
 

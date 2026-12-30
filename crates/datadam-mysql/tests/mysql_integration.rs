@@ -573,6 +573,72 @@ async fn sessions_say_which_database_they_are_in() {
         .unwrap();
 }
 
+/// Passes everything on to the server, but the question which server a session
+/// is on. That becomes one that the server refuses, or with `late` one that is
+/// answered after more time than there is for it. Returns the port.
+async fn server_without_a_name(port: u16, late: bool) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const ASKED: &[u8] = b"@@hostname";
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((from, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let to = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+                let (mut from_client, mut to_client) = from.into_split();
+                let (mut from_server, mut to_server) = to.into_split();
+                tokio::spawn(
+                    async move { tokio::io::copy(&mut from_server, &mut to_client).await },
+                );
+                let mut packet = vec![0; 1 << 16];
+                loop {
+                    let n = from_client.read(&mut packet).await?;
+                    if n == 0 {
+                        return Ok::<_, std::io::Error>(());
+                    }
+                    let asked = packet[..n].windows(ASKED.len()).position(|w| w == ASKED);
+                    if let Some(at) = asked {
+                        if late {
+                            tokio::time::sleep(Duration::from_millis(2500)).await;
+                        } else {
+                            packet[at..at + ASKED.len()].copy_from_slice(b"@@hostnope");
+                        }
+                    }
+                    to_server.write_all(&packet[..n]).await?;
+                }
+            });
+        }
+    });
+    here
+}
+
+/// The question is only for the bar.
+#[tokio::test]
+async fn a_server_that_does_not_say_which_it_is_opens_sessions() {
+    let Some(mut cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let port = cfg.port;
+    for late in [false, true] {
+        cfg.port = server_without_a_name(port, late).await;
+        let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+        let session = conn.open_session().await;
+        let session = session.unwrap_or_else(|e| panic!("late: {late}: {e}"));
+        let sets = session.execute("SELECT 1", None, 1).await.unwrap();
+        assert_eq!(sets[0].rows[0][0].to_clipboard(), "1");
+        assert!(!session.in_transaction().await.unwrap());
+        session.current_database().await.expect_err("not known");
+        session.close().await.unwrap();
+    }
+    // A server that is not there is still an error.
+    cfg.port = port;
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let session = conn.open_session().await.expect("session");
+    session.current_database().await.expect("known again");
+}
+
 /// What the user's next statement sees of the one before is the same as after
 /// the check of the session, which every run has had for longer.
 #[tokio::test]

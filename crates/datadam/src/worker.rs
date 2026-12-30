@@ -72,6 +72,9 @@ pub enum Request {
         sql: String,
         max_rows: usize,
         begin: bool,
+        /// Why this may not run on a new session: that starts in another
+        /// database than the user was shown.
+        not_on_new: Option<String>,
     },
     /// Commits (`commit`) or rolls back the transaction of a tab's session.
     EndTransaction {
@@ -404,12 +407,14 @@ fn get(conns: &ConnMap, id: ConnId) -> Result<Arc<dyn Database>, String> {
 /// The tab's session on `conn`, opened if it has none (or one on another
 /// connection, which is closed first). An idle session is checked first and
 /// quietly replaced when the server dropped it; one with an open transaction
-/// is used as it is, so losing it is reported.
+/// is used as it is, so losing it is reported. With `not_on_new` it is not
+/// replaced: that is then the error.
 async fn session(
     conns: &ConnMap,
     sessions: &SessionMap,
     conn: ConnId,
     tab: TabId,
+    not_on_new: Option<String>,
 ) -> Result<Arc<dyn Session>, DbError> {
     let existing = sessions.lock().unwrap().open.get(&tab).cloned();
     match existing {
@@ -429,6 +434,9 @@ async fn session(
         return Err(DbError::Other("The tab was closed".into()));
     }
     let db = get(conns, conn).map_err(DbError::Unreachable)?;
+    if let Some(reason) = not_on_new {
+        return Err(DbError::Other(reason));
+    }
     let s = db.open_session().await?;
     // The tab may have closed, or the connection gone, while it opened.
     let kept = {
@@ -515,16 +523,11 @@ async fn session_database(
             Ok(database) => SessionDatabase::In(database),
             Err(_) => SessionDatabase::Unknown,
         },
-        Some(chosen) => {
-            let statements = sql::split_statements(dialect, sql);
-            let mut statements = statements.into_iter().map(|range| &sql[range]);
-            if ok && !statements.any(sql::may_change_database) {
-                SessionDatabase::In(Some(chosen.into()))
-            } else {
-                // A run that failed may not even have come there.
-                SessionDatabase::Unknown
-            }
+        Some(chosen) if ok && !sql::may_change_database(sql) => {
+            SessionDatabase::In(Some(chosen.into()))
         }
+        // A run that failed may not even have come there.
+        Some(_) => SessionDatabase::Unknown,
     })
 }
 
@@ -759,9 +762,10 @@ async fn handle(req: Request, env: Env) -> Response {
             sql,
             max_rows,
             begin,
+            not_on_new,
         } => {
             let result = async {
-                let s = session(&conns, &sessions, conn, tab).await?;
+                let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
                 if begin {
                     s.begin().await?;
                 }
@@ -1180,6 +1184,7 @@ mod tests {
                 sql: "SELECT 1".into(),
                 max_rows: 10,
                 begin: false,
+                not_on_new: None,
             };
             worker.run(run).await;
         }
@@ -1306,6 +1311,7 @@ mod tests {
             sql: sql.into(),
             max_rows: 10,
             begin,
+            not_on_new: None,
         }
     }
 
