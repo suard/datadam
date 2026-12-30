@@ -80,6 +80,15 @@ impl EncryptedStore {
         }
     }
 
+    /// The passwords of this user, with the key in the login keychain.
+    #[cfg(target_os = "macos")]
+    pub fn system() -> Self {
+        Self::at(
+            crate::private_file::in_config_dir("passwords.json"),
+            Arc::new(crate::MacKeychain::system()),
+        )
+    }
+
     fn path(&self) -> Result<&Path, SecretError> {
         self.path
             .as_deref()

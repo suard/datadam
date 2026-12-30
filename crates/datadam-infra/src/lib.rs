@@ -11,6 +11,8 @@ pub mod config_file;
 pub mod envelope;
 pub mod keychain;
 #[cfg(target_os = "macos")]
+pub mod keychain_items;
+#[cfg(target_os = "macos")]
 pub mod mac_app;
 mod password_file;
 pub mod password_store;
@@ -23,6 +25,8 @@ pub mod unsupported;
 
 pub use config_file::FileConfigStore;
 pub use keychain::KeyringStore;
+#[cfg(target_os = "macos")]
+pub use keychain_items::MacKeychain;
 #[cfg(target_os = "macos")]
 pub use mac_app::MacInstaller as SystemInstaller;
 pub use password_store::EncryptedStore;

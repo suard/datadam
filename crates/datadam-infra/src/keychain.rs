@@ -11,7 +11,7 @@ use datadam_core::domain::ConnId;
 use datadam_core::error::SecretError;
 use datadam_core::ports::SecretStore;
 
-const SERVICE: &str = "dev.datadam.datadam";
+pub(crate) const SERVICE: &str = "dev.datadam.datadam";
 
 /// The name of the item with the password of one connection.
 pub(crate) fn account(id: ConnId) -> String {
