@@ -546,18 +546,10 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
         filters.push(edit_controls(app, id, t))
     };
 
-    let mut content = column![filters]
+    let content = column![filters]
         .push(outdated)
         .push(anim::progress_line(busy, app.motion))
         .spacing(6);
-    if !t.query.last_sql.is_empty() {
-        content = content.push(
-            text(&t.query.last_sql)
-                .size(style::size::SMALL)
-                .font(style::MONO)
-                .style(style::weak_text),
-        );
-    }
     let grid = query_results(
         app,
         id,

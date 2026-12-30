@@ -50,11 +50,13 @@ fn window_on(driver: DriverKind) -> Window {
     window
 }
 
+const QUERY: &str = "SELECT * FROM `shop`.`orders` LIMIT 200";
+
 fn load(window: &mut Window) {
     let tab = window.app.active_tab.unwrap();
     let _ = window.app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "SELECT 1".into(),
+        sql: QUERY.into(),
         result: Ok(vec![ResultSet {
             columns: vec![ColumnMeta {
                 name: "id".into(),
@@ -539,4 +541,13 @@ fn the_list_is_under_the_caret_and_a_click_inserts() {
     assert_eq!(filter(&window), format!("{LONG} AND status"));
     write(&mut window, "!");
     assert!(filter(&window).ends_with("status!"), "still has the focus");
+}
+
+#[test]
+fn the_query_is_in_the_log_and_not_above_the_rows() {
+    let window = window();
+    assert!(!window.shows(QUERY));
+    let line = window.app.log.last().unwrap();
+    assert!(line.contains(&format!("{QUERY} · 3 row(s) in ")), "{line}");
+    assert!(window.shows(line));
 }

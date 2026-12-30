@@ -154,7 +154,6 @@ pub struct QueryState {
     pub results: Vec<Arc<ResultSet>>,
     pub selected: usize,
     pub error: Option<Failure>,
-    pub last_sql: String,
     pub scroll: GridScroll,
     /// When the last run finished (flash, count-up, fade-in, shake).
     pub finished: Option<Instant>,
