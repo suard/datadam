@@ -23,8 +23,8 @@ use crate::ui::text_width::{measure, shorten, shorten_lines, text_width, width_w
 use crate::worker::TabId;
 use datadam_core::domain::{Cell, ConnId, Dialect};
 use datadam_core::usecase::row_graph::{
-    Block, BlockId, Content, Curve, Field, FieldKind, LineState, ListContent, MAX_BLOCKS, Part,
-    Rect, RowContent, Side, Sizes, Status,
+    Block, BlockId, Content, Curve, Field, FieldKind, Layout, LineState, Link, ListContent,
+    MAX_BLOCKS, Part, Rect, RowContent, RowGraph, Side, Sizes, Status,
 };
 
 /// The sizes of everything in a drawing.
@@ -48,6 +48,9 @@ const NAME_GAP: f32 = 8.0;
 /// For the name of a foreign key on its line: on both sides a piece of the line
 /// stays in view, with the arrow.
 const KEY_NAME: f32 = SIZES.column_gap - 2.0 * 24.0;
+const NAME_HEIGHT: f32 = 16.0;
+/// Kept free between a block and the name of a key, for the arrow.
+const BESIDE: f32 = ARROW + 4.0;
 /// Lines of a message that fit in its height.
 const MESSAGE_LINES: usize = 3;
 const SEPARATOR: &str = " · ";
@@ -159,14 +162,11 @@ fn drawing<'a>(looks: &Looks, relations: &'a RelationsTab, origin: Point) -> Ele
         .height(relations.canvas.height)
         .push(lines);
     let at = |x: f32, y: f32| Point::new(x - origin.x, y - origin.y);
-    for (link, curve) in graph.links().iter().zip(&layout.links) {
-        if link.columns.is_empty() {
-            continue;
+    for (link, name) in graph.links().iter().zip(&relations.names) {
+        if let Some(name) = name {
+            let label = link_label(&link.columns, name.width);
+            layers = layers.push(pin(label).position(at(name.x, name.y)));
         }
-        let (label, width) = link_label(&link.columns);
-        let x = (curve.middle.x - width / 2.0).round();
-        let y = (curve.middle.y - 8.0).round();
-        layers = layers.push(pin(label).position(at(x, y)));
     }
     for (block, rect) in graph.blocks().iter().zip(&layout.blocks) {
         let block = looks.block(block, rect);
@@ -175,24 +175,90 @@ fn drawing<'a>(looks: &Looks, relations: &'a RelationsTab, origin: Point) -> Ele
     layers.into()
 }
 
-/// The names of the columns of a foreign key, and how wide that is.
-fn link_label<'a>(columns: &[String]) -> (Element<'a, Message>, f32) {
+/// The names of the columns of a foreign key as they are shown, and whether
+/// they were cut.
+fn key_name(columns: &[String]) -> (String, bool) {
+    shorten(&columns.join(", "), KEY_NAME - 6.0, TEXT, style::MONO)
+}
+
+/// Where the names of the keys are: in the middle of their line, or as near to
+/// it as there is a place without a block or another name.
+pub fn name_places(graph: &RowGraph, layout: &Layout) -> Vec<Option<Rect>> {
+    let mut places = vec![None; layout.links.len()];
+    let mut taken: Vec<Rect> = Vec::new();
+    let links = || graph.links().iter().zip(&layout.links).enumerate();
+    // A line from a block to itself is short, but goes up and down: there is
+    // still a place on it when the middle is taken.
+    let own = |link: &Link| link.from.block == link.to.block;
+    let ordered = links().filter(|(_, (link, _))| !own(link));
+    for (i, (link, curve)) in ordered.chain(links().filter(|(_, (link, _))| own(link))) {
+        if link.columns.is_empty() {
+            continue;
+        }
+        let (shown, _) = key_name(&link.columns);
+        let width = text_width(&shown, TEXT, style::MONO) + 6.0;
+        let place = name_place(curve, width, &layout.blocks, &taken);
+        taken.push(place);
+        places[i] = Some(place);
+    }
+    places
+}
+
+/// The best place on a line, from its middle to its ends. The name can be a bit
+/// to one side, as long as it is still on the line.
+fn name_place(curve: &Curve, width: f32, blocks: &[Rect], names: &[Rect]) -> Rect {
+    const STEPS: i32 = 40;
+    let middle = name_rect(curve, 0.5, 0.0, width);
+    let mut best = (f32::INFINITY, middle);
+    for step in 0..=STEPS {
+        for t in [0.5 + step as f32 / 80.0, 0.5 - step as f32 / 80.0] {
+            for aside in [0.0, 0.2, -0.2, 0.4, -0.4] {
+                let place = name_rect(curve, t, aside * width, width);
+                let over = |others: &[Rect], around| -> f32 {
+                    others.iter().map(|o| overlap(o, &place, around)).sum()
+                };
+                // Beside a block is an arrow, which should stay in view too.
+                let cost = 10.0 * (over(blocks, 0.0) + over(names, 0.0)) + over(blocks, BESIDE);
+                if cost < best.0 {
+                    best = (cost, place);
+                }
+                if cost == 0.0 {
+                    return place;
+                }
+            }
+        }
+    }
+    best.1
+}
+
+/// How much of `b` is covered by `a` with some space to its left and right.
+fn overlap(a: &Rect, b: &Rect, around: f32) -> f32 {
+    let wide = (a.right() + around).min(b.right()) - (a.x - around).max(b.x);
+    let high = a.bottom().min(b.bottom()) - a.y.max(b.y);
+    wide.max(0.0) * high.max(0.0)
+}
+
+fn name_rect(curve: &Curve, t: f32, aside: f32, width: f32) -> Rect {
+    let on = curve.at(t);
+    Rect {
+        x: (on.x + aside - width / 2.0).round(),
+        y: (on.y - NAME_HEIGHT / 2.0).round(),
+        width,
+        height: NAME_HEIGHT,
+    }
+}
+
+fn link_label<'a>(columns: &[String], width: f32) -> Element<'a, Message> {
     let names = columns.join(", ");
-    let (shown, cut) = shorten(&names, KEY_NAME - 6.0, TEXT, style::MONO);
-    let width = text_width(&shown, TEXT, style::MONO) + 6.0;
+    let (shown, cut) = key_name(columns);
     let shown = text(shown).size(TEXT).font(style::MONO);
     let shown = shown.style(style::weak_text).wrapping(Wrapping::None);
     let label = container(shown)
         .center_x(width)
-        .center_y(16)
+        .center_y(NAME_HEIGHT)
         .clip(true)
         .style(style::drawing);
-    let label = if cut {
-        tooltip(label, tip(names), tooltip::Position::FollowCursor).into()
-    } else {
-        label.into()
-    };
-    (label, width)
+    with_tip(label, cut.then_some(names))
 }
 
 impl Looks {

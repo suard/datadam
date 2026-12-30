@@ -16,7 +16,7 @@ use datadam_core::domain::{
 use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase};
-use datadam_core::usecase::row_graph::{Block, BlockId, Content, Part};
+use datadam_core::usecase::row_graph::{Block, BlockId, Content, Part, Rect, Side};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, Task, window as iced_window};
 use iced_test::futures::futures::StreamExt;
@@ -1137,4 +1137,115 @@ async fn the_keyboard_shows_on_every_block() {
         seen.insert(id);
     }
     assert_eq!(seen.len(), blocks.len(), "{blocks:?}");
+}
+
+/// Every name of a key can be read: no block or other name is over it, and it
+/// is on its own line.
+fn check_names(desk: &Desk) -> usize {
+    let relations = desk.relations();
+    let rectangle = |r: &Rect| Rectangle {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+    };
+    let blocks: Vec<_> = relations.layout.blocks.iter().map(rectangle).collect();
+    let mut seen: Vec<Rectangle> = Vec::new();
+    let links = relations.graph.links().iter().zip(&relations.layout.links);
+    for ((link, curve), name) in links.zip(&relations.names) {
+        assert_eq!(name.is_some(), !link.columns.is_empty());
+        let Some(name) = name.as_ref().map(rectangle) else {
+            continue;
+        };
+        let covered = |other: &Rectangle| other.intersects(&name);
+        assert!(!blocks.iter().any(covered), "{link:?} behind a block");
+        assert!(!seen.iter().any(covered), "{link:?} over another");
+        let on = (0..=200).map(|i| curve.at(i as f32 / 200.0));
+        let on = on.into_iter().any(|p| name.contains(Point::new(p.x, p.y)));
+        assert!(on, "{link:?} is not at its line");
+        seen.push(name);
+    }
+    seen.len()
+}
+
+/// Employee 5 is their own manager.
+fn own_manager() -> Shop {
+    let mut shop = mariadb();
+    let names = "id|manager_id|name";
+    shop.0.result.columns = columns(names);
+    shop.0.result.rows = vec![cells("5|5|Grace")];
+    let manager = || key("orders", "manager_id", "orders", "id");
+    shop.keys("orders", "id", vec![manager()], vec![manager()]);
+    shop.row("orders: id = 5", names, "5|5|Grace");
+    let rows = ["5|5|Grace".into(), "6|5|Ada".into()];
+    shop.list("orders: manager_id = 5", names, &rows);
+    shop
+}
+
+/// Two orders of one customer, with the same two addresses.
+fn two_addresses() -> Shop {
+    let mut shop = mariadb();
+    let names = "id|customer_id|billing_address_id|shipping_address_id";
+    shop.0.result.columns = columns(names);
+    shop.0.result.rows = vec![cells("1044|222|1|2")];
+    let to = |column, table| key("orders", column, table, "id");
+    let keys = || {
+        vec![
+            to("customer_id", "customer"),
+            to("billing_address_id", "address"),
+            to("shipping_address_id", "address"),
+        ]
+    };
+    let line = key("order_line", "order_id", "orders", "id");
+    shop.keys("orders", "id", keys(), vec![line]);
+    let note = key("note", "customer_id", "customer", "id");
+    let home = key("customer", "address_id", "address", "id");
+    let of_customer = vec![to("customer_id", "customer"), note];
+    shop.keys("customer", "id", vec![], of_customer);
+    let of_address = [keys()[1..].to_vec(), vec![home]].concat();
+    shop.keys("address", "id", vec![], of_address);
+    shop.row("orders: id = 1044", names, "1044|222|1|2");
+    shop.row("address: id = 1", "id|street", "1|Mill Lane 4");
+    shop.row("address: id = 2", "id|street", "2|Harbour 12");
+    let notes: Vec<String> = (1..5).map(|i| format!("{i}|222|call {i}")).collect();
+    shop.list("note: customer_id = 222", "id|customer_id|text", &notes);
+    let orders = ["1042|222|1|2".into(), "1044|222|1|2".into()];
+    shop.list("orders: customer_id = 222", names, &orders);
+    shop
+}
+
+#[tokio::test]
+async fn names_of_a_row_that_refers_to_itself_are_apart() {
+    let mut desk = Desk::drawing(own_manager()).await;
+    assert_eq!(check_names(&desk), 2);
+    let block = desk.relations().layout.blocks[0];
+    let view = desk.relations().view;
+    let names = desk.relations().names.clone();
+    for name in names.into_iter().flatten() {
+        // They are where the drawing has them.
+        let start = desk.block(|b| b.side == Side::Start);
+        let x = start.x + name.x - block.x;
+        let shown = desk.window.visible_all("manager_id");
+        let there = |r: &Rectangle| (x..x + name.width).contains(&r.x);
+        assert!(shown.iter().any(there), "{name:?}, {shown:?}, {view:?}");
+    }
+}
+
+#[tokio::test]
+async fn name_of_a_line_behind_a_block_is_where_the_line_can_be_seen() {
+    let mut desk = Desk::drawing(two_addresses()).await;
+    assert_eq!(check_names(&desk), 4);
+    desk.click("customer").await;
+    let list = desk.list_of("orders");
+    desk.press(list, Spot::Part(Part::Line(0))).await;
+    // The line from the order that was opened to its addresses, which are on
+    // the other side of the lists.
+    let graph = &desk.relations().graph;
+    let start = graph.blocks()[0].id;
+    let far = graph.links().iter().filter(|l| {
+        let address = |b: BlockId| graph.block(b).unwrap().table == "address";
+        address(l.to.block) && l.from.block != start
+    });
+    assert_eq!(far.count(), 2);
+    check_names(&desk);
 }

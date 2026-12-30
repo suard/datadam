@@ -9,7 +9,7 @@ use datadam_core::usecase::row_graph::{
 };
 
 use super::*;
-use crate::ui::row_graph::{SIZES, text_height};
+use crate::ui::row_graph::{SIZES, name_places, text_height};
 
 /// Kept free around what the keyboard moves to.
 const REVEAL: f32 = 12.0;
@@ -43,6 +43,8 @@ pub enum RelationsMessage {
 pub struct RelationsTab {
     pub graph: RowGraph,
     pub layout: Layout,
+    /// Where the name of the key is, for each line that has one.
+    pub names: Vec<Option<Rect>>,
     /// The part of the drawing that is in view, in its own coordinates. It has
     /// no size before the first frame.
     pub view: Rect,
@@ -65,6 +67,7 @@ impl RelationsTab {
         let start = graph.blocks()[0].id;
         let mut tab = Self {
             layout: layout(&graph, &SIZES, text_height),
+            names: Vec::new(),
             graph,
             view: Rect::default(),
             canvas: Rect::default(),
@@ -96,6 +99,7 @@ impl RelationsTab {
             rect.x = rect.x.round();
             rect.y = rect.y.round();
         }
+        self.names = name_places(&self.graph, &self.layout);
         let ids = self.graph.blocks().iter().map(|b| b.id);
         let places = ids.zip(self.layout.blocks.iter().copied()).collect();
         let before = std::mem::replace(&mut self.places, places);

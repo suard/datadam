@@ -48,6 +48,21 @@ pub struct Curve {
     pub middle: Point,
 }
 
+impl Curve {
+    /// A point on the curve, from 0 where it starts to 1 where it ends.
+    pub fn at(&self, t: f32) -> Point {
+        let mix = |a: f32, b: f32, c: f32, d: f32| {
+            let s = 1.0 - t;
+            s * s * s * a + 3.0 * s * s * t * b + 3.0 * s * t * t * c + t * t * t * d
+        };
+        let [b, c] = self.control;
+        Point {
+            x: mix(self.from.x, b.x, c.x, self.to.x),
+            y: mix(self.from.y, b.y, c.y, self.to.y),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
     /// Of each of [`RowGraph::blocks`], in the same order.
@@ -260,14 +275,12 @@ fn curve(place: &HashMap<BlockId, Rect>, from: End, to: End, sizes: &Sizes) -> C
     let point = |x, y| Point { x, y };
     let (start, end) = (point(from_x, from_y), point(to_x, to_y));
     let control = [point(from_x + out, from_y), point(to_x + back, to_y)];
-    let middle = |a: f32, b: f32, c: f32, d: f32| (a + 3.0 * b + 3.0 * c + d) / 8.0;
-    Curve {
+    let mut curve = Curve {
         from: start,
         control,
         to: end,
-        middle: point(
-            middle(start.x, control[0].x, control[1].x, end.x),
-            middle(start.y, control[0].y, control[1].y, end.y),
-        ),
-    }
+        middle: start,
+    };
+    curve.middle = curve.at(0.5);
+    curve
 }
