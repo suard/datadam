@@ -942,22 +942,39 @@ fn is_unbounded_write_postgres(statement: &str) -> bool {
         Some(_) => return false,
         None => &parts,
     };
-    let groups = (0..parts.len())
-        .filter(|&i| parts[i].is("("))
-        .map(|i| group(parts, i));
-    std::iter::once(parts).chain(groups).any(lacks_where)
+    by_parenthesis(parts).iter().any(|own| lacks_where(own))
 }
 
-/// Whether these parts are an `UPDATE` or `DELETE`, perhaps after a `WITH`,
-/// without a `WHERE` at their own depth.
-fn lacks_where(parts: &[Part<'_>]) -> bool {
-    let Some(first) = parts.first() else {
+/// The parts of the statement outside any parentheses, and those of each
+/// parenthesis without what is in the ones inside it. In one go: a statement can
+/// have many of them, also in each other.
+fn by_parenthesis<'p, 'a>(parts: &'p [Part<'a>]) -> Vec<Vec<&'p Part<'a>>> {
+    let mut all = vec![Vec::new()];
+    // The places in `all` of those around the next part.
+    let mut around = vec![0];
+    for part in parts {
+        if part.is(")") && around.len() > 1 {
+            around.pop();
+        }
+        all[around[around.len() - 1]].push(part);
+        if part.is("(") {
+            around.push(all.len());
+            all.push(Vec::new());
+        }
+    }
+    all
+}
+
+/// Whether these parts, all of one depth, are an `UPDATE` or `DELETE`, perhaps
+/// after a `WITH`, without a `WHERE`.
+fn lacks_where(own: &[&Part<'_>]) -> bool {
+    let Some(first) = own.first() else {
         return false;
     };
     if !first.is_any(&["UPDATE", "DELETE", "WITH"]) {
         return false;
     }
-    let own: Vec<&Part> = parts.iter().filter(|p| p.depth == first.depth).collect();
+    let last_set = own.iter().rposition(|p| p.is("SET"));
     // `insert`, `update` and `delete` can also name a CTE or a column, so a
     // verb only counts with what has to follow it.
     let verb = own.iter().enumerate().find(|(i, p)| {
@@ -969,7 +986,7 @@ fn lacks_where(parts: &[Part<'_>]) -> bool {
             || p.is("UPDATE")
                 && !next_is("AS")
                 && next.is_some_and(|n| n.is_word() || n.kind == TokenKind::QuotedIdent)
-                && own[*i..].iter().any(|p| p.is("SET"))
+                && last_set.is_some_and(|last| last > *i)
     });
     // After `AS` or a dot, `where` is a name.
     let has_where = own
@@ -1258,16 +1275,15 @@ pub fn may_change_database(script: &str) -> bool {
         start.is_some_and(|start| start.eq_ignore_ascii_case(word))
             && !text[word.len()..].starts_with(is_part)
     };
-    let then_a_database = |i: usize| {
-        let after = &words[i + 1..];
-        after.iter().any(|(w, _)| w == "DATABASE" || w == "SCHEMA")
-    };
+    let last_database = words
+        .iter()
+        .rposition(|(w, _)| w == "DATABASE" || w == "SCHEMA");
     let may = |(i, (word, after)): (usize, &(String, &str))| match word.as_str() {
         // An index hint names no database.
         "USE" => !starts_with(after, "INDEX") && !starts_with(after, "KEY"),
         "EXECUTE" | "CALL" | "SQL_MODE" => true,
         // `CREATE OR REPLACE DATABASE` drops it first.
-        "DROP" | "REPLACE" => then_a_database(i),
+        "DROP" | "REPLACE" => last_database.is_some_and(|last| last > i),
         // A block instead of a transaction: it can call a procedure without
         // `CALL`.
         "BEGIN" => !after.is_empty() && !after.starts_with(';') && !starts_with(after, "WORK"),
@@ -1520,6 +1536,45 @@ mod tests {
         ] {
             assert!(!may_change_database(sql), "{sql:?}");
         }
+    }
+
+    /// Waits for `read` for so long that only a slow computer needs it, unless
+    /// each statement or parenthesis looks through all that follow it: then it
+    /// is minutes.
+    fn ends_in_time(what: &str, read: impl FnOnce() -> bool + Send + 'static) -> bool {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(read()));
+        let limit = std::time::Duration::from_secs(20);
+        wait.recv_timeout(limit)
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+    }
+
+    #[test]
+    fn a_long_script_is_read_once_for_a_change_of_database() {
+        for statement in ["REPLACE INTO t VALUES (1);", "DROP TABLE t;"] {
+            let script = statement.repeat(150_000);
+            let with_end = format!("{script} DROP SCHEMA s");
+            assert!(!ends_in_time(statement, move || may_change_database(
+                &script
+            )));
+            assert!(ends_in_time(statement, move || may_change_database(
+                &with_end
+            )));
+        }
+    }
+
+    #[test]
+    fn a_long_statement_is_read_once_for_a_where() {
+        for start in ["(", "(WITH a AS ", "(UPDATE t "] {
+            let statement = format!("SELECT {}", start.repeat(200_000));
+            ends_in_time(start, move || {
+                is_unbounded_write(Dialect::Postgres, &statement)
+            });
+        }
+        let updates = "UPDATE t ".repeat(200_000);
+        assert!(!ends_in_time("UPDATE", move || {
+            is_unbounded_write(Dialect::Postgres, &updates)
+        }));
     }
 
     #[test]

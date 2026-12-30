@@ -58,7 +58,7 @@ use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::paging::{MAX_ROWS, Ran};
 use datadam_core::usecase::passwords::{self, KeychainChange};
 use datadam_core::usecase::rows;
-use datadam_core::usecase::run::RunDecision;
+use datadam_core::usecase::run::{Decisions, RunDecision};
 use datadam_core::usecase::schema_cache::SchemaCache;
 use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, TxNotice};
 

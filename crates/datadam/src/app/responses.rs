@@ -340,6 +340,7 @@ impl App {
                 ) {
                     self.fail_waiting(id, "The connection was closed; connect again");
                 }
+                self.fail_runs(id, "The connection was closed; connect again");
                 self.fail_row_lookups(id, "Disconnected");
                 self.end_transactions_of(id);
                 let name = self.conn_name(id);

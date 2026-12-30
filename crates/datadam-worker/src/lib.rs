@@ -111,15 +111,14 @@ pub enum Request {
         copy: Option<u64>,
         not_on_new: Option<String>,
     },
-    /// Reads the SQL that the user asked to run and decides whether it may run on
-    /// a connection in `mode`. Sends nothing to a server. `number` comes back in
-    /// the answer.
+    /// Reads the SQL that the user asked to run and decides, for each mode of a
+    /// connection, whether it may run. Sends nothing to a server. `number` comes
+    /// back in the answer.
     Analyse {
         tab: TabId,
         number: u64,
-        pick: Arc<Pick>,
+        pick: Pick,
         dialect: Dialect,
-        mode: ConnectionMode,
     },
     /// Runs SQL from a SQL tab on that tab's own session (opened on first
     /// use); with `begin` a transaction is started first.
@@ -972,11 +971,10 @@ async fn handle(req: Request, env: Env) -> Response {
             number,
             pick,
             dialect,
-            mode,
         } => Response::Analysed {
             tab,
             number,
-            found: jobs::analyse(pick, dialect, mode).await,
+            found: jobs::analyse(pick, dialect).await,
         },
         Request::Execute {
             conn,

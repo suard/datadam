@@ -220,7 +220,6 @@ impl App {
                 s.tx.end();
                 s.began = false;
                 s.ending = None;
-                s.analysing = None;
                 s.session_database = SessionDatabase::FromSettings;
             }
         }

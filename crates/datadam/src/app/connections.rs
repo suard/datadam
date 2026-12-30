@@ -151,12 +151,21 @@ impl App {
     /// Disconnects. What still has to be read before it runs does not run any
     /// more: that would connect again.
     pub(super) fn disconnect(&mut self, id: ConnId) {
-        for tab in self.tabs.iter_mut().filter(|t| t.conn == id) {
-            if let TabKind::Sql(s) = &mut tab.kind {
-                s.analysing = None;
-            }
-        }
+        self.forget_runs(Some(id), "The connection was closed.");
         self.send(Request::Disconnect(id));
+    }
+
+    /// The connection has settings that need a new session. What the user asked
+    /// to run before was meant for what they saw then, so it does not run.
+    fn settings_changed(&mut self, id: ConnId) {
+        *self.settings_changes.entry(id).or_default() += 1;
+        let why = format!(
+            "The settings of {} changed before the SQL ran. Nothing was run.",
+            self.conn_name(id)
+        );
+        if self.fail_runs(id, &why) {
+            self.toast(ToastKind::Error, "Nothing was run", why);
+        }
     }
 
     /// Sends a request for a connection; connects first if needed.
@@ -317,18 +326,14 @@ impl App {
     }
 
     fn fail_running_tabs(&mut self, conn: ConnId, err: &str) {
+        // What is still being read waits for the connection as well.
+        self.fail_runs(conn, err);
         let dialect = self.dialect(conn);
         for tab in self.tabs.iter_mut().filter(|t| t.conn == conn) {
             if let TabKind::Data(d) = &mut tab.kind
                 && matches!(d.structure, Load::Loading)
             {
                 d.structure = Load::Failed(err.to_string());
-            }
-            // What is still being read waits for the connection as well.
-            if let TabKind::Sql(s) = &mut tab.kind
-                && s.analysing.take().is_some()
-            {
-                s.query.start();
             }
             match &mut tab.kind {
                 TabKind::Sql(SqlTab { query, .. }) | TabKind::Data(DataTab { query, .. })
@@ -426,15 +431,15 @@ impl App {
             KeychainChange::Store(p) => self.change_password(id, Some(p)),
             KeychainChange::Remove => self.change_password(id, None),
         }
-        if new_session {
-            *self.settings_changes.entry(id).or_default() += 1;
-        }
         let name = cfg.display_name();
         self.config.upsert(cfg);
         self.save_config();
         self.dialog = None;
         self.log(format!("Connection {name} saved"));
         self.toast(ToastKind::Success, "Connection saved", name);
+        if new_session {
+            self.settings_changed(id);
+        }
         if disconnects {
             self.disconnect(id);
         }

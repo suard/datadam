@@ -9,12 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use datadam_core::domain::export::{Block, Format, Options, export, export_to, row_to_tsv};
-use datadam_core::domain::{
-    Cell, ConnectionMode, Dialect, OffUi, ResultSet, Rows, Script, Sort, off_ui, sql,
-};
+use datadam_core::domain::{Cell, Dialect, OffUi, ResultSet, Rows, Script, Sort, off_ui, sql};
 use datadam_core::error::ExportError;
 use datadam_core::ports::ExportFiles;
-use datadam_core::usecase::run::{RunDecision, decide_run};
+use datadam_core::usecase::run::Decisions;
 
 /// What to make text of. Shares the rows, so it is of what the user chose,
 /// whatever the tab shows by the time the text is there.
@@ -47,8 +45,8 @@ pub struct Pick {
     pub whole: bool,
 }
 
-/// What there is to run, and whether that may. `None`: nothing.
-pub type Analysis = Option<(Arc<Script>, RunDecision)>;
+/// What there is to run, and whether that may in each mode. `None`: nothing.
+pub type Analysis = Option<(Arc<Script>, Box<Decisions>)>;
 
 /// Runs `job` on a thread of its own, called `name`, that dies with the process:
 /// the runtime would wait for it, and keep a Datadam that was quit alive. `None`
@@ -83,18 +81,14 @@ pub(crate) async fn sort(rows: Rows, sort: Sort) -> Result<Rows, String> {
 
 /// Picks the SQL to run, reads it and decides about it. What is read is exactly
 /// what is run.
-pub(crate) async fn analyse(
-    pick: Arc<Pick>,
-    dialect: Dialect,
-    mode: ConnectionMode,
-) -> Result<Analysis, String> {
+pub(crate) async fn analyse(pick: Pick, dialect: Dialect) -> Result<Analysis, String> {
     run("analysis", move |off| {
         let script = Script::analyse(dialect, sql_to_run(dialect, &pick)?, off);
         if script.is_empty() {
             return None;
         }
-        let decision = decide_run(&script, mode, off);
-        Some((Arc::new(script), decision))
+        let decisions = Decisions::new(&script, off);
+        Some((Arc::new(script), Box::new(decisions)))
     })
     .await
 }
@@ -202,9 +196,10 @@ mod tests {
     use std::sync::mpsc::TryRecvError;
     use std::time::{Duration, Instant};
 
-    use datadam_core::domain::{Bin, ColumnMeta, FirstRows, Schema};
+    use datadam_core::domain::{Bin, ColumnMeta, ConnectionMode, FirstRows, Schema};
     use datadam_core::ports::Ports;
     use datadam_core::testing::{MemoryExports, ports, with_off_ui};
+    use datadam_core::usecase::run::RunDecision;
 
     use super::*;
     use crate::{Request, Response, Worker};
@@ -505,13 +500,12 @@ mod tests {
         }
     }
 
-    async fn analysed(pick: Pick, dialect: Dialect, mode: ConnectionMode) -> Analysis {
+    async fn analysed(pick: Pick, dialect: Dialect) -> Analysis {
         let request = Request::Analyse {
             tab: 3,
             number: 7,
-            pick: Arc::new(pick),
+            pick,
             dialect,
-            mode,
         };
         let Response::Analysed {
             tab: 3,
@@ -547,13 +541,13 @@ mod tests {
                 },
             ),
         ] {
-            let found = analysed(pick.clone(), dialect, mode).await;
-            let (script, decision) = found.expect("something to run");
+            let found = analysed(pick.clone(), dialect).await;
+            let (script, decisions) = found.expect("something to run");
             assert_eq!(script.text(), pick.text);
-            assert_eq!(decision, expect);
+            assert_eq!(decisions.into_mode(mode), expect);
         }
         pick.text = "-- a".into();
-        let found = analysed(pick, Dialect::MySql, ConnectionMode::Normal).await;
+        let found = analysed(pick, Dialect::MySql).await;
         assert!(found.is_none());
     }
 }

@@ -208,6 +208,26 @@ fn installed() -> Setup {
     s
 }
 
+/// The new version is installed, and there is a SQL tab on a server.
+fn with_sql(sql: &str) -> (Setup, u64) {
+    let mut s = installed();
+    let c = ConnectionConfig::new(DriverKind::MariaDb);
+    let conn = c.id;
+    s.app.config.upsert(c);
+    let info = ServerInfo {
+        version: "11.4.5-MariaDB".into(),
+        flavor: DriverKind::MariaDb,
+    };
+    let _ = answer(&mut s.app, Response::Connected(conn, Ok(info)));
+    let _ = s.app.update(Message::Do(Action::OpenSql {
+        conn,
+        database: None,
+        sql: sql.into(),
+    }));
+    let tab = s.app.active_tab.unwrap();
+    (s, tab)
+}
+
 const WRITE: &str = "UPDATE t SET a = 1 WHERE id = 1";
 
 /// Connects and runs a write in a new SQL tab, which leaves a transaction open.
@@ -1030,6 +1050,46 @@ fn a_transaction_opened_while_installing_is_asked_about() {
     assert!(!s.app.updates.relaunching);
     let _ = s.app.update(Message::ConfirmDiscard);
     assert!(s.app.updates.relaunching);
+}
+
+fn says_nothing_was_run(app: &App) -> bool {
+    app.toasts.iter().any(|t| t.title == "Nothing was run")
+}
+
+/// Once the new version starts, this one can be gone at any moment.
+#[test]
+fn nothing_starts_to_run_while_the_new_version_starts() {
+    let (mut s, tab) = with_sql("SELECT 1");
+    let early = s.app.update(Message::Run { tab, script: true });
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    assert!(s.app.updates.relaunching);
+    assert!(s.app.log.iter().any(|l| l.contains("Nothing was run")));
+    for answer in window::answers(early) {
+        assert!(window::answers(s.app.update(answer)).is_empty());
+    }
+    s.app.toasts.clear();
+    let _ = window::run_sql(&mut s.app, tab, true);
+    assert!(says_nothing_was_run(&s.app));
+    assert!(!s.app.tab(tab).unwrap().kind.is_busy());
+
+    // It did not start, so this one goes on.
+    let error = UpdateError::Install("No permission".into());
+    let _ = answer(&mut s.app, Response::UpdateRelaunched(Err(error)));
+    let _ = window::run_sql(&mut s.app, tab, true);
+    assert!(s.app.tab(tab).unwrap().kind.query().unwrap().running);
+}
+
+/// The question about the run was open already.
+#[test]
+fn a_run_that_is_agreed_to_while_the_new_version_starts_does_not_run() {
+    let (mut s, tab) = with_sql("DELETE FROM t");
+    let _ = window::run_sql(&mut s.app, tab, true);
+    assert!(s.app.confirm_run.is_some());
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    assert!(s.app.updates.relaunching);
+    let _ = s.app.update(Message::ConfirmRun);
+    assert!(!s.app.tab(tab).unwrap().kind.is_busy());
+    assert!(says_nothing_was_run(&s.app));
 }
 
 /// Agreeing to lose one transaction says nothing about the next one.

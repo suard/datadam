@@ -72,10 +72,12 @@ first, and an update to this file.
    megabytes long. Run sends the text to the worker (`Request::Analyse`), which
    picks what runs and gives back a `Script`: the text, and per statement what the
    guards need to know. `Script::analyse` and `decide_run` need an `&OffUi`. Until
-   the answer is there nothing is sent or connected. When the mode, the dialect or
-   the settings of the connection changed meanwhile, the answer says nothing and
-   the text is read again (`App::analysed`). Only a `Script` can be executed, so
-   what runs is the text that was judged.
+   the answer is there nothing is sent or connected. It has a decision for each
+   mode (`Decisions`), and the stricter mode counts: the one of the click or the
+   one when it runs. When the connection gets settings that need a new session
+   meanwhile, nothing runs and the user is told (`App::settings_changed`): the SQL
+   was meant for what they saw. Only a `Script` can be executed, so what runs is
+   the text that was judged. Reading is linear in the length of the text.
 6. **Only `main.rs` picks the adapters.** The worker receives them as
    `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
    holds no port. `DriverConnector` in the worker picks a database adapter by the

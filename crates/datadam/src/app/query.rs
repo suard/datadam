@@ -94,47 +94,27 @@ impl App {
     /// connected. [`Self::go_on_with_run`] does the rest.
     pub(super) fn run_sql(&mut self, tab: TabId, script: bool) -> Task<Message> {
         self.completion = None;
-        let since = self.motion.now;
-        if self.is_leaving() {
-            return Task::none();
-        }
-        let Some(TabKind::Sql(s)) = self.tab(tab).map(|t| &t.kind) else {
+        let Some(t) = self.tab(tab) else {
             return Task::none();
         };
-        if s.query.running || s.is_analysing() {
+        let (mode, dialect) = (self.mode(t.conn), self.dialect(t.conn));
+        let TabKind::Sql(s) = &t.kind else {
+            return Task::none();
+        };
+        if s.query.running || s.is_analysing() || self.refuses_run() {
             return Task::none();
         }
-        let pick = Arc::new(pick(&s.editor, script));
-        let (database, ending) = (s.database.clone(), s.ending.is_some());
-        self.analyse(tab, pick, database, ending, since);
-        Task::none()
-    }
-
-    /// Asks the worker to read `pick` by the rules of this moment. The others are
-    /// as in [`Analysing`].
-    fn analyse(
-        &mut self,
-        tab: TabId,
-        pick: Arc<Pick>,
-        database: Option<String>,
-        ending: bool,
-        since: Instant,
-    ) {
-        let Some(conn) = self.tab(tab).map(|t| t.conn) else {
-            return;
-        };
-        let rules = self.run_rules(conn);
         self.analyses += 1;
-        let number = self.analyses;
+        let (number, since) = (self.analyses, self.motion.now);
         let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
-            return;
+            return Task::none();
         };
+        let pick = pick(&s.editor, script);
         s.analysing = Some(Analysing {
             number,
-            pick: pick.clone(),
-            rules,
-            database,
-            ending,
+            mode,
+            database: s.database.clone(),
+            ending: s.ending.is_some(),
             since,
             found: None,
         });
@@ -142,35 +122,30 @@ impl App {
             tab,
             number,
             pick,
-            dialect: rules.dialect,
-            mode: rules.mode,
+            dialect,
         });
+        Task::none()
     }
 
-    fn run_rules(&self, conn: ConnId) -> RunRules {
-        RunRules {
-            mode: self.mode(conn),
-            dialect: self.dialect(conn),
-            settings: self.settings_number(conn),
+    /// Whether it is too late to run anything. Says so.
+    fn refuses_run(&mut self) -> bool {
+        let closing = self.is_leaving();
+        if closing {
+            let why = "Datadam is about to close.";
+            self.log(format!("Nothing was run: {why}"));
+            self.toast(ToastKind::Error, "Nothing was run", why);
         }
+        closing
     }
 
-    /// The answer to [`Self::analyse`].
+    /// The answer to what [`Self::run_sql`] asked.
     pub(super) fn analysed(&mut self, tab: TabId, number: u64, found: Result<Analysis, String>) {
-        let Some(t) = self.tab(tab) else {
-            return;
-        };
-        let rules = self.run_rules(t.conn);
         let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
             return;
         };
         let Some(asked) = s.analysing.as_mut().filter(|a| a.number == number) else {
             return;
         };
-        if asked.rules != rules {
-            self.analyse_again(tab);
-            return;
-        }
         match found {
             Ok(Some(found)) => {
                 asked.found = Some(found);
@@ -185,19 +160,48 @@ impl App {
         }
     }
 
-    /// The connection got another mode or other settings: what was found by the
-    /// old ones says nothing.
-    fn analyse_again(&mut self, tab: TabId) {
-        if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind)
-            && let Some(asked) = s.analysing.take()
-        {
-            self.analyse(tab, asked.pick, asked.database, asked.ending, asked.since);
+    /// Forgets what is still being read, or waits, in the tabs on `conn`, or in
+    /// all of them. For when the user knows: it is only in the log.
+    pub(super) fn forget_runs(&mut self, conn: Option<ConnId>, why: &str) {
+        for tab in self.take_runs(conn) {
+            let label = self.tab(tab).map(|t| self.tab_label(t));
+            let label = label.unwrap_or_default();
+            self.log(format!("[{label}] Nothing was run: {why}"));
         }
     }
 
-    /// Refuses what was read, asks about it or runs it. Only one question is
-    /// asked at a time: a click that was meant for another must not land on this
-    /// one. Until then it waits, and can still be found to break new rules.
+    /// The same, but the tabs get `why` as the error of the run. Says whether
+    /// there were any.
+    pub(super) fn fail_runs(&mut self, conn: ConnId, why: &str) -> bool {
+        let dialect = self.dialect(conn);
+        let tabs = self.take_runs(Some(conn));
+        for &tab in &tabs {
+            if let Some(query) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
+                query.start();
+                query.running = false;
+                query.error = Some(Failure::new(dialect, String::new(), why.into()));
+            }
+            let label = self.tab(tab).map(|t| self.tab_label(t));
+            self.log(format!("[{}] {why}", label.unwrap_or_default()));
+        }
+        !tabs.is_empty()
+    }
+
+    /// Nothing runs any more of what the worker still reads. Gives the tabs that
+    /// asked for it.
+    fn take_runs(&mut self, conn: Option<ConnId>) -> Vec<TabId> {
+        let tabs = self.tabs.iter_mut();
+        let tabs = tabs.filter(|t| conn.is_none_or(|conn| conn == t.conn));
+        tabs.filter_map(|t| match &mut t.kind {
+            TabKind::Sql(s) => s.analysing.take().map(|_| t.id),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// Refuses what was read, asks about it or runs it. The stricter mode counts:
+    /// the one of the click or the one of now. Only one question is asked at a
+    /// time: a click that was meant for another must not land on this one.
     fn go_on_with_run(&mut self, tab: TabId) {
         let Some(t) = self.tab(tab) else {
             return;
@@ -205,27 +209,22 @@ impl App {
         let TabKind::Sql(s) = &t.kind else {
             return;
         };
-        let Some((asked, (_, decision))) = s
-            .analysing
-            .as_ref()
-            .and_then(|a| Some((a, a.found.as_ref()?)))
-        else {
+        let Some(asked) = &s.analysing else {
+            return;
+        };
+        let Some((_, decisions)) = &asked.found else {
             return;
         };
         let conn = t.conn;
-        if asked.rules != self.run_rules(conn) {
-            self.analyse_again(tab);
-            return;
-        }
+        let mode = asked.mode.stricter(self.mode(conn));
         // To run now would ask for the password again, and forget what is typed.
         let password = self
             .password_prompt
             .as_ref()
             .is_some_and(|p| p.conn == conn);
-        let asks = matches!(decision, RunDecision::Confirm { .. });
         // Agreeing to lose transactions must not lose one that starts now.
         let discards = self.confirm_discard.is_some();
-        if password || discards || (asks && self.modal_open()) {
+        if password || discards || (decisions.asks_in(mode) && self.modal_open()) {
             return;
         }
         let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
@@ -234,13 +233,13 @@ impl App {
         let Some(Analysing {
             database,
             ending,
-            found: Some((sql, decision)),
+            found: Some((sql, decisions)),
             ..
         }) = s.analysing.take()
         else {
             return;
         };
-        match decision {
+        match decisions.into_mode(mode) {
             RunDecision::Refuse { statement } => {
                 // Refuse the whole run: nothing is sent to the server.
                 s.query.start();
@@ -303,7 +302,7 @@ impl App {
         database: Option<String>,
         sql: Arc<Script>,
     ) {
-        if self.is_leaving() {
+        if self.refuses_run() {
             return;
         }
         let mode = self.mode(conn);

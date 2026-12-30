@@ -171,6 +171,33 @@ impl Desk {
         }
         assert!(self.app.confirm_run.is_none());
     }
+
+    /// Nothing ran because of other settings, and the user can see that.
+    /// `connects` is how often it connected before.
+    fn assert_settings_changed(&self, connects: usize) {
+        self.assert_nothing_ran();
+        assert_eq!(self.connects(), connects);
+        let error = self.error();
+        assert!(error.contains("The settings of Shop changed"), "{error}");
+        assert!(error.contains("Nothing was run"), "{error}");
+        assert!(self.logged(error) == 1, "{:?}", self.app.log);
+        let toasts = &self.app.toasts;
+        assert!(toasts.iter().any(|t| t.title == "Nothing was run"));
+    }
+
+    /// It asks about [`WRITE`], and only then runs it.
+    async fn assert_asks(&mut self) {
+        assert_eq!(self.executed().len(), 0);
+        let asked = self.app.confirm_run.as_ref().expect("asks first");
+        assert_eq!(asked.writes, [WRITE]);
+        self.send(Message::ConfirmRun).await;
+        assert_eq!(self.executed(), [BEGIN, WRITE]);
+    }
+
+    /// How many lines of the log have this in them.
+    fn logged(&self, text: &str) -> usize {
+        self.app.log.iter().filter(|l| l.contains(text)).count()
+    }
 }
 
 fn analysed(message: Message) -> Message {
@@ -179,13 +206,6 @@ fn analysed(message: Message) -> Message {
         "{message:?}"
     );
     message
-}
-
-/// The one answer to a second analysis.
-fn asked_again(task: Task<Message>) -> Message {
-    let mut answers = answers(task);
-    assert_eq!(answers.len(), 1, "{answers:?}");
-    analysed(answers.remove(0))
 }
 
 #[tokio::test]
@@ -217,33 +237,34 @@ async fn the_old_result_stays_during_the_analysis() {
     assert_eq!(desk.sql(desk.tab).query.last_sql, "SELECT 2");
 }
 
+/// What the user saw at the click is not what it would run on now: also when that
+/// may do more, or is another server.
 #[tokio::test]
 async fn read_only_during_the_analysis_refuses() {
-    let mut desk = Desk::new(WRITE).await;
-    let answer = desk.click();
-    desk.change_mode(ConnectionMode::ReadOnly);
-    let again = desk.app.update(answer.clone());
-    assert_eq!(desk.executed().len(), 0);
-    let again = asked_again(again);
-    assert!(desk.sql(desk.tab).is_analysing());
-    // The first answer says nothing any more.
-    desk.send(answer).await;
-    assert!(desk.sql(desk.tab).is_analysing());
-    desk.send(again).await;
-    desk.assert_nothing_ran();
-    assert!(desk.error().contains("read only"), "{}", desk.error());
-    assert_eq!(desk.connects(), 0);
+    for (before, after) in [
+        (ConnectionMode::Normal, ConnectionMode::ReadOnly),
+        (ConnectionMode::Cautious, ConnectionMode::ReadOnly),
+        (ConnectionMode::ReadOnly, ConnectionMode::Normal),
+        (ConnectionMode::ReadOnly, ConnectionMode::Cautious),
+    ] {
+        let mut desk = Desk::new(WRITE).await;
+        desk.change_mode(before);
+        let answer = desk.click();
+        desk.change_mode(after);
+        desk.send(answer).await;
+        desk.assert_settings_changed(0);
+    }
 }
 
-/// Read only needs a new session, so this disconnects.
+/// This disconnects, which the user did not ask for as such.
 #[tokio::test]
 async fn read_only_on_a_connected_server_runs_nothing_either() {
     let mut desk = Desk::connected(WRITE).await;
     let answer = desk.click();
-    desk.change_mode(ConnectionMode::ReadOnly);
+    let saved = desk.change(vec![DialogMessage::Mode(ConnectionMode::ReadOnly)]);
     desk.send(answer).await;
-    desk.assert_nothing_ran();
-    assert_eq!(desk.connects(), 1);
+    desk.settle(saved).await;
+    desk.assert_settings_changed(1);
 }
 
 #[tokio::test]
@@ -252,11 +273,48 @@ async fn cautious_during_the_analysis_asks() {
     let answer = desk.click();
     desk.change_mode(ConnectionMode::Cautious);
     desk.send(answer).await;
-    assert_eq!(desk.executed().len(), 0);
-    let asked = desk.app.confirm_run.as_ref().expect("asks first");
-    assert_eq!(asked.writes, [WRITE]);
-    desk.send(Message::ConfirmRun).await;
-    assert_eq!(desk.executed(), [BEGIN, WRITE]);
+    desk.assert_asks().await;
+}
+
+#[tokio::test]
+async fn cautious_until_the_analysis_was_done_asks_as_well() {
+    for connected in [true, false] {
+        let mut desk = match connected {
+            true => Desk::connected(WRITE).await,
+            false => Desk::new(WRITE).await,
+        };
+        desk.change_mode(ConnectionMode::Cautious);
+        let answer = desk.click();
+        for mode in [
+            ConnectionMode::Normal,
+            ConnectionMode::Cautious,
+            ConnectionMode::Normal,
+        ] {
+            desk.change_mode(mode);
+        }
+        desk.send(answer).await;
+        desk.assert_asks().await;
+    }
+}
+
+/// The question waits for the connection dialog, which takes away its reason.
+#[tokio::test]
+async fn a_question_that_waits_is_still_asked_in_another_mode() {
+    let mut desk = Desk::connected(WRITE).await;
+    desk.change_mode(ConnectionMode::Cautious);
+    let answer = desk.click();
+    let edit = Action::EditConnection(desk.conn);
+    let _ = desk.app.update(Message::Do(edit));
+    desk.send(answer).await;
+    assert!(desk.app.confirm_run.is_none());
+    let mode = DialogMessage::Mode(ConnectionMode::Normal);
+    desk.send(Message::Dialog(mode)).await;
+    desk.send(Message::Dialog(DialogMessage::Save)).await;
+    assert_eq!(
+        desk.app.config.get(desk.conn).unwrap().mode,
+        ConnectionMode::Normal
+    );
+    desk.assert_asks().await;
 }
 
 #[tokio::test]
@@ -264,6 +322,7 @@ async fn a_disconnect_during_the_analysis_runs_nothing() {
     let mut desk = Desk::connected(WRITE).await;
     let answer = desk.click();
     let disconnect = desk.app.update(Message::Do(Action::Disconnect(desk.conn)));
+    assert_eq!(desk.logged("Nothing was run"), 1);
     // Before the server is gone, and after it.
     desk.send(answer.clone()).await;
     desk.settle(disconnect).await;
@@ -361,21 +420,23 @@ async fn one_question_does_not_replace_another() {
     assert!(!desk.sql(second).is_analysing());
 }
 
-/// The connection dialog is open when the answer comes, and then makes the
-/// connection read only.
+/// The same, but then the connection has other settings.
 #[tokio::test]
-async fn a_question_that_waits_follows_the_new_mode() {
-    let mut desk = Desk::new(EVERY_ROW).await;
-    let answer = desk.click();
-    let edit = Action::EditConnection(desk.conn);
-    let _ = desk.app.update(Message::Do(edit));
-    desk.send(answer).await;
-    assert!(desk.app.confirm_run.is_none() && desk.app.dialog.is_some());
-    let mode = DialogMessage::Mode(ConnectionMode::ReadOnly);
-    desk.send(Message::Dialog(mode)).await;
-    desk.send(Message::Dialog(DialogMessage::Save)).await;
-    desk.assert_nothing_ran();
-    assert!(desk.error().contains("read only"), "{}", desk.error());
+async fn a_question_that_waits_is_not_asked_with_other_settings() {
+    for change in [
+        DialogMessage::Mode(ConnectionMode::ReadOnly),
+        DialogMessage::Host("db2.example".into()),
+    ] {
+        let mut desk = Desk::new(EVERY_ROW).await;
+        let answer = desk.click();
+        let edit = Action::EditConnection(desk.conn);
+        let _ = desk.app.update(Message::Do(edit));
+        desk.send(answer).await;
+        assert!(desk.app.confirm_run.is_none() && desk.app.dialog.is_some());
+        desk.send(Message::Dialog(change)).await;
+        desk.send(Message::Dialog(DialogMessage::Save)).await;
+        desk.assert_settings_changed(0);
+    }
 }
 
 /// Agreeing to disconnect says which transactions are lost.
@@ -436,6 +497,7 @@ async fn quitting_during_the_analysis_runs_nothing() {
     let mut desk = Desk::connected(WRITE).await;
     let answer = desk.click();
     let _closing = desk.app.update(Message::CloseRequested);
+    assert_eq!(desk.logged("Nothing was run"), 1);
     desk.send(answer).await;
     desk.assert_nothing_ran();
     let tab = desk.tab;
@@ -455,6 +517,19 @@ async fn a_connection_that_fails_during_the_analysis_fails_the_run() {
     desk.send(answer).await;
     desk.assert_nothing_ran();
     assert_eq!(desk.connects(), 0);
+}
+
+/// Run was clicked while the connection was closing.
+#[tokio::test]
+async fn a_connection_that_closes_during_the_analysis_fails_the_run() {
+    let mut desk = Desk::connected(WRITE).await;
+    let disconnect = desk.app.update(Message::Do(Action::Disconnect(desk.conn)));
+    let answer = desk.click();
+    desk.settle(disconnect).await;
+    assert!(desk.error().contains("connect again"), "{}", desk.error());
+    desk.send(answer).await;
+    desk.assert_nothing_ran();
+    assert_eq!(desk.connects(), 1);
 }
 
 /// The answer comes while the user types the password.
@@ -483,29 +558,52 @@ async fn a_password_that_is_typed_during_the_analysis_stays() {
     }
 }
 
-/// Other settings need a new session: the run was meant for the old one.
+/// The run was meant for the server of the click.
 #[tokio::test]
 async fn another_server_during_the_analysis_runs_nothing() {
-    let mut desk = Desk::connected(WRITE).await;
-    let answer = desk.click();
-    let saved = desk.change(vec![DialogMessage::Host("db2.example".into())]);
-    desk.send(answer).await;
-    desk.settle(saved).await;
-    assert!(!desk.executed().contains(&WRITE.to_string()));
-    assert_eq!(desk.connects(), 1);
+    for connected in [true, false] {
+        for change in [
+            DialogMessage::Host("db2.example".into()),
+            DialogMessage::User("other".into()),
+            DialogMessage::Database("archive".into()),
+        ] {
+            let mut desk = match connected {
+                true => Desk::connected(WRITE).await,
+                false => Desk::new(WRITE).await,
+            };
+            let answer = desk.click();
+            let saved = desk.change(vec![change]);
+            desk.send(answer).await;
+            desk.settle(saved).await;
+            desk.assert_settings_changed(usize::from(connected));
+        }
+    }
+}
+
+/// Whatever the worker makes of the text by then.
+#[tokio::test]
+async fn other_settings_are_told_with_every_answer() {
+    for found in [Ok(None), Err("Something went wrong in Datadam".to_string())] {
+        let mut desk = Desk::new(WRITE).await;
+        let Message::Worker(Response::Analysed { tab, number, .. }) = desk.click() else {
+            panic!("an analysis");
+        };
+        let _ = desk.change(vec![DialogMessage::Host("db2.example".into())]);
+        let answer = Response::Analysed { tab, number, found };
+        desk.send(Message::Worker(answer)).await;
+        desk.assert_settings_changed(0);
+    }
 }
 
 /// To PostgreSQL this has a `WHERE`, to MySQL it is in a comment.
 #[tokio::test]
-async fn another_dialect_reads_the_text_again() {
+async fn another_dialect_during_the_analysis_runs_nothing() {
     let mut desk = Desk::new("DELETE FROM t # WHERE id = 1").await;
     let _ = desk.change(vec![DialogMessage::Driver(DriverKind::Postgres)]);
     let answer = desk.click();
     let _ = desk.change(vec![DialogMessage::Driver(DriverKind::MySql)]);
     desk.send(answer).await;
-    assert_eq!(desk.executed().len(), 0);
-    let asked = desk.app.confirm_run.as_ref().expect("asks first");
-    assert_eq!(asked.unbounded.len(), 1);
+    desk.assert_settings_changed(0);
 }
 
 #[tokio::test]

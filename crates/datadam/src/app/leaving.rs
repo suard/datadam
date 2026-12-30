@@ -58,12 +58,7 @@ impl App {
                 self.updates.relaunching = false;
             }
         }
-        // Nothing starts to run any more.
-        for tab in &mut self.tabs {
-            if let TabKind::Sql(s) = &mut tab.kind {
-                s.analysing = None;
-            }
-        }
+        self.forget_runs(None, "Datadam is about to close.");
         self.leaving = Some(how);
         self.go_on_leaving()
     }
@@ -85,9 +80,13 @@ impl App {
     }
 
     /// Whether nothing should start any more that leaving would wait for, or
-    /// that would reach a server.
+    /// that would reach a server. Also while the new version starts: when that
+    /// worked this one quits.
     pub(super) fn is_leaving(&self) -> bool {
-        self.quitting || self.leaving.is_some() || self.exports.skipped()
+        self.quitting
+            || self.leaving.is_some()
+            || self.updates.relaunching
+            || self.exports.skipped()
     }
 
     /// Whether leaving waits for an export: a layer above the window says so.

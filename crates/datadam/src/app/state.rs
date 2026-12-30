@@ -367,29 +367,21 @@ pub enum SqlPane {
     Results,
 }
 
-/// What decides whether SQL may run, and how it is read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RunRules {
-    pub mode: ConnectionMode,
-    pub dialect: Dialect,
-    /// [`App::settings_number`].
-    pub settings: u64,
-}
-
 /// What the user asked to run, as it was at that moment, while the worker reads
-/// it. Nothing was sent to a server yet, or connected.
+/// it. Nothing was sent to a server yet, or connected. It is gone as soon as the
+/// connection gets other settings: see [`App::settings_changed`].
 pub(super) struct Analysing {
     /// Only the answer with this number counts.
     pub number: u64,
-    pub pick: Arc<Pick>,
-    /// With what the worker reads it.
-    pub rules: RunRules,
+    /// What this mode did not allow, or asked about, still is not allowed or is
+    /// asked about in another one.
+    pub mode: ConnectionMode,
     pub database: Option<String>,
     /// A commit or rollback was on its way: then a run did not start.
     pub ending: bool,
     pub since: Instant,
-    /// The answer, while the question about it waits for another one.
-    pub found: Option<(Arc<Script>, RunDecision)>,
+    /// The answer, while it waits for the user to answer something else.
+    pub found: Option<(Arc<Script>, Box<Decisions>)>,
 }
 
 pub struct SqlTab {

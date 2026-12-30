@@ -21,6 +21,43 @@ pub enum RunDecision {
     },
 }
 
+/// What [`decide_run`] says in each mode: the mode can change between reading a
+/// script and running it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decisions {
+    read_only: RunDecision,
+    normal: RunDecision,
+    cautious: RunDecision,
+}
+
+impl Decisions {
+    pub fn new(script: &Script, off: &OffUi) -> Self {
+        let decide = |mode| decide_run(script, mode, off);
+        Self {
+            read_only: decide(ConnectionMode::ReadOnly),
+            normal: decide(ConnectionMode::Normal),
+            cautious: decide(ConnectionMode::Cautious),
+        }
+    }
+
+    pub fn asks_in(&self, mode: ConnectionMode) -> bool {
+        let decision = match mode {
+            ConnectionMode::ReadOnly => &self.read_only,
+            ConnectionMode::Normal => &self.normal,
+            ConnectionMode::Cautious => &self.cautious,
+        };
+        matches!(decision, RunDecision::Confirm { .. })
+    }
+
+    pub fn into_mode(self, mode: ConnectionMode) -> RunDecision {
+        match mode {
+            ConnectionMode::ReadOnly => self.read_only,
+            ConnectionMode::Normal => self.normal,
+            ConnectionMode::Cautious => self.cautious,
+        }
+    }
+}
+
 /// Decides whether a script may run on a connection in `mode`. The answer holds
 /// the text of statements, so it is worked out where the script is read.
 pub fn decide_run(script: &Script, mode: ConnectionMode, _: &OffUi) -> RunDecision {
@@ -166,6 +203,20 @@ mod tests {
                 statement: "DELETE FROM t".into()
             }
         );
+    }
+
+    #[test]
+    fn the_decisions_are_those_of_each_mode() {
+        for sql in ["SELECT 1", WRITE, "DELETE FROM t"] {
+            let script = script(Dialect::MySql, sql);
+            let decisions = with_off_ui(|off| Decisions::new(&script, off));
+            for mode in ConnectionMode::ALL {
+                let decision = decide_run(mode, sql);
+                let asks = matches!(decision, RunDecision::Confirm { .. });
+                assert_eq!(decisions.asks_in(mode), asks, "{mode:?}: {sql}");
+                assert_eq!(decisions.clone().into_mode(mode), decision);
+            }
+        }
     }
 
     #[test]
