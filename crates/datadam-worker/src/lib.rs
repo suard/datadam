@@ -882,7 +882,10 @@ async fn handle(req: Request, env: Env) -> Response {
                     let _ = tokio::time::timeout(CLOSE_TIMEOUT, conn.close()).await;
                 }
             };
-            tokio::join!(close_sessions(&sessions, |_, c| c == id), close);
+            let all = async { tokio::join!(close_sessions(&sessions, |_, c| c == id), close) };
+            // Answered also when a driver panics: the app sends no second
+            // Disconnect before it has the answer.
+            let _ = AssertUnwindSafe(all).catch_unwind().await;
             Response::Disconnected(id)
         }
         Request::TestConnection { cfg, from_keychain } => {
@@ -2101,6 +2104,23 @@ mod tests {
             assert!(lost_session);
             assert_eq!(in_transaction, Some(false));
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_panics_on_close_still_answers_the_disconnect() {
+        let db = Arc::new(FakeDatabase::default());
+        let worker = Worker::new(Ports {
+            connector: Arc::new(FakeConnector::to(db.clone())),
+            exports: Arc::new(MemoryExports::default()),
+            ..ports()
+        });
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        // Leaves a session open on the tab.
+        worker.run(export_all_of(cfg.id)).await;
+        db.close_panics.store(true, Ordering::SeqCst);
+        let answer = worker.run(Request::Disconnect(cfg.id)).await;
+        assert!(matches!(answer, Response::Disconnected(_)));
     }
 
     fn export_all_of(conn: ConnId) -> Request {

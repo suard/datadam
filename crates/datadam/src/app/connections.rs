@@ -165,7 +165,10 @@ impl App {
     /// more: that would connect again.
     pub(super) fn disconnect(&mut self, id: ConnId) {
         self.forget_runs(Some(id), "The connection was closed.");
-        self.send(Request::Disconnect(id));
+        let state = self.conns.entry(id).or_default();
+        if !std::mem::replace(&mut state.closing, true) {
+            self.send(Request::Disconnect(id));
+        }
     }
 
     /// The connection has settings that need a new session. What the user asked

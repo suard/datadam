@@ -4,8 +4,10 @@
 use std::sync::Arc;
 
 use datadam::app::{Action, App, Message, SqlTab, TabKind};
-use datadam::worker::Response;
-use datadam_core::domain::{ConnectionConfig, ConnectionMode, Dialect, DriverKind, ServerInfo};
+use datadam::worker::{Response, TabId};
+use datadam_core::domain::{
+    ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, ServerInfo,
+};
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase, failure, script};
 use datadam_core::usecase::transaction::CommitMode;
@@ -398,28 +400,17 @@ async fn answer_all(app: &mut App, task: iced::Task<Message>) -> Option<Message>
     held
 }
 
+async fn answer_all_of(app: &mut App, answer: Message) {
+    let task = app.update(answer);
+    answer_all(app, task).await;
+}
+
 /// The answer of a run can still be under way when the connection closes.
 #[tokio::test]
 async fn an_answer_from_before_a_disconnect_says_nothing_of_a_transaction() {
     for reconnect in [false, true] {
         let db = Arc::new(FakeDatabase::default());
-        let mut app = app_with(Ports {
-            connector: Arc::new(FakeConnector::to(db.clone())),
-            ..datadam_core::testing::ports()
-        });
-        let mut c = ConnectionConfig::new(DriverKind::MariaDb);
-        c.password = "secret".into();
-        c.mode = ConnectionMode::Normal;
-        let conn = c.id;
-        app.config.upsert(c);
-        // Opening it connects.
-        let task = app.update(Message::Do(Action::OpenSql {
-            conn,
-            database: None,
-            sql: WRITE.into(),
-        }));
-        answer_all(&mut app, task).await;
-        let tab = app.active_tab.unwrap();
+        let (mut app, conn, tab) = live_sql_tab(&db).await;
         let task = app.update(Message::Run { tab, script: true });
         let held = answer_all(&mut app, task).await.expect("the run");
 
@@ -441,6 +432,92 @@ async fn an_answer_from_before_a_disconnect_says_nothing_of_a_transaction() {
         let _ = app.update(done);
         assert_eq!(*db.executed.lock().unwrap(), ["START TRANSACTION", WRITE]);
         assert!(sql(&app, tab).tx.open);
+    }
+}
+
+/// A tab with [`WRITE`] on a connection to `db` that answers for real.
+async fn live_sql_tab(db: &Arc<FakeDatabase>) -> (App, ConnId, TabId) {
+    let mut app = app_with(Ports {
+        connector: Arc::new(FakeConnector::to(db.clone())),
+        ..datadam_core::testing::ports()
+    });
+    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
+    c.password = "secret".into();
+    c.mode = ConnectionMode::Normal;
+    let conn = c.id;
+    app.config.upsert(c);
+    // Opening it connects.
+    let task = app.update(Message::Do(Action::OpenSql {
+        conn,
+        database: None,
+        sql: WRITE.into(),
+    }));
+    answer_all(&mut app, task).await;
+    let tab = app.active_tab.unwrap();
+    (app, conn, tab)
+}
+
+/// A server can be slow to close, and the connection shows meanwhile: a second
+/// answer to Disconnect would end what was begun after a reconnect.
+#[tokio::test]
+async fn only_one_disconnect_of_a_connection_is_under_way() {
+    let db = Arc::new(FakeDatabase::default());
+    let (mut app, conn, tab) = live_sql_tab(&db).await;
+    let disconnect = Message::Do(Action::Disconnect(conn));
+
+    let first = app.update(disconnect.clone());
+    let second = app.update(disconnect.clone());
+    assert!(window::run(second).await.messages.is_empty(), "sent again");
+    assert!(app.conns[&conn].is_connected());
+
+    answer_all(&mut app, first).await;
+    assert!(!app.conns[&conn].is_connected());
+    for _ in 0..2 {
+        let task = app.update(Message::Run { tab, script: true });
+        let done = answer_all(&mut app, task).await.expect("the run");
+        answer_all_of(&mut app, done).await;
+        assert!(sql(&app, tab).tx.open);
+    }
+    assert_eq!(
+        *db.executed.lock().unwrap(),
+        ["START TRANSACTION", WRITE, WRITE]
+    );
+
+    // After the answer, Disconnect works again.
+    let _ = app.update(disconnect);
+    let task = app.update(Message::ConfirmDiscard);
+    answer_all(&mut app, task).await;
+    assert!(!app.conns[&conn].is_connected());
+}
+
+/// Disconnect does not stop a connect, so the connection can come before or
+/// after the answer to it. Either way Disconnect works on what there is then.
+#[tokio::test]
+async fn disconnecting_while_connecting_does_not_use_up_disconnect() {
+    for connected_first in [false, true] {
+        let db = Arc::new(FakeDatabase::default());
+        let (mut app, conn, _) = live_sql_tab(&db).await;
+        let disconnect = Message::Do(Action::Disconnect(conn));
+        let task = app.update(disconnect.clone());
+        answer_all(&mut app, task).await;
+
+        let connecting = app.update(Message::Do(Action::Connect(conn)));
+        let closing = app.update(disconnect.clone());
+        let (one, other) = if connected_first {
+            (connecting, closing)
+        } else {
+            (closing, connecting)
+        };
+        answer_all(&mut app, one).await;
+        answer_all(&mut app, other).await;
+        assert_eq!(app.conns[&conn].is_connected(), !connected_first);
+
+        let task = app.update(Message::Do(Action::Connect(conn)));
+        answer_all(&mut app, task).await;
+        assert!(app.conns[&conn].is_connected());
+        let task = app.update(disconnect);
+        answer_all(&mut app, task).await;
+        assert!(!app.conns[&conn].is_connected(), "{connected_first}");
     }
 }
 

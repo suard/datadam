@@ -45,6 +45,10 @@ pub struct ConnState {
     pub round: u64,
     /// Requests waiting for the connection to be established.
     pub(super) pending: Vec<Request>,
+    /// A Disconnect is out. A second one would be answered at once, and then
+    /// the first one's answer could end what was begun after a reconnect.
+    /// The answer replaces the whole state.
+    pub(super) closing: bool,
 }
 
 impl ConnState {
