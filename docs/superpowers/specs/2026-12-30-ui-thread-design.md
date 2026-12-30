@@ -11,6 +11,11 @@ is", and wants an architecture that makes it very difficult to break that again.
 Database, keychain and update calls already run off the UI thread, through `Worker`. What is left is
 work that grows with the data, two small file writes, and a rule that nothing enforces.
 
+**Later that day** `main` got ten more pull requests, and this document was brought up to date with
+them. #12 and #4 already share rows behind an `Arc`, make the text of a copy or export on another
+thread, and write a whole export through a temporary file. They also added new work on the UI thread:
+see the last rows of the table under "Measured". What the human chose did not change.
+
 ## Goals
 
 - No `update` and no build of a frame does work that grows with the number of rows, columns, tables or
@@ -22,7 +27,7 @@ work that grows with the data, two small file writes, and a rule that nothing en
 
 - Faster queries, sorts or exports. They may take as long; the window keeps working meanwhile.
 - A highlighter of our own that colours in the background. The human: "something we might do later".
-- Showing rows while a query still runs, or a limit above 1,000,000 rows.
+- A limit above 1,000,000 rows.
 - Debug builds within the budget. They are 3 to 25 times slower.
 - Changing the look, apart from the busy states below.
 
@@ -48,13 +53,17 @@ Release build, the human's machine, 10 columns, short values. Frames are without
 | On the UI thread today | Time |
 |---|---|
 | Sort 100k / 1M rows | 260 ms / 2.6 s |
-| Copy or export 100k rows | 34 to 175 ms |
-| Copy or export 1M rows | 0.3 to 1.9 s |
 | Free the old result of 1M rows | 150 ms |
 | Analyse 1 MB / 5 MB of SQL before a run | 61 ms / 328 ms |
 | Save `connections.json` | 12 to 28 ms |
 | Frame: 200 columns | 3.7 ms |
 | Frame: 2,000 / 10,000 tables in the navigator | 4.4 ms / 36 ms |
+| Explain an error of 256 kB / 1 MB of SQL | 18 ms / 69 ms |
+| Each frame with that error in view | 3.6 ms / 14 ms |
+| Type a letter in 256 kB / 1 MB of SQL (finds suggestions) | 5.4 ms / 17 ms |
+| Enter or undo in 1 MB of SQL | 1.7 ms |
+| Type a letter after `FROM` with 10,000 tables | 2.2 ms |
+| Compare 100k rows with those of the same query with more rows | 4.5 ms |
 
 Text in iced's editor (`text_editor::Content`):
 
@@ -82,7 +91,8 @@ solution: it holds iced's global font lock, and a small text on the UI thread wa
 ### 2. `Rows`
 
 `ResultSet::rows` becomes a type `Rows` in `datadam-core`, with private fields: the rows behind an
-`Arc`, and optionally an order (a list of row numbers). A clone is cheap.
+`Arc`, and optionally an order (a list of row numbers). A clone is cheap. `QueryState` keeps its
+`Arc<ResultSet>` around it.
 
 - Anyone may ask: the length, one row, a window of rows with a maximum size, and the widest number of
   characters of each column. The last is worked out once when the `Rows` is made, from the same 200
@@ -93,15 +103,15 @@ solution: it holds iced's global font lock, and a small text on the UI thread wa
   in the worker. The fakes in `testing.rs` have their own way to it.
 - Sorting gives a new `Rows` with the same data and another order. "Off" is the same data without an
   order, so it is immediate. `QueryState::natural` goes away.
-- `export`, `result_to_tsv` and copying a row need the token.
+- `export`, `export_to`, `Exporter::part` and `row_to_tsv` need the token.
 - **Freeing:** a `Rows` that came from the worker carries a sender. When the last one goes, its data
-  goes to a thread of the worker that frees it. Without a receiver it is freed in place. Quitting
+  goes to a thread of the worker that frees it. The names of a database (`Schema`) go the same way. Without a receiver it is freed in place. Quitting
   does not wait for it.
 
 ### 3. Jobs on results
 
-Sort, copy and export are requests to the worker with a cheap clone of the `Rows`. They run with
-`spawn_blocking`, also for small results: one path **(call)**.
+Sort, copy and export are requests to the worker with a cheap clone of the `Rows`, also for small
+results: one path **(call)**. The app starts no threads or blocking tasks of its own.
 
 - **Sort (SQL tabs; data tabs keep sorting on the server).** The old order stays on screen and usable.
   The clicked header shows the new arrow at once, with a busy sign after 150 ms **(call)**. When the
@@ -113,14 +123,18 @@ Sort, copy and export are requests to the worker with a cheap clone of the `Rows
   context menu no longer makes the text of the row for each frame.
 - **Export.** Save asks for the file first and makes the text after that. The job keeps its own
   `Rows`, so a new result in the tab does not matter. The dialog closes at once, as now. A line in the
-  log says that the export started **(call)**. The worker writes the file.
+  log says that the export started **(call)**. The worker writes the file, through the port that the
+  export of all rows uses already. One port, so one way to treat an existing file.
 - **Export preview** is made on the UI thread from at most 10 rows, 50 columns, 200 characters of a
   value and 16 kB in total **(call)**, with an "…" where it is cut.
+- **More rows** while scrolling: the worker says whether the old rows are still the first ones.
 
 There is no cancel button for these **(call)**.
 
 **Quitting** (also a restart for an update, and a macOS logout) finishes a running export first; picked
-by the human. The window stays open with "Finishing export…". The worker writes to a temporary file in
+by the human. This also goes for an export of all rows, which asks the server again. That server may
+never answer, so a button "Quit anyway" is there from the start **(call)**. The window stays open with
+"Finishing export…". The worker writes to a temporary file in
 the same folder and renames it when it is complete, so there is never half a file under the chosen
 name. If the export fails, quitting stops and the error is shown **(call)**. A sort or a copy is
 dropped, and may not keep the process alive after the window closed.
@@ -138,6 +152,10 @@ need, so `begins_before` and `after_run` don't parse the script again on the UI 
 - If the mode, the dialect or the settings of the connection changed before the answer, the analysis
   is done again with the new ones. After closing the tab, a Disconnect, deleting the connection or
   quitting, the answer is dropped: nothing runs, and nothing connects again.
+- Whether a query can run again for more rows (`Ran`) comes from the same analysis.
+
+**An error** is explained in the worker, and the lines of SQL to show with it are picked there too. The
+view only draws them.
 
 `last_sql` is cut to its line before it is drawn. The box with the error of a query keeps its look and
 its lines, up to 4,000 characters; beyond that it ends with an "…" **(call)**.
@@ -149,6 +167,8 @@ and never within `\r\n`, then puts the cursor at the start (or after a paste by 
 
 - Up to 256 kB goes in within one `update`. More continues with the next message. Until it is complete
   the editor takes no edits and can't be run **(call)**.
+- Undo remembers a paste as one step, and undo and redo put large text back in pieces too. The history
+  holds the whole text at once; only the editor follows in pieces.
 - Used for the SQL editor, the DDL, the export preview, the fields of the row editor, and a paste by
   the user, which reaches the app as an `Edit::Paste` action.
 - Clippy forbids `Content::with_text` in the app.
@@ -165,6 +185,10 @@ per frame, and without copying the values that did not change.
 because iced colours everything up to the line in view in one go. The builder sets that size by
 measuring: the largest at which colouring the whole text fits the budget. At or below it nothing
 changes. Text that gets smaller again gets its colours back.
+
+**Suggestions** stay on the UI thread: an answer that comes later could change what Enter or Tab does
+between two keys. They only have to read the statement at the caret into words, and find out quickly
+where it starts, without making a word of everything before it. What is suggested does not change.
 
 ### 6. Only what is in view
 
@@ -206,7 +230,8 @@ exception for the two files and covers heavy calculations too.
 ## Limits
 
 - Reading the whole text out of an editor (Run, and Save in the row editor) stays on the UI thread. It
-  is a plain copy: 0.55 ms for 1 MB. A second copy of the text to avoid it is not worth it **(call)**.
+  is a plain copy: 0.55 ms for 1 MB. Undo does it for every edit as well, so typing is within the budget
+  up to 1 MB of SQL and a bit over it at 5 MB: measure and report that. A second copy of the text to avoid it is not worth it **(call)**.
 - Rust can't prove that code is fast. A new kind of slow loop over other data is only caught by a test
   that has that data.
 - Putting a finished text on the clipboard happens in iced, on the UI thread. That is not measured. Try
@@ -221,7 +246,8 @@ exception for the two files and covers heavy calculations too.
   1,000 and with 100,000 rows, and wants the same count. The same with 200 and 1,000 columns, and with
   100 and 10,000 tables and databases.
 - **Timing (by hand, `#[ignore]`).** A release test that prints and checks the budget: 1M rows × 10
-  columns, 1,000 × 1,000, 10,000 tables, 5,000 databases, 5 MB of SQL, a row with a 10 MB value.
+  columns, 1,000 × 1,000, 10,000 tables, 5,000 databases, 5 MB of SQL
+  (typing in 1 MB), a row with a 10 MB value.
 - **Compile-fail.** A doc test shows that going through all rows without a token does not compile.
 - **Behaviour.** Sort clicked again during a sort, and a new result during a sort. Two copies that
   finish in the other order. Two saves that arrive in the other order. Quit right after a save, and during an export that works or fails. The
@@ -230,7 +256,8 @@ exception for the two files and covers heavy calculations too.
 
 ## Order
 
-Each step is merged by itself, with `cargo test --workspace` and clippy green.
+Everything goes in one pull request (the human's choice). Each step leaves `cargo test --workspace`
+and clippy green.
 
 1. `datadam-worker`, `App` without ports, the two files saved by the worker.
 2. `Rows` and `OffUi`; sort, copy, export and freeing.
