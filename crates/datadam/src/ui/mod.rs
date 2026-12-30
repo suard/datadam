@@ -11,6 +11,7 @@ pub mod fk_peek;
 pub mod focus;
 pub mod footer;
 pub mod format;
+pub mod frozen;
 pub mod highlight;
 pub mod navigator;
 pub mod pane_click;
