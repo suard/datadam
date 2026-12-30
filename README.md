@@ -117,9 +117,14 @@ page, put it in Applications, and do step 3 as well.
   - **Results show at once, and grow as you scroll**: the first rows are there while the rest comes
     in. Datadam asks for 1,000 rows, and for more when you scroll towards the end, so a query on a
     big table is quick; your own `LIMIT` is the only one to think of. For more rows it runs the query
-    again, so without an `ORDER BY` they can change place, and a function that changes something runs
-    again too. It only does this for a single query that reads. Others run once: a script shows the
-    first 1,000 rows of each result, another statement up to 100,000.
+    again, so without an `ORDER BY` they can change place. It only does this for a single query that
+    reads and calls no other functions than the usual built-in ones. All else runs once, and in
+    full on the server: a script shows the first 1,000 rows of each result, another statement up to
+    100,000. That goes for a query with a function of your own too, or with one that does something,
+    such as `NEXTVAL`: Datadam can't see what it changes.
+    The second time is in a read-only transaction of its own, so a view that changes something is
+    refused and your rows stay. Nothing runs again while your transaction is open (commit or roll
+    back to load more), nor, without a chosen database, after the server closed the tab's session.
   - `Ctrl+Enter`: the selection, or else the statement under the cursor (like DBeaver)
   - `Ctrl+Shift+Enter`: the whole script; each statement gets its own result tab
   - **Suggestions while you type**: tables, columns, functions and keywords that fit the place in
@@ -260,6 +265,8 @@ DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql 
 DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
 # The app itself, when the server closes the session of a tab: also on both ports.
 DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test idle_session_app
+# What a second run must not do, in the app: also with the two PostgreSQL variables below.
+DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test run_again_app
 # One test needs a second server, and a first one with a socket path that is free on your computer
 # (`docker run … mysql:8.4 --socket=/tmp/dd-test-a.sock`): set DATADAM_TEST_OTHER_PORT for it too.
 
