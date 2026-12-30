@@ -299,7 +299,7 @@ async fn a_closed_session_gives_no_rows_of_another_table() {
 
             let title = if copy {
                 s.copy_all().await;
-                "Export failed"
+                "Copy failed"
             } else {
                 s.scroll().await;
                 "Could not load more rows"
@@ -331,7 +331,13 @@ async fn a_function_that_writes_does_so_once() {
         assert_eq!(s.loaded(), 1000);
         let before = s.number(logged).await;
         s.copy_all().await;
-        assert_eq!(s.told(), ("Export failed", CHANGES_SOMETHING));
+        assert_eq!(s.told(), ("Copy failed", CHANGES_SOMETHING));
+        // It is not tried again, not by scrolling either.
+        assert!(!s.window.app.about_more(s.tab).contains("scroll"));
+        s.scroll().await;
+        assert_eq!((s.loaded(), s.number(logged).await), (1000, before));
+        s.run("SELECT id FROM kijk").await;
+        let before = s.number(logged).await;
         s.scroll().await;
         assert_eq!(s.told(), ("Could not load more rows", CHANGES_SOMETHING));
         assert_eq!((s.loaded(), s.number(logged).await), (1000, before));
