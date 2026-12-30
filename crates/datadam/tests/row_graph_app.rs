@@ -482,14 +482,15 @@ async fn click_on_a_marked_line_scrolls_to_its_block() {
     orders.insert(40, "1044|222|shipped here".into());
     shop.list("orders: customer_id = 222", ORDER, &orders);
     let mut desk = Desk::drawing(shop).await;
+    desk.window.size.width = 1000.0;
+    desk.frame();
     desk.click("customer").await;
     let list = desk.list_of("orders");
     for _ in 0..9 {
         desk.press(list, Spot::Part(Part::ShowMore)).await;
     }
     desk.scroll_to("shipped here").await;
-    let visible = |desk: &mut Desk| desk.window.visible("No rows in: refund").is_some();
-    assert!(!visible(&mut desk), "the start is out of sight");
+    assert!(desk.window.visible("shipped").is_none(), "out of sight");
     let asked = desk.lookups().len();
     desk.click("shipped here").await;
     assert!(desk.window.visible("shipped").is_some());
@@ -712,13 +713,15 @@ async fn without_a_connection_what_is_there_stays() {
 
     // And says so when that fails, without trying for every lookup.
     desk.send(Message::Do(Action::Disconnect(desk.conn))).await;
-    desk.click_only("thing 1");
-    desk.click_only("thing 2");
-    desk.window.tasks.clear();
+    // The first of the customer's orders wants its lines and its refunds.
+    let (tab, list) = (desk.app().active_tab.unwrap(), desk.list_of("orders"));
+    let open = RelationsMessage::Press(list, Spot::Part(Part::Line(0)));
+    let _ = desk.window.app.update(Message::Relations(tab, open));
+    assert!(!desk.shows("Try again"));
     let refused = Err("Connection refused".to_string());
     let answer = datadam::worker::Response::Connected(desk.conn, refused);
     desk.send(Message::Worker(answer)).await;
-    assert!(desk.shows("Connection refused"));
+    assert_eq!(desk.times("Try again"), 2);
     assert!(desk.shows("Grace"));
     let state = &desk.app().conns[&desk.conn];
     assert!(matches!(state.status, ConnStatus::Failed(_)));
@@ -728,17 +731,28 @@ async fn without_a_connection_what_is_there_stays() {
 
 #[tokio::test]
 async fn disconnecting_does_not_connect_again_for_what_waits() {
-    let mut desk = Desk::new(mariadb()).await;
-    let task = desk
-        .window
-        .app
-        .update(Message::Do(Action::ShowRelations(desk.grid, 0)));
-    desk.send(Message::Do(Action::Disconnect(desk.conn))).await;
+    let shop = mariadb();
+    // More than run at the same time.
+    let lists = (0..9).map(|i| key(&format!("list{i}"), "order_id", "orders", "id"));
+    shop.keys("orders", "id", vec![], lists.collect());
+    let mut desk = Desk::new(shop).await;
+    let show = Message::Do(Action::ShowRelations(desk.grid, 0));
+    let task = desk.window.app.update(show);
     desk.window.tasks.push(task);
+    // The keys of the table, then the row itself.
+    for _ in 0..2 {
+        for task in std::mem::take(&mut desk.window.tasks) {
+            run(&mut desk.window, task).await;
+        }
+    }
+    // The first lookups are on their way when the user disconnects.
+    let running = std::mem::take(&mut desk.window.tasks);
+    desk.send(Message::Do(Action::Disconnect(desk.conn))).await;
+    desk.window.tasks = running;
     desk.settle().await;
     let state = &desk.app().conns[&desk.conn];
     assert!(matches!(state.status, ConnStatus::Disconnected));
-    assert!(desk.shows("Try again"));
+    assert_eq!(desk.times("Try again"), 9);
 }
 
 #[tokio::test]

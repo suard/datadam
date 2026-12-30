@@ -216,19 +216,6 @@ impl Window {
     }
 }
 
-impl Window {
-    pub fn picture(&mut self, theme: &iced::Theme, path: &str) {
-        let p = self.pixels(theme, 1.0);
-        std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-        let mut f = Vec::new();
-        f.extend(format!("P6 {} {} 255\n", p.width, p.rgba.len() / 4 / p.width).bytes());
-        for c in p.rgba.chunks(4) {
-            f.extend(&c[..3]);
-        }
-        std::fs::write(path.replace(".png", ".ppm"), f).unwrap();
-    }
-}
-
 pub struct Pixels {
     rgba: Vec<u8>,
     width: usize,
