@@ -3,6 +3,7 @@
 //! a [`Response`] back as a message.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,7 +37,8 @@ pub enum Request {
         cfg: ConnectionConfig,
         from_keychain: bool,
     },
-    /// Stores (`Some`) or removes (`None`) a connection's password in the keychain.
+    /// Stores (`Some`) or removes (`None`) a connection's password in the
+    /// keychain. An empty one says that the account has no password.
     SavePassword(ConnId, Option<String>),
     ListDatabases(ConnId),
     ListTables {
@@ -139,11 +141,41 @@ pub enum Request {
     },
 }
 
+/// Why the keychain gave no password to connect with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoPassword {
+    /// Nothing is known: neither a password, nor that there is none.
+    NotFound,
+    Failed(SecretError),
+}
+
+impl NoPassword {
+    /// Whether there is certainly nothing saved that can still be used.
+    pub fn is_certain(&self) -> bool {
+        matches!(self, Self::NotFound | Self::Failed(SecretError::Lost))
+    }
+}
+
+impl fmt::Display for NoPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("There is no saved password for this connection"),
+            Self::Failed(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<SecretError> for NoPassword {
+    fn from(e: SecretError) -> Self {
+        Self::Failed(e)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Response {
     Connected(ConnId, Result<ServerInfo, String>),
     /// The keychain could not provide the password: the app has to ask for it.
-    NeedPassword(ConnId, SecretError),
+    NeedPassword(ConnId, NoPassword),
     PasswordSaved(ConnId, Result<(), String>),
     PasswordRemoved(ConnId, Result<(), String>),
     Disconnected(ConnId),
@@ -323,16 +355,18 @@ pub(crate) fn update_panicked() -> UpdateError {
     UpdateError::Install("Something went wrong in Datadam".into())
 }
 
-/// Fills in the password from the keychain; no saved password means none.
+/// Fills in the password from the keychain. One that is not there is never
+/// taken for an empty one.
 async fn with_keychain_password(
     secrets: &Arc<dyn SecretStore>,
     mut cfg: ConnectionConfig,
     from_keychain: bool,
-) -> Result<ConnectionConfig, SecretError> {
+) -> Result<ConnectionConfig, NoPassword> {
     if from_keychain {
         let id = cfg.id;
         let secrets = secrets.clone();
-        cfg.password = blocking(move || secrets.get(id)).await?.unwrap_or_default();
+        let saved = blocking(move || secrets.get(id)).await?;
+        cfg.password = saved.ok_or(NoPassword::NotFound)?;
     }
     Ok(cfg)
 }
@@ -602,10 +636,12 @@ async fn handle(req: Request, env: Env) -> Response {
         }
         Request::SavePassword(id, password) => {
             blocking(move || match password {
-                Some(p) if !p.is_empty() => {
+                Some(p) => {
                     Response::PasswordSaved(id, secrets.set(id, &p).map_err(|e| e.to_string()))
                 }
-                _ => Response::PasswordRemoved(id, secrets.delete(id).map_err(|e| e.to_string())),
+                None => {
+                    Response::PasswordRemoved(id, secrets.delete(id).map_err(|e| e.to_string()))
+                }
             })
             .await
         }
@@ -1039,7 +1075,7 @@ mod tests {
         let resp = worker
             .run(Request::Connect {
                 cfg: cfg.clone(),
-                from_keychain: true,
+                from_keychain: false,
             })
             .await;
         assert!(matches!(resp, Response::Connected(_, Ok(_))), "{resp:?}");
@@ -1051,7 +1087,8 @@ mod tests {
         let (worker, connector, secrets) = worker(&db);
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
         secrets.set(cfg.id, "from keychain").unwrap();
-        connect(&worker, &cfg).await;
+        let from_keychain = true;
+        worker.run(Request::Connect { cfg, from_keychain }).await;
         assert_eq!(
             connector.connects.lock().unwrap()[0].password,
             "from keychain"
@@ -1148,7 +1185,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saving_an_empty_password_removes_it() {
+    async fn an_empty_password_is_saved_as_one() {
         let db = Arc::new(FakeDatabase::default());
         let (worker, _, secrets) = worker(&db);
         secrets.set(7, "old").unwrap();
@@ -1156,10 +1193,38 @@ mod tests {
             .run(Request::SavePassword(7, Some(String::new())))
             .await;
         assert!(
+            matches!(resp, Response::PasswordSaved(7, Ok(()))),
+            "{resp:?}"
+        );
+        assert_eq!(secrets.get(7).unwrap().as_deref(), Some(""));
+        let resp = worker.run(Request::SavePassword(7, None)).await;
+        assert!(
             matches!(resp, Response::PasswordRemoved(7, Ok(()))),
             "{resp:?}"
         );
         assert_eq!(secrets.get(7).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn connecting_without_a_saved_password_needs_one() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, connector, secrets) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        let connect = || Request::Connect {
+            cfg: cfg.clone(),
+            from_keychain: true,
+        };
+        let resp = worker.run(connect()).await;
+        assert!(
+            matches!(resp, Response::NeedPassword(id, NoPassword::NotFound) if id == cfg.id),
+            "{resp:?}"
+        );
+        assert!(connector.connects.lock().unwrap().is_empty());
+
+        // Known to be empty is something else.
+        secrets.set(cfg.id, "").unwrap();
+        let resp = worker.run(connect()).await;
+        assert!(matches!(resp, Response::Connected(_, Ok(_))), "{resp:?}");
     }
 
     fn execute(conn: ConnId, tab: TabId, sql: &str, begin: bool) -> Request {

@@ -78,7 +78,8 @@ page, put it in Applications, and do step 3 as well.
   to `connections.json`, and the key is in the Keychain. They are never in a file in
   readable form. Without a keychain (e.g. over SSH or on a bare window manager) Datadam asks for the
   password when connecting and keeps it for the session only. Untick "Save password" to be asked
-  every time.
+  every time. For an account without a password, leave the question empty: Datadam remembers that once
+  it is connected.
   The connections themselves are in `connections.json`: in
   `~/Library/Application Support/dev.datadam.datadam/` on macOS and `~/.config/datadam/` on Linux; on
   Windows in the default config directory.

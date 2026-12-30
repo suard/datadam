@@ -16,6 +16,7 @@ impl App {
     pub(super) fn connect_answered(
         &mut self,
         sent: &ConnectionConfig,
+        from_keychain: bool,
         response: Response,
     ) -> Task<Message> {
         let id = sent.id;
@@ -39,20 +40,25 @@ impl App {
                 self.conn_name(id)
             )
         };
-        if outdated && connected.is_some_and(|info| !self.speaks_another_dialect(id, info)) {
+        let usable = connected.is_some_and(|info| !self.speaks_another_dialect(id, info));
+        if outdated && usable {
             self.refuse_connection(id, changed());
             return Task::none();
         }
-        if outdated && matches!(response, Response::NeedPassword(_, SecretError::Lost)) {
+        if outdated && matches!(&response, Response::NeedPassword(_, why) if why.is_certain()) {
             self.ignore_loss(id, changed());
             return Task::none();
+        }
+        // The human left the question empty, and the server is fine with that.
+        if usable && !from_keychain && sent.password.is_empty() && saved.save_password {
+            self.change_password(id, Some(String::new()));
         }
         self.on_response(response)
     }
 
-    /// The password was lost for older settings, which says nothing about the
-    /// ones saved now. Only a connection that still waits for the answer has
-    /// to hear it: after a Disconnect there can be a newer one.
+    /// The password was lost or not found for older settings, which says
+    /// nothing about the ones saved now. Only a connection that still waits for
+    /// the answer has to hear it: after a Disconnect there can be a newer one.
     fn ignore_loss(&mut self, id: ConnId, reason: String) {
         let now = self.motion.now;
         let state = self.conns.entry(id).or_default();
@@ -215,7 +221,7 @@ impl App {
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.set_status(ConnStatus::Disconnected, now);
-                if error == SecretError::Lost {
+                if error.is_certain() {
                     self.set_password_lost(id, true);
                 }
                 let asked = self.ask_password(

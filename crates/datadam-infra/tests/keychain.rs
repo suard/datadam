@@ -27,6 +27,9 @@ fn keychain_round_trip() {
     );
     secrets.set(id, "changed").unwrap();
     assert_eq!(secrets.get(id).unwrap().as_deref(), Some("changed"));
+    // Known to be empty is not the same as nothing known.
+    secrets.set(id, "").unwrap();
+    assert_eq!(secrets.get(id).unwrap().as_deref(), Some(""));
     secrets.delete(id).unwrap();
     assert_eq!(secrets.get(id).unwrap(), None);
     // Deleting again is fine.

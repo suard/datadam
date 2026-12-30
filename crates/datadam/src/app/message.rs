@@ -42,7 +42,13 @@ pub enum Action {
 pub enum Message {
     Worker(Response),
     /// The answer to a connect, with the settings that were sent with it.
-    ConnectAnswered(Box<ConnectionConfig>, Response),
+    ConnectAnswered {
+        sent: Box<ConnectionConfig>,
+        /// Whether the password was read from the keychain. If not, it is in
+        /// `sent`, and an empty one was typed as such.
+        from_keychain: bool,
+        response: Response,
+    },
     /// The answer to saving or removing a password.
     PasswordAnswered {
         /// Which request this was for the connection.

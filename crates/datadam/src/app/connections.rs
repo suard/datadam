@@ -117,7 +117,11 @@ impl App {
         let sent = Box::new(cfg.clone());
         let answer = self.worker.run(Request::Connect { cfg, from_keychain });
         self.tasks.push(Task::perform(answer, move |response| {
-            Message::ConnectAnswered(sent.clone(), response)
+            Message::ConnectAnswered {
+                sent: sent.clone(),
+                from_keychain,
+                response,
+            }
         }));
     }
 
@@ -165,7 +169,8 @@ impl App {
         }
     }
 
-    /// Saves a connection's password, or removes it (`None`).
+    /// Saves a connection's password, or removes it (`None`). An empty one says
+    /// that the account has no password.
     pub(super) fn change_password(&mut self, conn: ConnId, password: Option<String>) {
         let number = self.password_changes.entry(conn).or_default();
         *number += 1;
@@ -181,8 +186,7 @@ impl App {
         }));
     }
 
-    /// Notes whether the saved password of a connection can't be opened
-    /// anymore or was never stored, also for its settings when they are open.
+    /// Notes whether a connection has no saved password that can be used, also for its settings when they are open.
     pub(super) fn set_password_lost(&mut self, conn: ConnId, lost: bool) {
         if lost {
             self.lost_passwords.insert(conn);

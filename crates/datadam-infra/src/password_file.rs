@@ -107,7 +107,8 @@ pub(crate) struct PasswordFile {
     pub key_id: String,
     /// An earlier file was lost, so a missing entry may be a lost password.
     pub incomplete: bool,
-    /// `None` for a connection that is known to have no password.
+    /// `None` when it was removed, so that it does not count as lost. An
+    /// account without a password has an entry, with an empty text.
     pub passwords: BTreeMap<ConnId, Option<Entry>>,
 }
 

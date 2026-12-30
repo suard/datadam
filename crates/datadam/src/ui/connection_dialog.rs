@@ -30,8 +30,8 @@ pub struct ConnectionDialog {
     password_text: String,
     /// Whether the password was kept in the keychain when the dialog opened.
     was_saving: bool,
-    /// Whether that password can't be opened anymore, or saving it failed. It
-    /// then counts as not saved, but a test still asks for it, so it never tests without one.
+    /// Whether that password was not found, can't be opened anymore or could not
+    /// be saved. It then counts as not saved, but a test still asks for it, so it never tests without one.
     pub password_lost: bool,
 }
 
@@ -159,7 +159,7 @@ impl ConnectionDialog {
                     let typed = self.typed_password();
                     let from_keychain = typed.is_none()
                         && !self.is_new
-                        && self.was_saving
+                        && (self.was_saving || cfg.save_password)
                         && cfg.password.is_empty();
                     if let Some(typed) = typed {
                         cfg.password = typed;

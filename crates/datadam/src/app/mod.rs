@@ -52,7 +52,6 @@ use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
     TableRelations, TableStructure,
 };
-use datadam_core::error::SecretError;
 use datadam_core::ports::{ConfigStore, Ports};
 use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::passwords::{self, KeychainChange};
@@ -131,8 +130,8 @@ pub struct App {
     /// Connections that need a password while that of another is being asked
     /// for: told at the end of the current `update`.
     refused_prompts: Vec<ConnId>,
-    /// Connections whose saved password can't be opened anymore, or whose
-    /// password could not be saved, until one is saved.
+    /// Connections without a saved password that can be used: it was not found,
+    /// can't be opened anymore or could not be saved. Until one is saved.
     lost_passwords: HashSet<ConnId>,
     /// How many times a connection's password was saved or removed: only the
     /// answer to the last time counts.
@@ -354,7 +353,11 @@ impl App {
     fn handle(&mut self, message: Message) -> Task<Message> {
         let task = match message {
             Message::Worker(resp) => self.on_response(resp),
-            Message::ConnectAnswered(sent, resp) => self.connect_answered(&sent, resp),
+            Message::ConnectAnswered {
+                sent,
+                from_keychain,
+                response,
+            } => self.connect_answered(&sent, from_keychain, response),
             Message::PasswordAnswered {
                 number,
                 name,

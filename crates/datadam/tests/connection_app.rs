@@ -9,7 +9,7 @@ use std::sync::Arc;
 use datadam::app::{Action, App, ConnStatus, Load, Message, PendingDiscard, TabKind};
 use datadam::ui::connection_dialog::{DialogMessage, TestState};
 use datadam::ui::row_editor::Status;
-use datadam::worker::Response;
+use datadam::worker::{NoPassword, Response};
 use datadam_core::domain::{Cell, ColumnInfo, ColumnMeta, IndexInfo, ResultSet, TableStructure};
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::error::SecretError;
@@ -629,8 +629,11 @@ async fn saving_the_settings_without_a_loss_stores_nothing() {
     let mut s = setup();
     // The keychain is locked: the password in it is still good.
     let locked = SecretError::Other("locked".into());
-    s.send(Message::Worker(Response::NeedPassword(s.shop, locked)))
-        .await;
+    s.send(Message::Worker(Response::NeedPassword(
+        s.shop,
+        locked.into(),
+    )))
+    .await;
     s.answer("typed").await;
     s.edit(&[]).await;
     assert!(s.shows(SAVED));
@@ -882,11 +885,14 @@ async fn a_row_that_cannot_be_fetched_during_another_question_says_so() {
 }
 
 impl Setup {
-    /// The store's answer to a connect with these settings: lost.
-    async fn answer_lost(&mut self, sent: &ConnectionConfig) {
-        let lost = Response::NeedPassword(sent.id, SecretError::Lost);
-        self.send(Message::ConnectAnswered(Box::new(sent.clone()), lost))
-            .await;
+    /// The store's answer to a connect with these settings.
+    async fn answer_without(&mut self, sent: &ConnectionConfig, why: NoPassword) {
+        self.send(Message::ConnectAnswered {
+            sent: Box::new(sent.clone()),
+            from_keychain: true,
+            response: Response::NeedPassword(sent.id, why),
+        })
+        .await;
     }
 
     fn query_error(&self, tab: u64) -> Option<&str> {
@@ -903,7 +909,13 @@ const CHANGED: &str =
 async fn a_loss_from_before_a_password_was_saved_does_not_count() {
     // Also when it is the same password as before, and when the store has not
     // said yet that it saved it.
-    for (password, stored) in [("new", true), ("secret", true), ("new", false)] {
+    let lost = || NoPassword::Failed(SecretError::Lost);
+    for (password, stored, why) in [
+        ("new", true, lost()),
+        ("secret", true, lost()),
+        ("new", false, lost()),
+        ("new", true, NoPassword::NotFound),
+    ] {
         let mut s = setup();
         let sent = s.saved();
         // The keychain has not answered yet.
@@ -911,10 +923,10 @@ async fn a_loss_from_before_a_password_was_saved_does_not_count() {
         s.edit(&[DialogMessage::Password(password.into())]).await;
         if stored {
             s.save().await;
-            s.answer_lost(&sent).await;
+            s.answer_without(&sent, why).await;
         } else {
             let saving = s.app.update(Message::Dialog(DialogMessage::Save));
-            s.answer_lost(&sent).await;
+            s.answer_without(&sent, why).await;
             s.settle(saving).await;
         }
         assert_eq!(s.asked(), None, "{password}, stored: {stored}");
@@ -962,7 +974,7 @@ async fn a_late_loss_leaves_the_newer_connection_alone() {
     s.edit(&[DialogMessage::Password("new".into())]).await;
     s.save().await;
     let tab = s.run(s.shop, UPDATE).await;
-    s.answer_lost(&sent).await;
+    s.answer_without(&sent, SecretError::Lost.into()).await;
     assert_eq!(s.asked(), None);
     assert!(s.is_connected() && s.in_transaction(tab));
     assert_eq!(s.query_error(tab), None);
@@ -1140,4 +1152,174 @@ async fn a_failed_save_that_no_longer_matters_says_nothing() {
         assert_eq!((s.app.log.len(), s.app.toasts.len()), said, "{delete}");
         assert!(!s.told(NOT_SAVED) && !s.told(NOT_REMOVED));
     }
+}
+
+const NOTHING_SAVED: &str = "There is no saved password for this connection";
+
+impl Setup {
+    /// Shop is a connection for which nothing was ever saved.
+    fn nothing_saved() -> Self {
+        let s = setup();
+        s.secrets.passwords.lock().unwrap().remove(&s.shop);
+        s
+    }
+
+    fn remembered(&self) -> Option<String> {
+        let passwords = self.secrets.passwords.lock().unwrap();
+        passwords.get(&self.shop).cloned()
+    }
+
+    fn test_error(&self) -> Option<&str> {
+        match &self.app.dialog.as_ref().expect("the form").test {
+            TestState::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_password_that_is_not_found_is_asked_for() {
+    let mut s = Setup::nothing_saved();
+    s.edit(&[]).await;
+    assert!(s.shows(SAVED), "nobody looked yet");
+    s.send(Message::Escape).await;
+    let tab = s.run(s.shop, "SELECT 1").await;
+    assert_eq!(s.asked(), Some((s.shop, "")));
+    assert!(s.shows(&format!(
+        "{NOTHING_SAVED}. The password is kept for this session only."
+    )));
+    assert_eq!(s.sent_passwords(), [""; 0]);
+
+    s.answer("typed").await;
+    assert!(s.is_connected() && s.sent("SELECT 1"));
+    assert_eq!(s.query_error(tab), None);
+    assert_eq!(s.remembered(), None, "for this session only");
+    // Save stores it, as after a loss.
+    s.edit(&[]).await;
+    assert!(!s.shows(SAVED));
+    s.save().await;
+    assert_eq!(s.password(), "typed");
+}
+
+#[tokio::test]
+async fn an_account_without_a_password_is_asked_once() {
+    for lost in [false, true] {
+        let mut s = Setup::nothing_saved();
+        if lost {
+            s.lose(s.shop);
+        }
+        s.connect(s.shop).await;
+        s.answer("").await;
+        assert!(s.is_connected());
+        assert_eq!(s.remembered().as_deref(), Some(""), "lost: {lost}");
+
+        s.restart();
+        s.connect(s.shop).await;
+        assert_eq!(s.asked(), None);
+        assert!(s.is_connected());
+        assert_eq!(s.sent_passwords(), ["", ""]);
+        // Test uses it too.
+        s.edit(&[DialogMessage::Test]).await;
+        assert_eq!(s.test_error(), None);
+        assert_eq!(s.sent_passwords(), [""; 3]);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_answer_is_not_remembered_when_the_connection_fails() {
+    let mut s = Setup::nothing_saved();
+    s.connector = Arc::new(FakeConnector::refusing());
+    s.restart();
+    s.connect(s.shop).await;
+    s.answer("").await;
+    assert!(matches!(s.status(s.shop), ConnStatus::Failed(_)));
+    assert_eq!(s.remembered(), None);
+    s.connect(s.shop).await;
+    assert_eq!(s.asked(), Some((s.shop, "")));
+}
+
+#[tokio::test]
+async fn an_empty_answer_is_not_remembered_when_saving_is_off() {
+    let mut s = Setup::nothing_saved();
+    s.do_not_save(s.shop);
+    s.connect(s.shop).await;
+    s.answer("").await;
+    assert!(s.is_connected());
+    assert_eq!(s.remembered(), None);
+
+    // Also when it was turned off while it was connecting.
+    let mut s = Setup::nothing_saved();
+    s.connect(s.shop).await;
+    let connecting = s.app.update(Message::PromptSubmit);
+    s.edit(&[DialogMessage::SavePassword(false)]).await;
+    s.save().await;
+    s.settle(connecting).await;
+    assert!(s.is_connected());
+    assert_eq!(s.remembered(), None);
+}
+
+#[tokio::test]
+async fn no_password_is_forgotten_with_the_setting_and_the_connection() {
+    for delete in [false, true] {
+        let mut s = Setup::nothing_saved();
+        s.connect(s.shop).await;
+        s.answer("").await;
+        assert_eq!(s.remembered().as_deref(), Some(""));
+        if delete {
+            s.delete().await;
+            assert_eq!(s.remembered(), None);
+            continue;
+        }
+        for save in [false, true] {
+            s.edit(&[DialogMessage::SavePassword(save)]).await;
+            s.save().await;
+            assert_eq!(s.remembered(), None);
+        }
+        s.restart();
+        s.connect(s.shop).await;
+        assert_eq!(s.asked(), Some((s.shop, "")));
+    }
+}
+
+#[tokio::test]
+async fn testing_without_a_password_says_that_there_is_none() {
+    let none = format!("{NOTHING_SAVED}; type the password to test");
+    let mut s = Setup::nothing_saved();
+    s.edit(&[DialogMessage::Test]).await;
+    assert_eq!(s.test_error(), Some(none.as_str()));
+
+    // Saving is turned on in the form, but not saved yet.
+    let mut off = s.saved();
+    off.save_password = false;
+    s.app.config.upsert(off);
+    s.edit(&[DialogMessage::SavePassword(true), DialogMessage::Test])
+        .await;
+    assert_eq!(s.test_error(), Some(none.as_str()));
+    assert_eq!(s.sent_passwords(), [""; 0]);
+
+    let typed = DialogMessage::Password("typed".into());
+    s.edit(&[typed, DialogMessage::Test]).await;
+    assert_eq!(s.test_error(), None);
+    assert_eq!(s.sent_passwords(), ["typed"]);
+}
+
+#[tokio::test]
+async fn a_new_connection_with_an_empty_field_is_asked_once() {
+    let mut s = setup();
+    let new = Action::NewConnection(DriverKind::MariaDb);
+    s.send(Message::Do(new)).await;
+    // Before it is saved, a test takes the form as it is.
+    s.send(Message::Dialog(DialogMessage::Test)).await;
+    assert_eq!(s.test_error(), None);
+    assert_eq!(s.sent_passwords(), [""]);
+    s.shop = s.app.dialog.as_ref().unwrap().cfg.id;
+    s.save().await;
+
+    s.connect(s.shop).await;
+    assert_eq!(s.asked(), Some((s.shop, "")));
+    s.answer("").await;
+    s.restart();
+    s.connect(s.shop).await;
+    assert_eq!(s.asked(), None);
+    assert!(s.is_connected());
 }

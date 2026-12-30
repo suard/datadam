@@ -1011,6 +1011,25 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_password_is_known_to_be_empty() {
+        let setup = Setup::with(&[(1, ""), (2, "two")]);
+        assert_eq!(setup.start().get(1), some(""));
+        setup.start().delete(1).unwrap();
+        assert_eq!(setup.start().get(1), Ok(None));
+
+        // Also after a loss, when the file is incomplete.
+        setup.start().set(1, "one").unwrap();
+        std::fs::write(setup.path(), "{ broken").unwrap();
+        assert_eq!(setup.start().get(1), LOST);
+        setup.start().set(1, "").unwrap();
+        assert_eq!(setup.file()["incomplete"], true);
+        assert_eq!(setup.start().get(1), some(""));
+        assert_eq!(setup.start().get(2), LOST);
+        setup.start().delete(1).unwrap();
+        assert_eq!(setup.start().get(1), Ok(None));
+    }
+
+    #[test]
     fn removing_asks_nothing() {
         let setup = Setup::with(&[(1, "one"), (2, "two")]);
         setup.keychain.put("connection-1", "old");

@@ -145,7 +145,8 @@ pub trait Connector: Send + Sync {
 /// that is there. Calls may block (and show an OS prompt), so
 /// they are made off the UI thread.
 pub trait SecretStore: Send + Sync {
-    /// The saved password, or `None` when there is none.
+    /// The saved password. An empty one means that the account is known to have
+    /// no password; `None` means that nothing is known.
     fn get(&self, id: ConnId) -> Result<Option<String>, SecretError>;
     fn set(&self, id: ConnId, password: &str) -> Result<(), SecretError>;
     /// Removes the saved password; a missing one is fine.
