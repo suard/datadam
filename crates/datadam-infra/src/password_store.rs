@@ -162,7 +162,7 @@ impl EncryptedStore {
     }
 
     /// Reads the password from the file.
-    fn from_file(&self, path: &Path, id: ConnId) -> Result<Option<String>, SecretError> {
+    fn read_entry(&self, path: &Path, id: ConnId) -> Result<Option<String>, SecretError> {
         let mut contents = password_file::read(path)?;
         loop {
             if contents == Contents::Missing && self.items.exists(KEY_ACCOUNT)? {
@@ -280,7 +280,7 @@ impl SecretStore for EncryptedStore {
             }
             return Ok(Some(password));
         }
-        self.from_file(path, id)
+        self.read_entry(path, id)
     }
 
     fn set(&self, id: ConnId, password: &str) -> Result<(), SecretError> {
@@ -953,6 +953,35 @@ mod tests {
         assert_eq!(setup.bytes(), newer);
         assert_eq!(setup.set_aside(), None);
         assert_eq!(setup.keychain.take_reads(), ["connection-2"]);
+    }
+
+    #[test]
+    fn a_newer_file_that_comes_during_the_question_is_left_alone() {
+        let setup = Setup::with(&[(1, "one")]);
+        let store = setup.start();
+        setup.keychain.hold(KEY_ACCOUNT);
+        let newer = br#"{"version":2}"#;
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| store.set(1, "typed"));
+            setup.keychain.wait_for_question(KEY_ACCOUNT);
+            std::fs::write(setup.path(), newer).unwrap();
+            setup.keychain.release();
+            assert!(request.join().unwrap().is_err());
+        });
+        assert_eq!(setup.bytes(), newer);
+        assert_eq!(setup.set_aside(), None);
+    }
+
+    #[test]
+    fn the_check_sees_a_password_that_is_not_in_the_file() {
+        let setup = Setup::with(&[(1, "one")]);
+        let key = Key::parse(&setup.key()).unwrap();
+        let check = |id, password| check(&setup.path(), &key, id, password);
+        assert_eq!(check(1, "one"), Ok(()));
+        assert!(check(1, "other").is_err());
+        assert!(check(2, "one").is_err());
+        std::fs::remove_file(setup.path()).unwrap();
+        assert!(check(1, "one").is_err());
     }
 
     #[test]

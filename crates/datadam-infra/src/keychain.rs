@@ -1,6 +1,8 @@
-//! Connection passwords in the operating system's credential store: the
-//! Keychain on macOS, Credential Manager on Windows and the Secret Service
-//! (GNOME Keyring, KWallet, KeePassXC) on Linux.
+//! Connection passwords in the operating system's credential store:
+//! Credential Manager on Windows and the Secret Service (GNOME Keyring,
+//! KWallet, KeePassXC) on Linux. It also works with the Keychain on macOS,
+//! where Datadam used it until version 0.3.0; now that is
+//! [`crate::password_store`].
 //!
 //! All calls block (and on macOS may show an access prompt), so they run on a
 //! worker thread, never on the UI thread.
@@ -34,6 +36,12 @@ fn describe(e: Error) -> SecretError {
 
 /// The OS keychain as a [`SecretStore`].
 pub struct KeyringStore;
+
+impl KeyringStore {
+    pub fn system() -> Self {
+        Self
+    }
+}
 
 impl SecretStore for KeyringStore {
     fn get(&self, id: ConnId) -> Result<Option<String>, SecretError> {

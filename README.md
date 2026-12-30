@@ -38,10 +38,11 @@ version of Datadam, and nothing about your databases.
 - Help > Update automatically (off by default) downloads a new version as soon as a check finds one, and
   installs it when you quit, or at the next start. It needs Check automatically to work by itself. It
   never closes Datadam while you work.
-- **After an update macOS may ask for your keychain password again**, once for each saved
-  password: Datadam has no Apple Developer ID, so macOS sees every version as another program.
-  Choose *Always Allow*; that lasts until the next update. macOS may also ask again whether
-  Datadam may use the local network.
+- **After an update macOS may ask for your keychain password once**: Datadam has no Apple Developer
+  ID, so macOS sees every version as another program. Choose *Always Allow*; that lasts until the
+  next update. With *Allow* it asks again at the next start. A password that was saved with version
+  0.3.0 or older asks once more, when you first use it. macOS may also ask again whether Datadam may
+  use the local network.
 - If macOS stops the update, allow Datadam under System Settings > Privacy & Security >
   App Management.
 - If Datadam says that you may not change the folder it is in, you cannot update it there. Ask an
@@ -72,11 +73,12 @@ page, put it in Applications, and do step 3 as well.
 
 - **Manage connections**: create, edit, test and delete them (MySQL, MariaDB or PostgreSQL,
   optional TLS).
-- **Passwords in the system keychain**: macOS Keychain, Windows Credential Manager, or the
-  Secret Service on Linux (GNOME Keyring, KWallet, KeePassXC). They are never written to the
-  config file. Without a keychain (e.g. over SSH or on a bare window manager) Datadam asks for
-  the password when connecting and keeps it for the session only. Untick "Save password" to
-  be asked every time.
+- **Passwords kept safe by the system keychain**: Windows Credential Manager, or the Secret Service
+  on Linux (GNOME Keyring, KWallet, KeePassXC). On macOS they are encrypted in `passwords.json`, next
+  to `connections.json`, and the key is in the Keychain. They are never in a file in
+  readable form. Without a keychain (e.g. over SSH or on a bare window manager) Datadam asks for the
+  password when connecting and keeps it for the session only. Untick "Save password" to be asked
+  every time.
   The connections themselves are in `connections.json`: in
   `~/Library/Application Support/dev.datadam.datadam/` on macOS and `~/.config/datadam/` on Linux; on
   Windows in the default config directory.
@@ -349,7 +351,8 @@ crates/
 │       └── testing.rs   in-memory fakes of the ports (feature test-support)
 ├── datadam-mysql/       Database + Connector for MySQL/MariaDB (mysql_async)
 ├── datadam-postgres/    Database + Connector for PostgreSQL (tokio-postgres)
-├── datadam-infra/       SecretStore (OS keychain), ConfigStore and SettingsStore (JSON files),
+├── datadam-infra/       SecretStore (OS keychain, and on macOS a file
+│                        of encrypted passwords), ConfigStore and SettingsStore (JSON files),
 │                        ReleaseSource and Installer (updating)
 ├── datadam-release/     makes the files of a release; never shipped
 └── datadam/             the iced app

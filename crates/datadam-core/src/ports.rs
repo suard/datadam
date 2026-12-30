@@ -141,7 +141,8 @@ pub trait Connector: Send + Sync {
     async fn connect(&self, cfg: &ConnectionConfig) -> Result<Arc<dyn Database>, DbError>;
 }
 
-/// Where saved passwords live. Calls may block (and show an OS prompt), so
+/// Where saved passwords live: in the OS keychain, or encrypted with a key
+/// that is there. Calls may block (and show an OS prompt), so
 /// they are made off the UI thread.
 pub trait SecretStore: Send + Sync {
     /// The saved password, or `None` when there is none.

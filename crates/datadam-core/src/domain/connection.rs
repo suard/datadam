@@ -88,7 +88,7 @@ pub struct ConnectionConfig {
     pub port: u16,
     pub user: String,
     /// The password typed this session. Never written to the config file;
-    /// saved passwords are in the OS keychain.
+    /// saved passwords are in the [`crate::ports::SecretStore`].
     #[serde(skip)]
     pub password: String,
     /// Keep the password in the OS keychain; when off, it is asked on connect.

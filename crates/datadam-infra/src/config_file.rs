@@ -1,5 +1,6 @@
 //! Saved connections as JSON in the OS config directory. Passwords are not
-//! in it: they live in the OS keychain (see [`crate::keychain`]).
+//! in it: they live in the OS keychain (see [`crate::keychain`]), or on macOS
+//! encrypted in a file of their own (see [`crate::password_store`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

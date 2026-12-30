@@ -11,9 +11,9 @@ add a crate, a dependency or a new kind of I/O.
 - `datadam-core`: domain types, use cases and ports. No UI, no driver, no I/O.
 - `datadam-mysql`: `Database` and `Connector` for MySQL and MariaDB.
 - `datadam-postgres`: `Database` and `Connector` for PostgreSQL.
-- `datadam-infra`: `SecretStore` (OS keychain), `ConfigStore` and
-  `SettingsStore` (JSON files), and `ReleaseSource` and `Installer` (updating
-  Datadam itself).
+- `datadam-infra`: `SecretStore` (OS keychain, and on macOS a file of
+  encrypted passwords), `ConfigStore` and `SettingsStore` (JSON files), and
+  `ReleaseSource` and `Installer` (updating Datadam itself).
 - `datadam-release`: the tool that builds and signs a release, for CI and
   developers. Never part of what users get.
 - `datadam`: the iced app. It owns the UI state and wires the adapters in
@@ -83,8 +83,9 @@ first, and an update to this file.
 - Use cases and domain: unit tests in `datadam-core`, using the in-memory fakes
   in `testing.rs` (`test-support` feature for other crates).
 - Adapters: tests in their own crate. Those that need a database server or the real keychain are skipped
-  unless their environment variables are set (see the README). Those for updating always run, with a
-  local server and temporary folders, and never use the internet. Only the one that starts an app needs
+  unless their environment variables are set (see the README). The macOS keychain calls are tested on a
+  temporary keychain. Those for updating always run, with a local server and temporary folders, and
+  never use the internet. Only the one that starts an app needs
   `DATADAM_TEST_UPDATE`.
 - A whole update with the real app: `update_end_to_end` in `datadam-release`, skipped unless
   `DATADAM_TEST_UPDATE` is set.
