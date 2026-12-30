@@ -10,6 +10,7 @@ use crate::app::{Action, GridScroll, Menu, Message, Sort, grid_body_id, grid_hea
 use crate::ui::navigator::tip;
 use crate::ui::sort_icon::sort_button;
 use crate::ui::style;
+use crate::ui::text_width::{text_width, width_within};
 use crate::worker::TabId;
 use datadam_core::domain::export::Block;
 use datadam_core::domain::fk::ColumnLink;
@@ -32,6 +33,12 @@ const MAX_COL_WIDTH: f32 = 360.0;
 /// Rows drawn above and below the visible area, so fast scrolling looks smooth.
 const OVERSCAN: usize = 10;
 const MAX_INLINE_CHARS: usize = 200;
+/// Left and right of what is in a cell.
+const CELL_PADDING: f32 = 6.0;
+/// Shows the row that a foreign key value refers to.
+const LINK: &str = "↗";
+/// Between a value and its [`LINK`].
+const LINK_GAP: f32 = 4.0;
 
 #[allow(clippy::too_many_arguments)]
 pub fn result_grid<'a>(
@@ -190,7 +197,7 @@ fn grid_cell(content: Element<'_, Message>, width: f32) -> Element<'_, Message> 
     container(content)
         .width(Length::Fixed(width))
         .height(ROW_HEIGHT)
-        .padding([3, 6])
+        .padding([3.0, CELL_PADDING])
         .clip(true)
         .into()
 }
@@ -257,20 +264,20 @@ fn cell_view(
         None => (line.to_string(), false),
     };
     let (content, cut) = cell_text(cell, TEXT_SIZE, font, shorten);
-    let long = match cell {
-        Cell::Text(s) => cut || s.chars().count() > 40,
+    let linked = linked && matches!(cell, Cell::Text(_));
+    let hidden = match cell {
+        Cell::Text(s) => cut || !fits(s, width, font, linked),
         Cell::Null | Cell::Binary { .. } => cut,
     };
-    let hover = long.then(|| hover_text(cell));
-    // A foreign key value gets a ↗ that shows the row it refers to.
-    let content = if linked && matches!(cell, Cell::Text(_)) {
+    let hover = hidden.then(|| hover_text(cell));
+    let content = if linked {
         row![
             container(content).width(Fill).clip(true),
-            mouse_area(text("↗").size(TEXT_SIZE).style(style::accent_text))
+            mouse_area(text(LINK).size(TEXT_SIZE).style(style::accent_text))
                 .on_press(Message::PeekCell { tab, row, col })
                 .interaction(mouse::Interaction::Pointer),
         ]
-        .spacing(4)
+        .spacing(LINK_GAP)
         .into()
     } else {
         content
@@ -292,6 +299,15 @@ fn cell_view(
         Some(full) => tooltip(cell, tip(full), tooltip::Position::FollowCursor).into(),
         None => cell.into(),
     }
+}
+
+/// Whether all of a value on one line can be seen in a cell of this width.
+fn fits(value: &str, width: f32, font: Font, linked: bool) -> bool {
+    let mut room = width - 2.0 * CELL_PADDING;
+    if linked {
+        room -= LINK_GAP + text_width(LINK, TEXT_SIZE, style::SANS);
+    }
+    width_within(value, room, TEXT_SIZE, font) <= room
 }
 
 /// Column widths estimated from the header and the first rows, for a grid in
