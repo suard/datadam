@@ -161,6 +161,10 @@ pub enum Message {
     /// Follows the foreign key in column `n` of the row shown in the peek.
     PeekFollow(usize),
     PeekBack,
+    /// The back or forward button of the mouse.
+    Navigate {
+        forward: bool,
+    },
     PeekClose,
     /// Opens the peeked row's table, filtered on that row.
     PeekOpenTable,

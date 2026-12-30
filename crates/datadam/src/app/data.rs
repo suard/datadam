@@ -131,6 +131,7 @@ impl App {
                 database,
                 table,
                 filter: filter.unwrap_or_default(),
+                loaded_filter: String::new(),
                 order_by: String::new(),
                 sort: None,
                 limit: DEFAULT_DATA_LIMIT.to_string(),
