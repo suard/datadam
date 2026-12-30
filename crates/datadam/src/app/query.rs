@@ -55,6 +55,22 @@ pub enum NotAgain {
     InTransaction,
 }
 
+impl NotAgain {
+    /// Goes on after "There are more, but".
+    pub(super) fn to_get_them(self) -> &'static str {
+        match self {
+            Self::InTransaction => "commit or roll back first",
+            Self::NotConnected => "connect first",
+            Self::OtherSettings => {
+                "run the query again first: the connection has other settings now"
+            }
+            Self::NothingRan | Self::Busy | Self::OnlyOnce => {
+                "the query can't run again to get them"
+            }
+        }
+    }
+}
+
 const SESSION_CLOSED: &str = "The session that these rows came from was closed, so nothing was \
                               loaded. Run the query again.";
 
@@ -730,5 +746,35 @@ mod tests {
         let _ = app.update(done(tab, Ok(vec![set(5)])));
         let _ = app.update(Message::OpenExport(tab));
         assert!(!app.export_dialog.as_ref().unwrap().whole);
+    }
+
+    #[test]
+    fn a_copy_of_all_rows_says_why_it_has_only_those_loaded() {
+        let sql = "SELECT id FROM groot";
+        let (mut app, tab) = first_rows_of(DriverKind::MariaDb, None, sql);
+        assert_eq!(app.only_loaded(tab), None, "it runs again for them");
+        let set_open = |app: &mut App, open| {
+            if let Some(TabKind::Sql(s)) = app.tab_mut(tab).map(|t| &mut t.kind) {
+                s.tx.open = open;
+            }
+        };
+        set_open(&mut app, true);
+        let why = app.only_loaded(tab).expect("a reason");
+        assert_eq!(why, "There are more, but commit or roll back first.");
+        set_open(&mut app, false);
+
+        // The server refuses the second run: the next copy has what is loaded.
+        let _ = app.update(Message::CopyResult(tab));
+        assert!(matches!(query(&app).doing, Doing::Export(_)));
+        let _ = app.update(Message::Worker(Response::Exported {
+            tab,
+            sql: sql.into(),
+            result: Err("it changes something".into()),
+            lost_session: false,
+            in_transaction: None,
+        }));
+        assert_eq!(app.toasts.last().unwrap().title, "Copy failed");
+        let why = app.only_loaded(tab).expect("a reason");
+        assert!(why.contains("can't run again"), "{why}");
     }
 }
