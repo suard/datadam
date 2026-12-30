@@ -523,16 +523,11 @@ async fn session_database(
             Ok(database) => SessionDatabase::In(database),
             Err(_) => SessionDatabase::Unknown,
         },
-        Some(chosen) => {
-            let statements = sql::split_statements(dialect, sql);
-            let mut statements = statements.into_iter().map(|range| &sql[range]);
-            if ok && !statements.any(sql::may_change_database) {
-                SessionDatabase::In(Some(chosen.into()))
-            } else {
-                // A run that failed may not even have come there.
-                SessionDatabase::Unknown
-            }
+        Some(chosen) if ok && !sql::may_change_database(sql) => {
+            SessionDatabase::In(Some(chosen.into()))
         }
+        // A run that failed may not even have come there.
+        Some(_) => SessionDatabase::Unknown,
     })
 }
 
