@@ -93,7 +93,7 @@ use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
 
 pub use clause::{Clause, ClauseEdit, ClauseText};
-pub use completion::{CompletionMessage, OpenCompletion};
+pub use completion::{CompletionMessage, OpenCompletion, TypedIn};
 pub use connections::password_prompt_id;
 pub use data::{loaded_before, outdated_reason};
 pub use grid::{grid_body_id, grid_header_id};
@@ -184,7 +184,7 @@ pub struct App {
     /// The suggestions at the caret of the SQL editor.
     pub completion: Option<OpenCompletion>,
     /// The word (its tab and where it starts) for which they were closed.
-    dismissed: Option<(TabId, usize)>,
+    dismissed: Option<(TypedIn, usize)>,
     /// How often each suggestion was inserted.
     inserted: HashMap<String, u32>,
     /// Number of the last copy: one that is ready after a newer one was asked
@@ -459,7 +459,7 @@ impl App {
             Message::Select(node) => self.on_select(node),
             Message::Editor(tab, action) => self.editor_action(tab, action),
             Message::UndoEdit { tab, redo } => self.undo_edit(tab, redo),
-            Message::Completion(tab, msg) => self.completion_message(tab, msg),
+            Message::Completion(at, msg) => self.completion_message(at, msg),
             Message::Ddl(tab, action) => self.ddl_action(tab, action),
             Message::Run { tab, script } => self.run_sql(tab, script),
             Message::RunActive { script } => match self.active_tab {

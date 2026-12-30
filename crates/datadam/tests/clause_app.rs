@@ -7,7 +7,10 @@ use std::sync::Arc;
 use datadam::app::{Action, ActivePane, App, Clause, ClauseEdit, DataTab, Message, TabKind};
 use datadam::ui::clause_input::clause_id;
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet, ServerInfo};
+use datadam_core::domain::{
+    Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet, Schema, ServerInfo, TableColumn,
+    TableInfo, TableKind,
+};
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers, key};
 use iced::widget::text_editor::{Action as Edits, Edit};
@@ -327,14 +330,14 @@ fn tab(window: &mut Window, shift: bool) {
 fn tab_goes_through_the_fields_and_then_to_the_rows() {
     let mut window = window();
     window.click("WHERE");
-    write(&mut window, "a");
+    write(&mut window, "1");
     tab(&mut window, false);
-    write(&mut window, "b");
+    write(&mut window, "2");
     tab(&mut window, false);
     write(&mut window, "5");
     let limit = |window: &Window| data(window).limit.clone();
-    assert_eq!(filter(&window), "a");
-    assert_eq!(data(&window).order_by.text(), "b");
+    assert_eq!(filter(&window), "1");
+    assert_eq!(data(&window).order_by.text(), "2");
     assert_eq!(limit(&window), "2005");
 
     tab(&mut window, false);
@@ -350,24 +353,190 @@ fn shift_tab_goes_back_through_the_fields() {
     let mut window = window();
     window.click("ORDER BY");
     tab(&mut window, true);
-    write(&mut window, "a");
-    assert_eq!(filter(&window), "a");
+    write(&mut window, "1");
+    assert_eq!(filter(&window), "1");
     assert_eq!(data(&window).order_by.text(), "");
     tab(&mut window, true);
     assert_eq!(window.app.active_pane(), ActivePane::Navigator);
-    write(&mut window, "b");
-    assert_eq!(filter(&window), "a");
+    write(&mut window, "2");
+    assert_eq!(filter(&window), "1");
 }
 
 #[test]
 fn up_and_down_are_left_to_the_app() {
     let mut window = window();
     window.click("WHERE");
-    write(&mut window, "id");
+    write(&mut window, "12");
     let sent = window.sent.len();
     window.key(Named::ArrowUp);
     window.key(Named::ArrowDown);
     window.key(Named::Tab);
     assert_eq!(window.sent.len(), sent);
     assert_eq!(caret(&window), 2);
+}
+
+/// The names in the database arrive.
+fn names(window: &mut Window) {
+    let conn = window.app.tab(window.app.active_tab.unwrap()).unwrap().conn;
+    let round = window.app.conns[&conn].round;
+    let table = |name: &str| TableInfo {
+        name: name.into(),
+        kind: TableKind::Table,
+        engine: None,
+        rows_estimate: None,
+        comment: String::new(),
+    };
+    let column = |table: &str, name: &str| TableColumn {
+        table: table.into(),
+        name: name.into(),
+        column_type: "int".into(),
+        nullable: false,
+        primary: name == "id",
+        comment: String::new(),
+    };
+    let schema = Schema::new(
+        vec![table("orders"), table("customers")],
+        vec![
+            column("orders", "id"),
+            column("orders", "status"),
+            column("orders", "state"),
+            column("orders", "order"),
+            column("customers", "street"),
+        ],
+        Vec::new(),
+    );
+    let _ = window.app.update(Message::Worker(Response::SchemaLoaded {
+        conn,
+        round,
+        database: "shop".into(),
+        result: Ok(Arc::new(schema)),
+    }));
+}
+
+fn suggested(window: &Window) -> Vec<String> {
+    let list = window.app.completion.as_ref();
+    let items = list.map_or(&[][..], |c| &c.found.items);
+    items.iter().map(|s| s.label.clone()).collect()
+}
+
+#[test]
+fn the_names_load_once_someone_uses_a_field() {
+    let mut window = window();
+    let conn = window.app.tab(window.app.active_tab.unwrap()).unwrap().conn;
+    assert!(!window.app.conns[&conn].schemas.is_loading("shop"));
+    window.click("WHERE");
+    assert!(window.app.conns[&conn].schemas.is_loading("shop"));
+    write(&mut window, "st");
+    assert!(window.app.completion.as_ref().unwrap().loading);
+    names(&mut window);
+    assert!(suggested(&window).contains(&"status".to_string()));
+}
+
+#[test]
+fn enter_inserts_a_suggestion_and_then_loads_the_rows() {
+    let mut window = window();
+    window.click("WHERE");
+    names(&mut window);
+    write(&mut window, "id = 1 AND stat");
+    let found = suggested(&window);
+    assert!(found.contains(&"status".to_string()), "{found:?}");
+    assert!(!found.contains(&"street".to_string()), "of another table");
+    while window
+        .app
+        .completion
+        .as_ref()
+        .is_some_and(|c| c.found.items[c.chosen].label != "status")
+    {
+        window.key(Named::ArrowDown);
+    }
+    window.key(Named::Enter);
+    assert_eq!(filter(&window), "id = 1 AND status");
+    assert!(!data(&window).query.running);
+    write(&mut window, " = 2");
+    assert_eq!(filter(&window), "id = 1 AND status = 2");
+    window.key(Named::Enter);
+    assert!(data(&window).query.running);
+
+    load(&mut window);
+    // Three words, and then the suggestion as a whole.
+    for _ in 0..4 {
+        command(&mut window, "z", key::Code::KeyZ, Modifiers::empty());
+    }
+    assert_eq!(filter(&window), "id = 1 AND stat");
+}
+
+#[test]
+fn order_by_has_its_own_list_and_the_quotes_of_the_dialect() {
+    for (driver, quoted) in [
+        (DriverKind::MySql, "`order`"),
+        (DriverKind::Postgres, "\"order\""),
+    ] {
+        let mut window = window_on(driver);
+        let tab = window.app.active_tab.unwrap();
+        let _ = window.app.update(Message::SortColumn(tab, 0));
+        load(&mut window);
+        window.click("ORDER BY");
+        names(&mut window);
+        command(&mut window, "a", key::Code::KeyA, Modifiers::empty());
+        write(&mut window, "orde");
+        window.key(Named::Tab);
+        assert_eq!(data(&window).order_by.text(), quoted);
+        assert!(data(&window).sort.is_none());
+        assert_eq!(filter(&window), "");
+    }
+}
+
+#[test]
+fn the_list_goes_with_escape_and_with_the_focus() {
+    let mut window = window();
+    window.click("WHERE");
+    names(&mut window);
+    write(&mut window, "st");
+    assert!(!suggested(&window).is_empty());
+    window.key(Named::Escape);
+    let _ = window.app.update(Message::Escape);
+    assert!(window.app.completion.is_none());
+    write(&mut window, "a");
+    assert_eq!(filter(&window), "sta", "still has the focus");
+    write(&mut window, " = st");
+    assert!(!suggested(&window).is_empty());
+    tab_away(&mut window);
+    assert!(window.app.completion.is_none());
+    write(&mut window, "st");
+    let list = window.app.completion.as_ref().expect("a list");
+    assert_eq!(list.at.clause, Some(Clause::OrderBy));
+    window.click("WHERE");
+    assert!(window.app.completion.is_none());
+}
+
+/// Shift+Tab is never for the list; from `WHERE` this goes on.
+fn tab_away(window: &mut Window) {
+    block_on(window.update(Message::NavKey {
+        key: Named::Tab,
+        shift: false,
+    }));
+}
+
+#[test]
+fn the_list_is_under_the_caret_and_a_click_inserts() {
+    let mut window = window();
+    window.click("WHERE");
+    names(&mut window);
+    paste(&mut window, Clause::Where, LONG);
+    write(&mut window, " AND statu");
+    // One frame for where the caret is.
+    window.pixels(&Theme::Dark, 1.0);
+    let field = editor(&mut window, Clause::Where);
+    if let Ok(dir) = std::env::var("DATADAM_PICTURES") {
+        for (theme, mode) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
+            let pixels = window.pixels(&theme, 2.0);
+            std::fs::write(format!("{dir}/clause-{mode}.rgba"), pixels.raw()).unwrap();
+        }
+    }
+    let end = field_end(&mut window, Clause::Where);
+    let y = field.y + field.height + 4.0 + 1.0 + 4.0 + 13.0;
+    window.click_at(Point::new(end - 20.0, y));
+    assert_eq!(filter(&window), format!("{LONG} AND status"));
+    write(&mut window, "!");
+    assert!(filter(&window).ends_with("status!"), "still has the focus");
 }

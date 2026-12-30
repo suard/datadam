@@ -158,6 +158,7 @@ impl App {
         field: Option<usize>,
         back: bool,
     ) -> Task<Message> {
+        self.completion = None;
         let Some(field) = field else {
             return self.move_pane(back);
         };

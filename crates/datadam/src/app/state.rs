@@ -408,6 +408,33 @@ pub struct DataTab {
 }
 
 impl DataTab {
+    pub fn clause(&self, clause: Clause) -> &ClauseText {
+        match clause {
+            Clause::Where => &self.filter,
+            Clause::OrderBy => &self.order_by,
+        }
+    }
+
+    /// Changes the text of a field. Another order than that of the header that
+    /// was clicked takes its arrow away.
+    pub(super) fn change<T>(
+        &mut self,
+        clause: Clause,
+        change: impl FnOnce(&mut ClauseText) -> T,
+    ) -> T {
+        match clause {
+            Clause::Where => change(&mut self.filter),
+            Clause::OrderBy => {
+                let before = self.order_by.text();
+                let result = change(&mut self.order_by);
+                if self.order_by.text() != before {
+                    self.sort = None;
+                }
+                result
+            }
+        }
+    }
+
     /// Whether what the tab shows, or waits for, is from before the settings
     /// that have this number: it can be from another server.
     pub(super) fn is_outdated(&self, settings: u64) -> bool {

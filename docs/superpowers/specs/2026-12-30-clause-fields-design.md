@@ -19,7 +19,12 @@ work like the one in PhpStorm: the keyword is in the field, and what you type is
   comment is refused, because on one line the comment would swallow what follows.
 - Undo and redo work as in the SQL editor.
 
-Not included: suggestions while typing, filter and sort icons, and history menus.
+- Tab and Shift+Tab go through the two fields and Limit, then to the rows or the navigator.
+- Suggestions as in the SQL editor, added later the same day: the core reads the text as a part of
+  `SELECT * FROM <table>`, so it knows the columns. Words that start another clause, such as `LIMIT`,
+  are not suggested, except in a subquery. The names load once someone uses a field.
+
+Not included: filter and sort icons, and history menus.
 
 ## Approaches
 

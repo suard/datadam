@@ -1,6 +1,7 @@
 //! The text of a `WHERE` or `ORDER BY` field: one line in a text editor, for
 //! the colours, with undo and redo.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use iced::advanced::text::editor::Position;
@@ -9,11 +10,7 @@ use iced::widget::text_editor::{Action, Content, Edit};
 use super::edit_history::EditHistory;
 use datadam_core::domain::{Dialect, sql};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Clause {
-    Where,
-    OrderBy,
-}
+pub use datadam_core::usecase::complete::TableClause as Clause;
 
 #[derive(Clone, Debug)]
 pub enum ClauseEdit {
@@ -42,6 +39,16 @@ impl ClauseText {
     /// it there, as a part of a value.
     pub fn text(&self) -> String {
         self.content.text()
+    }
+
+    /// Where the caret is in [`Self::text`], in bytes.
+    pub(super) fn caret(&self) -> usize {
+        super::query::cursor_offset(&self.content)
+    }
+
+    /// Puts a suggestion in the place of the word it is for.
+    pub(super) fn insert(&mut self, word: Range<usize>, with: &str, caret: usize) {
+        self.history.insert(&mut self.content, word, with, caret);
     }
 
     /// Puts another text in its place, as one step that can be undone.

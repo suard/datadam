@@ -420,7 +420,10 @@ fn the_wheel_scrolls_the_list_and_not_the_editor() {
     let list = desk.window.app.completion.as_ref().expect("still open");
     assert_eq!((list.top, list.chosen), (2.0, 0));
     let up = CompletionMessage::Scroll(mouse::ScrollDelta::Pixels { x: 0.0, y: 900.0 });
-    let _ = desk.window.app.update(Message::Completion(desk.tab, up));
+    let _ = desk
+        .window
+        .app
+        .update(Message::Completion(desk.tab.into(), up));
     assert_eq!(desk.window.app.completion.as_ref().unwrap().top, 0.0);
 }
 

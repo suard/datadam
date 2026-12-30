@@ -1,6 +1,7 @@
 //! The data viewer: filter, order and limit, and editing, adding and deleting
 //! rows.
 
+use super::completion::Typed;
 use super::*;
 
 /// Says that what is shown can be from another server than the connection
@@ -31,17 +32,15 @@ impl App {
         else {
             return Task::none();
         };
-        let done = match clause {
-            Clause::Where => d.filter.edit(dialect, edit),
-            Clause::OrderBy => {
-                let before = d.order_by.text();
-                let done = d.order_by.edit(dialect, edit);
-                if d.order_by.text() != before {
-                    d.sort = None;
-                }
-                done
-            }
+        let typed = match &edit {
+            ClauseEdit::Do(action) => Typed::by(action),
+            ClauseEdit::Undo | ClauseEdit::Redo => Typed::Other,
         };
+        let done = d.change(clause, |text| text.edit(dialect, edit));
+        // Before the first letter, so that the names are there by then.
+        self.load_names(tab);
+        let clause = Some(clause);
+        self.follow_typing(TypedIn { tab, clause }, typed);
         if !done {
             self.toast(
                 ToastKind::Error,
@@ -229,6 +228,9 @@ impl App {
             limit: parse_limit(&d.limit, DEFAULT_DATA_LIMIT),
             mode,
         };
+        if self.completion.as_ref().is_some_and(|c| c.at.tab == tab) {
+            self.completion = None;
+        }
         for request in structure.into_iter().chain([rows]) {
             self.dispatch(conn, request);
         }

@@ -10,10 +10,10 @@ use iced::widget::text_editor::{self, Binding, Content, KeyPress};
 use iced::widget::{Id, text, text_input};
 use iced::{Color, Element, Event, Length, Pixels, Point, Rectangle, Size, Vector, window};
 
-use crate::app::{Clause, ClauseEdit, ClauseText, Message};
+use crate::app::{App, Clause, ClauseEdit, DataTab, Message, OpenCompletion, TypedIn};
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::style;
-use crate::ui::tabs::undo_key;
+use crate::ui::tabs::{completion_key, undo_key, with_suggestions};
 use crate::ui::text_width::text_width;
 use crate::worker::TabId;
 use datadam_core::domain::Dialect;
@@ -36,17 +36,24 @@ pub fn clause_id(tab: TabId, clause: Clause) -> Id {
 
 /// The field for `clause`. Enter sends `submit`.
 pub fn clause_input<'a>(
+    app: &'a App,
     tab: TabId,
     clause: Clause,
-    value: &'a ClauseText,
-    dialect: Dialect,
+    data: &'a DataTab,
     submit: Message,
 ) -> Element<'a, Message> {
-    let (keyword, portion, min_width) = match clause {
-        Clause::Where => ("WHERE", 3, 220.0),
-        Clause::OrderBy => ("ORDER BY", 2, 180.0),
+    let (portion, min_width) = match clause {
+        Clause::Where => (3, 220.0),
+        Clause::OrderBy => (2, 180.0),
     };
-    let content = value.content();
+    let keyword = clause.keyword();
+    let dialect = app.tab(tab).map_or(Dialect::MySql, |t| app.dialect(t.conn));
+    let at = TypedIn {
+        tab,
+        clause: Some(clause),
+    };
+    let list = app.completion.as_ref().filter(|c| c.at == at);
+    let content = data.clause(clause).content();
     let empty = content.is_empty();
     let edit = move |edit| Message::Clause { tab, clause, edit };
     let keyword_text = text(keyword)
@@ -65,7 +72,7 @@ pub fn clause_input<'a>(
     let editor = iced::widget::text_editor(content)
         .id(clause_id(tab, clause))
         .on_action(move |action| edit(ClauseEdit::Do(action)))
-        .key_binding(move |press| binding(press, &submit, edit))
+        .key_binding(move |press| binding(at, list, press, &submit, edit))
         .font(style::MONO)
         .size(SIZE)
         .padding(0)
@@ -77,16 +84,19 @@ pub fn clause_input<'a>(
             border: iced::Border::default(),
             ..text_editor::default(theme, status)
         });
-    Element::new(ClauseInput {
+    let field = Element::new(ClauseInput {
         children: [keyword_text.into(), editor.into()],
         content,
         keyword_width: text_width(keyword, SIZE, style::MONO) + text_width(" ", SIZE, style::MONO),
         portion,
         min_width,
-    })
+    });
+    with_suggestions(field, list, app.motion)
 }
 
 fn binding(
+    at: TypedIn,
+    list: Option<&OpenCompletion>,
     press: KeyPress,
     submit: &Message,
     edit: impl Fn(ClauseEdit) -> Message,
@@ -94,6 +104,9 @@ fn binding(
     // iced asks for every key press, also while the editor has no focus.
     if !matches!(press.status, text_editor::Status::Focused { .. }) {
         return None;
+    }
+    if let Some(message) = completion_key(list, &press) {
+        return Some(Binding::Custom(Message::Completion(at, message)));
     }
     if let Some(redo) = undo_key(&press) {
         let step = if redo {
@@ -105,6 +118,8 @@ fn binding(
     }
     match press.key {
         Key::Named(key::Named::Enter) => Some(Binding::Custom(submit.clone())),
+        // The app closes the list; the field would lose its focus.
+        Key::Named(key::Named::Escape) if list.is_some() => None,
         // There is no other line; the app moves the selected cell.
         Key::Named(key::Named::ArrowUp | key::Named::ArrowDown) => None,
         _ => Binding::from_key_press(press),

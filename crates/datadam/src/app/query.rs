@@ -45,7 +45,7 @@ impl App {
         {
             let typed = Typed::by(&action);
             s.history.perform(&mut s.editor, action);
-            self.follow_typing(tab, typed);
+            self.follow_typing(tab.into(), typed);
         }
         Task::none()
     }
