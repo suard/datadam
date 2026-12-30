@@ -4,10 +4,16 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
-## Unreleased
+## 0.3.0
 
-- Right-click a row in the data viewer and choose Show relations to see it in one picture with the rows it refers to and the rows that refer to it.
-- Click a row or a line in that picture to look further. Arrow keys and Enter work too.
+See how a row hangs together with rows in other tables, in one picture.
+
+- Right-click a row in a table and choose Show relations. It opens in its own tab.
+- On the left are the rows it refers to, on the right the rows that refer to it.
+- Click a row or a line to look further, and click again to fold it in. The arrow keys and Enter work too.
+- Open table goes to that row in its own table. Right-click a value to copy it.
+- A slow table does not hold up the rest: its lookup stops after 10 seconds, and you can try again.
+- Foreign keys of an old server no longer stay behind when you disconnect while they are loading.
 
 ## 0.2.1
 
