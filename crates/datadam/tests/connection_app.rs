@@ -965,6 +965,40 @@ async fn a_loss_with_older_settings_asks_only_at_the_next_connect() {
     assert!(!s.shows(SAVED));
 }
 
+/// What the user typed as the password would go to the other server, and so
+/// would the SQL that was still waiting for the one before it.
+#[tokio::test]
+async fn waiting_sql_does_not_run_on_another_server_after_a_refusal() {
+    let locked = SecretError::Unavailable("locked".into());
+    for error in [refused(), locked] {
+        let mut s = setup();
+        s.edit(&[DialogMessage::Host("test.example.com".into())])
+            .await;
+        s.save().await;
+        s.reading_fails(Some(error));
+        let (tab, connecting) = run_while_connecting(&mut s, UPDATE);
+        s.edit(&[
+            DialogMessage::Host("production.example.com".into()),
+            DialogMessage::Mode(ConnectionMode::Cautious),
+        ])
+        .await;
+        s.save().await;
+        s.settle(connecting).await;
+        s.answer("typed").await;
+        assert!(s.database.executed.lock().unwrap().is_empty());
+        assert_eq!(s.query_error(tab), Some(CHANGED));
+        assert!(!s.is_connected());
+
+        // The next connect asks, for the server that is saved now.
+        s.connect(s.shop).await;
+        assert_eq!(s.asked(), Some((s.shop, "")));
+        s.answer("typed").await;
+        assert!(s.is_connected() && !s.sent(UPDATE));
+        let connects = s.connector.connects.lock().unwrap();
+        assert_eq!(connects.last().unwrap().host, "production.example.com");
+    }
+}
+
 /// Disconnect does not stop a connect, so there can be a newer one already.
 #[tokio::test]
 async fn a_late_loss_leaves_the_newer_connection_alone() {
