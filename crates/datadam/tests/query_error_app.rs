@@ -10,10 +10,10 @@ use window::Window;
 const SQL: &str = "SELECT * FROM item WHERE YEAR(item.created) == YEAR(NOW())";
 
 /// An SQL tab whose run of `sql` ended with this error.
-fn failed(sql: &str, e: ServerError) -> Window {
+fn failed(driver: DriverKind, sql: &str, e: ServerError) -> Window {
     let mut app = App::new(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut cfg = ConnectionConfig::new(DriverKind::MySql);
+    let mut cfg = ConnectionConfig::new(driver);
     cfg.name = "Shop".into();
     let conn = cfg.id;
     app.config.upsert(cfg);
@@ -46,7 +46,7 @@ fn syntax_error() -> ServerError {
 
 #[test]
 fn a_syntax_error_shows_the_mistake_and_a_tip() {
-    let window = failed(SQL, syntax_error());
+    let window = failed(DriverKind::MySql, SQL, syntax_error());
     for label in [
         "Syntax error",
         "Error 1064",
@@ -64,7 +64,7 @@ fn a_syntax_error_shows_the_mistake_and_a_tip() {
 
 #[test]
 fn copy_gives_all_that_the_server_said() {
-    let mut window = failed(SQL, syntax_error());
+    let mut window = failed(DriverKind::MySql, SQL, syntax_error());
     window.click("Copy");
     let copied = window.sent.iter().find_map(|m| match m {
         Message::Copy(text, _) => Some(text.as_str()),
@@ -79,7 +79,11 @@ fn copy_gives_all_that_the_server_said() {
 
 #[test]
 fn another_error_shows_what_was_said() {
-    let window = failed("SELECT 1", "The connection is closed".into());
+    let window = failed(
+        DriverKind::MySql,
+        "SELECT 1",
+        "The connection is closed".into(),
+    );
     assert!(window.shows("The query failed"));
     assert!(window.shows("The connection is closed"));
     let app = &window.app;
@@ -87,4 +91,19 @@ fn another_error_shows_what_was_said() {
         panic!("an SQL tab");
     };
     assert_eq!(s.query.error_text(), Some("The connection is closed"));
+}
+
+#[test]
+fn postgres_errors_are_read_as_postgres() {
+    let sql = "SELECT $$a b$$ FORM item";
+    let e = ServerError {
+        code: Some("42601".into()),
+        at: Some(sql.find("item").unwrap()),
+        ..ServerError::from("syntax error at or near \"item\"")
+    };
+    let window = failed(DriverKind::Postgres, sql, e);
+    // The title goes by the code, and the string is one piece of the SQL.
+    for label in ["Syntax error", "$$a b$$", "item"] {
+        assert!(window.shows(label), "{label}: {:?}", window.texts());
+    }
 }
