@@ -78,6 +78,9 @@ struct Answer {
 
 type Question = OnceLock<Result<Answer, SecretError>>;
 
+/// An item with its text, or `None` when there is no such item.
+type ReadItem = Option<(String, Arc<dyn KeychainItem>)>;
+
 /// How often something may change under our hands before we give up.
 const TRIES: usize = 4;
 
@@ -184,10 +187,7 @@ impl EncryptedStore {
     }
 
     /// Reads an item. When it is replaced during the question, reads the new one.
-    fn read_item(
-        &self,
-        account: &str,
-    ) -> Result<Option<(String, Arc<dyn KeychainItem>)>, SecretError> {
+    fn read_item(&self, account: &str) -> Result<ReadItem, SecretError> {
         let mut tries = 1;
         loop {
             let Some(item) = self.items.find(account)? else {
@@ -479,6 +479,9 @@ mod tests {
         die_after_remove: bool,
         /// The account whose question stays open.
         hold: Option<String>,
+        /// Someone else replaces this item, or removes it, just before it is
+        /// read.
+        change_at_read: Option<(String, Option<String>)>,
         /// The call that fails, e.g. `read passwords-key`.
         fail: Option<String>,
     }
@@ -595,6 +598,12 @@ mod tests {
         fn read(&self) -> Result<String, SecretError> {
             let mut state = self.keychain.state();
             state.call("read", &self.account)?;
+            if let Some((account, text)) = state.change_at_read.take_if(|c| c.0 == self.account) {
+                state.items.remove(&account);
+                if let Some(text) = text {
+                    state.put(&account, &text);
+                }
+            }
             if !self.is_in(&state) {
                 return Err(refused());
             }
@@ -1178,6 +1187,20 @@ mod tests {
             assert_eq!(store.get(1), some("NEW"), "{case} {asked}");
             assert_eq!(setup.start().get(1), some("NEW"), "{case} {asked}");
             assert_eq!(setup.start().get(2), some("two"), "{case} {asked}");
+        }
+    }
+
+    #[test]
+    fn an_old_item_that_changes_just_before_it_is_read_is_read_again() {
+        let setup = Setup::with(&[(1, "moved")]);
+        for (change, expected) in [(Some("NEW"), "NEW"), (None, "moved")] {
+            let file = setup.bytes();
+            setup.keychain.put("connection-1", "OLD");
+            setup.keychain.state().change_at_read =
+                Some(("connection-1".into(), change.map(Into::into)));
+            assert_eq!(setup.start().get(1), some(expected));
+            assert_eq!(setup.keychain.item("connection-1"), None);
+            std::fs::write(setup.path(), file).unwrap();
         }
     }
 
