@@ -25,7 +25,7 @@ thread_local! {
 
 /// With an "…" in it a text is shaped in another way, that moves some letters
 /// apart. It can be this much wider than its characters by themselves.
-const SHAPED: f32 = 1.02;
+pub const SHAPED: f32 = 1.02;
 
 /// How wide `s` is on one line.
 pub fn text_width(s: &str, size: f32, font: Font) -> f32 {
@@ -125,6 +125,67 @@ pub fn shorten_lines(s: &str, lines: usize, room: f32, size: f32, font: Font) ->
     (s.to_string(), false)
 }
 
+/// As [`shorten_lines`], with the "…" in the middle: names often differ only
+/// at their end. The port of a server at the end stays whole.
+pub fn shorten_middle(s: &str, lines: usize, room: f32, size: f32, font: Font) -> (String, bool) {
+    if !shorten_lines(s, lines, room, size, font).1 {
+        return (s.to_string(), false);
+    }
+    let line = room / size / SHAPED;
+    let mut all = line * lines as f32;
+    loop {
+        let shown = both_ends(s, all, font);
+        // A wrap can leave a part of a line empty, also at the "…".
+        if all <= line || wrapped(&shown, room, size, font) <= lines {
+            return (shown, true);
+        }
+        all = (all * 0.95).max(line);
+    }
+}
+
+/// How many lines `s` takes when it wraps within `room`.
+fn wrapped(s: &str, room: f32, size: f32, font: Font) -> usize {
+    let height = |s: &str| measure(s, size, font, room).height;
+    (height(s) / height("x")).round() as usize
+}
+
+/// The start and the end of `s` with an "…" between them, within `room` for a
+/// text of size 1.
+fn both_ends(s: &str, room: f32, font: Font) -> String {
+    let room = (room - char_width('…', font)).max(0.0);
+    let port = text_width(port(s), 1.0, font) + 0.0001;
+    let end_room = (room / 2.0).max(port).min(room);
+    let mut end = s.len();
+    let mut end_width = 0.0;
+    for (at, c) in s.char_indices().rev() {
+        let wide = char_width(c, font);
+        if end_width + wide > end_room {
+            break;
+        }
+        end = at;
+        end_width += wide;
+    }
+    let mut start = 0;
+    let mut start_width = 0.0;
+    for (at, c) in s[..end].char_indices() {
+        start_width += char_width(c, font);
+        if start_width > room - end_width {
+            break;
+        }
+        start = at + c.len_utf8();
+    }
+    format!("{}…{}", &s[..start], &s[end..])
+}
+
+/// The ":5432" at the end of a server, or nothing.
+pub fn port(s: &str) -> &str {
+    let digits = |at: &usize| {
+        let after = &s[at + 1..];
+        !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit())
+    };
+    s.rfind(':').filter(digits).map_or("", |at| &s[at..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +246,62 @@ mod tests {
             assert!(more * SHAPED >= room, "{shown}: {more} in {room}");
         }
         assert_eq!(shorten("", 100.0, 12.0, style::SANS).0, "");
+    }
+
+    #[test]
+    fn a_name_cut_in_the_middle_keeps_both_ends() {
+        fonts();
+        let middle = |s: &str, room| shorten_middle(s, 1, room, 12.0, style::SANS);
+        for s in TEXTS {
+            let all = text_width(s, 12.0, style::SANS);
+            assert_eq!(middle(s, all), (s.to_string(), false));
+            for room in [all - 2.0, all / 2.0 + 12.0] {
+                let (shown, cut) = middle(s, room);
+                let (start, end) = shown.split_once('…').unwrap();
+                assert!(cut && s.starts_with(start) && s.ends_with(end), "{shown}");
+                assert!(!start.is_empty() && !end.is_empty(), "{shown}");
+                let real = measure(&shown, 12.0, style::SANS, f32::INFINITY).width;
+                assert!(real <= room + 0.2, "{shown}: {real} in {room}");
+            }
+        }
+        // With no room at all there is still something to see.
+        assert_eq!(middle("a name", 0.0).0, "…");
+    }
+
+    #[test]
+    fn a_port_stays_whole() {
+        fonts();
+        let server = "127.0.0.1:32845";
+        let room = |s: &str| text_width(s, 12.0, style::MONO) * SHAPED;
+        for (least, shown) in [("…:32845", "…:32845"), ("12…:32845", "12…:32845")] {
+            let cut = shorten_middle(server, 1, room(least) + 0.1, 12.0, style::MONO);
+            assert_eq!(cut, (shown.to_string(), true));
+        }
+        assert_eq!(port("shop on db:5432"), ":5432");
+        for none in ["db", "db:", "a:b", "5432", ""] {
+            assert_eq!(port(none), "");
+        }
+    }
+
+    #[test]
+    fn both_ends_fit_in_the_lines() {
+        fonts();
+        let words = "production of the shop in Amsterdam ".repeat(20);
+        for text in [format!("{words}B"), format!("{}B", "x".repeat(400))] {
+            for (lines, room) in [(1, 220.0), (2, 220.0), (2, 90.0), (3, 400.0)] {
+                let (shown, cut) = shorten_middle(&text, lines, room, 12.0, style::SANS);
+                assert!(
+                    cut && shown.contains('…') && shown.ends_with('B'),
+                    "{shown}"
+                );
+                let line = measure("x", 12.0, style::SANS, room).height;
+                let real = measure(&shown, 12.0, style::SANS, room).height;
+                let real = (real / line).round() as usize;
+                // One long word goes on after the "…" on a new line.
+                let full = real == lines || !text.contains(' ');
+                assert!(real <= lines && full, "{real} for {lines}: {shown}");
+            }
+        }
     }
 
     #[test]

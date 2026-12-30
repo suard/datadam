@@ -60,10 +60,12 @@ pub struct RelationsTab {
     places: HashMap<BlockId, Rect>,
     /// Lookups that were not answered yet.
     out: Vec<Lookup>,
+    /// [`App::settings_number`] when the row that it starts with was asked for.
+    pub(super) loaded_with: u64,
 }
 
 impl RelationsTab {
-    fn new(graph: RowGraph) -> Self {
+    fn new(graph: RowGraph, loaded_with: u64) -> Self {
         let start = graph.blocks()[0].id;
         let mut tab = Self {
             layout: layout(&graph, &SIZES, text_height),
@@ -76,6 +78,7 @@ impl RelationsTab {
             anchor: start,
             places: HashMap::new(),
             out: Vec::new(),
+            loaded_with,
         };
         tab.place();
         tab.center_on(start);
@@ -370,11 +373,13 @@ impl App {
             return;
         };
         let conn = t.conn;
+        let loaded_with = data.query.loaded_with;
         let (database, table) = (&data.database, &data.table);
         let same = |t: &&Tab| {
             t.conn == conn
                 && matches!(&t.kind, TabKind::Relations(r)
-                    if r.graph.starts_with(database, table, &rs.columns, cells))
+                    if r.loaded_with == loaded_with
+                        && r.graph.starts_with(database, table, &rs.columns, cells))
         };
         if let Some(open) = self.tabs.iter().find(same).map(|t| t.id) {
             self.pane = ActivePane::Drawing;
@@ -384,7 +389,7 @@ impl App {
         let (columns, cells) = (rs.columns.clone(), cells.clone());
         let graph = RowGraph::open(database.clone(), table.clone(), columns, cells);
         let title = graph.title().to_string();
-        let relations = TabKind::Relations(Box::new(RelationsTab::new(graph)));
+        let relations = TabKind::Relations(Box::new(RelationsTab::new(graph, loaded_with)));
         self.fk_peek = None;
         let id = self.open_tab(conn, title, relations);
         self.pane = ActivePane::Drawing;

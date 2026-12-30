@@ -3,10 +3,15 @@
 
 use super::*;
 
-/// Why rows can't be changed after other settings, with the name of the
-/// connection.
+/// Says that what is shown can be from another server than the connection
+/// with this name has now.
+pub fn loaded_before(name: &str) -> String {
+    format!("Loaded before the settings of {name} changed")
+}
+
+/// Why rows can't be changed then.
 pub fn outdated_reason(name: &str) -> String {
-    format!("Loaded before the settings of {name} changed; refresh first")
+    format!("{}; refresh first", loaded_before(name))
 }
 
 impl App {
@@ -96,12 +101,18 @@ impl App {
         Task::none()
     }
 
-    /// Whether the rows of a data tab are from before settings that need a new
-    /// session: a change could then end up on another server.
+    /// Whether the rows of a tab are from before settings that need a new
+    /// session: they can be from another server, and a change of a row in a
+    /// data tab could end up there.
     pub fn rows_outdated(&self, tab: TabId) -> bool {
-        self.tab(tab).is_some_and(|t| match &t.kind {
-            TabKind::Data(d) => d.is_outdated(self.settings_number(t.conn)),
-            _ => false,
+        self.tab(tab).is_some_and(|t| {
+            let settings = self.settings_number(t.conn);
+            match &t.kind {
+                TabKind::Data(d) => d.is_outdated(settings),
+                TabKind::Sql(s) => s.query.shows_other_than(settings),
+                TabKind::Relations(r) => r.loaded_with != settings,
+                TabKind::Structure(_) => false,
+            }
         })
     }
 

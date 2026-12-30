@@ -102,7 +102,7 @@ pub struct QueryState {
     /// Selected block of cells in the shown result.
     pub selection: Option<GridSelection>,
     /// [`App::settings_number`] when the last run was asked for, and that of
-    /// the run the results are from (data tabs).
+    /// the run the results are from.
     pub(super) asked_with: u64,
     pub(super) loaded_with: u64,
     /// Changes whenever the shown rows change (new run, result, sort), so
@@ -174,6 +174,13 @@ impl QueryState {
         self.results = sets;
         self.loaded_with = self.asked_with;
         self.changed();
+    }
+
+    /// Whether there are rows to see from before the settings that have this
+    /// number.
+    pub(super) fn shows_other_than(&self, settings: u64) -> bool {
+        let shown = !self.running && self.error.is_none() && !self.results.is_empty();
+        shown && self.loaded_with != settings
     }
 
     /// Index of the result that is shown.

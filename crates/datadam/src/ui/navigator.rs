@@ -6,14 +6,16 @@ use std::time::Instant;
 
 use iced::mouse::Interaction;
 use iced::widget::{
-    button, column, container, mouse_area, row, rule, scrollable, space, text, tooltip,
+    button, column, container, mouse_area, responsive, row, rule, scrollable, space, text, tooltip,
 };
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{Action, App, ConnState, ConnStatus, Load, Menu, Message, Node};
 use crate::ui::anim::{self, Dot};
 use crate::ui::driver_icon::driver_icon;
+use crate::ui::place::one_line;
 use crate::ui::style;
+use crate::ui::text_width::shorten_middle;
 use datadam_core::domain::{ConnId, ConnectionMode, DriverKind};
 use datadam_core::domain::{TableInfo, TableKind};
 
@@ -132,10 +134,17 @@ fn connection_rows<'a>(
             tooltip::Position::Bottom,
         ));
     }
-    // Last, and cut off when it is too long: a second line would run into the
-    // next row, and the mark has to stay visible.
-    let name = text(name).font(style::BOLD).wrapping(text::Wrapping::None);
-    label = label.push(container(name).clip(true));
+    // Last, and shortened when it is too long: a second line would run into
+    // the next row, and the mark has to stay visible.
+    let name = one_line(&name);
+    let name = responsive(move |room| {
+        let size = style::size::BODY;
+        let (name, _) = shorten_middle(&name, 1, room.width, size, style::BOLD);
+        let name = text(name).size(size).font(style::BOLD);
+        let name = name.wrapping(text::Wrapping::None);
+        container(name).center_y(Fill).into()
+    });
+    label = label.push(name.height(ROW_HEIGHT));
 
     let mut rows = vec![tree_row(
         app,

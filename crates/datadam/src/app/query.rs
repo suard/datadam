@@ -171,6 +171,7 @@ impl App {
         max_rows: usize,
     ) {
         let (dialect, mode) = (self.dialect(conn), self.mode(conn));
+        let settings = self.settings_number(conn);
         let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
             return;
         };
@@ -178,6 +179,7 @@ impl App {
             return;
         }
         s.query.start();
+        s.query.asked_with = settings;
         let begin = s.tx.begins_before(dialect, s.commit_mode, mode, &sql);
         s.began = begin;
         // It may end the transaction the user agreed to lose and open another.
