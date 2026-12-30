@@ -1057,9 +1057,11 @@ async fn late_keys_do_not_refill_a_cache_that_was_cleared() {
             primary_key: vec!["id".into()],
             ..TableRelations::default()
         };
-        let mut relations = desk.db.relations.lock().unwrap();
-        relations.insert("shop.orders".into(), Ok(keys));
-        drop(relations);
+        let answers = desk.db.relations.clone();
+        answers
+            .lock()
+            .unwrap()
+            .insert("shop.orders".into(), Ok(keys));
         let grid = desk.grid;
         desk.send(Message::Do(Action::ActivateTab(grid))).await;
         desk.show_relations(1).await;
