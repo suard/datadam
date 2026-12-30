@@ -1,12 +1,17 @@
 //! What is chosen in the View menu is still there at the next start.
 
+mod window;
+
 use std::sync::Arc;
 
 use datadam::app::updates::UpdateMessage;
 use datadam::app::{App, Message, ThemeChoice};
+use datadam::ui::style;
+use datadam::ui::text_width::measure;
 use datadam_core::domain::{FoundSettings, Settings, SettingsProblem};
 use datadam_core::error::ConfigError;
 use datadam_core::ports::{Ports, SettingsStore};
+use window::Window;
 
 /// Starts the app, lets it handle `messages`, and starts it again.
 fn restarted_after<const N: usize>(ports: &Ports, messages: [Message; N]) -> App {
@@ -115,6 +120,20 @@ fn settings_that_could_not_be_read_are_said_to_be_kept() {
     let _ = app.update(Message::SetTheme(ThemeChoice::Dark));
     assert_eq!(app.toasts.len(), 1, "it is said once");
     assert!(logged(&app, "kept as /config/old.json"));
+}
+
+#[test]
+fn the_whole_notification_about_unreadable_settings_is_in_view() {
+    let mut app = started_with(SettingsProblem::Unreadable("cut off".into()), None);
+    app.motion.enabled = false;
+    let body = app.toasts[0].body.clone();
+    let window = Window::new(app, (800.0, 500.0));
+    let seen = window.bounds(&body).expect("the text");
+    // The card is 16 from the edge of the window, and its text 10 from its own.
+    let room = 800.0 - 26.0 - seen.x;
+    let all = measure(&body, style::size::SMALL, style::SANS, room);
+    // The space below the letters of the last line may be outside the card.
+    assert!(all.height < seen.height + 2.0, "{seen:?} of {all:?}");
 }
 
 #[test]

@@ -460,6 +460,9 @@ fn enter_inserts_a_suggestion_and_then_loads_the_rows() {
     let found = suggested(&window);
     assert!(found.contains(&"status".to_string()), "{found:?}");
     assert!(!found.contains(&"street".to_string()), "of another table");
+    // One frame for where the caret is.
+    window.pixels(&iced::Theme::Dark, 1.0);
+    assert!(window.visible("run").is_some() && window.visible("new line").is_none());
     // Enter only takes a line that was chosen.
     loop {
         window.key(Named::ArrowDown);

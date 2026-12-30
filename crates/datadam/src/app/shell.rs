@@ -200,9 +200,9 @@ impl App {
         let (title, body) = match problem {
             SettingsProblem::Unreadable(why) => {
                 self.log(format!("The settings could not be read: {why}"));
-                let body = "Datadam starts with the standard settings, also for updates. Once you \
-                            change one, your old file is kept under another name in the same \
-                            folder.";
+                // More than two lines would be cut off.
+                let body = "Standard settings are used, also for updates. Your old file is kept \
+                            when you change one.";
                 ("Your settings could not be read", body.to_string())
             }
             SettingsProblem::Values(names) => {
