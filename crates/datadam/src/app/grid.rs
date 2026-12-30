@@ -308,7 +308,9 @@ impl App {
                     q.sort = q.applied;
                 }
                 self.log(format!("Sorting failed: {e}"));
-                self.toast(ToastKind::Error, "Sorting failed", e);
+                if wanted {
+                    self.toast(ToastKind::Error, "Sorting failed", e);
+                }
             }
         }
         self.sort_next(tab);

@@ -127,10 +127,9 @@ impl App {
         label: String,
         target: Option<CopyTarget>,
     ) -> Task<Message> {
-        self.copies += 1;
-        self.copy_target = target;
+        let number = self.next_copy(target);
         self.send(Request::MakeText {
-            number: self.copies,
+            number,
             what,
             label,
         });
@@ -219,10 +218,13 @@ impl App {
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
             q.start_beside(Doing::Export(job.written.clone()));
         }
+        // A file is no copy: what is being copied goes on.
+        let copy = job.path.is_none().then(|| self.next_copy(None));
         self.send(Request::ExportAll {
             conn,
             tab,
             job: *job,
+            copy,
             not_on_new,
         });
         Task::none()
@@ -231,6 +233,7 @@ impl App {
     pub(super) fn exported(
         &mut self,
         tab: TabId,
+        copy: Option<u64>,
         result: Result<Exported, String>,
     ) -> Task<Message> {
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
@@ -242,7 +245,13 @@ impl App {
                 rows,
                 path: None,
                 text,
-            }) => self.copy(text, &format!("{} row(s)", thousands(rows))),
+            }) => {
+                // The user copied something else in the meantime.
+                if copy != Some(self.copies) {
+                    return Task::none();
+                }
+                self.write_copy(text, &format!("{} row(s)", thousands(rows)))
+            }
             Ok(Exported {
                 rows,
                 path: Some(path),

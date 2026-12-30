@@ -56,9 +56,12 @@ first, and an update to this file.
    refuses the usual blocking calls in the app; an `#[allow]` there says why.
    Nor does `update` or `view` go through all rows of a result: there can be a
    million. What does, such as `Rows::iter`, `Rows::sorted` and `export`, needs an
-   `&OffUi`, which only the jobs of the worker get (`jobs.rs`), so in the app it
-   does not compile. `clippy.toml` refuses `off_ui`, which makes one. Do not add
-   a way around it, nor a loop with `Rows::row` over all rows.
+   `&OffUi`, so in `update` and `view` it does not compile. `off_ui` makes one:
+   for the jobs of the worker (`jobs.rs`), for each part of an export of all rows
+   (`usecase/export_all.rs` in the core, which the worker runs), and for saving a
+   loaded result (`save_export` in `app/exporting.rs`, on a blocking thread).
+   `clippy.toml` refuses `off_ui` in the rest of the app. Do not add a way around
+   it, nor a loop with `Rows::row` over all rows.
 6. **Only `main.rs` picks the adapters.** The worker receives them as
    `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
    holds no port. `DriverConnector` in the worker picks a database adapter by the

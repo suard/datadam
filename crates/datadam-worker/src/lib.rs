@@ -95,6 +95,8 @@ pub enum Request {
         conn: ConnId,
         tab: TabId,
         job: ExportJob,
+        /// The number of the copy this is, when it goes to the clipboard.
+        copy: Option<u64>,
         not_on_new: Option<String>,
     },
     Execute {
@@ -289,6 +291,8 @@ pub enum Response {
     Exported {
         tab: TabId,
         sql: String,
+        /// As in the request.
+        copy: Option<u64>,
         result: Result<Exported, String>,
         /// These two are as in `QueryDone`.
         lost_session: bool,
@@ -987,6 +991,7 @@ async fn handle(req: Request, env: Env) -> Response {
             conn,
             tab,
             job,
+            copy,
             not_on_new,
         } => {
             let result = async {
@@ -998,6 +1003,7 @@ async fn handle(req: Request, env: Env) -> Response {
             Response::Exported {
                 tab,
                 sql: job.sql,
+                copy,
                 result: result.map_err(err),
                 lost_session,
                 in_transaction,
@@ -1891,6 +1897,7 @@ mod tests {
             conn: cfg.id,
             tab: 1,
             job,
+            copy: None,
             not_on_new: None,
         };
         let Response::Exported { result, .. } = worker.run(request).await else {

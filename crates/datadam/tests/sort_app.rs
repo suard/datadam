@@ -244,3 +244,38 @@ async fn a_sort_that_fails_leaves_the_rows_as_they_were() {
     desk.answer(done).await;
     assert_eq!(desk.rows(), ["2a", "1b", "3c"]);
 }
+
+#[tokio::test]
+async fn a_failed_sort_is_only_told_to_who_waits_for_it() {
+    // Another result came, or another column was chosen.
+    for another_result in [true, false] {
+        let mut desk = Desk::new();
+        let _ = desk.click(0).await;
+        let failed = Message::Worker(Response::Sorted {
+            tab: desk.tab,
+            generation: desk.query().generation,
+            sort: UP,
+            rows: Err("no memory".into()),
+        });
+        if another_result {
+            desk.result(&["5e", "4d"]);
+        } else {
+            let _ = desk.click(1).await;
+        }
+        desk.app.toasts.clear();
+        let _ = desk.app.update(failed);
+        assert!(desk.app.toasts.is_empty(), "{another_result}");
+        assert_eq!(desk.app.log.last().unwrap(), "Sorting failed: no memory");
+    }
+
+    let mut desk = Desk::new();
+    let _ = desk.click(0).await;
+    let failed = Message::Worker(Response::Sorted {
+        tab: desk.tab,
+        generation: desk.query().generation,
+        sort: UP,
+        rows: Err("no memory".into()),
+    });
+    let _ = desk.app.update(failed);
+    assert_eq!(desk.app.toasts.last().unwrap().title, "Sorting failed");
+}

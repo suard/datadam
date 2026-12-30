@@ -282,8 +282,20 @@ impl App {
     }
 
     pub(super) fn copy(&mut self, text: String, what: &str) -> Task<Message> {
+        self.next_copy(None);
+        self.write_copy(text, what)
+    }
+
+    /// The number of a new copy, which wins from all before it; `target` is the
+    /// button that says so once the text is there.
+    pub(super) fn next_copy(&mut self, target: Option<CopyTarget>) -> u64 {
         self.copies += 1;
-        self.copy_target = None;
+        self.copy_target = target;
+        self.copies
+    }
+
+    /// Writes the text of the last copy.
+    pub(super) fn write_copy(&mut self, text: String, what: &str) -> Task<Message> {
         self.copied_to_clipboard(what, text.chars().count());
         iced::clipboard::write(text)
     }

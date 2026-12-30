@@ -568,6 +568,7 @@ mod tests {
         let _ = app.update(Message::Worker(Response::Exported {
             tab,
             sql: "SELECT 1".into(),
+            copy: Some(1),
             result: Ok(Exported {
                 rows: 5000,
                 path: None,

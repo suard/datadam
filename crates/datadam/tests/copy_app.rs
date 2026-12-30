@@ -1,13 +1,16 @@
 //! Copying rows: the text is written in the background, and must be the text
 //! of the rows and the moment the user chose.
 
-use datadam::app::{Action, App, Menu, Message};
+use std::sync::{Arc, Mutex};
+
+use datadam::app::{Action, App, Menu, Message, TabKind};
 use datadam::ui::export_dialog::{ExportMessage, Scope};
 use datadam::worker::Response;
-use datadam_core::domain::export::Format;
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
-use datadam_core::ports::Database;
-use datadam_core::testing::FakeDatabase;
+use datadam_core::domain::export::{Format, Options};
+use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet};
+use datadam_core::ports::{Database, Ports};
+use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryExports};
+use datadam_core::usecase::export_all::ExportJob;
 use iced::Task;
 
 mod window;
@@ -168,4 +171,132 @@ async fn a_copy_has_the_rows_from_when_it_was_asked_for() {
     let preview = app.export_dialog.as_ref().unwrap().preview.text();
     assert!(preview.starts_with("id,name\n1,"), "sorted: {preview}");
     assert_eq!(copied(&mut app, task).await, ["id\tname\n2\tNULL\n1\ta b"]);
+}
+
+const SELECT: &str = "SELECT id FROM t";
+
+/// An app with a connected SQL tab that shows a part of its result: to copy all
+/// rows, the query runs again. A test can say if a transaction is open.
+async fn partly_loaded(exports: MemoryExports) -> (App, u64, Arc<Mutex<bool>>) {
+    let mut db = FakeDatabase::default();
+    db.result = ResultSet {
+        columns: vec![ColumnMeta {
+            name: "id".into(),
+            type_name: "INT".into(),
+            origin: None,
+        }],
+        rows: vec![vec![Cell::Text("1".into())], vec![Cell::Text("2".into())]].into(),
+        truncated: true,
+        ..ResultSet::default()
+    };
+    let in_transaction = db.in_transaction.clone();
+    let mut app = app_with(Ports {
+        connector: Arc::new(FakeConnector::to(Arc::new(db))),
+        exports: Arc::new(exports),
+        ..datadam_core::testing::ports()
+    });
+    let mut cfg = ConnectionConfig::new(DriverKind::MariaDb);
+    cfg.password = "secret".into();
+    let conn = cfg.id;
+    app.config.upsert(cfg);
+    let mut window = Window::new(app, (800.0, 600.0));
+    let open = Action::OpenSql {
+        conn,
+        database: None,
+        sql: SELECT.into(),
+    };
+    window.update(Message::Do(open)).await;
+    let tab = window.app.active_tab.unwrap();
+    window.update(Message::Run { tab, script: false }).await;
+    window.app.toasts.clear();
+    (window.app, tab, in_transaction)
+}
+
+fn is_busy(app: &App, tab: u64) -> bool {
+    app.tab(tab).unwrap().kind.is_busy()
+}
+
+fn transaction_is_open(app: &App, tab: u64) -> bool {
+    match &app.tab(tab).unwrap().kind {
+        TabKind::Sql(s) => s.tx.open,
+        _ => panic!("a SQL tab"),
+    }
+}
+
+#[tokio::test]
+async fn a_copy_of_rows_that_are_not_loaded_runs_the_query_again() {
+    let (mut app, tab, _) = partly_loaded(MemoryExports::default()).await;
+    let all = app.update(Message::CopyResult(tab));
+    assert!(is_busy(&app, tab));
+    assert_eq!(copied(&mut app, all).await, ["id\n1\n2\n"]);
+    assert!(!is_busy(&app, tab));
+    assert_eq!(app.toasts.last().unwrap().title, "Copied to clipboard");
+}
+
+#[tokio::test]
+async fn a_late_copy_of_all_rows_does_not_replace_a_newer_one() {
+    let (mut app, tab, in_transaction) = partly_loaded(MemoryExports::default()).await;
+    let all = app.update(Message::CopyResult(tab));
+    let newer = app.update(Message::Copy("newer".into(), "Cell".into()));
+    assert_eq!(copied(&mut app, newer).await, ["newer"]);
+    app.toasts.clear();
+    assert!(is_busy(&app, tab));
+    *in_transaction.lock().unwrap() = true;
+    assert!(copied(&mut app, all).await.is_empty());
+    assert!(app.toasts.is_empty(), "and does not say that it did");
+    assert!(!is_busy(&app, tab), "the query is done all the same");
+    assert!(transaction_is_open(&app, tab), "what it left is known");
+}
+
+#[tokio::test]
+async fn a_copy_of_all_rows_does_not_cancel_a_newer_one() {
+    let (mut app, tab, _) = partly_loaded(MemoryExports::default()).await;
+    let all = app.update(Message::CopyResult(tab));
+    let _ = app.update(Message::SelectAll);
+    let newer = app.update(Message::CopySelection);
+    // All rows are there first.
+    assert!(copied(&mut app, all).await.is_empty());
+    assert!(!is_busy(&app, tab));
+    assert_eq!(copied(&mut app, newer).await, ["1\n2\n"]);
+    assert_eq!(app.toasts.len(), 1);
+}
+
+#[tokio::test]
+async fn a_copy_of_all_rows_wins_from_an_older_one() {
+    let (mut app, tab, _) = partly_loaded(MemoryExports::default()).await;
+    let _ = app.update(Message::SelectAll);
+    let older = app.update(Message::CopySelection);
+    let all = app.update(Message::CopyResult(tab));
+    assert!(copied(&mut app, older).await.is_empty());
+    assert_eq!(copied(&mut app, all).await, ["id\n1\n2\n"]);
+}
+
+#[tokio::test]
+async fn an_export_to_a_file_cancels_no_copy() {
+    let exports = MemoryExports::default();
+    let saved = exports.saved.clone();
+    let (mut app, tab, _) = partly_loaded(exports).await;
+    let _ = app.update(Message::SelectAll);
+    let copy = app.update(Message::CopySelection);
+    let path = std::path::PathBuf::from("t.csv");
+    let job = ExportJob {
+        sql: SELECT.into(),
+        database: None,
+        format: Format::Csv,
+        options: Options {
+            header: true,
+            null: "",
+            table: String::new(),
+            dialect: Dialect::MySql,
+        },
+        path: Some(path.clone()),
+        written: Arc::default(),
+    };
+    let export = app.update(Message::ExportTo {
+        tab,
+        job: Some(Box::new(job)),
+    });
+    assert!(copied(&mut app, export).await.is_empty());
+    assert_eq!(saved.lock().unwrap()[&path], "id\n1\n2\n");
+    assert_eq!(copied(&mut app, copy).await, ["1\n2\n"]);
 }

@@ -482,12 +482,13 @@ impl App {
             Response::Exported {
                 tab,
                 sql,
+                copy,
                 result,
                 lost_session,
                 in_transaction,
             } => {
                 self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
-                let task = self.exported(tab, result);
+                let task = self.exported(tab, copy, result);
                 self.tasks.push(task);
             }
             Response::Sorted {
