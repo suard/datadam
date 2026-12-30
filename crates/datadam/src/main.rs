@@ -6,7 +6,7 @@ use datadam::app::{App, Message};
 use datadam::ui::style;
 use datadam_core::ports::Ports;
 use datadam_infra::{
-    FileConfigStore, FileSettingsStore, GitHubReleases, KeyringStore, SystemInstaller,
+    FileConfigStore, FileSettingsStore, GitHubReleases, SystemInstaller, SystemSecretStore,
 };
 use datadam_mysql::MySqlConnector;
 use datadam_postgres::PgConnector;
@@ -19,7 +19,7 @@ fn ports() -> Ports {
             mysql: Arc::new(MySqlConnector),
             postgres: Arc::new(PgConnector),
         }),
-        secrets: Arc::new(KeyringStore),
+        secrets: Arc::new(SystemSecretStore::system()),
         config: Arc::new(FileConfigStore::system()),
         releases: Arc::new(GitHubReleases::system()),
         installer: Arc::new(SystemInstaller::system()),

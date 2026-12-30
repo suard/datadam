@@ -1,5 +1,6 @@
 //! Adapters to the operating system: the keychain behind
-//! [`datadam_core::ports::SecretStore`] and files behind
+//! [`datadam_core::ports::SecretStore`], on macOS together with a file of
+//! encrypted passwords ([`EncryptedStore`]), and files behind
 //! [`datadam_core::ports::ConfigStore`] and
 //! [`datadam_core::ports::SettingsStore`].
 //!
@@ -11,7 +12,11 @@ pub mod config_file;
 pub mod envelope;
 pub mod keychain;
 #[cfg(target_os = "macos")]
+pub mod keychain_items;
+#[cfg(target_os = "macos")]
 pub mod mac_app;
+mod password_file;
+pub mod password_store;
 mod private_file;
 pub mod releases;
 pub mod settings_file;
@@ -21,8 +26,15 @@ pub mod unsupported;
 
 pub use config_file::FileConfigStore;
 pub use keychain::KeyringStore;
+#[cfg(not(target_os = "macos"))]
+pub use keychain::KeyringStore as SystemSecretStore;
+#[cfg(target_os = "macos")]
+pub use keychain_items::MacKeychain;
 #[cfg(target_os = "macos")]
 pub use mac_app::MacInstaller as SystemInstaller;
+pub use password_store::EncryptedStore;
+#[cfg(target_os = "macos")]
+pub use password_store::EncryptedStore as SystemSecretStore;
 pub use releases::GitHubReleases;
 pub use settings_file::FileSettingsStore;
 #[cfg(not(target_os = "macos"))]

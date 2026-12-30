@@ -35,6 +35,11 @@ pub enum SecretError {
     /// There is no keychain to use, or it can't be reached.
     #[error("No keychain available ({0})")]
     Unavailable(String),
+    /// There was a saved password, but it can't be read anymore.
+    #[error(
+        "The saved password can't be opened anymore; save it again in the connection's settings"
+    )]
+    Lost,
     #[error("Keychain error: {0}")]
     Other(String),
 }

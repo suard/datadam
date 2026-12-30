@@ -1,6 +1,8 @@
-//! Connection passwords in the operating system's credential store: the
-//! Keychain on macOS, Credential Manager on Windows and the Secret Service
-//! (GNOME Keyring, KWallet, KeePassXC) on Linux.
+//! Connection passwords in the operating system's credential store:
+//! Credential Manager on Windows and the Secret Service (GNOME Keyring,
+//! KWallet, KeePassXC) on Linux. It also works with the Keychain on macOS,
+//! where Datadam used it until version 0.3.0; now that is
+//! [`crate::password_store`].
 //!
 //! All calls block (and on macOS may show an access prompt), so they run on a
 //! worker thread, never on the UI thread.
@@ -11,10 +13,15 @@ use datadam_core::domain::ConnId;
 use datadam_core::error::SecretError;
 use datadam_core::ports::SecretStore;
 
-const SERVICE: &str = "dev.datadam.datadam";
+pub(crate) const SERVICE: &str = "dev.datadam.datadam";
+
+/// The name of the item with the password of one connection.
+pub(crate) fn account(id: ConnId) -> String {
+    format!("connection-{id}")
+}
 
 fn entry(id: ConnId) -> Result<Entry, SecretError> {
-    Entry::new(SERVICE, &format!("connection-{id}")).map_err(describe)
+    Entry::new(SERVICE, &account(id)).map_err(describe)
 }
 
 /// Converts a keychain error at the port.
@@ -29,6 +36,12 @@ fn describe(e: Error) -> SecretError {
 
 /// The OS keychain as a [`SecretStore`].
 pub struct KeyringStore;
+
+impl KeyringStore {
+    pub fn system() -> Self {
+        Self
+    }
+}
 
 impl SecretStore for KeyringStore {
     fn get(&self, id: ConnId) -> Result<Option<String>, SecretError> {
