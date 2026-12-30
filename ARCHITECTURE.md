@@ -78,7 +78,8 @@ first, and an update to this file.
 | change how many rows a query loads, and when more | `usecase/paging.rs` in `datadam-core` |
 | add a setting | a field with a default on `ViewSettings` in `domain/settings.rs` or `UpdateSettings` in `domain/update.rs`; an older `settings.json` lacks it |
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect` |
-| change what the SQL editor suggests | `usecase/complete/` in `datadam-core`; the popup is `app/completion.rs` and `ui/completion.rs` in `crates/datadam/src/` |
+| change what the SQL editor and the `WHERE` and `ORDER BY` fields suggest | `usecase/complete/` in `datadam-core`; the popup is `app/completion.rs` and `ui/completion.rs` in `crates/datadam/src/` |
+| change the `WHERE` and `ORDER BY` fields of the data viewer | `app/clause.rs` and `ui/clause_input.rs` in `crates/datadam/src/` |
 | add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector`, and an icon of our own in `ui/driver_icon.rs` |
 
 ## Testing

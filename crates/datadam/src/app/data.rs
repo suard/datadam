@@ -1,6 +1,7 @@
 //! The data viewer: filter, order and limit, and editing, adding and deleting
 //! rows.
 
+use super::completion::Typed;
 use super::*;
 
 /// Says that what is shown can be from another server than the connection
@@ -15,25 +16,38 @@ pub fn outdated_reason(name: &str) -> String {
 }
 
 impl App {
-    pub(super) fn set_filter(&mut self, tab: TabId, v: String) -> Task<Message> {
-        if let Some(Tab {
+    pub(super) fn edit_clause(
+        &mut self,
+        tab: TabId,
+        clause: Clause,
+        edit: ClauseEdit,
+    ) -> Task<Message> {
+        let Some(dialect) = self.tab(tab).map(|t| self.dialect(t.conn)) else {
+            return Task::none();
+        };
+        let Some(Tab {
             kind: TabKind::Data(d),
             ..
         }) = self.tab_mut(tab)
-        {
-            d.filter = v;
-        }
-        Task::none()
-    }
-
-    pub(super) fn set_order_by(&mut self, tab: TabId, v: String) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
-        {
-            d.order_by = v;
-            d.sort = None;
+        else {
+            return Task::none();
+        };
+        let typed = match &edit {
+            ClauseEdit::Do(action) => Typed::by(action),
+            ClauseEdit::Undo | ClauseEdit::Redo => Typed::Other,
+        };
+        let done = d.change(clause, |text| text.edit(dialect, edit));
+        // Before the first letter, so that the names are there by then.
+        self.load_names(tab);
+        let clause = Some(clause);
+        self.follow_typing(TypedIn { tab, clause }, typed);
+        if !done {
+            self.toast(
+                ToastKind::Error,
+                "Nothing was pasted",
+                "This field has one line, and there a comment or a text of more lines would mean \
+                 something else.",
+            );
         }
         Task::none()
     }
@@ -150,7 +164,7 @@ impl App {
         if let Some(t) = existing {
             let id = t.id;
             if let (Some(filter), TabKind::Data(d)) = (filter, &mut t.kind) {
-                d.filter = filter;
+                d.filter.set(&filter);
                 self.active_tab = Some(id);
                 self.handle_action(Action::ReloadData(id));
             } else {
@@ -164,12 +178,12 @@ impl App {
             TabKind::Data(DataTab {
                 database,
                 table,
-                filter: filter.unwrap_or_default(),
+                filter: ClauseText::new(&filter.unwrap_or_default()),
                 loaded_filter: String::new(),
                 loaded_order_by: String::new(),
                 loaded_limit: String::new(),
                 load_again: false,
-                order_by: String::new(),
+                order_by: ClauseText::new(""),
                 sort: None,
                 limit: DEFAULT_DATA_LIMIT.to_string(),
                 query: QueryState::default(),
@@ -215,19 +229,22 @@ impl App {
         let doing = d.next_load();
         d.query.start();
         d.query.doing = doing;
-        d.loaded_filter = d.filter.clone();
-        d.loaded_order_by = d.order_by.clone();
+        d.loaded_filter = d.filter.text();
+        d.loaded_order_by = d.order_by.text();
         d.loaded_limit = d.limit.clone();
         let rows = Request::SelectTable {
             conn,
             tab,
             database,
             table,
-            filter: d.filter.clone(),
-            order_by: d.order_by.clone(),
+            filter: d.loaded_filter.clone(),
+            order_by: d.order_by.text(),
             limit: parse_limit(&d.limit, DEFAULT_DATA_LIMIT),
             mode,
         };
+        if self.completion.as_ref().is_some_and(|c| c.at.tab == tab) {
+            self.completion = None;
+        }
         for request in structure.into_iter().chain([rows]) {
             self.dispatch(conn, request);
         }

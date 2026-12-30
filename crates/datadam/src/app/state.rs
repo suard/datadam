@@ -163,7 +163,6 @@ pub struct QueryState {
     pub results: Vec<Arc<ResultSet>>,
     pub selected: usize,
     pub error: Option<Failure>,
-    pub last_sql: String,
     pub scroll: GridScroll,
     /// When the last run finished (flash, count-up, fade-in, shake).
     pub finished: Option<Instant>,
@@ -412,7 +411,7 @@ pub struct SqlTab {
 pub struct DataTab {
     pub database: String,
     pub table: String,
-    pub filter: String,
+    pub filter: ClauseText,
     /// The filter of the last load; `filter` may have been typed in since.
     pub(super) loaded_filter: String,
     /// The same for `order_by` and `limit`.
@@ -420,7 +419,7 @@ pub struct DataTab {
     pub(super) loaded_limit: String,
     /// A load was asked for while another one was running: it comes after that.
     pub(super) load_again: bool,
-    pub order_by: String,
+    pub order_by: ClauseText,
     /// Column (by name) and direction picked by clicking a header; `None` when
     /// ORDER BY was typed by hand or is empty.
     pub sort: Option<(String, bool)>,
@@ -431,6 +430,33 @@ pub struct DataTab {
 }
 
 impl DataTab {
+    pub fn clause(&self, clause: Clause) -> &ClauseText {
+        match clause {
+            Clause::Where => &self.filter,
+            Clause::OrderBy => &self.order_by,
+        }
+    }
+
+    /// Changes the text of a field. Another order than that of the header that
+    /// was clicked takes its arrow away.
+    pub(super) fn change<T>(
+        &mut self,
+        clause: Clause,
+        change: impl FnOnce(&mut ClauseText) -> T,
+    ) -> T {
+        match clause {
+            Clause::Where => change(&mut self.filter),
+            Clause::OrderBy => {
+                let before = self.order_by.text();
+                let result = change(&mut self.order_by);
+                if self.order_by.text() != before {
+                    self.sort = None;
+                }
+                result
+            }
+        }
+    }
+
     /// Whether what the tab shows, or waits for, is from before the settings
     /// that have this number: it can be from another server.
     pub(super) fn is_outdated(&self, settings: u64) -> bool {
@@ -471,8 +497,8 @@ impl DataTab {
             return Doing::Load;
         }
         Doing::Reload {
-            same: self.order_by == self.loaded_order_by
-                && self.filter == self.loaded_filter
+            same: self.order_by.text() == self.loaded_order_by
+                && self.filter.text() == self.loaded_filter
                 && self.limit == self.loaded_limit,
         }
     }

@@ -9,12 +9,13 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{
-    Action, ActivePane, App, CompletionMessage, ConnState, ConnStatus, CopyTarget, CountState,
-    DataTab, DbChoice, Doing, Load, Message, OpenCompletion, QueryState, Sort, SqlPane, SqlTab,
-    StructureTab, StructureView, Tab, TabKind, loaded_before, outdated_reason,
+    Action, ActivePane, App, Clause, CompletionMessage, ConnState, ConnStatus, CopyTarget,
+    CountState, DataTab, DbChoice, Doing, Load, Message, OpenCompletion, QueryState, Sort, SqlPane,
+    SqlTab, StructureTab, StructureView, Tab, TabKind, loaded_before, outdated_reason,
 };
 use crate::ui::anim::{self, Motion};
 use crate::ui::caret_popup::{Popup, caret_popup};
+use crate::ui::clause_input::{clause_id, clause_input};
 use crate::ui::driver_icon::driver_icon;
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
@@ -302,7 +303,10 @@ fn sql_tab<'a>(
 }
 
 /// The keys that are for the list with suggestions, and not for the editor.
-fn completion_key(list: Option<&OpenCompletion>, press: &KeyPress) -> Option<CompletionMessage> {
+pub(super) fn completion_key(
+    list: Option<&OpenCompletion>,
+    press: &KeyPress,
+) -> Option<CompletionMessage> {
     let modifiers = press.modifiers;
     let Key::Named(key) = &press.key else {
         return (press.key == Key::Character(" ".into()) && modifiers == Modifiers::CTRL)
@@ -342,22 +346,14 @@ fn editor_binding(
     // iced asks for every key press, also while the editor has no focus.
     let focused = matches!(press.status, text_editor::Status::Focused { .. });
     if focused && let Some(message) = completion_key(list, &press) {
-        return Some(Binding::Custom(Message::Completion(id, message)));
+        return Some(Binding::Custom(Message::Completion(id.into(), message)));
     }
     if focused && list.is_some() && press.key == Key::Named(key::Named::Escape) {
         // The app closes the list; the editor would lose its focus.
         return None;
     }
-    if focused && press.modifiers.command() && !press.modifiers.alt() {
-        let shift = press.modifiers.shift();
-        let redo = match press.key.to_latin(press.physical_key) {
-            Some('z') => Some(shift),
-            Some('y') if !shift => Some(true),
-            _ => None,
-        };
-        if let Some(redo) = redo {
-            return Some(Binding::Custom(Message::UndoEdit { tab: id, redo }));
-        }
+    if let Some(redo) = undo_key(&press) {
+        return Some(Binding::Custom(Message::UndoEdit { tab: id, redo }));
     }
     if press.key == Key::Named(key::Named::Tab) {
         // Tab indents; Shift+Tab, and Tab while the editor has no focus, are
@@ -368,13 +364,27 @@ fn editor_binding(
     Binding::from_key_press(press)
 }
 
+/// Whether a key press in a text editor asks to undo (`false`) or redo (`true`).
+pub(super) fn undo_key(press: &KeyPress) -> Option<bool> {
+    let focused = matches!(press.status, text_editor::Status::Focused { .. });
+    if !focused || !press.modifiers.command() || press.modifiers.alt() {
+        return None;
+    }
+    let shift = press.modifiers.shift();
+    match press.key.to_latin(press.physical_key) {
+        Some('z') => Some(shift),
+        Some('y') if !shift => Some(true),
+        _ => None,
+    }
+}
+
 /// The SQL editor of a tab, so Tab can give it the focus.
 pub fn editor_id(tab: TabId) -> iced::widget::Id {
     iced::widget::Id::from(format!("sql-editor-{tab}"))
 }
 
 fn editor<'a>(app: &'a App, id: TabId, dialect: Dialect, t: &'a SqlTab) -> Element<'a, Message> {
-    let list = app.completion.as_ref().filter(|c| c.tab == id);
+    let list = app.completion.as_ref().filter(|c| c.at == id.into());
     let editor = text_editor(&t.editor)
         .id(editor_id(id))
         .placeholder("-- Type your SQL here. Ctrl+Enter runs the statement under the cursor.")
@@ -384,11 +394,23 @@ fn editor<'a>(app: &'a App, id: TabId, dialect: Dialect, t: &'a SqlTab) -> Eleme
         .size(style::size::BODY)
         .height(Fill)
         .highlight_with::<SqlHighlighter>(dialect, highlight::format);
-    let popup = list.map(|list| Popup {
-        content: completion::view(list, app.motion).map(move |m| Message::Completion(id, m)),
-        back: text_width(&list.found.typed, style::size::BODY, style::MONO),
-        max_height: completion::MAX_HEIGHT,
-        shown: app.motion.progress(Some(list.opened), 100),
+    with_suggestions(editor, list, app.motion)
+}
+
+/// `editor`, in the size and font of the SQL editor, with the list at its caret.
+pub(super) fn with_suggestions<'a>(
+    editor: impl Into<Element<'a, Message>>,
+    list: Option<&'a OpenCompletion>,
+    motion: Motion,
+) -> Element<'a, Message> {
+    let popup = list.map(|list| {
+        let at = list.at;
+        Popup {
+            content: completion::view(list, motion).map(move |m| Message::Completion(at, m)),
+            back: text_width(&list.found.typed, style::size::BODY, style::MONO),
+            max_height: completion::MAX_HEIGHT,
+            shown: motion.progress(Some(list.opened), 100),
+        }
     });
     caret_popup(editor, popup)
 }
@@ -495,32 +517,35 @@ fn outdated_rows<'a>(app: &App, id: TabId, busy: bool) -> Option<Element<'a, Mes
     Some(line.into())
 }
 
+/// The fields of a data tab, in the order Tab goes through them.
+pub fn data_fields(tab: TabId) -> [iced::widget::Id; 3] {
+    [
+        clause_id(tab, Clause::Where),
+        clause_id(tab, Clause::OrderBy),
+        limit_id(tab),
+    ]
+}
+
+fn limit_id(tab: TabId) -> iced::widget::Id {
+    iced::widget::Id::from(format!("limit-{tab}"))
+}
+
 fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message> {
     let reload = Message::Do(Action::ReloadData(id));
     let busy = t.query.shows_busy(app.motion.now);
     // A wider button can make the row higher, and move the rows in view.
     let loading = busy && !t.query.shows_rows();
     let filters = row![
-        text("WHERE"),
-        text_input("e.g. id > 10 AND name LIKE 'a%'", &t.filter)
-            .font(style::MONO)
-            .on_input(move |v| Message::Filter(id, v))
-            .on_submit(reload.clone())
-            .width(300),
-        text("ORDER BY"),
-        text_input("e.g. id DESC", &t.order_by)
-            .font(style::MONO)
-            .on_input(move |v| Message::OrderBy(id, v))
-            .on_submit(reload.clone())
-            .width(160),
+        clause_input(app, id, Clause::Where, t, reload.clone()),
+        clause_input(app, id, Clause::OrderBy, t, reload.clone()),
         text("Limit"),
         text_input("", &t.limit)
+            .id(limit_id(id))
             .on_input(move |v| Message::Limit(id, v))
             .on_submit(reload.clone())
             .width(90),
         button(busy_label(loading, "⟳ Refresh", "Loading…", app.motion))
             .on_press_maybe((!busy).then_some(reload)),
-        space().width(Fill),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -536,20 +561,10 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
         filters.push(edit_controls(app, id, t, writes, busy))
     };
 
-    let mut content = column![filters]
+    let content = column![filters]
         .push(outdated)
         .push(anim::progress_line(busy, app.motion))
         .spacing(6);
-    let sql = t.query.last_sql.as_str();
-    if !sql.is_empty() || t.query.running {
-        // The line is there before the SQL is.
-        content = content.push(
-            text(if sql.is_empty() { " " } else { sql })
-                .size(style::size::SMALL)
-                .font(style::MONO)
-                .style(style::weak_text),
-        );
-    }
     let grid = query_results(
         app,
         id,

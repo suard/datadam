@@ -3,9 +3,12 @@
 
 mod window;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use datadam::app::{Action, App, DataTab, Load, Menu, Message, TabKind, grid_body_id};
+use datadam::app::{
+    Action, App, Clause, ClauseEdit, DataTab, Load, Menu, Message, TabKind, grid_body_id,
+};
 use datadam::worker::{Response, TabId};
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ConnectionConfig, DriverKind, IndexInfo, ResultSet,
@@ -14,6 +17,7 @@ use datadam_core::domain::{
 use datadam_core::error::DbError;
 use iced::advanced::widget::operation::scrollable::AbsoluteOffset;
 use iced::widget::operation;
+use iced::widget::text_editor::{self, Edit};
 use iced::{Point, Rectangle, Size, Theme};
 use iced_test::futures::futures::executor::block_on;
 use window::Window;
@@ -279,14 +283,23 @@ fn a_refresh_keeps_the_rows_and_the_place() {
     }
 }
 
+fn typed(tab: TabId, clause: Clause, text: &str) -> Message {
+    let paste = Edit::Paste(Arc::new(text.into()));
+    Message::Clause {
+        tab,
+        clause,
+        edit: ClauseEdit::Do(text_editor::Action::Edit(paste)),
+    }
+}
+
 /// Typed in the fields above the grid, instead of a click on a header.
 #[test]
 fn the_rows_stay_when_something_else_is_typed() {
     let (mut window, tab) = window();
     let reload = || Message::Do(Action::ReloadData(tab));
     for typed in [
-        Message::OrderBy(tab, "id DESC".into()),
-        Message::Filter(tab, "id > 10".into()),
+        typed(tab, Clause::OrderBy, "id DESC"),
+        typed(tab, Clause::Where, "id > 10"),
         Message::Limit(tab, "50".into()),
     ] {
         let to = AbsoluteOffset { x: 0.0, y: 600.0 };
@@ -400,7 +413,7 @@ fn what_is_asked_during_a_load_happens_after_it() {
     sort(&mut window, tab, 1);
     sort(&mut window, tab, 1);
     let descending = "`column 1` DESC";
-    assert_eq!(data(&window, tab).order_by, descending);
+    assert_eq!(data(&window, tab).order_by.text(), descending);
     let _ = window.app.update(answer(tab, Ok(rows("ascending"))));
     assert!(data(&window, tab).query.running, "it loads again");
     let _ = window.app.update(answer(tab, Ok(rows("descending"))));

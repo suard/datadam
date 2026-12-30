@@ -105,7 +105,7 @@ impl App {
                     ..
                 }) = self.tab_mut(place.tab)
             {
-                d.filter = filter;
+                d.filter.set(&filter);
                 self.handle_action(Action::ReloadData(place.tab));
             }
             break;

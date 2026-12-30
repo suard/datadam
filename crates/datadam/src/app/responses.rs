@@ -530,12 +530,12 @@ impl App {
                 // A data tab in view shows its new rows itself (e.g. after a
                 // sort click), so a success toast would only be noise.
                 let quiet = active && matches!(t.kind, TabKind::Data(_));
+                let is_table = matches!(t.kind, TabKind::Data(_));
                 let Some(query) = t.kind.query_mut() else {
                     return;
                 };
                 query.running = false;
                 query.first = None;
-                query.last_sql = sql;
                 // The user may be looking at the first rows already: they stay
                 // where they are, with the others below them.
                 let doing = std::mem::take(&mut query.doing);
@@ -582,8 +582,14 @@ impl App {
                         query.set_results(sets);
                         query.selection = selection;
                         query.error = None;
+                        let line = if is_table {
+                            // Nobody typed this query, so say what it was.
+                            format!("[{label}] {sql} · {summary} in {ms} ms")
+                        } else {
+                            format!("[{label}] {n} statement(s) executed in {ms} ms")
+                        };
                         (
-                            format!("[{label}] {n} statement(s) executed in {ms} ms"),
+                            line,
                             (
                                 ToastKind::Success,
                                 format!("Done: {label}"),
@@ -592,7 +598,7 @@ impl App {
                         )
                     }
                     Err(e) => {
-                        let failure = Failure::new(dialect, query.last_sql.clone(), e.into());
+                        let failure = Failure::new(dialect, sql, e.into());
                         let log_line = format!("[{label}] {}", failure.full_text());
                         let summary = failure.summary();
                         query.error = Some(failure);

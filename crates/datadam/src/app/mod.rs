@@ -11,6 +11,7 @@
 //! - `connections`: connecting, passwords, the connection dialog
 //! - `connector`: the adapter that fits a connection's type
 //! - `query`: the SQL editor; `edit_history`: undo and redo in it; `data`: the data viewer and row edits;
+//!   `clause`: the text of its `WHERE` and `ORDER BY` fields;
 //!   `completion`: suggestions while typing; `structure`: the Structure tab; `grid`: the result grid
 //! - `row_graph`: the drawing of a row and the rows related to it
 //! - `history`: the back and forward buttons of the mouse
@@ -66,6 +67,7 @@ use datadam_core::usecase::schema_cache::SchemaCache;
 use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, TxNotice};
 
 mod actions;
+mod clause;
 mod completion;
 mod connections;
 pub mod connector;
@@ -92,7 +94,8 @@ use keys::shortcut;
 use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
 
-pub use completion::{CompletionMessage, OpenCompletion};
+pub use clause::{Clause, ClauseEdit, ClauseText};
+pub use completion::{CompletionMessage, OpenCompletion, TypedIn};
 pub use connections::password_prompt_id;
 pub use data::{loaded_before, outdated_reason};
 pub use grid::{grid_body_id, grid_header_id};
@@ -185,7 +188,7 @@ pub struct App {
     /// The suggestions at the caret of the SQL editor.
     pub completion: Option<OpenCompletion>,
     /// The word (its tab and where it starts) for which they were closed.
-    dismissed: Option<(TabId, usize)>,
+    dismissed: Option<(TypedIn, usize)>,
     /// How often each suggestion was inserted.
     inserted: HashMap<String, u32>,
     /// Number of the last copy that was asked for.
@@ -480,7 +483,7 @@ impl App {
             Message::Select(node) => self.on_select(node),
             Message::Editor(tab, action) => self.editor_action(tab, action),
             Message::UndoEdit { tab, redo } => self.undo_edit(tab, redo),
-            Message::Completion(tab, msg) => self.completion_message(tab, msg),
+            Message::Completion(at, msg) => self.completion_message(at, msg),
             Message::Ddl(tab, action) => self.ddl_action(tab, action),
             Message::Run { tab, script } => self.run_sql(tab, script),
             Message::RunActive { script } => match self.active_tab {
@@ -489,8 +492,8 @@ impl App {
             },
             Message::SetDatabase(tab, choice) => self.set_database(tab, choice),
             Message::ExportTo { tab, job } => self.export_all(tab, job),
-            Message::Filter(tab, v) => self.set_filter(tab, v),
-            Message::OrderBy(tab, v) => self.set_order_by(tab, v),
+            Message::TabInData { tab, field, back } => self.tab_in_data(tab, field, back),
+            Message::Clause { tab, clause, edit } => self.edit_clause(tab, clause, edit),
             Message::Limit(tab, v) => self.set_limit(tab, v),
             Message::SelectResult(tab, i) => self.select_result(tab, i),
             Message::RowEditor(msg) => self.row_editor_message(msg),

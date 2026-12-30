@@ -89,7 +89,7 @@ fn sorting_quotes_the_column() {
     let (mut app, id) = app();
     let tab = orders_tab(&mut app, id);
     let _ = app.update(Message::SortColumn(tab, 1));
-    assert_eq!(data_tab(&app).order_by, "\"customer\" ASC");
+    assert_eq!(data_tab(&app).order_by.text(), "\"customer\" ASC");
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn a_peeked_row_opens_with_its_key_as_filter() {
     });
     let _ = app.update(Message::PeekOpenTable);
     assert_eq!(data_tab(&app).table, "customer");
-    assert_eq!(data_tab(&app).filter, r#""name" = E'O''B\\'"#);
+    assert_eq!(data_tab(&app).filter.text(), r#""name" = E'O''B\\'"#);
 }
 
 #[test]

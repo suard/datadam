@@ -260,9 +260,13 @@ async fn run(window: &mut Window, task: Task<Message>) {
         return;
     };
     while let Some(action) = actions.next().await {
-        if let RuntimeAction::Output(message) = action {
-            let next = window.app.update(message);
-            window.tasks.push(next);
+        match action {
+            RuntimeAction::Output(message) => {
+                let next = window.app.update(message);
+                window.tasks.push(next);
+            }
+            RuntimeAction::Widget(operation) => window.operate(operation),
+            _ => {}
         }
     }
 }
@@ -607,7 +611,10 @@ async fn open_table_filters_on_the_row_or_the_key() {
         desk.settle().await;
         let tab = desk.app().active_tab.unwrap();
         let data = desk.app().data_tab(tab).expect("a data tab");
-        assert_eq!((data.table.as_str(), data.filter.as_str()), (table, filter));
+        assert_eq!(
+            (data.table.as_str(), data.filter.text().as_str()),
+            (table, filter)
+        );
     }
     let executed = desk.db.executed.lock().unwrap();
     let last = executed.last().unwrap();

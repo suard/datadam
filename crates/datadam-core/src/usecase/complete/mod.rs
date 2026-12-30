@@ -84,10 +84,56 @@ pub fn complete(
     names: &Names<'_>,
     forced: bool,
 ) -> Option<Completion> {
+    complete_part(dialect, text, caret, names, forced, false)
+}
+
+/// The clauses of the data viewer that have a field of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableClause {
+    Where,
+    OrderBy,
+}
+
+impl TableClause {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Where => "WHERE",
+            Self::OrderBy => "ORDER BY",
+        }
+    }
+}
+
+/// The same for the `text` of one clause, without its keyword, of a query on
+/// `table`, in `database`. It suggests no other clauses.
+pub fn complete_clause(
+    dialect: Dialect,
+    (database, table): (&str, &str),
+    clause: TableClause,
+    text: &str,
+    caret: usize,
+    names: &Names<'_>,
+    forced: bool,
+) -> Option<Completion> {
+    let table = dialect.table_ref(database, table);
+    let start = format!("SELECT * FROM {table} {} ", clause.keyword());
+    let query = format!("{start}{text}");
+    let found = complete_part(dialect, &query, start.len() + caret, names, forced, true)?;
+    let word = found.word.start - start.len()..found.word.end - start.len();
+    Some(Completion { word, ..found })
+}
+
+fn complete_part(
+    dialect: Dialect,
+    text: &str,
+    caret: usize,
+    names: &Names<'_>,
+    forced: bool,
+    one_clause: bool,
+) -> Option<Completion> {
     let statement = tokens::read(dialect, text, caret)?;
     let word = statement.word.clone();
     let scope = scope::read(statement);
-    let found = candidates::find(dialect, &scope, names, forced);
+    let found = candidates::find(dialect, &scope, names, forced, one_clause);
     let now = &text[word.range.clone()];
     let is_there = |s: &Suggestion| s.insert == now || s.label.eq_ignore_ascii_case(now);
     let complete = found.items.iter().any(is_there);
