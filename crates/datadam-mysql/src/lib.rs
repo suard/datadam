@@ -19,7 +19,7 @@ use mysql_async::{
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect,
     DriverKind, EditValue, ForeignKey, IndexInfo, PeekRow, ReferringRows, ResultSet, RowEdit,
-    RowKey, ServerInfo, TableColumn, TableInfo, TableKind, TableProps, TableRelations,
+    RowKey, ServerError, ServerInfo, TableColumn, TableInfo, TableKind, TableProps, TableRelations,
     TableStructure,
 };
 use datadam_core::error::DbError;
@@ -50,7 +50,8 @@ impl Connector for MySqlConnector {
                 Ok(c) => Ok(Arc::new(c)),
                 // Whatever else stops a connection, the server is out of reach.
                 Err(e) => Err(match db_error(e) {
-                    DbError::Other(m) | DbError::Query(m) => DbError::Unreachable(m),
+                    DbError::Query(e) => DbError::Unreachable(e.to_string()),
+                    DbError::Other(m) => DbError::Unreachable(m),
                     e => e,
                 }),
             },
@@ -655,10 +656,10 @@ fn not_found(message: String) -> anyhow::Error {
 /// MySQL error codes for a refused user name or password.
 const ACCESS_DENIED: [u16; 3] = [1044, 1045, 1698];
 
-/// Converts a driver error at the port: the message stays as the user saw
-/// it, the kind says what went wrong.
+/// Converts a driver error at the port: the message is what the server said,
+/// the kind says what went wrong.
 fn db_error(e: anyhow::Error) -> DbError {
-    let message = format!("{e:#}");
+    let message = message(&e);
     if e.chain().any(|c| c.is::<NotFound>()) {
         return DbError::NotFound(message);
     }
@@ -669,13 +670,38 @@ fn db_error(e: anyhow::Error) -> DbError {
         Some(mysql_async::Error::Server(s)) if ACCESS_DENIED.contains(&s.code) => {
             DbError::AccessDenied(message)
         }
-        Some(mysql_async::Error::Server(_)) => DbError::Query(message),
+        Some(mysql_async::Error::Server(s)) => DbError::Query(ServerError {
+            message,
+            code: Some(s.code.to_string()),
+            ..ServerError::default()
+        }),
         Some(mysql_async::Error::Io(_))
         | Some(mysql_async::Error::Driver(mysql_async::DriverError::ConnectionClosed)) => {
             DbError::Unreachable(message)
         }
         _ => DbError::Other(message),
     }
+}
+
+/// What we were doing, if that is there, and what went wrong. The driver
+/// repeats the server's text in its own, so that one is left out.
+fn message(e: &anyhow::Error) -> String {
+    let server = |c: &(dyn std::error::Error + 'static)| match c.downcast_ref() {
+        Some(mysql_async::Error::Server(s)) if ACCESS_DENIED.contains(&s.code) => {
+            Some(s.to_string())
+        }
+        Some(mysql_async::Error::Server(s)) => Some(s.message.clone()),
+        _ => None,
+    };
+    let mut parts = Vec::new();
+    for cause in e.chain() {
+        if let Some(said) = server(cause) {
+            parts.push(said);
+            return parts.join(": ");
+        }
+        parts.push(cause.to_string());
+    }
+    format!("{e:#}")
 }
 
 /// The key condition with its values as driver parameters.

@@ -115,7 +115,7 @@ async fn nothing_runs_on_a_server_of_the_type_from_before() {
     let s = sql_tab(&app, tab);
     assert!(!s.query.running, "no longer waits");
     assert!(!s.began && !s.tx.open, "no transaction");
-    assert_says_connect_again(s.query.error.as_deref().expect("says why"));
+    assert_says_connect_again(s.query.error_text().expect("says why"));
     assert!(matches!(app.conns[&id].status, ConnStatus::Disconnected));
 
     // Running again connects to the server that was saved.
@@ -142,7 +142,7 @@ fn a_run_while_the_connection_closes_does_not_stay_waiting() {
     let _ = app.update(Message::Worker(Response::Disconnected(id)));
     let s = sql_tab(&app, tab);
     assert!(!s.query.running && !s.began && !s.tx.open);
-    let error = s.query.error.as_deref().expect("says why");
+    let error = s.query.error_text().expect("says why");
     assert!(error.contains("onnect again"), "{error}");
 }
 

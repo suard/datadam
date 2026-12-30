@@ -285,6 +285,7 @@ impl App {
     }
 
     fn fail_running_tabs(&mut self, conn: ConnId, err: &str) {
+        let dialect = self.dialect(conn);
         for tab in self.tabs.iter_mut().filter(|t| t.conn == conn) {
             if let TabKind::Data(d) = &mut tab.kind
                 && matches!(d.structure, Load::Loading)
@@ -296,7 +297,7 @@ impl App {
                     if query.running =>
                 {
                     query.running = false;
-                    query.error = Some(err.to_string());
+                    query.error = Some(Failure::new(dialect, String::new(), err.into()));
                 }
                 TabKind::Structure(s) => {
                     if matches!(s.structure, Load::Loading) {

@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use datadam_core::domain::sql::{self, TokenKind, TxEffect};
-use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, Dialect, ResultSet};
+use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, Dialect, ResultSet, ServerError};
 use datadam_core::error::DbError;
 use futures_util::StreamExt;
 use tokio_postgres::types::{Kind, Type};
@@ -47,6 +47,7 @@ pub async fn run_sql(
     let mut set_in_transaction = false;
     let mut sets = Vec::new();
     for range in sql::split_statements(SQL, script) {
+        let before = script[..range.start].chars().count();
         let statement = &script[range];
         // A failed transaction refuses it, and only ROLLBACK is of use there.
         if !path_is_set && client.last_status() != TxStatus::Failed {
@@ -56,7 +57,13 @@ pub async fn run_sql(
         let words = top_level_words(statement);
         match run_one(client, statement, &words, max_rows).await {
             Ok(set) => sets.push(set),
-            Err(e) => return Err(with_failed_hint(client, e).await),
+            Err(mut e) => {
+                // The server only knows this statement.
+                if let DbError::Query(ServerError { at: Some(at), .. }) = &mut e {
+                    *at += before;
+                }
+                return Err(with_failed_hint(client, e).await);
+            }
         }
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let undone = match words[..] {
@@ -102,7 +109,7 @@ pub async fn with_time_limit<T>(
     match result {
         // The server has one code for every cancelled statement, and its text
         // depends on its language.
-        Err(DbError::TimedOut(m)) if took < limit => Err(DbError::Query(m)),
+        Err(DbError::TimedOut(m)) if took < limit => Err(DbError::Query(m.into())),
         result => result,
     }
 }
@@ -118,8 +125,9 @@ async fn roll_back_failed(client: &PgClient) -> DbError {
 /// with it.
 async fn with_failed_hint(client: &PgClient, e: DbError) -> DbError {
     match e {
-        DbError::Query(m) if client.status().await == Ok(TxStatus::Failed) => {
-            DbError::Query(format!("{m}\n{FAILED_HINT}"))
+        DbError::Query(mut e) if client.status().await == Ok(TxStatus::Failed) => {
+            e.message += &format!("\n{FAILED_HINT}");
+            DbError::Query(e)
         }
         DbError::TimedOut(m) if client.status().await == Ok(TxStatus::Failed) => {
             DbError::TimedOut(format!("{m}\n{FAILED_HINT}"))

@@ -467,7 +467,7 @@ async fn a_server_from_before_the_saved_settings_is_not_used() {
         assert!(!s.is_connected(), "{change:?}");
         assert!(!s.sent(UPDATE) && !s.in_transaction(tab), "{change:?}");
         let query = s.app.tab(tab).unwrap().kind.query().unwrap();
-        let error = query.error.as_deref().expect("says why");
+        let error = query.error_text().expect("says why");
         assert!(!query.running);
         assert_eq!(
             error,
@@ -903,7 +903,7 @@ impl Setup {
     fn query_error(&self, tab: u64) -> Option<&str> {
         let query = self.app.tab(tab).unwrap().kind.query().unwrap();
         assert!(!query.running);
-        query.error.as_deref()
+        query.error_text()
     }
 }
 
@@ -1514,7 +1514,7 @@ fn rows_answer(tab: u64, result: Result<Vec<ResultSet>, String>) -> Message {
     Message::Worker(Response::QueryDone {
         tab,
         sql: String::new(),
-        result,
+        result: result.map_err(Into::into),
         lost_session: false,
         in_transaction: None,
         session_database: None,

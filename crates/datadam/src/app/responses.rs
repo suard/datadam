@@ -491,6 +491,9 @@ impl App {
                 let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
                     return;
                 };
+                let dialect = self
+                    .tab(tab)
+                    .map_or(Dialect::MySql, |t| self.dialect(t.conn));
                 let Some(t) = self.tab_mut(tab) else {
                     return;
                 };
@@ -543,11 +546,14 @@ impl App {
                         )
                     }
                     Err(e) => {
-                        query.error = Some(e.clone());
+                        let failure = Failure::new(dialect, query.last_sql.clone(), e);
+                        let log_line = format!("[{label}] {}", failure.full_text());
+                        let summary = failure.summary();
+                        query.error = Some(failure);
                         query.set_results(Vec::new());
                         (
-                            format!("[{label}] Error: {e}"),
-                            (ToastKind::Error, format!("Failed: {label}"), e),
+                            log_line,
+                            (ToastKind::Error, format!("Failed: {label}"), summary),
                         )
                     }
                 };

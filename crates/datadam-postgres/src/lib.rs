@@ -307,7 +307,7 @@ impl Database for PgDatabase {
 }
 
 fn more_than_one(key: &RowKey) -> DbError {
-    DbError::Query(format!("More than one row matches {}", key.label()))
+    DbError::Query(format!("More than one row matches {}", key.label()).into())
 }
 
 /// Runs an edit in the open transaction and returns the number of affected
@@ -315,7 +315,7 @@ fn more_than_one(key: &RowKey) -> DbError {
 /// a primary key does not cover the tables that inherit from its table.
 async fn change_one_row(client: &PgClient, edit: &RowEdit) -> Result<u64, DbError> {
     if let Some(column) = column_with_nul(edit) {
-        return Err(DbError::Query(format!("{column}: {NUL}")));
+        return Err(DbError::Query(format!("{column}: {NUL}").into()));
     }
     let (sql, values) = SQL.edit_sql(edit);
     let params: Vec<TextParam> = values.into_iter().map(TextParam).collect();
@@ -352,10 +352,8 @@ async fn change_one_row(client: &PgClient, edit: &RowEdit) -> Result<u64, DbErro
                     key.label()
                 ))
             } else {
-                DbError::Query(format!(
-                    "Row {} was not changed: a trigger, rule or row policy stopped the change",
-                    key.label()
-                ))
+                let why = "a trigger, rule or row policy stopped the change";
+                DbError::Query(format!("Row {} was not changed: {why}", key.label()).into())
             })
         }
         _ => Err(more_than_one(key)),
