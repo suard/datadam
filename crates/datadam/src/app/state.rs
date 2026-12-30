@@ -563,6 +563,8 @@ impl StructureTab {
     }
 }
 
+// There are only a few tabs, so their size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum TabKind {
     Sql(SqlTab),
     Data(DataTab),
