@@ -97,6 +97,7 @@ pub fn view<'a>(
     let canvas = relations.canvas;
     let origin = Point::new(canvas.x, canvas.y);
     let content = drawing(&looks, relations, origin);
+    let moved = relations.moved;
     let scroll = scrollable(content)
         .id(scroll_id(tab))
         .direction(Direction::Both {
@@ -106,7 +107,7 @@ pub fn view<'a>(
         .on_scroll(move |viewport| {
             let offset = viewport.absolute_offset();
             let at = Point::new(origin.x + offset.x, origin.y + offset.y);
-            Message::Relations(tab, RelationsMessage::Scrolled(at))
+            Message::Relations(tab, RelationsMessage::Scrolled(moved, at))
         })
         .width(Fill)
         .height(Fill);
@@ -114,7 +115,7 @@ pub fn view<'a>(
     let scroll = scroll_at(
         scroll,
         scroll_id(tab),
-        (tab, relations.moved),
+        (tab, moved),
         Point::new(view.x - canvas.x, view.y - canvas.y),
         Size::new(view.width, view.height),
         move |size| Message::Relations(tab, RelationsMessage::Resized(size)),

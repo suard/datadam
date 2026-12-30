@@ -482,9 +482,9 @@ async fn click_on_a_marked_line_scrolls_to_its_block() {
     orders.insert(40, "1044|222|shipped here".into());
     shop.list("orders: customer_id = 222", ORDER, &orders);
     let mut desk = Desk::drawing(shop).await;
-    desk.window.size.width = 1000.0;
-    desk.frame();
     desk.click("customer").await;
+    desk.window.size.width = 1000.0;
+    desk.settle().await;
     let list = desk.list_of("orders");
     for _ in 0..9 {
         desk.press(list, Spot::Part(Part::ShowMore)).await;
@@ -924,10 +924,15 @@ async fn no_scroll_bar_when_the_blocks_fit() {
     assert_eq!(bars(&desk), (false, false), "in an ordinary window");
     // As narrow as the blocks, so that their margin does not fit.
     let blocks = desk.relations().layout.width - 2.0 * SIZES.margin;
-    let around = desk.window.size.width - desk.relations().view.width;
     for (spare, bar) in [(4.0, false), (-8.0, true)] {
-        desk.window.size.width = blocks + around + spare;
-        desk.settle().await;
+        // The navigator beside it gets wider and narrower along.
+        for _ in 0..8 {
+            let more = blocks + spare - desk.relations().view.width;
+            desk.window.size.width += more;
+            desk.settle().await;
+        }
+        let width = desk.relations().view.width;
+        assert!((width - blocks - spare).abs() < 1.0, "{width} wide");
         assert_eq!(bars(&desk).0, bar, "{spare} to spare");
         let customer = desk.place("customer");
         desk.key(Named::ArrowLeft).await;
@@ -1083,4 +1088,23 @@ async fn the_grid_has_the_keyboard_after_a_drawing() {
     // Tab goes on from there.
     desk.key(Named::Tab).await;
     assert_eq!(desk.app().active_pane(), ActivePane::Navigator);
+}
+
+#[tokio::test]
+async fn resizing_the_window_does_not_lose_the_place() {
+    let mut desk = Desk::drawing(mariadb()).await;
+    for width in [1361.0, 1250.0, 1400.0] {
+        desk.window.size.width = width;
+        desk.settle().await;
+        let relations = desk.relations();
+        let (view, start) = (relations.view, relations.layout.blocks[0]);
+        let off = view.center().x - start.center().x;
+        assert!(off.abs() <= 1.0, "{width} wide: {off} from the middle");
+        // A click grows the drawing from the same spot.
+        let customer = desk.place("customer");
+        desk.click("customer").await;
+        assert_eq!(desk.place("customer"), customer, "{width} wide");
+        desk.click("customer").await;
+        assert_eq!(desk.place("customer"), customer, "{width} wide");
+    }
 }

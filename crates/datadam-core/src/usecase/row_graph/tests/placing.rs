@@ -120,11 +120,37 @@ fn line_of_a_row_to_itself_is_a_loop() {
     let graph = shop.open("person", "1 1");
     assert_eq!(names(&graph), ["person 1", "[person]"]);
     let own = graph.links().iter().position(|l| l.from == l.to).unwrap();
-    let layout = check(&graph);
-    let curve = layout.links[own];
+    let curve = check(&graph).links[own];
     assert!(curve.from.y < curve.to.y);
     assert!(curve.middle.x > curve.from.x);
-    // The names in the middle of it are in the drawing.
+}
+
+#[test]
+fn line_within_the_last_column_has_room_for_its_names() {
+    // A line of the order that refers to a product, both opened from a list.
+    let shop = Shop::default()
+        .table("orders", "id", "id", &["1"])
+        .table("item", "id", "id order_id product_id", &["7 1 9"])
+        .table("product", "id", "id order_id", &["9 1"])
+        .key("item", "order_id", "orders", "id")
+        .key("item", "product_id", "product", "id")
+        .key("product", "order_id", "orders", "id");
+    let mut graph = shop.open("orders", "1");
+    let products = id(&graph, "[product]");
+    graph.toggle_line(products, 0);
+    shop.settle(&mut graph);
+    // Without the items that refer to it.
+    let product = id(&graph, "product 9");
+    graph.toggle(product);
+    let items = id(&graph, "[item]");
+    graph.toggle_line(items, 0);
+    shop.settle(&mut graph);
+    let layout = check(&graph);
+    let item = id(&graph, "item 7");
+    let link = |l: &Link| l.from.block == item && l.to.block == product;
+    let curve = layout.links[graph.links().iter().position(link).unwrap()];
+    let right = layout.blocks.iter().map(Rect::right).fold(0.0, f32::max);
+    assert!(curve.middle.x > right, "it goes around the last column");
     let names = SIZES.column_gap / 2.0;
     assert!(curve.middle.x + names + SIZES.margin <= layout.width);
 }

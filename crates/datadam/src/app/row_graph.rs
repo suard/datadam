@@ -32,8 +32,9 @@ pub enum Spot {
 pub enum RelationsMessage {
     /// The room the tab has for the drawing.
     Resized(iced::Size),
-    /// The part in view starts here in the drawing.
-    Scrolled(Point),
+    /// The part in view starts here in the drawing. With `moved` as it was
+    /// when that was drawn.
+    Scrolled(u64, Point),
     Press(BlockId, Spot),
     /// Right-click on a value: of a column, or the nth one of a line.
     ValueMenu(BlockId, Part, usize),
@@ -396,9 +397,12 @@ impl App {
         };
         match message {
             RelationsMessage::Resized(size) => relations.resize(size),
-            RelationsMessage::Scrolled(at) => {
+            // One of before the view was moved says nothing anymore: when the
+            // window gets another size it comes together with that size.
+            RelationsMessage::Scrolled(moved, at) if moved == relations.moved => {
                 (relations.view.x, relations.view.y) = (at.x, at.y);
             }
+            RelationsMessage::Scrolled(..) => {}
             RelationsMessage::Press(block, spot) => self.press_spot(tab, block, spot),
             RelationsMessage::ValueMenu(block, part, n) => {
                 if let Some(value) = relations.value(block, part, n) {
