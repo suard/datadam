@@ -295,3 +295,80 @@ fn the_close_button_gets_darker_under_the_mouse_on_every_tab() {
         }
     }
 }
+
+fn close(window: &mut Window, at: usize) {
+    let id = window.app.tabs[at].id;
+    let _ = window.app.update(Message::Do(Action::CloseTab(id)));
+}
+
+#[test]
+fn the_active_tab_stays_in_view_when_tabs_before_it_close() {
+    let mut window = window(20);
+    activate(&mut window, 10);
+    let before = seen(&mut window, 10).expect("the active tab").width;
+    for at in (6..10).rev() {
+        close(&mut window, 0);
+        let now = seen(&mut window, at).expect("it is still in view");
+        assert_eq!(now.width, before, "all of its title");
+    }
+    // Several at once, before it is drawn again.
+    for _ in 0..4 {
+        close(&mut window, 0);
+    }
+    assert_eq!(seen(&mut window, 2).map(|s| s.width), Some(before));
+}
+
+#[test]
+fn closing_a_tab_does_not_go_back_to_an_active_one_out_of_view() {
+    let mut window = window(20);
+    over_tabs(&mut window);
+    wheel(&mut window, 100.0);
+    let first = seen(&mut window, 0).unwrap();
+    close(&mut window, 0);
+    assert_eq!(seen(&mut window, 0).map(|s| s.x), Some(first.x));
+    assert_eq!(seen(&mut window, 18), None);
+}
+
+#[test]
+fn what_is_opened_again_comes_back_into_view() {
+    let mut window = window(1);
+    let conn = window.app.tabs[0].conn;
+    let (database, table) = ("shop".to_string(), "orders".to_string());
+    let open = [
+        Action::OpenData {
+            conn,
+            database: database.clone(),
+            table: table.clone(),
+        },
+        Action::OpenStructure {
+            conn,
+            database,
+            table,
+        },
+    ];
+    for action in &open {
+        let _ = window.app.update(Message::Do(action.clone()));
+    }
+    for i in 3..15 {
+        let _ = window.app.update(Message::Do(Action::OpenSql {
+            conn,
+            database: None,
+            sql: String::new(),
+        }));
+        window.app.tabs[i].title = format!("Script {i}");
+    }
+    for (at, action) in [(1, &open[0]), (2, &open[1])] {
+        window.app.tabs[at].title = format!("Table {at}");
+        activate(&mut window, at);
+        assert!(seen(&mut window, at).is_some());
+        over_tabs(&mut window);
+        wheel(&mut window, -100.0);
+        assert_eq!(seen(&mut window, at), None);
+        let _ = window.app.update(Message::Do(action.clone()));
+        assert_eq!(window.app.tabs.len(), 15, "it was open already");
+        assert!(seen(&mut window, at).is_some(), "{action:?}");
+        // After that the user can go elsewhere again.
+        wheel(&mut window, -100.0);
+        assert_eq!(seen(&mut window, at), None);
+    }
+}

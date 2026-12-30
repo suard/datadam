@@ -165,10 +165,10 @@ impl App {
             let id = t.id;
             if let (Some(filter), TabKind::Data(d)) = (filter, &mut t.kind) {
                 d.filter.set(&filter);
-                self.active_tab = Some(id);
+                self.show_tab(id);
                 self.handle_action(Action::ReloadData(id));
             } else {
-                self.active_tab = Some(id);
+                self.show_tab(id);
             }
             return;
         }

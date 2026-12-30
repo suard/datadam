@@ -29,11 +29,20 @@ const COMES: Duration = Duration::from_millis(200);
 /// How long it stays after the tabs scrolled without the mouse over them.
 const STAYS: Duration = Duration::from_millis(1000);
 
-/// `active` is the place and the id of the active tab, which is kept in view.
+/// The active tab, which is kept in view.
+#[derive(Clone, Copy)]
+pub struct Active {
+    /// Its place between the tabs.
+    pub at: usize,
+    pub id: TabId,
+    /// Another number brings it into view again.
+    pub shown: u64,
+}
+
 /// Without `animate` the scrollbar comes and goes at once.
 pub fn tab_strip<'a, Message: 'a>(
     tabs: Vec<Element<'a, Message>>,
-    active: Option<(usize, TabId)>,
+    active: Option<Active>,
     animate: bool,
 ) -> Element<'a, Message> {
     let content = scrollable(row(tabs).spacing(GAP))
@@ -48,7 +57,7 @@ pub fn tab_strip<'a, Message: 'a>(
 
 struct TabStrip<'a, Message> {
     content: Element<'a, Message>,
-    active: Option<(usize, TabId)>,
+    active: Option<Active>,
     animate: bool,
 }
 
@@ -91,6 +100,11 @@ impl Scroll {
         // A tab that is wider than the view shows its start.
         self.offset.max(first).min(last).clamp(0.0, self.most())
     }
+
+    /// Whether anything of the tab from `start` to `end` is in view.
+    fn shows(self, start: f32, end: f32) -> bool {
+        start < self.offset + self.view && end > self.offset
+    }
 }
 
 struct State {
@@ -106,9 +120,19 @@ struct State {
     bar: Animation<bool>,
     /// The time of the last frame.
     now: Instant,
-    /// The active tab that was scrolled into view, its width and that of the
-    /// view.
-    shown: Option<(TabId, f32, f32)>,
+    /// The active tab as it was scrolled into view.
+    shown: Option<Shown>,
+    /// Where it started then, or later when other tabs closed.
+    start: f32,
+}
+
+/// When one of these changes, the active tab is scrolled into view.
+#[derive(Clone, Copy, PartialEq)]
+struct Shown {
+    id: TabId,
+    number: u64,
+    width: f32,
+    view: f32,
 }
 
 impl State {
@@ -123,6 +147,7 @@ impl State {
             bar: Animation::new(false).duration(COMES),
             now: Instant::now(),
             shown: None,
+            start: 0.0,
         }
     }
 
@@ -205,21 +230,40 @@ impl<Message> TabStrip<'_, Message> {
         state.scroll = sync.scroll;
     }
 
-    fn show_active(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &iced::Renderer) {
+    /// `before` is how far the tabs were scrolled at the last layout.
+    fn show_active(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        before: Scroll,
+    ) {
         let tabs = layout.children().next();
-        let tab = self.active.and_then(|(at, id)| {
-            let tab = tabs?.children().nth(at)?.bounds();
-            Some((id, tab))
+        let tab = self.active.and_then(|active| {
+            let tab = tabs?.children().nth(active.at)?.bounds();
+            Some((active, tab))
         });
         let state = tree.state.downcast_mut::<State>();
         let scroll = state.scroll;
-        let shown = tab.map(|(id, tab)| (id, tab.width, scroll.view));
-        if state.shown == shown {
+        let shown = tab.map(|(active, tab)| Shown {
+            id: active.id,
+            number: active.shown,
+            width: tab.width,
+            view: scroll.view,
+        });
+        let start = tab.map_or(0.0, |(_, tab)| tab.x - layout.bounds().x);
+        // A tab before it closed. When the user scrolled away from the active
+        // one, it stays out of view.
+        let moved = start != state.start
+            && state
+                .shown
+                .is_some_and(|s| before.shows(state.start, state.start + s.width));
+        state.start = start;
+        if state.shown == shown && !moved {
             return;
         }
         state.shown = shown;
         if let Some((_, tab)) = tab {
-            let start = tab.x - layout.bounds().x;
             let to = scroll.showing(start, start + tab.width);
             self.sync(tree, layout, renderer, Some(to));
         }
@@ -265,8 +309,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TabStrip<'_, Mess
             .content
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, &limits);
+        let before = tree.state.downcast_ref::<State>().scroll;
         self.sync(tree, Layout::new(&node), renderer, None);
-        self.show_active(tree, Layout::new(&node), renderer);
+        self.show_active(tree, Layout::new(&node), renderer, before);
         let size = node.size();
         layout::Node::with_children(
             Size::new(size.width, size.height + STRIP),

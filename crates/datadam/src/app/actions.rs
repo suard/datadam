@@ -105,7 +105,7 @@ impl App {
                         && matches!(&t.kind, TabKind::Structure(s) if s.database == database && s.table == table)
                 });
                 if let Some(t) = existing {
-                    self.active_tab = Some(t.id);
+                    self.show_tab(t.id);
                     return;
                 }
                 let id = self.open_tab(
@@ -167,7 +167,7 @@ impl App {
             }
             Action::ActivateTab(id) => {
                 self.fk_peek = None;
-                self.active_tab = Some(id);
+                self.show_tab(id);
                 if let Some(t) = self.tab_mut(id) {
                     t.unseen = false;
                 }

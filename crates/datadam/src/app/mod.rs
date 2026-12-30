@@ -125,6 +125,9 @@ pub struct App {
     pub conns: HashMap<ConnId, ConnState>,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<TabId>,
+    /// How often the user went to a tab that was there already. That brings it
+    /// into view, also when it is the active one.
+    pub(crate) tab_shown: u64,
     next_tab_id: TabId,
     pub dialog: Option<ConnectionDialog>,
     pub row_editor: Option<RowEditor>,
@@ -256,6 +259,7 @@ impl App {
             conns: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
+            tab_shown: 0,
             next_tab_id: 1,
             dialog: None,
             row_editor: None,
@@ -318,6 +322,12 @@ impl App {
             ThemeChoice::Light => Some(Theme::Light),
             ThemeChoice::Dark => Some(Theme::Dark),
         }
+    }
+
+    /// Goes to a tab that is there already.
+    fn show_tab(&mut self, id: TabId) {
+        self.active_tab = Some(id);
+        self.tab_shown += 1;
     }
 
     fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
