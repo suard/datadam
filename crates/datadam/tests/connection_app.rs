@@ -1019,6 +1019,37 @@ async fn a_late_loss_leaves_the_newer_connection_alone() {
     assert_eq!(s.query_error(tab), None);
 }
 
+/// The question of another connection comes while the form is scrolled down.
+#[tokio::test]
+async fn the_name_is_in_view_after_the_password_question() {
+    for answer in [Message::Escape, Message::PromptSubmit] {
+        let s = setup();
+        let blog = s.blog();
+        s.lose(blog);
+        let mut window = window::Window::new(s.app, (800.0, 500.0));
+        window
+            .update(Message::Do(Action::NewConnection(DriverKind::MySql)))
+            .await;
+        window
+            .update(Message::Dialog(DialogMessage::UseTls(true)))
+            .await;
+        let form = window.app.dialog.as_mut().expect("the form");
+        form.test = TestState::Failed("No route to host. ".repeat(20));
+        window.move_to(iced::Point::new(400.0, 200.0));
+        let delta = iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -500.0 };
+        let wheel = iced::mouse::Event::WheelScrolled { delta };
+        window.send(vec![iced::Event::Mouse(wheel)]);
+        assert_eq!(window.visible("Name"), None, "scrolled out of view");
+        window.update(Message::Do(Action::Connect(blog))).await;
+        assert!(window.app.password_prompt.is_some());
+
+        window.update(answer.clone()).await;
+        assert!(window.app.password_prompt.is_none());
+        let seen = window.focus_in_view.expect("a field with the focus");
+        assert!(seen > 0.99, "{answer:?}: {seen}");
+    }
+}
+
 const NOT_SAVED: &str = "Password not saved";
 const NOT_REMOVED: &str = "The saved password could not be removed";
 const DAMAGED: &str = "The file with the saved passwords is damaged";
