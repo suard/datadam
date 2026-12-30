@@ -10,12 +10,13 @@ use iced::{Alignment, Element, Fill};
 
 use crate::app::{
     Action, ActivePane, App, CompletionMessage, ConnState, ConnStatus, CopyTarget, CountState,
-    DataTab, DbChoice, Doing, Load, Message, OpenCompletion, QueryState, SqlPane, SqlTab,
-    StructureTab, StructureView, Tab, TabKind, loaded_before, outdated_reason,
+    DataTab, DbChoice, Doing, FillTarget, Load, Message, OpenCompletion, QueryState, SqlPane,
+    SqlTab, StructureTab, StructureView, Tab, TabKind, loaded_before, outdated_reason,
 };
 use crate::ui::anim::{self, Motion};
 use crate::ui::caret_popup::{Popup, caret_popup};
 use crate::ui::driver_icon::driver_icon;
+use crate::ui::fill::filling;
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::navigator::tip;
 use crate::ui::pane_click::pane_click;
@@ -190,7 +191,7 @@ fn sql_tab<'a>(
     conn: Option<&'a ConnState>,
 ) -> Element<'a, Message> {
     let motion = app.motion;
-    let running = t.query.running || t.is_analysing();
+    let can_run = !(t.query.running || t.is_analysing() || t.is_filling());
     // Loading more rows is not something the user asked for.
     let busy = (t.query.running && !matches!(t.query.doing, Doing::More))
         || t.analysis_takes_long(motion.now);
@@ -207,7 +208,7 @@ fn sql_tab<'a>(
     let mut toolbar = row![
         tooltip(
             button(busy_label(busy, "▶ Run", "Running…", motion)).on_press_maybe(
-                (!running).then_some(Message::Run {
+                can_run.then_some(Message::Run {
                     tab: id,
                     script: false
                 })
@@ -218,7 +219,7 @@ fn sql_tab<'a>(
         tooltip(
             button("⏩ Script")
                 .style(style::secondary)
-                .on_press_maybe((!running).then_some(Message::Run {
+                .on_press_maybe(can_run.then_some(Message::Run {
                     tab: id,
                     script: true
                 })),
@@ -383,14 +384,21 @@ fn editor<'a>(app: &'a App, id: TabId, dialect: Dialect, t: &'a SqlTab) -> Eleme
         .font(style::MONO)
         .size(style::size::BODY)
         .height(Fill)
-        .highlight_with::<SqlHighlighter>(dialect, highlight::format);
+        .highlight_with::<SqlHighlighter>(
+            highlight::Settings {
+                dialect,
+                colours: t.colours(),
+            },
+            highlight::format,
+        );
     let popup = list.map(|list| Popup {
         content: completion::view(list, app.motion).map(move |m| Message::Completion(id, m)),
         back: text_width(&list.found.typed, style::size::BODY, style::MONO),
         max_height: completion::MAX_HEIGHT,
         shown: app.motion.progress(Some(list.opened), 100),
     });
-    caret_popup(editor, popup)
+    let go_on = Message::GoOnFilling(FillTarget::Sql(id));
+    filling(caret_popup(editor, popup), t.fill.as_deref(), go_on)
 }
 
 // ---------------------------------------------------------------------------
@@ -827,12 +835,22 @@ fn structure_tab<'a>(
         }
         StructureView::Ddl => column![
             copy_button(app, CopyTarget::Ddl(id), "Copy DDL", Message::CopyDdl(id)),
-            text_editor(&t.ddl)
-                .on_action(move |action| Message::Ddl(id, action))
-                .font(style::MONO)
-                .size(style::size::BODY)
-                .height(Fill)
-                .highlight_with::<SqlHighlighter>(app.dialect(conn), highlight::format),
+            filling(
+                text_editor(&t.ddl)
+                    .on_action(move |action| Message::Ddl(id, action))
+                    .font(style::MONO)
+                    .size(style::size::BODY)
+                    .height(Fill)
+                    .highlight_with::<SqlHighlighter>(
+                        highlight::Settings {
+                            dialect: app.dialect(conn),
+                            colours: t.ddl_colours,
+                        },
+                        highlight::format,
+                    ),
+                t.ddl_fill.as_ref(),
+                Message::GoOnFilling(FillTarget::Ddl(id)),
+            ),
         ]
         .spacing(6)
         .into(),

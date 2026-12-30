@@ -6,6 +6,7 @@
 //! What has to happen before the window opens is in [`Start`] and
 //! [`before_start`].
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::panic::AssertUnwindSafe;
@@ -496,6 +497,11 @@ impl Worker {
             saving: Saving::new(ports.config, ports.settings),
             installing: Arc::default(),
         }
+    }
+
+    /// Frees what takes long to free, on another thread.
+    pub fn free(&self, data: impl Any + Send) {
+        self.bin.free(data);
     }
 
     pub fn run(&self, req: Request) -> impl Future<Output = Response> + Send + 'static {

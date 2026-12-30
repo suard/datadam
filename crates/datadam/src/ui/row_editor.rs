@@ -235,7 +235,11 @@ impl RowEditor {
             field.null = original.is_none();
             if spec.long_text || value.contains('\n') {
                 field.line = None;
-                field.editor = Some(text_editor::Content::with_text(&value));
+                // A field can't wait yet for a large text to go in, piece by piece:
+                // it could be saved with only a part of it.
+                #[allow(clippy::disallowed_methods)]
+                let editor = text_editor::Content::with_text(&value);
+                field.editor = Some(editor);
             } else {
                 field.line = Some(value);
                 field.editor = None;

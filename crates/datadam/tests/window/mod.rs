@@ -151,6 +151,33 @@ impl Window {
         }
     }
 
+    /// Has one `update` put more text in an editor, as after the next frame. Says
+    /// whether there was one.
+    pub fn go_on_filling(&mut self) -> bool {
+        let fills = |m: &Message| matches!(m, Message::GoOnFilling(_));
+        let before = self.sent.len();
+        let redraw = window::Event::RedrawRequested(std::time::Instant::now());
+        self.send(vec![Event::Window(redraw)]);
+        let mut went_on = self.sent[before..].iter().any(fills);
+        if !went_on {
+            for message in answers(Task::batch(std::mem::take(&mut self.tasks))) {
+                went_on |= fills(&message);
+                self.tasks.push(self.app.update(message));
+            }
+        }
+        went_on
+    }
+
+    /// Until no text goes into an editor any more.
+    pub fn fill_up(&mut self) {
+        while self.go_on_filling() {}
+    }
+
+    /// Handles a message, and leaves for later what follows from it.
+    pub fn tell(&mut self, message: Message) {
+        self.tasks.push(self.app.update(message));
+    }
+
     fn operate(&mut self, operation: Box<dyn Operation>) {
         let mut ui = UserInterface::build(
             self.app.view(),

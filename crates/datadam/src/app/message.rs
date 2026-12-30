@@ -52,6 +52,13 @@ pub struct LoadedExport {
     pub path: PathBuf,
 }
 
+/// The editor that text is going into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillTarget {
+    Sql(TabId),
+    Ddl(TabId),
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Worker(Response),
@@ -153,6 +160,8 @@ pub enum Message {
     /// The list with suggestions in a tab's SQL editor.
     Completion(TabId, CompletionMessage),
     Ddl(TabId, text_editor::Action),
+    /// More of a large text can go into this editor.
+    GoOnFilling(FillTarget),
     Run {
         tab: TabId,
         script: bool,

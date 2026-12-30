@@ -38,7 +38,9 @@ use crate::ui::connection_dialog::{
     ConnectionDialog, DialogAction, DialogMessage, SavedDialog, TestState, name_input_id,
 };
 use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
+use crate::ui::fill::{Fill, filled};
 use crate::ui::fk_peek::{FkPeek, PeekState};
+use crate::ui::highlight::Colours;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
 use crate::worker::{
@@ -479,6 +481,7 @@ impl App {
             Message::UndoEdit { tab, redo } => self.undo_edit(tab, redo),
             Message::Completion(tab, msg) => self.completion_message(tab, msg),
             Message::Ddl(tab, action) => self.ddl_action(tab, action),
+            Message::GoOnFilling(target) => self.go_on_filling(target),
             Message::Run { tab, script } => self.run_sql(tab, script),
             Message::RunActive { script } => match self.active_tab {
                 Some(tab) if !self.modal_open() => self.run_sql(tab, script),

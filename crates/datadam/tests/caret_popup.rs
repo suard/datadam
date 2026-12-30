@@ -1,6 +1,7 @@
 //! The popup at the caret, with a real editor in a window without a screen.
 
 use datadam::ui::caret_popup::{Popup, caret_popup};
+use datadam::ui::fill::filled;
 use datadam::ui::highlight::{self, SqlHighlighter};
 use datadam::ui::style;
 use datadam::ui::text_width::text_width;
@@ -49,7 +50,13 @@ fn view<'a>(
         .font(style::MONO)
         .size(style::size::BODY)
         .height(Fill)
-        .highlight_with::<SqlHighlighter>(Dialect::MySql, highlight::format);
+        .highlight_with::<SqlHighlighter>(
+            highlight::Settings {
+                dialect: Dialect::MySql,
+                colours: highlight::Colours::On,
+            },
+            highlight::format,
+        );
     let popup = open.then(|| Popup {
         content: mouse_area(
             container(column(LINES.map(|l| text(l).into())))
@@ -84,7 +91,7 @@ impl Host {
         ));
         let renderer =
             block_on(<iced::Renderer as Headless>::new(font, size, None)).expect("a renderer");
-        let mut editor = text_editor::Content::with_text(sql);
+        let (mut editor, _) = filled(sql);
         editor.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
         let mut host = Self {
             editor,

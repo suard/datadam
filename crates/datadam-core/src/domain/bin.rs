@@ -14,7 +14,7 @@ impl Bin {
         (Self(bin), thrown_away)
     }
 
-    pub(super) fn free(&self, data: impl Any + Send) {
+    pub fn free(&self, data: impl Any + Send) {
         // An error has the data, and drops it here.
         let _ = self.0.send(Box::new(data));
     }

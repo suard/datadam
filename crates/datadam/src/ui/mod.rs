@@ -7,6 +7,7 @@ pub mod connection_dialog;
 pub mod date_picker;
 pub mod driver_icon;
 pub mod export_dialog;
+pub mod fill;
 pub mod fk_peek;
 pub mod focus;
 pub mod footer;

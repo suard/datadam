@@ -46,6 +46,7 @@ impl App {
                 kind: TabKind::Structure(s),
                 ..
             }) = self.tab_mut(tab)
+            && (s.ddl_fill.is_none() || matches!(action, text_editor::Action::Scroll { .. }))
         {
             s.ddl.perform(action);
         }

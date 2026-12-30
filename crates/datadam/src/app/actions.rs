@@ -68,13 +68,14 @@ impl App {
                     a: Box::new(Configuration::Pane(SqlPane::Editor)),
                     b: Box::new(Configuration::Pane(SqlPane::Results)),
                 });
-                let editor = text_editor::Content::with_text(&sql);
+                let (editor, fill) = filled(&sql);
                 self.open_tab(
                     conn,
                     "SQL".into(),
                     TabKind::Sql(SqlTab {
-                        history: edit_history::EditHistory::new(&editor),
+                        history: edit_history::EditHistory::new(sql),
                         editor,
+                        fill: fill.map(Box::new),
                         database,
                         split,
                         query: QueryState::default(),
@@ -120,6 +121,8 @@ impl App {
                         count: CountState::Idle,
                         view: StructureView::Columns,
                         ddl: text_editor::Content::new(),
+                        ddl_fill: None,
+                        ddl_colours: Colours::On,
                         loaded: None,
                     }),
                 );

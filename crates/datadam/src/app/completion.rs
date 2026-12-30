@@ -156,10 +156,13 @@ impl App {
         }
         let item = list.found.items.swap_remove(at);
         let word = list.found.word;
-        if let Some(TabKind::Sql(s)) = self.tab_mut(list.tab).map(|t| &mut t.kind) {
+        if let Some(TabKind::Sql(s)) = self.tab_mut(list.tab).map(|t| &mut t.kind)
+            && !s.is_filling()
+        {
             // `caret_back` is about `()`, so characters are bytes.
             let caret = word.start + item.insert.len() - item.caret_back;
-            s.history.insert(&mut s.editor, word, &item.insert, caret);
+            let fill = s.history.insert(&mut s.editor, word, &item.insert, caret);
+            self.edited(list.tab, fill);
             *self.inserted.entry(item.label).or_default() += 1;
         }
     }
@@ -195,6 +198,10 @@ impl App {
     /// Opens, refreshes or closes the list for the word at the caret.
     fn suggest(&mut self, tab: TabId, asked: bool) {
         let old = self.completion.take().filter(|c| c.tab == tab);
+        if matches!(self.tab(tab).map(|t| &t.kind), Some(TabKind::Sql(s)) if s.is_filling()) {
+            // The caret is not where the user left it.
+            return;
+        }
         let forced = asked || old.as_ref().is_some_and(|c| c.forced);
         let mut found = self.find_suggestions(tab, forced);
         if let (Some(new), Some(old)) = (&found, &old)
@@ -261,8 +268,12 @@ impl App {
         let used = |name: &str| self.inserted.get(name).copied().unwrap_or(0);
         complete::complete(
             self.dialect(t.conn),
-            &s.editor.text(),
-            query::cursor_offset(&s.editor),
+            s.history.text(),
+            edit_history::offset_of(
+                &s.editor,
+                s.editor.cursor().position,
+                s.history.text().len(),
+            ),
             &Names {
                 databases: state.map_or(&[], ConnState::database_names),
                 default: default.as_deref(),

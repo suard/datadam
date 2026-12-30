@@ -6,17 +6,13 @@ use super::*;
 /// What the user asks to run: all of it (`script`), or what is selected or at the
 /// cursor. The worker picks that out of the text.
 fn pick(editor: &text_editor::Content, script: bool) -> Pick {
+    let text = editor.text();
     Pick {
-        text: editor.text(),
-        cursor: cursor_offset(editor),
+        cursor: edit_history::offset_of(editor, editor.cursor().position, text.len()),
+        text,
         selection: (!script).then(|| editor.selection()).flatten(),
         whole: script,
     }
-}
-
-/// Byte offset of the editor cursor in `editor.text()`.
-pub(super) fn cursor_offset(editor: &text_editor::Content) -> usize {
-    edit_history::offset_of(editor, editor.cursor().position)
 }
 
 impl App {
@@ -30,10 +26,70 @@ impl App {
             ..
         }) = self.tab_mut(tab)
         {
+            if s.is_filling() {
+                // The next piece goes in where the cursor is, so that stays there.
+                if matches!(action, text_editor::Action::Scroll { .. }) {
+                    s.editor.perform(action);
+                }
+                return Task::none();
+            }
             let typed = Typed::by(&action);
-            s.history.perform(&mut s.editor, action);
+            let fill = s.history.perform(&mut s.editor, action);
+            self.edited(tab, fill);
             self.follow_typing(tab, typed);
         }
+        Task::none()
+    }
+
+    /// After an edit in the SQL editor: `fill` is what is not in there yet.
+    pub(super) fn edited(&mut self, tab: TabId, fill: Option<Fill>) {
+        if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+            s.fill = fill.map(Box::new);
+            if let Some(old) = s.history.old.take() {
+                self.worker.free(old);
+            }
+            self.keep_filling(FillTarget::Sql(tab));
+        }
+    }
+
+    /// More goes in with the next message. An editor that has to be laid out first
+    /// asks for it itself: see [`ui::fill::filling`].
+    fn keep_filling(&mut self, target: FillTarget) {
+        let fill = match target {
+            FillTarget::Sql(tab) => match self.tab(tab).map(|t| &t.kind) {
+                Some(TabKind::Sql(s)) => s.fill.as_deref(),
+                _ => None,
+            },
+            FillTarget::Ddl(tab) => match self.tab(tab).map(|t| &t.kind) {
+                Some(TabKind::Structure(s)) => s.ddl_fill.as_ref(),
+                _ => None,
+            },
+        };
+        if fill.is_some_and(|fill| fill.waits().is_none()) {
+            self.tasks.push(Task::done(Message::GoOnFilling(target)));
+        }
+    }
+
+    pub(super) fn go_on_filling(&mut self, target: FillTarget) -> Task<Message> {
+        match target {
+            FillTarget::Sql(tab) => {
+                if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind)
+                    && let Some(fill) = &mut s.fill
+                    && s.history.go_on(&mut s.editor, fill)
+                {
+                    s.fill = None;
+                }
+            }
+            FillTarget::Ddl(tab) => {
+                if let Some(TabKind::Structure(s)) = self.tab_mut(tab).map(|t| &mut t.kind)
+                    && let Some(fill) = &mut s.ddl_fill
+                    && fill.go_on(&mut s.ddl)
+                {
+                    s.ddl_fill = None;
+                }
+            }
+        }
+        self.keep_filling(target);
         Task::none()
     }
 
@@ -43,11 +99,15 @@ impl App {
             ..
         }) = self.tab_mut(tab)
         {
-            if redo {
-                s.history.redo(&mut s.editor);
-            } else {
-                s.history.undo(&mut s.editor);
+            if s.is_filling() {
+                return Task::none();
             }
+            let fill = if redo {
+                s.history.redo(&mut s.editor)
+            } else {
+                s.history.undo(&mut s.editor)
+            };
+            self.edited(tab, fill);
         }
         self.completion = None;
         Task::none()
@@ -100,7 +160,7 @@ impl App {
         let TabKind::Sql(s) = &t.kind else {
             return Task::none();
         };
-        if s.query.running || s.is_analysing() || self.refuses_run() {
+        if s.query.running || s.is_analysing() || s.is_filling() || self.refuses_run() {
             return Task::none();
         }
         self.analyses += 1;

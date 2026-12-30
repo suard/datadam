@@ -354,7 +354,10 @@ pub(super) struct Analysing {
 }
 
 pub struct SqlTab {
+    /// Lacks what is still in `fill`: `history` has the whole text.
     pub editor: text_editor::Content,
+    /// Large text that is still going into `editor`.
+    pub(crate) fill: Option<Box<Fill>>,
     /// What was edited in `editor`, to undo it.
     pub(super) history: edit_history::EditHistory,
     pub database: Option<String>,
@@ -377,6 +380,17 @@ pub struct SqlTab {
 }
 
 impl SqlTab {
+    /// Text is still going into the editor. Until it is there, nothing can be
+    /// edited or run.
+    pub fn is_filling(&self) -> bool {
+        self.fill.is_some()
+    }
+
+    /// The colours of what is in the editor.
+    pub fn colours(&self) -> Colours {
+        self.history.colours()
+    }
+
     /// The worker reads what the user asked to run. No other run can start.
     pub fn is_analysing(&self) -> bool {
         self.analysing.is_some()
@@ -480,6 +494,9 @@ pub struct StructureTab {
     pub view: StructureView,
     /// Read-only editor that shows the DDL (selectable, with highlighting).
     pub ddl: text_editor::Content,
+    /// The part of a large DDL that is still going into `ddl`.
+    pub(crate) ddl_fill: Option<Fill>,
+    pub(crate) ddl_colours: Colours,
     /// When the structure arrived (fade-in).
     pub loaded: Option<Instant>,
 }

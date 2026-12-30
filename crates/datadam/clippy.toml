@@ -26,6 +26,7 @@ disallowed-methods = [
     { path = "std::process::Command::spawn", reason = "Waiting for a program blocks: that is the worker's job" },
     { path = "std::net::TcpStream::connect", reason = "Connecting blocks: the worker owns everything that uses the network" },
     { path = "datadam_core::domain::off_ui", reason = "Going through all rows freezes the window: make it a job of the worker" },
+    { path = "iced::widget::text_editor::Content::with_text", reason = "Laying out a large text freezes the window: use ui::fill" },
     { path = "iced::futures::executor::block_on", reason = "Waiting for a future freezes the window: send the worker a request" },
 ]
 disallowed-types = [

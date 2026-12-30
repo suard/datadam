@@ -6,6 +6,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill, Length};
 
+use crate::ui::fill::{self, filled, filling};
 use crate::ui::style;
 use crate::worker::TabId;
 use datadam_core::domain::export::{self, Block, Format, Options, PREVIEW_ROWS};
@@ -37,6 +38,8 @@ pub struct ExportDialog {
     pub generation: u64,
     /// The first rows of the export, read-only: it can be selected and copied.
     pub preview: text_editor::Content,
+    /// The part of the preview that is still going into it.
+    fill: Option<fill::Fill>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +50,8 @@ pub enum ExportMessage {
     Table(String),
     /// Selecting or scrolling in the preview (edits are ignored).
     Preview(text_editor::Action),
+    /// The rest of the preview can go in.
+    GoOnFilling,
     Copy,
     Save,
     Cancel,
@@ -94,6 +99,7 @@ impl ExportDialog {
             whole: false,
             generation: 0,
             preview: text_editor::Content::new(),
+            fill: None,
         };
         dialog.refresh_preview(rs);
         dialog
@@ -115,7 +121,14 @@ impl ExportDialog {
                 format!("… {} more rows", block.rows.len() - PREVIEW_ROWS)
             });
         }
-        self.preview = text_editor::Content::with_text(&preview);
+        (self.preview, self.fill) = filled(&preview);
+    }
+
+    /// The preview is at most 16 kB, so all of it can go in now.
+    fn fill_preview(&mut self) {
+        if let Some(mut fill) = self.fill.take() {
+            while !fill.go_on(&mut self.preview) {}
+        }
     }
 
     fn runs_again(&self) -> bool {
@@ -146,9 +159,14 @@ impl ExportDialog {
             ExportMessage::Header(h) => self.header = h,
             ExportMessage::Table(t) => self.table = t,
             ExportMessage::Preview(action) => {
-                if !action.is_edit() {
+                let scrolls = matches!(action, text_editor::Action::Scroll { .. });
+                if !action.is_edit() && (self.fill.is_none() || scrolls) {
                     self.preview.perform(action);
                 }
+                return ExportAction::None;
+            }
+            ExportMessage::GoOnFilling => {
+                self.fill_preview();
                 return ExportAction::None;
             }
             ExportMessage::Copy | ExportMessage::Save if self.runs_again() => {
@@ -230,13 +248,15 @@ impl ExportDialog {
         }
 
         let block = self.block();
-        let preview = container(
+        let preview = container(filling(
             text_editor(&self.preview)
                 .on_action(ExportMessage::Preview)
                 .font(style::MONO)
                 .size(style::size::SMALL)
                 .height(Fill),
-        )
+            self.fill.as_ref(),
+            ExportMessage::GoOnFilling,
+        ))
         .height(Length::Fixed(220.0))
         .clip(true)
         .style(style::pane);
@@ -404,5 +424,24 @@ mod tests {
         assert_eq!(d.preview.text(), before);
         d.update(ExportMessage::Preview(Action::SelectAll), &rs());
         assert_eq!(d.preview.selection().as_deref(), Some(before.as_str()));
+    }
+    /// The first frame lays out only a small part of it.
+    #[test]
+    fn a_long_preview_goes_in_after_its_first_frame() {
+        let mut rs = rs();
+        let long = Cell::Text("é".repeat(200));
+        rs.rows = vec![vec![long.clone(), long]; 20].into();
+        let mut d = dialog(None);
+        d.all = Block::all(&rs);
+        d.refresh_preview(&rs);
+        assert!(d.preview.text().len() <= fill::AT_ONCE);
+        d.update(ExportMessage::Preview(text_editor::Action::SelectAll), &rs);
+        assert_eq!(d.preview.selection(), None, "the rest goes to the cursor");
+        d.update(ExportMessage::GoOnFilling, &rs);
+        assert!(d.preview.text().len() > 8_000);
+        assert_eq!(d.preview.cursor().position.line, 0);
+        let whole = d.preview.text();
+        d.update(ExportMessage::GoOnFilling, &rs);
+        assert_eq!(d.preview.text(), whole, "nothing was left");
     }
 }

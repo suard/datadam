@@ -464,7 +464,8 @@ impl App {
                     s.loaded = Some(now);
                     s.structure = match result {
                         Ok(v) => {
-                            s.ddl = text_editor::Content::with_text(&v.ddl);
+                            (s.ddl, s.ddl_fill) = filled(&v.ddl);
+                            s.ddl_colours = Colours::of_new(&v.ddl);
                             Load::Ready(v)
                         }
                         Err(e) => {
