@@ -13,6 +13,7 @@
 //! - `query`: the SQL editor; `data`: the data viewer and row edits;
 //!   `structure`: the Structure tab; `grid`: the result grid
 //! - `row_graph`: the drawing of a row and the rows related to it
+//! - `history`: the back and forward buttons of the mouse
 //! - `peek`: foreign keys and the peek window; `exporting`: the export dialog
 //! - `updates`: updating Datadam itself
 //! - `responses`: worker responses; `actions`: menu and button actions
@@ -65,6 +66,7 @@ pub mod connector;
 mod data;
 mod exporting;
 mod grid;
+mod history;
 mod keys;
 mod message;
 mod navigator;
@@ -176,6 +178,8 @@ pub struct App {
     pub log_at: Option<Instant>,
     /// Where the keyboard works; see [`App::active_pane`].
     pane: ActivePane,
+    /// Where the back and forward buttons of the mouse lead.
+    history: history::History,
 }
 
 fn parse_limit(text: &str, default: usize) -> usize {
@@ -259,6 +263,7 @@ impl App {
             copied: None,
             log_at: None,
             pane: ActivePane::Navigator,
+            history: history::History::default(),
         };
         if let Some(location) = app.config_store.location() {
             app.log(format!("Config: {location}"));
@@ -344,7 +349,12 @@ impl App {
             self.menu = None;
         }
 
+        let navigating = matches!(message, Message::Navigate { .. });
+        let before = self.whereabouts();
         let task = self.handle(message);
+        if !navigating {
+            self.remember(before);
+        }
         self.release_logout();
         // An export dialog whose rows changed (new result, sort, closed tab)
         // would export the wrong cells: close it.
@@ -404,6 +414,7 @@ impl App {
             Message::CopyResult(tab) => self.copy_result(tab),
             Message::PeekCell { tab, row, col } => self.peek_cell(tab, row, col),
             Message::PeekFollow(col) => self.peek_follow(col),
+            Message::Navigate { forward } => self.navigate(forward),
             Message::PeekBack => self.peek_back(),
             Message::PeekClose => self.peek_close(),
             Message::PeekOpenTable => self.peek_open_table(),

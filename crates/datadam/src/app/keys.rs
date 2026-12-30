@@ -1,5 +1,5 @@
 //! Keyboard: moving between panes, arrow keys in the navigator and the grid,
-//! and the global shortcuts.
+//! and the global shortcuts, also those on the side of the mouse.
 
 use super::*;
 
@@ -16,6 +16,12 @@ pub(super) fn shortcut(
         }
         Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
             return Some(Message::MouseReleased);
+        }
+        Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => {
+            return Some(Message::Navigate { forward: false });
+        }
+        Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Forward)) => {
+            return Some(Message::Navigate { forward: true });
         }
         _ => return None,
     };
@@ -327,5 +333,32 @@ impl App {
                 },
             ),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::mouse::{self, Button};
+
+    #[test]
+    fn side_buttons_of_the_mouse_navigate() {
+        let pressed = |button| {
+            // Also over a widget that takes the press.
+            shortcut(
+                Event::Mouse(mouse::Event::ButtonPressed(button)),
+                event::Status::Captured,
+                window::Id::unique(),
+            )
+        };
+        assert!(matches!(
+            pressed(Button::Back),
+            Some(Message::Navigate { forward: false })
+        ));
+        assert!(matches!(
+            pressed(Button::Forward),
+            Some(Message::Navigate { forward: true })
+        ));
+        assert!(pressed(Button::Middle).is_none());
     }
 }

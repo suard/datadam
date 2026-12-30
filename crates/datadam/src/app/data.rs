@@ -159,6 +159,7 @@ impl App {
                 database,
                 table,
                 filter: filter.unwrap_or_default(),
+                loaded_filter: String::new(),
                 order_by: String::new(),
                 sort: None,
                 limit: DEFAULT_DATA_LIMIT.to_string(),
@@ -202,6 +203,7 @@ impl App {
         });
         d.query.asked_with = settings;
         d.query.start();
+        d.loaded_filter = d.filter.clone();
         let rows = Request::SelectTable {
             conn,
             tab,

@@ -154,7 +154,9 @@ page, put it in Applications, and do step 3 as well.
 - **Follow foreign keys**: values of a foreign key column get a `↗`. Click it (or
   Cmd/Ctrl+click the cell, or use the cell menu) to see the row it refers to in a small
   window; follow keys in that row further, go back with `←`, or open the table filtered
-  on that row. Foreign keys are read per database (PostgreSQL: per schema) the first
+  on that row. The back and forward buttons on the side of a mouse work here too, and
+  outside the small window they go through the tabs and table filters you looked at
+  before. Foreign keys are read per database (PostgreSQL: per schema) the first
   time they are needed; Refresh reloads them.
 - **Show relations** in the menu of a row in the data viewer draws that row with the rows
   it refers to on its left and the rows that refer to it on its right, in a tab of its own.
@@ -208,6 +210,17 @@ cargo run --release
 
 On Linux you need the usual runtime libraries for a GUI (X11 or Wayland, plus
 `libxkbcommon` and a GPU driver or Mesa).
+
+To install it on Linux and add it to your application menu (GNOME, KDE, and launchers such as fuzzel
+or rofi in `drun` mode):
+
+```bash
+cargo install --locked --path crates/datadam
+./install-linux.sh
+```
+
+The script only writes a desktop entry and an icon in `~/.local/share`. Give it a path if the program
+is somewhere else, and `--uninstall` to remove both files again.
 
 ## Testing
 
