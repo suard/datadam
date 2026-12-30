@@ -511,6 +511,11 @@ impl App {
                     return;
                 };
                 t.unseen = !active;
+                if let (TabKind::Data(d), Some(server), true) =
+                    (&mut t.kind, server, result.is_ok())
+                {
+                    d.query.ran = Ran::of_table(server, &sql, d.loaded_limit);
+                }
                 let ran = t.kind.query_mut().and_then(|q| q.ran.as_mut());
                 if let (Some(ran), Some(server)) = (ran, server) {
                     ran.confirm(server);

@@ -236,7 +236,8 @@ impl App {
         if q.running && matches!(q.doing, Doing::Rest) {
             return Some("The other rows are still coming in.".into());
         }
-        if !q.selected_result()?.truncated {
+        let rs = q.selected_result()?;
+        if !rs.truncated && !q.ran.as_ref().is_some_and(|ran| ran.lacks_rows(rs)) {
             return None;
         }
         let why = match self.can_ask_again(tab) {
@@ -245,7 +246,9 @@ impl App {
             Ok(_) => NotAgain::OnlyOnce.to_get_them(),
             Err(why) => why.to_get_them(),
         };
-        Some(format!("There are more, but {why}."))
+        // At the limit of a table it is not known.
+        let more = if rs.truncated { "are" } else { "can be" };
+        Some(format!("There {more} more, but {why}."))
     }
 
     /// Exports what the query of a tab gives, also what is not loaded. Without
@@ -322,6 +325,8 @@ impl App {
                 return false;
             }
         };
+        // An SQL tab goes on in its session, a table needs one for this only.
+        let keep_session = matches!(self.tab(tab).map(|t| &t.kind), Some(TabKind::Sql(_)));
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
             q.start_beside(Doing::Export(job.written.clone()));
         }
@@ -330,6 +335,7 @@ impl App {
             tab,
             job,
             not_on_new,
+            keep_session,
         });
         true
     }
@@ -342,6 +348,9 @@ impl App {
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
             q.running = false;
             q.doing = Doing::Run;
+            if std::mem::take(&mut q.reload_after) {
+                self.reload_data(tab);
+            }
         }
         let copy = self.whole_copies.remove(&tab);
         match result {
@@ -423,6 +432,12 @@ impl App {
         dialog.generation = generation;
         let part = self.only_loaded(tab);
         let unread = t.kind.query().is_some_and(|q| q.unread().is_some());
+        if let TabKind::Data(d) = &t.kind {
+            dialog.all_label = match d.loaded_filter.trim() {
+                "" => "All rows of the table",
+                _ => "All rows that match WHERE",
+            };
+        }
         dialog.set_whole(unread && part.is_none(), part, rs);
         self.export_dialog = Some(dialog);
         self.export_opened = Some(self.motion.now);

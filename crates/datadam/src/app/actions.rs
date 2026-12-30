@@ -200,7 +200,8 @@ impl App {
 
     /// Closes a tab, and its session (rolling back what is open).
     pub(super) fn close_tab(&mut self, id: TabId) {
-        if matches!(self.tab(id).map(|t| &t.kind), Some(TabKind::Sql(_))) {
+        // A data tab has a session while it exports.
+        if self.tab(id).is_some_and(|t| t.kind.query().is_some()) {
             self.send(Request::CloseSession(id));
         }
         self.fk_peek = None;

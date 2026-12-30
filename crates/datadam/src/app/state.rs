@@ -150,6 +150,8 @@ pub struct QueryState {
     pub doing: Doing,
     /// What the results are from, to ask for more of them.
     pub(super) ran: Option<Ran>,
+    /// The rows were to load again during an export: that comes after it.
+    pub(super) reload_after: bool,
     /// Shared with the exports that are still running.
     pub results: Vec<Arc<ResultSet>>,
     pub selected: usize,
@@ -397,6 +399,8 @@ pub struct DataTab {
     pub filter: String,
     /// The filter of the last load; `filter` may have been typed in since.
     pub(super) loaded_filter: String,
+    /// The limit of the last load.
+    pub(super) loaded_limit: usize,
     pub order_by: String,
     /// Column (by name) and direction picked by clicking a header; `None` when
     /// ORDER BY was typed by hand or is empty.

@@ -160,6 +160,7 @@ impl App {
                 table,
                 filter: filter.unwrap_or_default(),
                 loaded_filter: String::new(),
+                loaded_limit: DEFAULT_DATA_LIMIT,
                 order_by: String::new(),
                 sort: None,
                 limit: DEFAULT_DATA_LIMIT.to_string(),
@@ -187,6 +188,7 @@ impl App {
             return;
         };
         if d.query.running {
+            d.query.reload_after |= matches!(d.query.doing, Doing::Export(_));
             return;
         }
         let (database, table) = (d.database.clone(), d.table.clone());
@@ -203,7 +205,10 @@ impl App {
         });
         d.query.asked_with = settings;
         d.query.start();
+        d.query.reload_after = false;
+        d.query.ran = None;
         d.loaded_filter = d.filter.clone();
+        d.loaded_limit = parse_limit(&d.limit, DEFAULT_DATA_LIMIT);
         let rows = Request::SelectTable {
             conn,
             tab,
@@ -211,7 +216,7 @@ impl App {
             table,
             filter: d.filter.clone(),
             order_by: d.order_by.clone(),
-            limit: parse_limit(&d.limit, DEFAULT_DATA_LIMIT),
+            limit: d.loaded_limit,
             mode,
         };
         for request in structure.into_iter().chain([rows]) {

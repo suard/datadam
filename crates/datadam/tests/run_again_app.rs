@@ -360,3 +360,30 @@ async fn a_function_that_writes_does_so_once() {
         s.clean_up().await;
     }
 }
+
+/// The data viewer shows a limited number of rows, its export has them all.
+#[tokio::test]
+async fn an_export_of_a_table_has_more_than_its_limit() {
+    for cfg in configs() {
+        let mut s = Live::new(cfg, "tabel").await;
+        let conn = s.window.app.tab(s.tab).unwrap().conn;
+        let open = Action::OpenData {
+            conn,
+            database: s.name.clone(),
+            table: format!("groot_{}", s.name),
+        };
+        s.window.update(Message::Do(open)).await;
+        s.tab = s.window.app.active_tab.unwrap();
+        let filter = Message::Filter(s.tab, "id > 1000".into());
+        s.window.update(filter).await;
+        let load = Message::Do(Action::ReloadData(s.tab));
+        s.window.update(load).await;
+        assert_eq!(s.loaded(), 200);
+        s.copy_all().await;
+        let (title, body) = s.told();
+        assert_eq!(title, "Copied to clipboard");
+        assert!(body.starts_with("2,000 row(s)"), "{body}");
+        assert_eq!(s.loaded(), 200, "the screen stays as it was");
+        s.clean_up().await;
+    }
+}

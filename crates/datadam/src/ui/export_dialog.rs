@@ -36,6 +36,8 @@ pub struct ExportDialog {
     pub all: Block,
     /// `all` is only what is loaded: the query is to run again for the rest.
     pub whole: bool,
+    /// What `whole` is called.
+    pub all_label: &'static str,
     /// Why `all` is only what is loaded, and stays so.
     part: Option<String>,
     /// `QueryState::generation` when the dialog opened: the blocks above are
@@ -98,6 +100,7 @@ impl ExportDialog {
             selection,
             all: Block::all(rs),
             whole: false,
+            all_label: "All rows of the query",
             part: None,
             generation: 0,
             preview: text_editor::Content::new(),
@@ -209,7 +212,7 @@ impl ExportDialog {
             scope_button(
                 Scope::All,
                 if self.whole {
-                    "All rows of the query".into()
+                    self.all_label.into()
                 } else if self.part.is_some() {
                     format!("Loaded rows ({})", thousands(self.all.rows.len() as u64))
                 } else {

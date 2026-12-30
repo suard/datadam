@@ -28,6 +28,8 @@ pub struct Ran {
     refused: Option<OnlyOnce>,
     /// Scrolling does not ask for more: that failed.
     stopped: bool,
+    /// The rows of a table were asked for up to this limit, which `sql` lacks.
+    limit: Option<usize>,
 }
 
 impl Ran {
@@ -45,7 +47,18 @@ impl Ran {
             again,
             refused: None,
             stopped: false,
+            limit: None,
         }
+    }
+
+    /// The rows of a table, from a `select` that a driver made: it ends with
+    /// the `limit`. Asking again is for all rows, so without it.
+    pub fn of_table(server: DriverKind, select: &str, limit: usize) -> Option<Self> {
+        let all = select.strip_suffix(&format!(" LIMIT {limit}"))?;
+        Some(Self {
+            limit: Some(limit),
+            ..Self::new(server, all, None)
+        })
     }
 
     /// Whether asking it again would do nothing else than give rows.
@@ -63,17 +76,26 @@ impl Ran {
         self.again &= sql::can_read_again(server, &self.sql);
     }
 
-    /// With more rows, unless that would be too many to show.
+    /// With more rows, unless that would be too many to show. Of a table there
+    /// are as many as the user asked for.
     pub fn more(&self) -> Option<Self> {
-        (self.can_repeat() && !self.stopped && self.rows < MAX_ROWS).then(|| Self {
-            rows: (self.rows * MORE_TIMES).min(MAX_ROWS),
-            ..self.clone()
-        })
+        (self.can_repeat() && self.limit.is_none() && !self.stopped && self.rows < MAX_ROWS).then(
+            || Self {
+                rows: (self.rows * MORE_TIMES).min(MAX_ROWS),
+                ..self.clone()
+            },
+        )
     }
 
     /// Whether `results`, which it gave, lack rows that it can be asked for.
     pub fn has_unread(&self, results: &[impl Borrow<ResultSet>]) -> bool {
-        self.can_repeat() && matches!(results, [set] if set.borrow().truncated)
+        self.can_repeat() && matches!(results, [set] if self.lacks_rows(set.borrow()))
+    }
+
+    /// Whether there are more rows than those in `set`, or can be: a table that
+    /// gave as many as the limit may have had no others.
+    pub fn lacks_rows(&self, set: &ResultSet) -> bool {
+        set.truncated || self.limit.is_some_and(|limit| set.rows.len() >= limit)
     }
 
     /// It never runs again.
@@ -164,6 +186,19 @@ mod tests {
         assert!(query.has_unread(std::slice::from_ref(&cut)) && query.more().is_none());
         query.refuse(OnlyOnce::ChangesSomething);
         assert!(!query.has_unread(&[cut]) && !query.can_repeat());
+    }
+
+    #[test]
+    fn a_table_is_asked_again_without_its_limit() {
+        let table = |select| Ran::of_table(DriverKind::MySql, select, 2);
+        let ran = table("SELECT * FROM t WHERE a = 1 ORDER BY b LIMIT 2").unwrap();
+        assert_eq!(ran.sql, "SELECT * FROM t WHERE a = 1 ORDER BY b");
+        assert!(ran.has_unread(&[set(&["1", "2"], false)]));
+        assert!(!ran.has_unread(&[set(&["1"], false)]), "that is all");
+        assert!(ran.more().is_none(), "scrolling keeps to the limit");
+        let writes = table("SELECT * FROM t WHERE schrijf(a) LIMIT 2").unwrap();
+        assert!(!writes.has_unread(&[set(&["1", "2"], false)]));
+        assert!(table("SELECT * FROM t LIMIT 3").is_none());
     }
 
     #[test]

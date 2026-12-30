@@ -322,11 +322,13 @@ impl App {
     /// one place that decides this. Never connects for it.
     pub fn can_ask_again(&self, tab: TabId) -> Result<Again, NotAgain> {
         let t = self.tab(tab).ok_or(NotAgain::NothingRan)?;
-        let TabKind::Sql(s) = &t.kind else {
-            return Err(NotAgain::NothingRan);
+        let sql_tab = match &t.kind {
+            TabKind::Sql(s) => Some(s),
+            _ => None,
         };
-        let ran = s.query.ran.as_ref().ok_or(NotAgain::NothingRan)?;
-        if s.query.running || s.ending.is_some() {
+        let query = t.kind.query().ok_or(NotAgain::NothingRan)?;
+        let ran = query.ran.as_ref().ok_or(NotAgain::NothingRan)?;
+        if query.running || sql_tab.is_some_and(|s| s.ending.is_some()) {
             return Err(NotAgain::Busy);
         }
         match ran.refused() {
@@ -337,12 +339,19 @@ impl App {
         if !self.conns.get(&t.conn).is_some_and(ConnState::is_connected) {
             return Err(NotAgain::NotConnected);
         }
-        if s.query.shows_other_than(self.settings_number(t.conn)) {
+        if query.shows_other_than(self.settings_number(t.conn)) {
             return Err(NotAgain::OtherSettings);
         }
         if !ran.can_repeat() {
             return Err(NotAgain::OnlyOnce);
         }
+        let Some(s) = sql_tab else {
+            // The rows of a table do not come from a session of the tab.
+            return Ok(Again {
+                conn: t.conn,
+                not_on_new: None,
+            });
+        };
         // An error would end the user's transaction, or its changes with it.
         if s.tx.open {
             return Err(NotAgain::InTransaction);
@@ -771,6 +780,93 @@ mod tests {
         let _ = app.update(done(tab, Ok(vec![set(5)])));
         let _ = app.update(Message::OpenExport(tab));
         assert!(!app.export_dialog.as_ref().unwrap().whole);
+    }
+
+    /// A data tab with a limit of 2 that `rows` rows came for.
+    fn table_tab(filter: &str, rows: usize) -> (App, TabId) {
+        let (mut app, sql_tab, _) = running();
+        let conn = app.tab(sql_tab).unwrap().conn;
+        app.tabs.clear();
+        app.open_data(conn, "shop".into(), "item".into(), Some(filter.into()));
+        let tab = app.active_tab.unwrap();
+        let _ = app.update(table_rows(tab, "SELECT * FROM shop.item LIMIT 200", 0));
+        let _ = app.update(Message::Limit(tab, "2".into()));
+        app.reload_data(tab);
+        let filter = match filter {
+            "" => String::new(),
+            filter => format!(" WHERE {filter}"),
+        };
+        let select = format!("SELECT * FROM shop.item{filter} LIMIT 2");
+        let _ = app.update(table_rows(tab, &select, rows));
+        (app, tab)
+    }
+
+    fn table_rows(tab: TabId, sql: &str, rows: usize) -> Message {
+        Message::Worker(Response::QueryDone {
+            tab,
+            sql: sql.into(),
+            result: Ok(vec![set(rows)]),
+            lost_session: false,
+            in_transaction: None,
+            session_database: None,
+        })
+    }
+
+    #[test]
+    fn an_export_of_a_table_is_not_held_to_its_limit() {
+        for (filter, label, sql) in [
+            ("", "All rows of the table", "SELECT * FROM shop.item"),
+            (
+                "id > 1",
+                "All rows that match WHERE",
+                "SELECT * FROM shop.item WHERE id > 1",
+            ),
+        ] {
+            let (mut app, tab) = table_tab(filter, 2);
+            // What is typed but not loaded does not count.
+            let _ = app.update(Message::Limit(tab, "500".into()));
+            let _ = app.update(Message::Filter(tab, "id = 7".into()));
+            let _ = app.update(Message::OpenExport(tab));
+            let dialog = app.export_dialog.as_ref().unwrap();
+            assert!(dialog.whole && dialog.part().is_none());
+            assert_eq!(dialog.all_label, label);
+            assert_eq!(query(&app).unread().unwrap().sql, sql);
+            assert!(!query(&app).grows(), "scrolling keeps to the limit");
+            let _ = app.update(Message::Export(ExportMessage::Copy));
+            assert!(matches!(query(&app).doing, Doing::Export(_)));
+        }
+        // Fewer rows than the limit: they are all there.
+        let (mut app, tab) = table_tab("", 1);
+        let _ = app.update(Message::OpenExport(tab));
+        let dialog = app.export_dialog.as_ref().unwrap();
+        assert!(!dialog.whole && dialog.part().is_none());
+    }
+
+    #[test]
+    fn a_table_filter_that_could_write_is_not_run_again_for_an_export() {
+        let (mut app, tab) = table_tab("schrijf(id) > 0", 2);
+        let _ = app.update(Message::OpenExport(tab));
+        let dialog = app.export_dialog.as_ref().unwrap();
+        assert!(!dialog.whole);
+        let why = "There can be more, but the query can't run again to get them.";
+        assert_eq!(dialog.part(), Some(why));
+    }
+
+    #[test]
+    fn a_table_that_changed_during_its_export_loads_after_it() {
+        let (mut app, tab) = table_tab("", 2);
+        let _ = app.update(Message::CopyResult(tab));
+        app.reload_data(tab);
+        assert!(matches!(query(&app).doing, Doing::Export(_)));
+        let _ = app.update(Message::Worker(Response::Exported {
+            tab,
+            sql: String::new(),
+            result: Err(DbError::Other("the disk is full".into())),
+            lost_session: false,
+            in_transaction: None,
+        }));
+        let q = query(&app);
+        assert!(q.running && matches!(q.doing, Doing::Run) && !q.reload_after);
     }
 
     #[test]
