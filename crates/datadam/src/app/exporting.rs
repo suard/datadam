@@ -9,6 +9,7 @@ use datadam_core::error::{DbError, ExportError};
 use datadam_core::usecase::stop::{STOPPED, Stop};
 
 use super::*;
+use crate::ui::export_dialog::COMPRESSED;
 use crate::ui::format::thousands;
 
 /// What to export. Shares the rows, so they stay as they were when the user
@@ -82,6 +83,21 @@ fn ready_to_copy(mut text: String, line_break: bool) -> (String, usize) {
     (text, chars)
 }
 
+/// The save dialog of the system, which suggests `file_name`.
+fn ask_where(
+    file_name: &str,
+    format: export::Format,
+) -> impl Future<Output = Option<rfd::FileHandle>> + use<> {
+    let dialog = rfd::AsyncFileDialog::new().set_file_name(file_name);
+    // Only the last extension: not every system knows one of two parts.
+    let dialog = if file_name.ends_with(COMPRESSED) {
+        dialog.add_filter(format!("{}, compressed", format.label()), &["gz"])
+    } else {
+        dialog.add_filter(format.label(), &[format.extension()])
+    };
+    dialog.save_file()
+}
+
 /// Asks where to save an export and writes it there. `Ok(None)`: cancelled.
 async fn save_export(
     export: Export,
@@ -90,12 +106,7 @@ async fn save_export(
     stop: Arc<Stop>,
 ) -> Result<Option<PathBuf>, String> {
     let format = export.format;
-    let Some(file) = rfd::AsyncFileDialog::new()
-        .set_file_name(&file_name)
-        .add_filter(format.label(), &[format.extension()])
-        .save_file()
-        .await
-    else {
+    let Some(file) = ask_where(&file_name, format).await else {
         return Ok(None);
     };
     let path = file.path().to_path_buf();
@@ -372,10 +383,7 @@ impl App {
             }
             return Task::none();
         };
-        let ask = rfd::AsyncFileDialog::new()
-            .set_file_name(&file_name)
-            .add_filter(format.label(), &[format.extension()])
-            .save_file();
+        let ask = ask_where(&file_name, format);
         Task::perform(ask, move |file| Message::ExportTo {
             tab,
             job: file.map(|file| {

@@ -1,6 +1,6 @@
 //! Shared styles, so the views stay readable.
 
-use iced::widget::{button, container, progress_bar, text};
+use iced::widget::{button, container, progress_bar, text, text_editor};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector, font};
 
 use crate::app::ToastKind;
@@ -374,6 +374,48 @@ pub fn strip(color: Color) -> impl Fn(&Theme) -> container::Style {
         background: Some(Background::Color(color)),
         border: Border::default().rounded(2),
         ..container::Style::default()
+    }
+}
+
+/// The list at the left of a dialog, a bit darker than the rest of it.
+pub fn dialog_side(theme: &Theme) -> container::Style {
+    let base = theme.extended_palette().background.base;
+    container::Style {
+        background: Some(Background::Color(super::anim::mix(
+            base.color,
+            Color::BLACK,
+            if theme.extended_palette().is_dark {
+                0.18
+            } else {
+                0.05
+            },
+        ))),
+        // Within the border of the dialog, which has a radius of 6.
+        border: Border::default().rounded(iced::border::left(5)),
+        ..container::Style::default()
+    }
+}
+
+/// An entry of a list of which one is chosen.
+pub fn choice(chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        if chosen {
+            button::Style {
+                border: Border::default().rounded(4),
+                ..button::primary(theme, status)
+            }
+        } else {
+            flat(theme, status)
+        }
+    }
+}
+
+/// Text that can be selected but not changed, in a [`pane`] of its own.
+pub fn read_only(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+    text_editor::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border::default(),
+        ..text_editor::default(theme, status)
     }
 }
 

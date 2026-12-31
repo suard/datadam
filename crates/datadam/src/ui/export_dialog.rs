@@ -1,10 +1,10 @@
-//! Dialog to export the selection or the whole result: pick a format,
-//! preview it, then copy it or save it to a file.
+//! Dialog to export the selection or the whole result: pick a format at the
+//! left, preview it, then copy it or save it to a file.
 
 use iced::widget::{
     button, checkbox, column, container, row, rule, space, text, text_editor, text_input,
 };
-use iced::{Alignment, Element, Fill, Length};
+use iced::{Alignment, Element, Fill, Length, Padding};
 
 use crate::ui::format::thousands;
 use crate::ui::style;
@@ -14,6 +14,9 @@ use datadam_core::domain::{Dialect, ResultSet};
 
 /// Lines of the preview.
 const PREVIEW_ROWS: usize = 10;
+
+/// The end of the name of a compressed file.
+pub const COMPRESSED: &str = ".gz";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -28,6 +31,8 @@ pub struct ExportDialog {
     pub scope: Scope,
     pub format: Format,
     pub header: bool,
+    /// Whether to save it compressed. The clipboard only takes text.
+    pub compress: bool,
     /// Table name for SQL INSERT (quoted).
     pub table: String,
     /// File name without extension, suggested in the save dialog.
@@ -54,6 +59,7 @@ pub enum ExportMessage {
     Scope(Scope),
     Format(Format),
     Header(bool),
+    Compress(bool),
     Table(String),
     /// Selecting or scrolling in the preview (edits are ignored).
     Preview(text_editor::Action),
@@ -97,6 +103,7 @@ impl ExportDialog {
             },
             format: Format::Csv,
             header: true,
+            compress: false,
             table,
             file_stem,
             selection,
@@ -172,6 +179,10 @@ impl ExportDialog {
             ExportMessage::Format(f) => self.format = f,
             ExportMessage::Header(h) => self.header = h,
             ExportMessage::Table(t) => self.table = t,
+            ExportMessage::Compress(c) => {
+                self.compress = c;
+                return ExportAction::None;
+            }
             ExportMessage::Preview(action) => {
                 if !action.is_edit() {
                     self.preview.perform(action);
@@ -179,7 +190,7 @@ impl ExportDialog {
                 return ExportAction::None;
             }
             ExportMessage::Copy | ExportMessage::Save if self.runs_again() => {
-                let file = format!("{}.{}", self.file_stem, self.format.extension());
+                let file = self.file_name();
                 return ExportAction::Whole {
                     file_name: matches!(message, ExportMessage::Save).then_some(file),
                     format: self.format,
@@ -190,10 +201,7 @@ impl ExportDialog {
                 let what = format!("{} as {}", self.block().size_label(), self.format.label());
                 return ExportAction::Copy(what);
             }
-            ExportMessage::Save => {
-                let extension = self.format.extension();
-                return ExportAction::Save(format!("{}.{extension}", self.file_stem));
-            }
+            ExportMessage::Save => return ExportAction::Save(self.file_name()),
             ExportMessage::Cancel => return ExportAction::Cancel,
         }
         // Scope, format, header or table changed.
@@ -201,118 +209,180 @@ impl ExportDialog {
         ExportAction::None
     }
 
-    pub fn view<'a>(&'a self) -> Element<'a, ExportMessage> {
-        let scope_button = |scope: Scope, label: String, enabled: bool| {
-            button(text(label))
-                .style(style::toggle(self.scope == scope))
-                .on_press_maybe(enabled.then_some(ExportMessage::Scope(scope)))
-        };
-        let selection_label = match &self.selection {
-            Some(b) => format!("Selection ({})", b.size_label()),
-            None => "Selection (none)".into(),
-        };
-        let scopes = row![
-            scope_button(Scope::Selection, selection_label, self.selection.is_some()),
-            scope_button(
-                Scope::All,
-                if self.whole {
-                    self.all_label.into()
-                } else if self.part.is_some() {
-                    format!("Loaded rows ({})", thousands(self.all.rows.len() as u64))
-                } else {
-                    format!("All ({} rows)", self.all.rows.len())
-                },
-                true
-            ),
-        ]
-        .push(self.part.as_ref().or(self.from_before.as_ref()).map(|why| {
-            text(why)
-                .size(style::size::SMALL)
-                .style(style::caution_text)
-        }))
-        .spacing(4)
-        .align_y(Alignment::Center);
+    /// The name to suggest for the file.
+    fn file_name(&self) -> String {
+        let compressed = if self.compress { COMPRESSED } else { "" };
+        let extension = self.format.extension();
+        format!("{}.{extension}{compressed}", self.file_stem)
+    }
 
-        let formats = row(Format::ALL.into_iter().map(|f| {
-            button(text(f.label()))
-                .style(style::toggle(self.format == f))
-                .on_press(ExportMessage::Format(f))
-                .into()
-        }))
-        .spacing(4);
-
-        let mut options = column![
-            checkbox(self.header || !self.format.header_optional())
-                .label("Column names as first line")
-                .on_toggle_maybe(
-                    self.format
-                        .header_optional()
-                        .then_some(ExportMessage::Header)
-                ),
-        ]
-        .spacing(6);
-        if self.format == Format::SqlInsert {
-            options = options.push(
-                row![
-                    text("Table"),
-                    text_input(&self.dialect.quote_ident("table"), &self.table)
-                        .font(style::MONO)
-                        .on_input(ExportMessage::Table),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
+    fn all_text(&self) -> String {
+        if self.whole {
+            self.all_label.into()
+        } else if self.part.is_some() {
+            format!("Loaded rows ({})", thousands(self.all.rows.len() as u64))
+        } else {
+            format!("All ({} rows)", self.all.rows.len())
         }
+    }
 
-        let block = self.block();
-        let preview = container(
-            text_editor(&self.preview)
-                .on_action(ExportMessage::Preview)
-                .font(style::MONO)
-                .size(style::size::SMALL)
-                .height(Fill),
-        )
-        .height(Length::Fixed(220.0))
-        .clip(true)
-        .style(style::pane);
-
-        let empty = block.is_empty();
-        let buttons = row![
-            space().width(Fill),
-            button("Copy").on_press_maybe((!empty).then_some(ExportMessage::Copy)),
-            button("Save…")
-                .style(style::secondary)
-                .on_press_maybe((!empty).then_some(ExportMessage::Save)),
-            button("Cancel")
-                .style(style::secondary)
-                .on_press(ExportMessage::Cancel),
-        ]
-        .spacing(8);
-
-        let field = |label: &'a str, content: Element<'a, ExportMessage>| {
-            row![text(label).width(90), content]
-                .spacing(8)
-                .align_y(Alignment::Center)
-        };
-        let content = column![
-            text("Export").size(style::size::TITLE).font(style::BOLD),
-            field("Rows", scopes.into()),
-            field("Format", formats.into()),
-            field("Options", options.into()).align_y(Alignment::Start),
-            text("Preview")
-                .size(style::size::SMALL)
-                .style(style::weak_text),
-            preview,
-            rule::horizontal(1),
-            buttons,
-        ]
-        .spacing(10);
+    pub fn view<'a>(&'a self) -> Element<'a, ExportMessage> {
+        let content = row![
+            self.formats(),
+            rule::vertical(1),
+            column![
+                self.rows(),
+                self.format_options(),
+                self.sample(),
+                self.end()
+            ]
+            .spacing(12)
+            .padding(16),
+        ];
         container(content)
-            .padding(16)
-            .width(Length::Fixed(720.0))
+            // The list at the left does not cover the border.
+            .padding(1)
+            .width(Length::Fixed(760.0))
+            // Fits in the smallest window.
+            .height(Length::Fixed(484.0))
             .style(style::popup)
             .into()
     }
+
+    fn formats(&self) -> Element<'_, ExportMessage> {
+        let formats = Format::ALL.into_iter().map(|f| {
+            let extension = text(format!(".{}", f.extension()))
+                .font(style::MONO)
+                .size(style::size::SMALL);
+            button(row![text(f.label()).width(Fill), extension].align_y(Alignment::Center))
+                .width(Fill)
+                .style(style::choice(self.format == f))
+                .on_press(ExportMessage::Format(f))
+                .into()
+        });
+        let title = text("Export").size(style::size::TITLE).font(style::BOLD);
+        container(column![
+            container(title).padding(Padding::from([0, 10]).bottom(12)),
+            column(formats).spacing(2),
+        ])
+        .width(172)
+        .height(Fill)
+        .padding([18, 10])
+        .style(style::dialog_side)
+        .into()
+    }
+
+    /// Which rows. Without a selection there is nothing to choose.
+    fn rows(&self) -> Element<'_, ExportMessage> {
+        let all = self.all_text();
+        let choice: Element<'_, ExportMessage> = match &self.selection {
+            Some(selection) => {
+                let scope = |scope: Scope, label: String| {
+                    button(text(label))
+                        .style(style::toggle(self.scope == scope))
+                        .on_press(ExportMessage::Scope(scope))
+                };
+                let selection = format!("Selection ({})", selection.size_label());
+                row![scope(Scope::Selection, selection), scope(Scope::All, all)]
+                    .spacing(4)
+                    .into()
+            }
+            None => text(all).into(),
+        };
+        let why = self.part.as_ref().or(self.from_before.as_ref());
+        column![line(choice)]
+            .push(why.map(|why| {
+                text(why)
+                    .size(style::size::SMALL)
+                    .style(style::caution_text)
+            }))
+            .spacing(4)
+            .into()
+    }
+
+    /// One line for every format, so that nothing moves when it changes.
+    fn format_options(&self) -> Element<'_, ExportMessage> {
+        line(match self.format {
+            Format::SqlInsert => row![
+                text("Insert into"),
+                text_input(&self.dialect.quote_ident("table"), &self.table)
+                    .font(style::MONO)
+                    .on_input(ExportMessage::Table),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            Format::Json => text("JSON always has the column names")
+                .style(style::weak_text)
+                .into(),
+            Format::Csv | Format::Tsv | Format::Markdown | Format::Html => checkbox(self.header)
+                .label("Column names as first line")
+                .on_toggle(ExportMessage::Header)
+                .into(),
+        })
+    }
+
+    /// The preview, with the button that copies all it is the start of.
+    fn sample(&self) -> Element<'_, ExportMessage> {
+        let copy = match (self.scope, &self.part) {
+            (Scope::Selection, _) => "Copy selection",
+            (Scope::All, Some(_)) => "Copy loaded rows",
+            (Scope::All, None) => "Copy all",
+        };
+        let head = row![
+            text("Preview, first rows")
+                .size(style::size::SMALL)
+                .style(style::weak_text)
+                .width(Fill),
+            button(text(copy).size(style::size::SMALL))
+                .style(style::secondary)
+                .on_press_maybe(self.if_any(ExportMessage::Copy)),
+        ]
+        .align_y(Alignment::Center)
+        .padding(Padding::from(6).left(10));
+        let preview = text_editor(&self.preview)
+            .on_action(ExportMessage::Preview)
+            .font(style::MONO)
+            .size(style::size::SMALL)
+            .padding([8, 10])
+            .style(style::read_only)
+            .height(Fill);
+        container(column![head, rule::horizontal(1), preview])
+            .padding(1)
+            .height(Fill)
+            .clip(true)
+            .style(style::pane)
+            .into()
+    }
+
+    fn end(&self) -> Element<'_, ExportMessage> {
+        row![
+            // Next to Save, because a copy is never compressed.
+            checkbox(self.compress)
+                .label("Compress (.gz)")
+                .on_toggle(ExportMessage::Compress),
+            space().width(Fill),
+            button("Cancel")
+                .style(style::secondary)
+                .on_press(ExportMessage::Cancel),
+            button("Save…").on_press_maybe(self.if_any(ExportMessage::Save)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn if_any(&self, message: ExportMessage) -> Option<ExportMessage> {
+        (!self.block().is_empty()).then_some(message)
+    }
+}
+
+/// A line of the dialog, as high as a button whatever is in it.
+fn line<'a>(content: Element<'a, ExportMessage>) -> Element<'a, ExportMessage> {
+    container(content)
+        .height(32)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 #[cfg(test)]
@@ -415,6 +485,22 @@ mod tests {
         match d.update(ExportMessage::Save, &rs()) {
             ExportAction::Save(file_name) => assert_eq!(file_name, "t.md"),
             _ => panic!("expected a save"),
+        }
+    }
+
+    #[test]
+    fn a_compressed_file_says_so_in_its_name() {
+        for whole in [false, true] {
+            let mut d = dialog(None);
+            d.set_whole(whole, None, &rs());
+            d.update(ExportMessage::Compress(true), &rs());
+            d.update(ExportMessage::Format(Format::SqlInsert), &rs());
+            let name = match d.update(ExportMessage::Save, &rs()) {
+                ExportAction::Save(name) => Some(name),
+                ExportAction::Whole { file_name, .. } => file_name,
+                _ => None,
+            };
+            assert_eq!(name.as_deref(), Some("t.sql.gz"));
         }
     }
 

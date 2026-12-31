@@ -184,7 +184,8 @@ page, put it in Applications, and do step 3 as well.
   for the whole row; Cmd/Ctrl+A selects everything, Esc clears it. Cmd/Ctrl+C copies the
   selection as TSV (pastes into Excel or Numbers).
 - **Export** the selection or all rows as CSV, TSV, Markdown, JSON, SQL `INSERT` statements or an
-  HTML table, with a preview: copy it, or save it via the system save dialog. When not all rows of a
+  HTML table, with a preview: copy it, or save it via the system save dialog, compressed as `.gz` if
+  you like. A file whose name ends in `.gz` is always compressed. When not all rows of a
   query are loaded, the export runs it again and writes every row, up to your own `LIMIT`. A table tab
   does so too: you get all rows of the table, or all that match WHERE, however low *Limit* is. That is
   for the WHERE and ORDER BY of the rows in view, not for what you typed and did not load yet. *Copy

@@ -870,6 +870,7 @@ dependencies = [
  "base64 0.22.1",
  "datadam-core",
  "directories",
+ "flate2",
  "keyring",
  "libc",
  "ring",
