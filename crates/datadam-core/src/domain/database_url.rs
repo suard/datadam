@@ -64,6 +64,8 @@ pub enum NotFound {
     MoreThanOne(&'static str),
     PortInHost,
     BadPort,
+    /// It has something like `${HOST}` in it.
+    Template,
     /// `host=db;port=5432`, as other programs write it.
     Semicolons,
     /// Something after the host that can't be only the database.
@@ -87,6 +89,7 @@ impl fmt::Display for NotFound {
             Self::MoreThanOne(what) => return write!(f, "This URL has more than one {what}"),
             Self::PortInHost => "There is a port in host=. Write it as port=",
             Self::BadPort => "The port in this URL is not a number from 1 to 65535",
+            Self::Template => "This URL is a template: a part such as ${HOST} is not filled in yet",
             Self::Semicolons => "Datadam can't read settings with ; between them",
             Self::UnclearDatabase => "It is not clear what the database is in this URL",
             Self::HasPassword => {
@@ -429,11 +432,11 @@ fn parse_without_scheme(text: &str) -> Result<ConnectionParts, NotFound> {
 /// `user:password@host:port/database?parameters`, of which all but the host can
 /// be left out.
 fn parse_after_scheme(text: &str) -> Result<ConnectionParts, NotFound> {
-    let text = without_comment(text)?;
-    // What a template still has to fill in.
+    // What a template still has to fill in. Between the brackets can be spaces.
     if ["${", "$(", "{{"].iter().any(|sign| text.contains(sign)) {
-        return Err(NotFound::UnclearHost);
+        return Err(NotFound::Template);
     }
+    let text = without_comment(text)?;
     let (login, server, after) = split_address(text)?;
     let mut parts = ConnectionParts::default();
     match server {
@@ -995,9 +998,6 @@ mod tests {
             "postgres://db!x/shop?password=p@ss",
             "postgres://db!x:5432/shop?password=p@ss",
             "postgres://app:x@db!/shop?email=me@test",
-            "postgres://${HOST}/shop",
-            "postgres://app:x@${HOST}/shop?email=me@test",
-            "postgres://db:${PORT}/shop?email=me@test",
             "postgres://db:port/shop",
             "postgres://db:port/shop?email=me@test",
             "postgres://db:99999/shop",
@@ -1010,6 +1010,20 @@ mod tests {
             "postgres://db/shop?password=p#ss",
         ] {
             assert_eq!(why_not(text), NotFound::UnclearHost, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_template_is_no_url_yet() {
+        for text in [
+            "postgres://${HOST}/shop",
+            "postgres://app:x@${HOST}/shop?email=me@test",
+            "postgres://db:${PORT}/me@test",
+            "postgres://${USER}:${PASSWORD}@db/shop",
+            "postgres://app:{{ password }}@db/shop",
+            "postgres://app:$(PASSWORD)@db/shop",
+        ] {
+            assert_eq!(why_not(text), NotFound::Template, "{text}");
         }
     }
 
