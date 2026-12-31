@@ -29,16 +29,13 @@ use crate::ui::pane_click::{keep_panes, pane_click};
 use crate::ui::place::one_line;
 use crate::ui::query_error;
 use crate::ui::results::{ROW_HEIGHT, result_grid};
-use crate::ui::text_width::{shorten_middle, text_width};
+use crate::ui::text_width::{shorten, shorten_middle, text_width};
 use crate::ui::widgets::enter_once;
 use crate::ui::{completion, format, row_graph, style};
 use crate::worker::TabId;
 use datadam_core::domain::{ConnId, ConnectionMode, Dialect, DriverKind};
 use datadam_core::domain::{IndexInfo, Sort, TableKind};
 use datadam_core::usecase::transaction::CommitMode;
-
-/// With more results than this, not every one has a button.
-const MANY_RESULTS: usize = 20;
 
 pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
     let mut content = column![
@@ -714,14 +711,154 @@ impl TableBar {
     }
 }
 
-/// Which of `count` results get a button: all of a few, and else those around
-/// the one that is shown.
-fn result_buttons(count: usize, selected: usize) -> Range<usize> {
-    if count <= MANY_RESULTS {
-        return 0..count;
+const EXPORT: &str = "Export…";
+
+/// A button in that line, as wide as [`bar_button_width`].
+fn bar_button(label: &str) -> button::Button<'_, Message> {
+    button(text(label).size(style::size::BODY)).padding([3, 8])
+}
+
+fn bar_button_width(label: &str) -> f32 {
+    text_width(label, style::size::BODY, style::SANS) + 16.0
+}
+
+/// What the line above the grid says of a result.
+struct AboutResult {
+    /// How many rows it has, when it can have any.
+    rows: Option<String>,
+    took: String,
+}
+
+/// The buttons for one of several results.
+#[derive(Clone, Copy)]
+struct ResultChoice {
+    tab: TabId,
+    count: usize,
+    selected: usize,
+}
+
+impl ResultChoice {
+    /// The results around the selected one that have a button in `room`. That one
+    /// always has.
+    fn around(self, room: f32) -> Range<usize> {
+        let width = |i: usize| bar_button_width(&result_label(i)) + BAR_GAP;
+        let mut left = room - width(self.selected);
+        let mut takes = |i: usize| {
+            let fits = width(i) <= left;
+            if fits {
+                left -= width(i);
+            }
+            fits
+        };
+        let mut shown = self.selected..self.selected + 1;
+        loop {
+            let before = shown.start > 0 && takes(shown.start - 1);
+            shown.start -= usize::from(before);
+            let after = shown.end < self.count && takes(shown.end);
+            shown.end += usize::from(after);
+            if !before && !after {
+                return shown;
+            }
+        }
     }
-    let around = MANY_RESULTS / 2;
-    selected.saturating_sub(around)..(selected + around + 1).min(count)
+
+    /// The line, `width` wide. The selected result and Export are always in it.
+    /// `last` is what `about` says when its numbers have counted up: room is kept
+    /// for that, so no button moves meanwhile.
+    fn view<'a>(self, width: f32, about: AboutResult, last: &AboutResult) -> Element<'a, Message> {
+        let wide = |s: &str, font| text_width(s, style::size::BODY, font) + BAR_GAP;
+        let rows_width = last.rows.as_deref().map_or(0.0, |s| wide(s, style::BOLD));
+        let took_width = wide(&last.took, style::SANS);
+        let export = match about.rows {
+            Some(_) => bar_button_width(EXPORT) + BAR_GAP,
+            None => 0.0,
+        };
+        // Also for the line between the buttons and the rest.
+        let room = width - export - 1.0 - BAR_GAP;
+
+        let all = self.around(room - rows_width - took_width);
+        let all_fit = all.len() == self.count;
+        // Steps to the others, and an "…" on both sides.
+        let steps = ["«", "‹", "›", "»"].map(|s| bar_button_width(s) + BAR_GAP);
+        let around = steps.iter().sum::<f32>() + 2.0 * wide("…", style::SANS);
+        let room = if all_fit { room } else { room - around };
+        // The time goes first when there is too little room, and then the end of
+        // what is said about the rows.
+        let selected = bar_button_width(&result_label(self.selected)) + BAR_GAP;
+        let with_time = selected + rows_width + took_width <= room;
+        let took_width = if with_time { took_width } else { 0.0 };
+        let rows_width = rows_width.min((room - selected - took_width).max(0.0));
+        let shown = match all_fit {
+            true => all,
+            false => self.around(room - rows_width - took_width),
+        };
+
+        let mut bar = row![].spacing(BAR_GAP).align_y(Alignment::Center);
+        if !all_fit {
+            // Before the results, so they stay under the mouse.
+            let (before, after) = (shown.start > 0, shown.end < self.count);
+            let step = |sign, says, goes: bool, to| {
+                let step = bar_button(sign)
+                    .style(style::secondary)
+                    .on_press_maybe(goes.then_some(Message::SelectResult(self.tab, to)));
+                tooltip(step, tip(says), tooltip::Position::Bottom)
+            };
+            bar = bar
+                .push(step("«", "First result", before, 0))
+                .push(step(
+                    "‹",
+                    "Earlier results",
+                    before,
+                    shown.start.saturating_sub(1),
+                ))
+                .push(step("›", "Later results", after, shown.end))
+                .push(step("»", "Last result", after, self.count - 1));
+        }
+        let dots = || text("…").style(style::weak_text);
+        bar = bar.push((shown.start > 0).then(dots));
+        for i in shown.clone() {
+            let label = text(result_label(i)).size(style::size::BODY);
+            bar = bar.push(
+                button(label)
+                    .style(style::toggle(i == self.selected))
+                    .padding([3, 8])
+                    .on_press(Message::SelectResult(self.tab, i)),
+            );
+        }
+        bar = bar.push((shown.end < self.count).then(dots));
+        bar = bar.push(rule::vertical(1));
+        if let Some(rows) = about.rows {
+            let room = (rows_width - BAR_GAP).max(0.0);
+            let (words, cut) = shorten(&rows, room, style::size::BODY, style::BOLD);
+            let words = text(words)
+                .font(style::BOLD)
+                .wrapping(text::Wrapping::None)
+                .width(room);
+            bar = bar.push(match cut {
+                true => tooltip(words, tip(rows), tooltip::Position::Bottom).into(),
+                false => Element::from(words),
+            });
+        }
+        if with_time {
+            let words = text(about.took).wrapping(text::Wrapping::None);
+            let words = words.style(style::weak_text);
+            bar = bar.push(words.width(took_width - BAR_GAP));
+        }
+        bar.push((export > 0.0).then(|| export_button(self.tab)))
+            .height(Fill)
+            .into()
+    }
+}
+
+fn result_label(i: usize) -> String {
+    format!("Result {}", i + 1)
+}
+
+fn export_button<'a>(tab: TabId) -> Element<'a, Message> {
+    bar_button(EXPORT)
+        .style(style::secondary)
+        .on_press(Message::OpenExport(tab))
+        .into()
 }
 
 fn query_results<'a>(
@@ -828,27 +965,6 @@ fn query_results<'a>(
         }
     };
 
-    let mut choices = row![].spacing(BAR_GAP).align_y(Alignment::Center);
-    if q.results.len() > 1 {
-        let selected = q.selected.min(q.results.len() - 1);
-        let shown = result_buttons(q.results.len(), selected);
-        let left_out = || text("…").style(style::weak_text);
-        if shown.start > 0 {
-            choices = choices.push(left_out());
-        }
-        for i in shown.clone() {
-            choices = choices.push(
-                button(text(format!("Result {}", i + 1)).size(style::size::BODY))
-                    .style(style::toggle(i == selected))
-                    .padding([3, 8])
-                    .on_press(Message::SelectResult(id, i)),
-            );
-        }
-        if shown.end < q.results.len() {
-            choices = choices.push(left_out());
-        }
-        choices = choices.push(rule::vertical(1));
-    }
     // The numbers count up from zero, which makes a fresh result stand out.
     let count = motion.progress(q.finished, 600);
     if q.shows_busy(motion.now) {
@@ -887,43 +1003,48 @@ fn query_results<'a>(
             ]
         })));
     }
-    let status = rs.has_rows().then(|| {
-        // A part does not count up: more of it comes while scrolling.
-        let count = if rs.truncated { 1.0 } else { count };
-        let shown = (rs.rows.len() as f32 * count).round() as u64;
-        let status = format!("{} row(s)", format::thousands(shown));
-        if rs.truncated {
-            format!("First {status}{}", app.about_more(id))
-        } else {
-            status
-        }
-    });
+    let about_more = app.about_more(id);
+    let about = move |count: f32| {
+        let rows = rs.has_rows().then(|| {
+            // A part does not count up: more of it comes while scrolling.
+            let count = if rs.truncated { 1.0 } else { count };
+            let shown = (rs.rows.len() as f32 * count).round() as u64;
+            let rows = format!("{} row(s)", format::thousands(shown));
+            if rs.truncated {
+                format!("First {rows}{about_more}")
+            } else {
+                rows
+            }
+        });
+        let took = (rs.elapsed.as_millis() as f32 * count).round() as u64;
+        let took = format!("{took} ms");
+        AboutResult { rows, took }
+    };
+    if q.results.len() > 1 {
+        let choice = ResultChoice {
+            tab: id,
+            count: q.results.len(),
+            selected: q.selected.min(q.results.len() - 1),
+        };
+        let bar = responsive(move |size| choice.view(size.width, about(count), &about(1.0)));
+        return with_grid(bar.into());
+    }
     let in_table = table.and_then(|t| t.in_table).filter(|_| rs.has_rows());
     let in_table = in_table.map(|n| format!("· ≈ {} in table", format::thousands(n)));
-    let took = format!(
-        "{} ms",
-        (rs.elapsed.as_millis() as f32 * count).round() as u64
-    );
-    let bar = bar_of(Box::new(move || {
+    with_grid(bar_of(Box::new(move || {
+        let AboutResult { rows, took } = about(count);
+        let has_rows = rows.is_some();
         let mut parts = Vec::new();
-        parts.extend(status.clone().map(|s| Part::text(s, true, true)));
+        parts.extend(rows.map(|s| Part::text(s, true, true)));
         parts.extend(in_table.clone().map(|s| Part::text(s, false, true)));
-        parts.push(Part::text(took.clone(), false, false));
-        if status.is_some() {
-            let label = "Export…";
-            parts.push(Part {
-                width: text_width(label, style::size::BODY, style::SANS) + 16.0,
-                needed: true,
-                view: button(text(label).size(style::size::BODY))
-                    .style(style::secondary)
-                    .padding([3, 8])
-                    .on_press(Message::OpenExport(id))
-                    .into(),
-            });
-        }
+        parts.push(Part::text(took, false, false));
+        parts.extend(has_rows.then(|| Part {
+            width: bar_button_width(EXPORT),
+            needed: true,
+            view: export_button(id),
+        }));
         parts
-    }));
-    with_grid(choices.push(bar).height(Fill).into())
+    })))
 }
 
 // ---------------------------------------------------------------------------

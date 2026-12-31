@@ -20,7 +20,7 @@ Datadam goes on working while it handles a lot of data, long scripts and large v
 Some things work in another way now:
 
 - SQL of more than 64 kB has no colours. (by Tim Fennis)
-- A script that gives more than 20 results shows the buttons around the one you look at. (by Tim Fennis)
+- When a script gives more results than fit in the line above the rows, you see the buttons around the one you look at. The arrows « ‹ › » go to the others, and Export stays in view. (with Tim Fennis)
 - A line in the log is cut after 2,000 characters. Copy in the error above the results gives all of it. (by Tim Fennis)
 - In the editor for a new row, or a copy of one, a long INSERT is cut on the screen. All of it is saved. (by Tim Fennis)
 - An export to a file that is write-protected is refused. It used to replace that file. (by Tim Fennis)

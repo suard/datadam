@@ -309,39 +309,155 @@ fn a_tooltip_does_not_go_to_another_column() {
     assert!(look(&mut window, mouse) != closed, "there it is again");
 }
 
+/// The results whose button is whole in view, from the left. Nothing else of the
+/// line sticks out either.
+fn result_buttons(window: &mut Window) -> Vec<usize> {
+    let export = at(window, "Export…");
+    let texts = window.texts();
+    let labels = texts.iter().filter(|t| t.starts_with("Result "));
+    let mut right = 0.0;
+    let mut shown = Vec::new();
+    for label in labels {
+        let button = at(window, label);
+        let wide = text_width(label, style::size::BODY, style::SANS);
+        assert!(button.width > wide - 1.0, "{label} is cut");
+        assert!(button.x > right, "{label} is after the one before it");
+        right = button.x + button.width;
+        shown.push(label["Result ".len()..].parse().unwrap());
+    }
+    assert!(export.x > right, "Export is after them");
+    let wide = text_width("Export…", style::size::BODY, style::SANS);
+    assert!(export.width > wide - 1.0, "Export is cut");
+    let end = export.x + export.width + 8.0;
+    assert!(end <= window.size.width, "the button around it is in view");
+    shown
+}
+
+/// Clicks from the first result to the last one, and exports that.
+fn click_through(size: (f32, f32), count: usize, one: ResultSet) {
+    let case = format!("{count} results in {size:?}");
+    let (mut window, _, tab) = window();
+    window.size = size.into();
+    finish(&mut window, tab, Ok(vec![one; count]));
+    frame(&mut window);
+    let look = |window: &mut Window| {
+        let shown = result_buttons(window);
+        let now = query(&window.app, tab).selected + 1;
+        assert!(shown.contains(&now), "{case}: {now} is not in {shown:?}");
+        assert!(shown.is_sorted_by(|a, b| a + 1 == *b), "{case}: {shown:?}");
+        let all = shown.len() == count;
+        assert_eq!(window.shows("›"), !all, "{case}: a way to the others");
+        shown
+    };
+    let click = |window: &mut Window, label: &str, to: usize| {
+        window.click(label);
+        frame(window);
+        let now = query(&window.app, tab).selected + 1;
+        assert_eq!(now, to, "{case}: {label}");
+        look(window)
+    };
+
+    let mut shown = look(&mut window);
+    // One by one, with the button of the next one or else the arrow.
+    for next in 2..=count.min(30) {
+        let label = format!("Result {next}");
+        let button = if shown.contains(&next) { &label } else { "›" };
+        shown = click(&mut window, button, next);
+    }
+    if shown.len() < count {
+        // In steps of what is in view, which leave nothing out.
+        for _ in 0..40 {
+            let Some(next) = shown.last().map(|last| last + 1).filter(|n| *n <= count) else {
+                break;
+            };
+            shown = click(&mut window, "›", next);
+        }
+        shown = click(&mut window, "«", 1);
+        assert_eq!(shown[0], 1, "{case}");
+        shown = click(&mut window, "»", count);
+        for _ in 0..5 {
+            if shown[0] > 1 {
+                shown = click(&mut window, "‹", shown[0] - 1);
+            }
+        }
+        if *shown.last().unwrap() < count {
+            click(&mut window, "»", count);
+        }
+    }
+    assert_eq!(query(&window.app, tab).selected + 1, count, "{case}");
+    window.click("Export…");
+    assert!(window.app.export_dialog.is_some(), "{case}");
+}
+
+/// What it says of a result with more rows is long.
+fn a_part() -> ResultSet {
+    ResultSet {
+        truncated: true,
+        ..set(1_000, 1)
+    }
+}
+
+#[test]
+fn every_one_of_many_results_can_be_clicked() {
+    let size = (1280.0, 800.0);
+    for count in [2, 12, 26, 1_000] {
+        click_through(size, count, set(1, 1));
+    }
+    click_through(size, 26, a_part());
+}
+
+#[test]
+fn every_one_of_many_results_can_be_clicked_in_the_smallest_window() {
+    let size = (800.0, 500.0);
+    for count in [2, 12, 26, 1_000] {
+        click_through(size, count, set(1, 1));
+    }
+    click_through(size, 26, a_part());
+}
+
 #[test]
 fn many_results_show_a_few_buttons() {
-    let buttons = |window: &Window| {
-        let texts = window.texts();
-        let shown = |t: &&String| t.starts_with("Result ") || *t == "…";
-        texts.iter().filter(shown).cloned().collect::<Vec<_>>()
-    };
-    let results = |from: usize, to: usize| (from..=to).map(|i| format!("Result {i}"));
-    let dots = || std::iter::once("…".to_string());
-
     let (mut window, _, tab) = window();
-    finish(&mut window, tab, Ok(vec![set(1, 1); 20]));
-    assert!(buttons(&window).into_iter().eq(results(1, 20)));
-
     finish(&mut window, tab, Ok(vec![set(1, 1); 10_000]));
-    assert!(
-        buttons(&window)
-            .into_iter()
-            .eq(results(1, 11).chain(dots()))
-    );
-    window.click("Result 11");
-    assert_eq!(query(&window.app, tab).selected, 10);
-    assert!(
-        buttons(&window)
-            .into_iter()
-            .eq(results(1, 21).chain(dots()))
-    );
-    wait_for(window.update(Message::SelectResult(tab, 11)));
-    let around = dots().chain(results(2, 22)).chain(dots());
-    assert!(buttons(&window).into_iter().eq(around));
+    frame(&mut window);
+    let dots = |window: &Window| window.texts().iter().filter(|t| *t == "…").count();
+    let shown = result_buttons(&mut window);
+    assert!((2..20).contains(&shown.len()), "{shown:?}");
+    assert_eq!((shown[0], dots(&window)), (1, 1));
+
+    wait_for(window.update(Message::SelectResult(tab, 499)));
+    frame(&mut window);
+    let shown = result_buttons(&mut window);
+    let before = shown.iter().filter(|i| **i < 500).count();
+    let after = shown.iter().filter(|i| **i > 500).count();
+    assert!(before > 0 && before.abs_diff(after) <= 1, "{shown:?}");
+    assert_eq!(dots(&window), 2, "there are more on both sides");
+
     wait_for(window.update(Message::SelectResult(tab, 9_999)));
-    let last = dots().chain(results(9_990, 10_000));
-    assert!(buttons(&window).into_iter().eq(last));
+    frame(&mut window);
+    let shown = result_buttons(&mut window);
+    assert_eq!((shown.last(), dots(&window)), (Some(&10_000), 1));
+}
+
+/// While the number of rows counts up, no button moves under the mouse.
+#[test]
+fn the_buttons_of_results_stay_while_the_rows_count_up() {
+    let (mut window, _, tab) = window();
+    window.size = (800.0, 500.0).into();
+    window.app.motion.enabled = true;
+    finish(&mut window, tab, Ok(vec![set(1_000, 1); 26]));
+    let start = window.app.motion.now;
+    let places = |window: &mut Window, ms: u64| {
+        window.app.motion.now = start + std::time::Duration::from_millis(ms);
+        let shown = result_buttons(window);
+        let places = shown.iter().map(|i| at(window, &format!("Result {i}")));
+        let places: Vec<_> = places.collect();
+        (places, at(window, "Export…"))
+    };
+    let early = places(&mut window, 10);
+    assert!(!window.shows("1,000 row(s)"), "it counts up");
+    assert_eq!(early, places(&mut window, 5_000));
+    assert!(window.shows("1,000 row(s)"));
 }
 
 /// The list above an SQL editor follows the databases of its connection.

@@ -291,6 +291,7 @@ fn no_update_and_no_frame_takes_longer_than_4_ms() {
     a_large_value(budget);
     many_columns_of_a_table(budget);
     many_tabs(budget);
+    many_results(budget);
     a_filter(budget);
     long_log(budget);
     assert!(budget.over.is_empty(), "\n{}", budget.over.join("\n"));
@@ -862,6 +863,21 @@ fn many_tabs(budget: &mut Budget) {
         send(&mut window, Message::Do(Action::ActivateTab(ids[at])))
     });
     budget.all("200 tabs: another one", &shown);
+}
+
+fn many_results(budget: &mut Budget) {
+    let (mut window, _, tab) = new_window(SMALL, "SELECT 1");
+    let one = set(1, 1, |_, _| "1".into());
+    let results = Ok(vec![one; 1_000]);
+    let _ = window.app.update(query_done(tab, "SELECT 1", results));
+    follow(&mut window, Vec::new());
+    budget.still("1,000 results: the buttons", &mut window);
+    let mut at = 0;
+    let shown = fifteen(|| {
+        at = (at + 137) % 1_000;
+        send(&mut window, Message::SelectResult(tab, at))
+    });
+    budget.all("1,000 results: another one", &shown);
 }
 
 /// iced lays out a line as a whole, and a filter is one line.
