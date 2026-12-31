@@ -1,6 +1,7 @@
 //! Text that goes into an editor. iced lays a new text out as a whole, and moves
 //! every line after the ones that change, so a large text goes in piece by piece.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use iced::Element;
@@ -52,6 +53,9 @@ impl Room {
         self.bytes == 0 || self.lines == 0
     }
 }
+
+/// The most lines that one edit may move in the editor: about 1.5 ms.
+pub const MAX_MOVED: usize = 500_000;
 
 /// Text that is still going into an editor. The cursor of the editor is where it
 /// goes on, so nothing may move that or change the text meanwhile.
@@ -310,6 +314,44 @@ pub fn endings(text: impl AsRef<[u8]>) -> usize {
     let text = text.as_ref();
     let count = |ending: u8| text.iter().filter(|b| **b == ending).count();
     count(b'\n') + count(b'\r')
+}
+
+/// How many lines the editor moves to put `with` over its selection.
+pub fn lines_moved_in(content: &Content, with: &str) -> usize {
+    let cursor = content.cursor();
+    let (a, b) = (cursor.position, cursor.selection.unwrap_or(cursor.position));
+    lines_moved(
+        a.line.abs_diff(b.line),
+        with,
+        content.line_count() - 1 - a.line.max(b.line),
+    )
+}
+
+/// The same for `with` in the place of so many lines, before so many others.
+pub fn lines_moved(removed: usize, with: &str, after: usize) -> usize {
+    // The editor removes and inserts lines one by one, and moves those after
+    // them each time. It moves what it removes once more. To move one line is
+    // what an Enter does.
+    let changed = removed + endings(with);
+    if changed > 1 {
+        changed * after + removed * removed
+    } else {
+        0
+    }
+}
+
+/// What the edit puts in the place of the selection. `None` for one that does
+/// something else, or nothing.
+pub fn inserts(edit: &Edit) -> Option<Cow<'_, str>> {
+    match edit {
+        Edit::Paste(text) => Some(text.as_str().into()),
+        Edit::Enter => Some("\n".into()),
+        Edit::Backspace | Edit::Delete => Some("".into()),
+        // The editor refuses the other control characters.
+        Edit::Insert(c) if c.is_control() && !matches!(c, '\t' | '\n' | '\u{92}') => None,
+        Edit::Insert(c) => Some(c.to_string().into()),
+        Edit::Indent | Edit::Unindent => None,
+    }
 }
 
 /// Where the first piece of `text` ends, at most at `most`: at a character, and

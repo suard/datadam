@@ -1,19 +1,17 @@
 //! Undo and redo in the SQL editor: iced's text editor has neither.
 
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 
 use iced::advanced::text::editor::{Cursor, LineEnding, Position};
 use iced::widget::text_editor::{Action, Content, Edit, Motion};
 
-use crate::ui::fill::{Fill, PER_UPDATE, Then, endings, fill, refill};
+use crate::ui::fill::{
+    Fill, MAX_MOVED, PER_UPDATE, Then, endings, fill, inserts, lines_moved, lines_moved_in, refill,
+};
 use crate::ui::highlight::Colours;
 
 const MAX_STEPS: usize = 200;
-
-/// The most lines that one edit may move in the editor: about 1.5 ms.
-pub const MAX_MOVED: usize = 500_000;
 
 /// What was edited in one text editor. Only sees what goes through
 /// [`EditHistory::perform`]. Large text follows in the editor in pieces: while a
@@ -379,30 +377,6 @@ impl Step {
     }
 }
 
-/// How many lines the editor moves to put `with` over its selection.
-pub fn lines_moved_in(content: &Content, with: &str) -> usize {
-    let cursor = content.cursor();
-    let (a, b) = (cursor.position, cursor.selection.unwrap_or(cursor.position));
-    lines_moved(
-        a.line.abs_diff(b.line),
-        with,
-        content.line_count() - 1 - a.line.max(b.line),
-    )
-}
-
-/// The same for `with` in the place of so many lines, before so many others.
-fn lines_moved(removed: usize, with: &str, after: usize) -> usize {
-    // The editor removes and inserts lines one by one, and moves those after
-    // them each time. It moves what it removes once more. To move one line is
-    // what an Enter does.
-    let changed = removed + endings(with);
-    if changed > 1 {
-        changed * after + removed * removed
-    } else {
-        0
-    }
-}
-
 fn kind(edit: &Edit) -> Kind {
     match edit {
         Edit::Insert(_) => Kind::Typing,
@@ -449,20 +423,6 @@ fn changed(
 fn in_ending(text: &str, at: usize) -> bool {
     let two = text.as_bytes().get(at.wrapping_sub(1)..=at);
     matches!(two, Some(b"\r\n" | b"\n\r"))
-}
-
-/// What the edit puts in the place of the selection. `None` for one that does
-/// something else, or nothing.
-pub fn inserts(edit: &Edit) -> Option<Cow<'_, str>> {
-    match edit {
-        Edit::Paste(text) => Some(text.as_str().into()),
-        Edit::Enter => Some("\n".into()),
-        Edit::Backspace | Edit::Delete => Some("".into()),
-        // The editor refuses the other control characters.
-        Edit::Insert(c) if c.is_control() && !matches!(c, '\t' | '\n' | '\u{92}') => None,
-        Edit::Insert(c) => Some(c.to_string().into()),
-        Edit::Indent | Edit::Unindent => None,
-    }
 }
 
 /// Where the selection starts and ends, or twice where the cursor is. Nothing is

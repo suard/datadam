@@ -19,6 +19,7 @@ pub mod place;
 pub mod query_error;
 pub mod results;
 pub mod row_editor;
+mod row_field;
 pub mod row_graph;
 pub mod scroll_at;
 pub mod sort_icon;
