@@ -216,12 +216,7 @@ impl ConnectionDialog {
                 TestState::Filled
             }
             (Err(_), Paste::Field(message)) => return self.update(*message),
-            (Err(NotFound::NoUrl), Paste::Form) => {
-                TestState::Failed("No database URL on the clipboard".into())
-            }
-            (Err(NotFound::Unsupported(name)), Paste::Form) => {
-                TestState::Failed(format!("Datadam can't connect to {name}"))
-            }
+            (Err(reason), Paste::Form) => TestState::Failed(reason.to_string()),
         };
         DialogAction::Tell
     }

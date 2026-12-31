@@ -1,6 +1,10 @@
 //! Reads a database URL, in the many ways people and frameworks write one.
+//!
+//! What is found is exactly what the URL says. When it can be read in more than one
+//! way nothing is found: a guess could send a password to another server.
 
 use std::fmt;
+use std::net::Ipv6Addr;
 
 use super::DriverKind;
 
@@ -38,6 +42,39 @@ pub enum NotFound {
     NoUrl,
     /// A URL of this kind of database, which Datadam has no driver for.
     Unsupported(&'static str),
+    SeveralUrls,
+    /// It has none, or a socket.
+    NoHost,
+    /// More than one part can be the host, or none can.
+    UnclearHost,
+    /// It says this more than once, and not the same.
+    MoreThanOne(&'static str),
+    PortInHost,
+    BadPort,
+    /// `host=db;port=5432`, as other programs write it.
+    Semicolons,
+    /// Something after the host that can't be only the database.
+    UnclearDatabase,
+}
+
+impl fmt::Display for NotFound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoUrl => "No database URL on the clipboard",
+            Self::Unsupported(name) => return write!(f, "Datadam can't connect to {name}"),
+            Self::SeveralUrls => "There is more than one database URL. Copy only one",
+            Self::NoHost => "This URL has no host. Datadam does not use sockets",
+            Self::UnclearHost => {
+                "It is not clear what the host is in this URL. In a password, write @ as %40, \
+                 / as %2F, # as %23 and ? as %3F"
+            }
+            Self::MoreThanOne(what) => return write!(f, "This URL has more than one {what}"),
+            Self::PortInHost => "There is a port in host=. Write it as port=",
+            Self::BadPort => "The port in this URL is not a number from 1 to 65535",
+            Self::Semicolons => "Datadam can't read settings with ; between them",
+            Self::UnclearDatabase => "It is not clear what the database is in this URL",
+        })
+    }
 }
 
 impl ConnectionParts {
@@ -50,29 +87,97 @@ impl ConnectionParts {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.host.is_none() && self.user.is_none() && self.database.is_none()
-    }
-
-    /// Takes over what a parameter says, unless the URL said it before.
-    fn add_parameter(&mut self, key: &str, value: String) {
-        if value.is_empty() {
-            return;
+    /// Adds what a parameter says. `None` when that has nothing to do with a
+    /// connection.
+    fn add_parameter(&mut self, key: &str, value: String) -> Result<Option<()>, NotFound> {
+        let key = simplified(key);
+        let is_password = matches!(key.as_str(), "password" | "passwd" | "pwd" | "pass");
+        if value.is_empty() && !is_password {
+            return Ok(is_known(&key).then_some(()));
         }
-        match simplified(key).as_str() {
-            "user" | "username" => _ = self.user.get_or_insert(value),
-            "password" => _ = self.password.get_or_insert(value),
-            "dbname" | "database" => _ = self.database.get_or_insert(value),
-            // A path is to a socket, which Datadam does not use.
-            "host" if !value.starts_with('/') => _ = self.host.get_or_insert(value),
-            "port" => self.port = self.port.or(value.parse().ok()),
+        match key.as_str() {
+            "user" | "username" => only(&mut self.user, value, "user")?,
+            _ if is_password => only(&mut self.password, value, "password")?,
+            "dbname" | "database" | "db" => only(&mut self.database, value, "database")?,
+            // A path or an `@` is to a socket.
+            "socket" | "unixsocket" => return Err(NotFound::NoHost),
+            "host" | "hostaddr" if value.starts_with(['/', '@']) => return Err(NotFound::NoHost),
+            "host" | "hostaddr" => only(&mut self.host, only_a_host(&value)?, "host")?,
+            "port" if value.contains(',') => return Err(NotFound::MoreThanOne("port")),
+            "port" => only(&mut self.port, port_number(&value)?, "port")?,
             "sslmode" | "ssl" | "usessl" | "tls" => {
                 // Of two that differ, the safe one counts.
                 self.use_tls = self.use_tls.max(asks_tls(&value));
             }
-            _ => {}
+            _ => return Ok(None),
+        }
+        Ok(Some(()))
+    }
+}
+
+/// Fills in a part, which can't be something else already.
+fn only<T: PartialEq>(part: &mut Option<T>, value: T, name: &'static str) -> Result<(), NotFound> {
+    match part {
+        Some(before) if *before != value => Err(NotFound::MoreThanOne(name)),
+        _ => {
+            *part = Some(value);
+            Ok(())
         }
     }
+}
+
+/// Parameters that are read, or in which an `@` is nothing special. By their
+/// [`simplified`] name.
+fn is_known(key: &str) -> bool {
+    matches!(
+        key,
+        "user"
+            | "username"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "pass"
+            | "dbname"
+            | "database"
+            | "db"
+            | "host"
+            | "hostaddr"
+            | "port"
+            | "applicationname"
+    )
+}
+
+/// The value of `host=`, which has a parameter of its own for the port.
+fn only_a_host(value: &str) -> Result<String, NotFound> {
+    if value.contains(',') {
+        return Err(NotFound::MoreThanOne("host"));
+    }
+    let bare = value.strip_prefix('[').and_then(|v| v.strip_suffix(']'));
+    if is_ipv6(bare.unwrap_or(value)) {
+        return Ok(bare.unwrap_or(value).into());
+    }
+    match value.split_once(':') {
+        Some((host, _)) if is_name(host) => Err(NotFound::PortInHost),
+        None if is_name(value) => Ok(value.into()),
+        _ => Err(NotFound::UnclearHost),
+    }
+}
+
+fn port_number(text: &str) -> Result<u16, NotFound> {
+    let port = text.parse().ok().filter(|port| *port != 0);
+    port.ok_or(NotFound::BadPort)
+}
+
+/// Whether this can be the name of a computer, or an IPv4 address.
+fn is_name(host: &str) -> bool {
+    let allowed = |c: char| c.is_alphanumeric() || ".-_".contains(c);
+    !host.is_empty() && host.chars().all(allowed)
+}
+
+fn is_ipv6(host: &str) -> bool {
+    // After the `%` is the network card.
+    let (address, card) = host.split_once('%').unwrap_or((host, "0"));
+    is_name(card) && address.parse::<Ipv6Addr>().is_ok()
 }
 
 /// Whether a TLS setting turns it on or off. `None`: it leaves that open, as
@@ -95,37 +200,78 @@ fn simplified(name: &str) -> String {
 /// Finds a URL with a scheme, such as `postgres://`. Nothing else has one, so
 /// this is safe for text that is probably something else.
 pub fn find_url(text: &str) -> Result<ConnectionParts, NotFound> {
-    find(text, parse_url)
+    only_one(text.lines().map(|line| parse_url(assigned_value(line))))
 }
 
 /// As [`find_url`], but also takes the forms without a scheme. For text that
 /// the user says is a database URL.
 pub fn find_any(text: &str) -> Result<ConnectionParts, NotFound> {
-    find(text, |line| {
-        if line.contains("://") {
-            return parse_url(line);
+    let found = find_url(text);
+    if found != Err(NotFound::NoUrl) || text.contains("://") {
+        return found;
+    }
+    let with_driver = |parts: ConnectionParts| ConnectionParts {
+        driver: parts.port.and_then(driver_of_port),
+        ..parts
+    };
+    if let Some(parts) = parse_key_values(assigned_value(text)) {
+        return parts.map(with_driver);
+    }
+    let lines = text.lines().map(assigned_value);
+    only_one(lines.map(|line| {
+        if has_semicolons(line) {
+            return Err(NotFound::Semicolons);
         }
-        let parts = parse_key_values(line).or_else(|| parse_without_scheme(line));
-        let mut parts = parts.ok_or(NotFound::NoUrl)?;
-        parts.driver = parts.port.and_then(driver_of_port);
-        Ok(parts)
-    })
+        parse_without_scheme(line).map(with_driver)
+    }))
 }
 
-/// The first line that `parse` takes, else why there is none.
-fn find(
-    text: &str,
-    parse: impl Fn(&str) -> Result<ConnectionParts, NotFound>,
+/// The only URL in some lines, else why there is none. The same one twice is
+/// still one.
+fn only_one(
+    lines: impl Iterator<Item = Result<ConnectionParts, NotFound>>,
 ) -> Result<ConnectionParts, NotFound> {
+    let mut only = None;
     let mut reason = NotFound::NoUrl;
-    for line in text.lines() {
-        match parse(assigned_value(line)) {
-            Ok(parts) => return Ok(parts),
-            Err(NotFound::NoUrl) => {}
-            Err(unsupported) => reason = unsupported,
+    for line in lines {
+        match (line, &only) {
+            (Err(NotFound::NoUrl), _) => {}
+            (Err(unsupported @ NotFound::Unsupported(_)), _) => reason = unsupported,
+            (line, None) => only = Some(line),
+            (line, Some(first)) if line == *first && line.is_ok() => {}
+            _ => return Err(NotFound::SeveralUrls),
         }
     }
-    Err(reason)
+    only.unwrap_or(Err(reason))
+}
+
+/// Whether this text has a password in it, as far as can be seen. For text that
+/// is about to go where a password must not be: better once too often.
+pub fn shows_password(text: &str) -> bool {
+    // `app:x@db`: something between a colon and the `@` that ends it.
+    let login = |text: &str| {
+        let (before, server) = text.rsplit_once('@').unwrap_or_default();
+        let password = before.split_once(':').unwrap_or_default().1;
+        !password.is_empty() && !server.is_empty()
+    };
+    let named = |line: &str| {
+        line.match_indices('=').any(|(at, _)| {
+            let name = line[..at].trim_end();
+            let is_part = |c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_');
+            let name = name.rsplit(is_part).next().unwrap_or_default();
+            let name = simplified(name);
+            let is_password = ["password", "passwd", "pwd"]
+                .iter()
+                .any(|p| name.ends_with(p));
+            let value = line[at + 1..].trim_start();
+            is_password && !value.is_empty() && !value.starts_with('&')
+        })
+    };
+    text.lines().any(|line| {
+        // Behind a scheme a password can have spaces.
+        let of_url = line.split_once("://").is_some_and(|(_, rest)| login(rest));
+        of_url || named(line) || line.split_whitespace().any(login)
+    })
 }
 
 fn driver_of_port(port: u16) -> Option<DriverKind> {
@@ -164,7 +310,13 @@ fn unquoted(value: &str) -> &str {
     let value = value.trim();
     let inside = |quote: char| {
         let rest = value.strip_prefix(quote)?;
-        rest.rfind(quote).map(|end| &rest[..end])
+        // Not one in the comment after it, nor one in the password.
+        let ends = |at: &usize| {
+            let after = rest[at + quote.len_utf8()..].chars().next();
+            after.is_none_or(|c| c.is_whitespace() || ",;)}]".contains(c))
+        };
+        let mut quotes = rest.match_indices(quote).map(|(at, _)| at);
+        quotes.find(ends).map(|end| &rest[..end])
     };
     ['"', '\'', '`']
         .into_iter()
@@ -192,104 +344,259 @@ fn driver_of_scheme(scheme: &str) -> Result<DriverKind, NotFound> {
 fn parse_url(text: &str) -> Result<ConnectionParts, NotFound> {
     let (scheme, rest) = text.split_once("://").ok_or(NotFound::NoUrl)?;
     let driver = driver_of_scheme(scheme)?;
-    let parts = parse_after_scheme(rest).filter(|parts| !parts.is_empty());
-    let mut parts = parts.ok_or(NotFound::NoUrl)?;
+    if rest.trim().is_empty() {
+        return Err(NotFound::NoUrl);
+    }
+    let mut parts = parse_after_scheme(rest)?;
     parts.driver = Some(driver);
     Ok(parts)
 }
 
 /// `app:x@db:5432/shop` or `app:x@tcp(db:3306)/shop`. An email address looks
 /// much like it, so there has to be more than a user and a host.
-fn parse_without_scheme(text: &str) -> Option<ConnectionParts> {
-    if text.contains(char::is_whitespace) {
-        return None;
-    }
-    let parts = parse_after_scheme(text)?;
-    let more = parts.password.is_some() || parts.port.is_some() || parts.database.is_some();
-    (parts.user.is_some() && parts.host.is_some() && more).then_some(parts)
+fn parse_without_scheme(text: &str) -> Result<ConnectionParts, NotFound> {
+    let parts = parse_after_scheme(text);
+    let is_one = match &parts {
+        Ok(parts) => {
+            let more = parts.password.is_some() || parts.port.is_some() || parts.database.is_some();
+            let sentence = text.split_whitespace().nth(1);
+            parts.user.is_some() && more && sentence.is_none_or(starts_comment)
+        }
+        // Else it can be anything.
+        Err(_) => !text.contains(char::is_whitespace) && shows_password(text),
+    };
+    if is_one { parts } else { Err(NotFound::NoUrl) }
 }
 
-/// `user:password@host:port/database?parameters`, of which all can be left
-/// out. `None` when the host can't be one.
-fn parse_after_scheme(text: &str) -> Option<ConnectionParts> {
-    let (address, query) = split_query(text);
-    // A raw `@` in the password comes before the one that ends it.
-    let (login, server) = match address.rsplit_once('@') {
-        Some((login, server)) => (Some(login), server),
-        None => (None, address),
-    };
-    let end = server.find(['/', '#']).unwrap_or(server.len());
-    let (hosts, path) = server.split_at(end);
-    let path = path.split('#').next().unwrap_or_default();
-
-    let (host, port) = first_host(hosts.trim())?;
-    let (user, password) = login.map_or(("", ""), |l| l.split_once(':').unwrap_or((l, "")));
-    let filled = |text: &str| Some(decoded(text)).filter(|t| !t.is_empty());
-    let mut parts = ConnectionParts {
-        host,
-        port,
-        user: filled(user),
-        password: filled(password),
-        database: filled(path.trim().trim_matches('/')),
-        ..ConnectionParts::default()
-    };
+/// `user:password@host:port/database?parameters`, of which all but the host can
+/// be left out.
+fn parse_after_scheme(text: &str) -> Result<ConnectionParts, NotFound> {
+    let text = without_comment(text)?;
+    // What a template still has to fill in.
+    if ["${", "$(", "{{"].iter().any(|sign| text.contains(sign)) {
+        return Err(NotFound::UnclearHost);
+    }
+    let (login, server, after) = split_address(text)?;
+    let mut parts = ConnectionParts::default();
+    match server {
+        Server::One(host, port) => (parts.host, parts.port) = (Some(host), port),
+        Server::None => {}
+        Server::Several => return Err(NotFound::MoreThanOne("host")),
+        Server::NotOne => return Err(NotFound::UnclearHost),
+    }
+    if let Some(login) = login {
+        let (user, password) = match login.split_once(':') {
+            Some((user, password)) => (user, Some(decoded(password))),
+            None => (login, None),
+        };
+        parts.user = Some(decoded(user)).filter(|user| !user.is_empty());
+        parts.password = password;
+    }
+    let (after, fragment) = after.split_once('#').unwrap_or((after, ""));
+    let (path, query) = after.split_once('?').unwrap_or((after, ""));
+    let database = path.trim_matches('/');
+    if database.contains([';', '&', '=']) {
+        return Err(NotFound::UnclearDatabase);
+    }
+    parts.database = Some(decoded(database)).filter(|name| !name.is_empty());
     for (key, value) in parameters(query) {
-        parts.add_parameter(key, decoded(value));
+        parts.add_parameter(key, decoded(value))?;
     }
-    Some(parts)
+    let last = parameters(query).last();
+    if !fragment.is_empty() && last.is_some_and(|(key, _)| simplified(key) == "password") {
+        // The `#` can be a part of the password.
+        return Err(NotFound::UnclearHost);
+    }
+    if parts.host.is_none() {
+        return Err(NotFound::NoHost);
+    }
+    Ok(parts)
 }
 
-/// Splits off the parameters. A raw `?` can also be in the password: then the
-/// `@` that ends it is still to come.
-fn split_query(text: &str) -> (&str, &str) {
-    let starts_query = |(address, query): &(&str, &str)| {
-        let first = query.split(['=', '&']).next().unwrap_or_default();
-        let names_user = || parameters(query).any(|(key, _)| simplified(key) == "user");
-        !first.contains(['@', '/'])
-            && (address.contains('@') || !query.contains('@') || names_user())
+/// White space ends a URL. After it can be a comment, which is not read, but not
+/// the rest of a password.
+fn without_comment(text: &str) -> Result<&str, NotFound> {
+    let text = text.trim();
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let (url, rest) = text.split_at(end);
+    let rest = rest.trim_start();
+    if names_url(url) {
+        return Err(NotFound::SeveralUrls);
+    }
+    // A `#` right behind the database starts one too.
+    let in_comment = url.split_once('#').is_some_and(|(before, _)| {
+        let server = before.rsplit_once('@').map(|(_, server)| server);
+        server.is_some_and(|server| server.contains('/'))
+    });
+    if in_comment || rest.split_whitespace().next().is_some_and(starts_comment) {
+        return Ok(url);
+    }
+    match rest {
+        rest if names_url(rest) => Err(NotFound::SeveralUrls),
+        rest if rest.contains('@') => Err(NotFound::UnclearHost),
+        _ => Ok(url),
+    }
+}
+
+fn starts_comment(word: &str) -> bool {
+    word.starts_with('#') || word == "//" || word == "--"
+}
+
+/// Whether there is a database URL somewhere in this text.
+fn names_url(text: &str) -> bool {
+    text.match_indices("://").any(|(at, _)| {
+        let is_other = |c: char| !c.is_ascii_alphanumeric() && c != '+';
+        let scheme = text[..at].rsplit(is_other).next().unwrap_or_default();
+        driver_of_scheme(scheme).is_ok()
+    })
+}
+
+/// What stands where the server has to be.
+enum Server {
+    One(String, Option<u16>),
+    Several,
+    /// Nothing, or a socket.
+    None,
+    /// Something that is not a server.
+    NotOne,
+}
+
+/// The login, the server and what comes after them.
+///
+/// The address ends at the first `/`, `?` or `#`, and the last `@` in it ends the
+/// login. A password that has one of those signs as it is breaks that rule, and is
+/// only taken when the text can't be read in another way.
+fn split_address(text: &str) -> Result<(Option<&str>, Server, &str), NotFound> {
+    let end_from = |from: usize| {
+        let end = text[from..].find(['/', '?', '#']);
+        end.map_or(text.len(), |end| from + end)
     };
-    text.match_indices('?')
-        .map(|(at, _)| (&text[..at], &text[at + 1..]))
-        .find(starts_query)
-        .unwrap_or((text, ""))
+    let head_end = end_from(0);
+    let head = &text[..head_end];
+    let mut start = head.rfind('@').map_or(0, |at| at + 1);
+    if text[start..].starts_with("unix(") {
+        return Err(NotFound::NoHost);
+    }
+    let mut server = read_server(&head[start..]);
+    if matches!(server, Server::NotOne) {
+        (start, server) = after_raw_password(text, head)?;
+    }
+    let end = end_from(start);
+    for (at, _) in text[end..].match_indices('@') {
+        let at = end + at + 1;
+        let other = read_server(&text[at..end_from(at)]);
+        if matches!(other, Server::One(..) | Server::Several) && !is_no_login(text, end, at) {
+            return Err(NotFound::UnclearHost);
+        }
+    }
+    let login = start.checked_sub(1).map(|at| &text[..at]);
+    Ok((login, server, &text[end..]))
+}
+
+/// Finds the server after a password with a raw `/`, `?` or `#`, such as in
+/// `app:p/ss@db`. `head` is what comes before that sign, and is no server.
+fn after_raw_password(text: &str, head: &str) -> Result<(usize, Server), NotFound> {
+    let unclear = NotFound::UnclearHost;
+    // With an `@` there is a login already, and the host after it is wrong. Without
+    // a user this can be a wrong host.
+    let (user, password) = head.split_once(':').ok_or(unclear)?;
+    if user.is_empty() || !is_plain(user) || head.contains('@') || password.contains(',') {
+        return Err(unclear);
+    }
+    // `db!:5432/shop` is a host that is wrong.
+    if password.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(unclear);
+    }
+    let candidates = text.match_indices('@').map(|(at, _)| at + 1);
+    let mut servers = candidates.map(|start| {
+        let end = text[start..].find(['/', '?', '#']);
+        let end = end.map_or(text.len(), |end| start + end);
+        (start, read_server(&text[start..end]))
+    });
+    let (start, server) = servers
+        .find(|(_, server)| !matches!(server, Server::NotOne))
+        .ok_or(unclear)?;
+    // An `@` in a parameter never ends a password.
+    let has_parameter = text[..start].match_indices(['?', '&']).any(|(at, _)| {
+        let name = text[at + 1..start].split_once('=').unwrap_or_default().0;
+        !name.is_empty() && is_name(name)
+    });
+    if has_parameter {
+        return Err(unclear);
+    }
+    Ok((start, server))
+}
+
+/// Whether a user name can be this, as it is.
+fn is_plain(user: &str) -> bool {
+    let allowed = |c: char| c.is_alphanumeric() || "._-%+$~".contains(c);
+    user.chars().all(allowed)
+}
+
+/// Whether the text before the `@` that ends at `at` is sure to be no login, while
+/// the address ended at `end`: it is in a parameter or after a `#`.
+fn is_no_login(text: &str, end: usize, at: usize) -> bool {
+    let has_path = text[end..].starts_with('/');
+    // Without a `/` or a port after it, it is like the end of an email address.
+    let bare = !text[at..].contains(['/', ':']);
+    let before = &text[end..at];
+    if before.contains('#') {
+        return has_path && bare;
+    }
+    let Some((_, query)) = before.split_once('?') else {
+        return false;
+    };
+    let pair = query.rsplit('&').next().unwrap_or_default();
+    let Some((key, _)) = pair.split_once('=') else {
+        return false;
+    };
+    is_known(&simplified(key)) || (has_path && bare)
 }
 
 fn parameters(query: &str) -> impl Iterator<Item = (&str, &str)> {
-    let query = query.split('#').next().unwrap_or_default();
     query.split('&').filter_map(|pair| pair.split_once('='))
 }
 
-/// The first of the hosts, with its port. An empty text has none, which is
-/// fine; `None` when this can't be a host.
-fn first_host(hosts: &str) -> Option<(Option<String>, Option<u16>)> {
+fn read_server(text: &str) -> Server {
     // How Go writes it.
-    let inner = hosts.strip_prefix("tcp(").and_then(|h| h.strip_suffix(')'));
-    let first = inner.unwrap_or(hosts).split(',').next()?;
-    let (host, port) = if let Some(rest) = first.strip_prefix('[') {
-        let (host, port) = rest.split_once(']')?;
-        (host, port.strip_prefix(':').unwrap_or(port))
-    } else if first.matches(':').count() > 1 {
-        // An IPv6 address without brackets has no port.
-        (first, "")
-    } else {
-        first.split_once(':').unwrap_or((first, ""))
+    let inner = text.strip_prefix("tcp(").and_then(|h| h.strip_suffix(')'));
+    let text = inner.unwrap_or(text);
+    if text.contains(',') {
+        let one = |part| matches!(read_server(part), Server::One(..));
+        let brackets = text.strip_prefix('[').and_then(|t| t.strip_suffix(']'));
+        let mut parts = brackets.unwrap_or(text).split(',');
+        return if parts.all(one) || text.split(',').all(one) {
+            Server::Several
+        } else {
+            Server::NotOne
+        };
+    }
+    let in_brackets = text.strip_prefix('[').and_then(|t| t.split_once(']'));
+    let (host, port) = match in_brackets {
+        Some((host, "")) => (host, ""),
+        Some((host, port)) => match port.strip_prefix(':') {
+            Some(port) => (host, port),
+            None => return Server::NotOne,
+        },
+        None => text.split_once(':').unwrap_or((text, "")),
     };
-    let host = decoded(host);
-    if host.starts_with('/') {
-        // A path to a socket, which Datadam does not use.
-        return Some((None, None));
-    }
-    if !host
-        .chars()
-        .all(|c| c.is_alphanumeric() || ".-_:".contains(c))
-    {
-        return None;
-    }
     let port = match port {
         "" => None,
-        port => Some(port.parse().ok()?),
+        port => match port_number(port) {
+            Ok(port) => Some(port),
+            Err(_) => return Server::NotOne,
+        },
     };
-    Some((Some(host).filter(|h| !h.is_empty()), port))
+    let host = decoded(host);
+    let is_host = match in_brackets {
+        Some(_) => is_ipv6(&host),
+        None => is_name(&host),
+    };
+    match host {
+        host if is_host => Server::One(host, port),
+        host if (host.is_empty() && in_brackets.is_none()) || host.starts_with('/') => Server::None,
+        _ => Server::NotOne,
+    }
 }
 
 /// Decodes `%40` and the like. What is not valid encoding stays as it is.
@@ -312,11 +619,14 @@ fn decoded(text: &str) -> String {
     String::from_utf8(bytes).unwrap_or_else(|_| text.to_string())
 }
 
-/// `host=db user=app dbname=shop`, as libpq takes it. `None` when it is
-/// something else.
-fn parse_key_values(text: &str) -> Option<ConnectionParts> {
-    let mut parts = ConnectionParts::default();
-    let mut rest = text;
+/// `host=db user=app dbname=shop`, as libpq takes it, also over more lines.
+/// `None` when it is something else.
+fn parse_key_values(text: &str) -> Option<Result<ConnectionParts, NotFound>> {
+    if has_semicolons(text) {
+        return Some(Err(NotFound::Semicolons));
+    }
+    let mut pairs = Vec::new();
+    let mut rest = text.trim_start();
     while !rest.is_empty() {
         let (key, after) = rest.split_once('=')?;
         let key = key.trim();
@@ -324,10 +634,43 @@ fn parse_key_values(text: &str) -> Option<ConnectionParts> {
             return None;
         }
         let (value, after) = key_value(after.trim_start());
-        parts.add_parameter(key, value);
+        pairs.push((key, value));
         rest = after.trim_start();
     }
-    (!parts.is_empty()).then_some(parts)
+    let is_known = |(key, _): &(&str, String)| {
+        let key = simplified(key);
+        key != "port" && is_known(&key)
+    };
+    if !pairs.iter().any(is_known) {
+        return None;
+    }
+    let mut parts = ConnectionParts::default();
+    for (key, value) in pairs {
+        if let Err(reason) = parts.add_parameter(key, value) {
+            return Some(Err(reason));
+        }
+    }
+    Some(match parts.host {
+        Some(_) => Ok(parts),
+        None => Err(NotFound::NoHost),
+    })
+}
+
+/// `Server=db;Port=5432;Pwd=x`.
+fn has_semicolons(text: &str) -> bool {
+    let mut names = Vec::new();
+    for pair in text.trim().trim_end_matches(';').split(';') {
+        let Some((name, value)) = pair.split_once('=') else {
+            return false;
+        };
+        // With more in it, the `;` is a part of a value.
+        if value.contains('=') && names.is_empty() {
+            return false;
+        }
+        names.push(simplified(name.trim()));
+    }
+    let of_server = |name: &String| matches!(name.as_str(), "host" | "server" | "data source");
+    names.len() > 1 && names.iter().any(of_server)
 }
 
 /// The value at the start of `text`, and what follows it. Between quotes it can
@@ -418,18 +761,12 @@ mod tests {
             // With less in it.
             ("postgres://db", Postgres, "-:-@db:-/-"),
             ("postgres://app@db", Postgres, "app:-@db:-/-"),
-            ("postgres://app:@db/", Postgres, "app:-@db:-/-"),
-            ("postgres:///shop", Postgres, "-:-@-:-/shop"),
+            // An empty password is not the same as none.
+            ("postgres://app:@db/", Postgres, "app:@db:-/-"),
             (
                 "postgres:///shop?host=db&port=5433",
                 Postgres,
                 "-:-@db:5433/shop",
-            ),
-            ("postgres:///shop?host=/var/run", Postgres, "-:-@-:-/shop"),
-            (
-                "postgres://app@%2Fvar%2Frun/shop",
-                Postgres,
-                "app:-@-:-/shop",
             ),
             // Other hosts.
             (
@@ -441,11 +778,6 @@ mod tests {
                 "postgres://app@[2001:db8::1]/shop",
                 Postgres,
                 "app:-@2001:db8::1:-/shop",
-            ),
-            (
-                "postgres://app@one:5433,two:5434/shop",
-                Postgres,
-                "app:-@one:5433/shop",
             ),
         ] {
             for found in [find_url(text), find_any(text)] {
@@ -465,13 +797,13 @@ mod tests {
             ("p/ss", "p/ss"),
             ("p#ss", "p#ss"),
             ("p?ss", "p?ss"),
-            ("p?s=s", "p?s=s"),
-            ("p@/#?:s", "p@/#?:s"),
+            ("p/s#s?", "p/s#s?"),
+            ("p%3Fs=s", "p?s=s"),
             ("100%", "100%"),
             ("%zz%4", "%zz%4"),
             ("%ff", "%ff"),
             ("a+b", "a+b"),
-            ("a b", "a b"),
+            ("a%20b", "a b"),
         ] {
             for query in ["", "?sslmode=require", "?application_name=me@work"] {
                 let url = format!("postgres://app:{written}@db:5433/shop{query}");
@@ -507,7 +839,12 @@ mod tests {
                 None,
                 "the app:it's@db:-/-",
             ),
-            ("host=/var/run dbname=shop", None, "-:-@-:-/shop"),
+            (
+                "host=db\nuser=app\npassword=x\ndbname=shop\n",
+                None,
+                "app:x@db:-/shop",
+            ),
+            ("app:x@db/shop # the old one", None, "app:x@db:-/shop"),
         ] {
             let found = find_any(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
             assert_eq!(found.driver, driver, "{text}");
@@ -528,9 +865,6 @@ mod tests {
             "https://me:x@example.com/shop",
             "git@github.com:me/shop.git",
             "postgres://",
-            "postgres://${HOST}/shop",
-            "postgres://db:port/shop",
-            "postgres://db:99999/shop",
             "SELECT * FROM a WHERE b = 'c'",
             "a = 1",
             "NAME=value",
@@ -539,6 +873,307 @@ mod tests {
             assert_eq!(find_url(text), Err(NotFound::NoUrl), "{text:?}");
             assert_eq!(find_any(text), Err(NotFound::NoUrl), "{text:?}");
         }
+    }
+
+    fn why_not(text: &str) -> NotFound {
+        let found = find_any(text);
+        found.map(|parts| shown(&parts)).expect_err(text)
+    }
+
+    #[test]
+    fn an_at_sign_after_the_address_never_moves_the_host() {
+        for (text, expected) in [
+            (
+                "DATABASE_URL=postgres://a:2@test/x # was postgres://b:3@prod/y",
+                "a:2@test:-/x",
+            ),
+            ("postgres://a:2@test/x\t// b:3@prod/y", "a:2@test:-/x"),
+            ("postgres://a:2@test/x#was b:3@prod/y", "a:2@test:-/x"),
+            (
+                "DATABASE_URL=\"postgres://a:2@test/x\" # \"b:3@prod\"",
+                "a:2@test:-/x",
+            ),
+            (
+                "postgres://prod/shop?application_name=me@test",
+                "-:-@prod:-/shop",
+            ),
+            ("postgres://prod/shop?email=me@test", "-:-@prod:-/shop"),
+            ("postgres://prod/shop#me@test", "-:-@prod:-/shop"),
+            (
+                "jdbc:postgresql://prod:5432/shop?password=p@ss",
+                "-:p@ss@prod:5432/shop",
+            ),
+            (
+                "postgres://prod/shop?password=p@ss&user=app",
+                "app:p@ss@prod:-/shop",
+            ),
+            (
+                "postgres://app:p/s@s@db:5433/shop?application_name=me@work",
+                "app:p/s@s@db:5433/shop",
+            ),
+        ] {
+            let found = find_any(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            assert_eq!(shown(&found), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_found_when_the_host_is_unclear() {
+        for text in [
+            // The password can be `12/x`, or the host `app` with port 12.
+            "postgres://app:12/x@db/shop",
+            "postgres://app:12#x@db/shop",
+            "postgres://app:12?x@db/shop",
+            "postgres://app:12?x=3@db/shop",
+            "postgres://app:/x@db/shop",
+            "postgres://app:p@ss/x@db/shop",
+            "postgres://app:p@ss?x=1@db/shop",
+            "postgres://app:p@/x@db/shop",
+            // White space ends the URL.
+            "postgres://app:12 3@db:5433/shop",
+            "postgres://app:p@ss word@db/shop",
+            // The host is wrong, so the `@` after it says nothing.
+            "postgres://db!x/shop?password=p@ss",
+            "postgres://db!x:5432/shop?password=p@ss",
+            "postgres://app:x@db!/shop?email=me@test",
+            "postgres://${HOST}/shop",
+            "postgres://app:x@${HOST}/shop?email=me@test",
+            "postgres://db:${PORT}/shop?email=me@test",
+            "postgres://db:port/shop",
+            "postgres://db:port/shop?email=me@test",
+            "postgres://db:99999/shop",
+            "postgres://db:0/shop",
+            // Without brackets the last part can be the port.
+            "postgres://fe80::1:5432/shop",
+            "postgres://[db]/shop",
+            "postgres://db/shop?host=a!b",
+            // The rest of the password can be after the `#`.
+            "postgres://db/shop?password=p#ss",
+        ] {
+            assert_eq!(why_not(text), NotFound::UnclearHost, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_url_without_a_host_says_so() {
+        for text in [
+            "postgres:///shop",
+            "postgres://app:pw@/shop",
+            "postgres://app:pw@:5433/shop",
+            "postgres://app:pw@/shop?email=me@test",
+            "postgres:///shop?user=me@test",
+            "postgres:///shop?host=/var/run",
+            "postgres://app@localhost/shop?host=/var/run",
+            "postgres://app@%2Fvar%2Frun/shop",
+            "mysql://app@localhost/shop?unix_socket=/tmp/my.sock",
+            "app:x@unix(/tmp/my.sock)/shop",
+            "host=/var/run dbname=shop",
+            "dbname=shop user=app",
+        ] {
+            assert_eq!(why_not(text), NotFound::NoHost, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_a_url_says_twice_has_to_be_the_same() {
+        let same = "postgres://app:x@db:5433/shop?host=db&port=5433&user=app&password=x";
+        assert!(find_url(same).is_ok());
+        for (text, what) in [
+            ("postgres://app@one:5433,two:5434/shop", "host"),
+            ("jdbc:mysql://[one:1,two:2]/shop", "host"),
+            ("postgres:///shop?host=one,two", "host"),
+            ("postgres://one/shop?host=two", "host"),
+            ("host=one hostaddr=10.0.0.1", "host"),
+            ("postgres://db:1/shop?port=2", "port"),
+            ("host=db port=1,2", "port"),
+            ("postgres://app@db/shop?user=bob", "user"),
+            ("postgres://app:x@db/shop?password=y", "password"),
+            ("postgres://db/shop?dbname=stock", "database"),
+        ] {
+            assert_eq!(why_not(text), NotFound::MoreThanOne(what), "{text}");
+        }
+    }
+
+    #[test]
+    fn settings_that_are_written_in_another_way_are_refused() {
+        for (text, reason) in [
+            ("postgres:///shop?host=one:5433", NotFound::PortInHost),
+            ("host=one:5433 user=app", NotFound::PortInHost),
+            ("host=db port=x", NotFound::BadPort),
+            ("postgres://db/shop?port=70000", NotFound::BadPort),
+            ("host=prod;port=5432;password=x", NotFound::Semicolons),
+            ("Server=prod; Port=5432; Pwd=x;", NotFound::Semicolons),
+            ("postgres://db/shop&password=x", NotFound::UnclearDatabase),
+            (
+                "jdbc:postgresql://db/shop;password=x",
+                NotFound::UnclearDatabase,
+            ),
+        ] {
+            assert_eq!(why_not(text), reason, "{text}");
+        }
+        let v6 = find_any("host=fe80::1 port=5433").expect("an IPv6 address");
+        assert_eq!(shown(&v6), "-:-@fe80::1:5433/-");
+        let password = find_any("host=db password=a;b=c user=app").expect("a password");
+        assert_eq!(shown(&password), "app:a;b=c@db:-/-");
+    }
+
+    #[test]
+    fn of_several_urls_none_is_taken() {
+        for text in [
+            "PROD=postgres://a:1@prod/x\nTEST=postgres://b:2@test/x",
+            "postgres://${HOST}/x\npostgres://b:2@test/x",
+            "postgres://a@prod/x postgres://b@test/x",
+            "postgres://prod/x,postgres://test/x",
+            "a:1@prod/x\nb:2@test/x",
+        ] {
+            assert_eq!(why_not(text), NotFound::SeveralUrls, "{text}");
+        }
+        // The same one twice, and one that is off.
+        for text in [
+            "A=postgres://a:1@prod/x\nB=postgres://a:1@prod/x",
+            "# DATABASE_URL=postgres://b:2@test/x\nDATABASE_URL=postgres://a:1@prod/x",
+        ] {
+            let found = find_url(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            assert_eq!(shown(&found), "a:1@prod:-/x");
+        }
+    }
+
+    #[test]
+    fn a_password_in_a_text_is_seen() {
+        for text in [
+            "app:x@db/shop",
+            "my app:x@db",
+            "https://me:x@example.com/shop",
+            "mongodb://app:a b@db",
+            "postgres://${HOST}/shop?password=x",
+            "host=prod;port=5432;password=x",
+            "Pwd = x",
+            "DB_PASSWORD=x",
+        ] {
+            assert!(shows_password(text), "{text}");
+        }
+        for text in [
+            "",
+            "shop",
+            "db.example.com:5432",
+            "me@example.com",
+            "git@github.com:me/shop.git",
+            "https://example.com:80/shop",
+            "mongodb://db",
+            "a = 1",
+        ] {
+            assert!(!shows_password(text), "{text}");
+        }
+    }
+
+    /// Numbers that look random, and are the same in every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, most: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % most as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len())]
+        }
+
+        fn text(&mut self, from: &[&str], most: usize) -> String {
+            (0..=self.below(most)).map(|_| self.pick(from)).collect()
+        }
+    }
+
+    const SIGNS: [&str; 16] = [
+        "a", "Z", "7", "1", "é", "@", ":", "/", "?", "#", "=", "&", "%", ".", ",", "p",
+    ];
+    const HOSTS: [&str; 6] = [
+        "db",
+        "db.example.com",
+        "10.0.0.1",
+        "[::1]",
+        "s-1",
+        "localhost",
+    ];
+    /// What follows the port, also with an `@` that has nothing to do with it.
+    const ENDS: [&str; 6] = [
+        "",
+        "?sslmode=require",
+        "?application_name=me@other",
+        "#me@other",
+        " # postgres://b:3@other/y",
+        "?application_name=me@other # b:3@other/y",
+    ];
+
+    #[test]
+    fn a_random_url_with_encoded_signs_comes_back_as_it_was() {
+        let encoded =
+            |text: &str| -> String { text.bytes().map(|b| format!("%{b:02X}")).collect() };
+        let mut dice = Dice(26);
+        for _ in 0..5_000 {
+            let [user, password, database] = [(); 3].map(|()| dice.text(&SIGNS, 8));
+            let (host, port) = (dice.pick(&HOSTS), 1 + dice.below(65_535));
+            let end = dice.pick(&ENDS);
+            let [u, p, d] = [&user, &password, &database].map(|text| encoded(text));
+            let url = format!("postgres://{u}:{p}@{host}:{port}/{d}{end}");
+            let found = find_url(&url).unwrap_or_else(|e| panic!("{url}: {e:?}"));
+            let host = host.trim_matches(['[', ']']);
+            let expected = format!("{user}:{password}@{host}:{port}/{database}");
+            assert_eq!(shown(&found), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_raw_password_never_gives_another_host_or_a_part_of_itself() {
+        let mut dice = Dice(27);
+        let mut found_all = 0;
+        for _ in 0..15_000 {
+            let password = dice.text(&SIGNS, 8);
+            let (host, end) = (dice.pick(&HOSTS), dice.pick(&ENDS));
+            let url = format!("postgres://app:{password}@{host}:5433/shop{end}");
+            let Ok(found) = find_url(&url) else {
+                continue;
+            };
+            found_all += 1;
+            let host = host.trim_matches(['[', ']']);
+            let expected = format!("app:{}@{host}:5433/shop", decoded(&password));
+            assert_eq!(shown(&found), expected, "{url}");
+        }
+        assert!(found_all > 5_000, "{found_all}");
+    }
+
+    /// The host is what stands in the address part, or nothing is filled in.
+    #[test]
+    fn the_host_of_any_text_is_in_its_address_part() {
+        let signs = [
+            "a", "b", "7", ":", "/", "?", "#", "@", "@", "=", "&", " ", "x=", ".", "%40", "/s",
+        ];
+        let mut dice = Dice(28);
+        let mut found_all = 0;
+        for _ in 0..15_000 {
+            let text = dice.text(&signs, 12);
+            let Ok(found) = find_url(&format!("postgres://{text}")) else {
+                continue;
+            };
+            found_all += 1;
+            let url = text.split_whitespace().next().expect("a URL");
+            let address = url.split(['/', '?', '#']).next().expect("an address");
+            let server = address.rsplit('@').next().expect("a server");
+            let host = server.split(':').next().expect("a host");
+            let host = decoded(host);
+            if found.host.as_deref() != Some(&host) {
+                // Only for a password that makes the address part no server.
+                let port = server.split_once(':').map_or("", |(_, port)| port);
+                let odd =
+                    !address.contains('@') && port.parse::<u16>().is_err() && !port.is_empty();
+                assert!(odd, "{text:?}: {}", shown(&found));
+                let shown = found.host.expect("a host");
+                assert!(url.contains(&format!("@{shown}")), "{text:?}: {shown}");
+            }
+        }
+        assert!(found_all > 500, "{found_all}");
     }
 
     #[test]
