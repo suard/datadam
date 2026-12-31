@@ -4,6 +4,11 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.8.1
+
+- A tab shows only the name of its table. The database is in front again when a table with the same name is open from another database. The bar above the tab always shows both. (by Tim Fennis)
+- All buttons have the same rounded corners. (by Tim Fennis)
+
 ## 0.8.0
 
 Datadam goes on working while it handles a lot of data, long scripts and large values.
