@@ -184,6 +184,19 @@ fn jump(window: &mut Window, id: Id, x: f32, y: f32) -> Longest {
     }
 }
 
+/// Turns the wheel of the mouse, over what is under it.
+fn scroll(window: &mut Window, down: f32) -> Longest {
+    let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -down };
+    let start = Instant::now();
+    window.send(vec![Event::Mouse(mouse::Event::WheelScrolled { delta })]);
+    let took = start.elapsed();
+    let then = follow(window, Vec::new());
+    Longest {
+        frame: then.frame.max(took),
+        ..then
+    }
+}
+
 // --- What there is ------------------------------------------------------------
 
 fn text(value: impl Into<String>) -> Cell {
@@ -285,6 +298,7 @@ fn no_update_and_no_frame_takes_longer_than_4_ms() {
     many_rows(budget);
     many_columns(budget);
     long_values(budget);
+    signs_of_other_fonts(budget);
     many_names(budget);
     much_sql(budget);
     suggestions(budget);
@@ -695,6 +709,33 @@ fn fetched(cells: Vec<Cell>) -> Message {
         number: 0,
         result: Ok(cells),
     })
+}
+
+/// Scrolls through signs that the font of the app lacks. Which font has a sign is
+/// looked up once; without that these take much longer.
+fn signs_of_other_fonts(budget: &mut Budget) {
+    // The text differs in each cell, with the same 60 signs in another order.
+    let of = |first: u32, count: usize| {
+        move |r: usize, c: usize| {
+            let sign = |i| char::from_u32(first + ((r * 7 + c * 3 + i) % 60) as u32).unwrap();
+            format!("{r} {c} {}", (0..count).map(sign).collect::<String>())
+        }
+    };
+    for (what, cells) in [
+        ("20 emoji in each cell", set(1_000, 4, of(0x1F600, 20))),
+        ("200 emoji in each cell", set(1_000, 4, of(0x1F600, 200))),
+        (
+            "60 rare Chinese signs in each cell",
+            set(1_000, 4, of(0x216D9, 60)),
+        ),
+    ] {
+        let (mut window, _, tab) = new_window(SMALL, "SELECT 1");
+        send(&mut window, done(tab, &cells));
+        window.move_to(Point::new(800.0, 600.0));
+        let steps = fifteen(|| scroll(&mut window, 3.0 * 24.0));
+        assert!(window.visible_start("45 0 ").is_some(), "it scrolled");
+        budget.all(&format!("{what}: a step of scrolling"), &steps);
+    }
 }
 
 fn a_large_value(budget: &mut Budget) {

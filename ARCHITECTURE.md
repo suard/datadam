@@ -128,6 +128,9 @@ A new view of something that can be long gets a test like the others.
 - **The log** has at most 500 lines of at most 2,000 characters. `ui/log.rs` wraps them.
 - **The panes of an SQL tab** go through `pane_click::keep_panes`: iced would lay out all of
   them twice.
+- **Text.** Words that were just shaped are kept for the next frames, in `ui/shaped_words.rs`.
+  `vendor/cosmic-text` is our copy of the library that does it, with one repair: without it a
+  `<` next to Hebrew text is drawn as `>`. See [vendor/README.md](vendor/README.md).
 
 ### Answers that come late
 
@@ -188,6 +191,8 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 - A value of about 10 MB in the row editor is copied on Save.
 - For a log full of Japanese the width of each character is looked up when the window gets
   another width.
+- Which font has a rare sign, such as most of the Chinese ones above U+20000, is looked up in
+  all fonts of the computer the first time it is shown. A screen full of new ones takes seconds.
 
 ## Where does my change go?
 

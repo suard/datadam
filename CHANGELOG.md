@@ -4,6 +4,11 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.11.1
+
+- Rows with many emoji scroll more smoothly. (by Tim Fennis)
+- Rows with rare signs, such as uncommon Chinese ones, no longer make the window freeze at every scroll. The first time such a sign is on the screen can still take a while. (by Tim Fennis)
+
 ## 0.11.0
 
 The Database Navigator is calmer, shows more of the tree in less width, and finds a table for you.
