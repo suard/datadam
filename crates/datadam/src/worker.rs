@@ -1523,6 +1523,11 @@ mod tests {
     async fn a_connect_closes_the_sessions_of_the_connection_it_replaces() {
         let (worker, mut cfg, first, second) = on_two_servers("nothing").await;
         worker.run(execute(cfg.id, 1, "UPDATE a", true)).await;
+        let mut other = ConnectionConfig::new(DriverKind::MariaDb);
+        other.id = cfg.id + 1;
+        other.host = "first".into();
+        connect(&worker, &other).await;
+        worker.run(execute(other.id, 2, "UPDATE c", true)).await;
         first.close_hangs.store(true, Ordering::SeqCst);
         cfg.host = "second".into();
         let start = std::time::Instant::now();
@@ -1531,6 +1536,15 @@ mod tests {
             start.elapsed() < CLOSE_TIMEOUT,
             "it waits for the older one"
         );
+        let open: Vec<TabId> = worker
+            .sessions
+            .lock()
+            .unwrap()
+            .open
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(open, [2], "only those of the same connection");
         worker.run(execute(cfg.id, 1, "UPDATE b", false)).await;
         assert_eq!(second.executed.lock().unwrap()[..], ["UPDATE b"]);
         let did = first.executed.lock().unwrap().clone();
