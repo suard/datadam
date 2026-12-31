@@ -600,6 +600,18 @@ impl DataTab {
         parse_limit(&self.limit, DEFAULT_DATA_LIMIT)
     }
 
+    /// Forgets the load that waits, for another one or for a long paste. Says
+    /// whether there was one.
+    pub(super) fn forget_load(&mut self) -> bool {
+        let again = self.loads.again.take().is_some();
+        self.forget_load_of_paste() || again
+    }
+
+    pub(super) fn forget_load_of_paste(&mut self) -> bool {
+        let filter = self.filter.forget_load();
+        self.order_by.forget_load() || filter
+    }
+
     /// What the rows will be from when all that was asked for is there.
     pub(super) fn wanted(&self) -> &Asked {
         let again = self.loads.again.as_ref().filter(|_| self.query.running);

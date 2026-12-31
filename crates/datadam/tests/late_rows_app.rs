@@ -8,6 +8,7 @@ use datadam::app::{
 };
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::row_editor::{RowEditorMessage, Status};
+use datadam::worker::Response;
 use datadam_core::domain::export::{Block, Format, Options};
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, IndexInfo,
@@ -426,7 +427,7 @@ async fn a_load_that_waits_for_a_password_ends_with_the_connection() {
     cfg.save_password = false;
     desk.app.config.upsert(cfg);
     let disconnect = desk.app.update(Message::Do(Action::Disconnect(desk.conn)));
-    let failed = datadam::worker::Response::Connected(desk.conn, Err("No answer".into()));
+    let failed = Response::Connected(desk.conn, Err("No answer".into()));
     let _ = desk.app.update(Message::Worker(failed));
     let refresh = desk.refresh();
     assert!(desk.app.password_prompt.is_some());
@@ -526,4 +527,140 @@ async fn a_late_answer_to_a_delete_is_not_for_the_next_question() {
     ask(&mut desk);
     desk.tell(late).await;
     assert!(desk.app.confirm_delete.is_some());
+}
+
+/// Too long to be read before the next frame. Ends with `last`.
+fn long_filter(last: &str) -> String {
+    let mut lines = vec!["id > 1"; 20_000];
+    lines.push(last);
+    lines.join("\nOR ")
+}
+
+impl Desk {
+    /// Pastes a long text in a field and presses Enter. The app does not have the
+    /// line yet.
+    fn slow_paste(&mut self, clause: Clause, text: String) -> Vec<Message> {
+        let paste = Message::Clause {
+            tab: self.tab,
+            clause,
+            edit: ClauseEdit::Do(Edits::Edit(Edit::Paste(Arc::new(text)))),
+        };
+        let mut line = answers(self.app.update(paste));
+        // The names for the suggestions are asked for as well.
+        line.retain(|m| matches!(m, Message::Worker(Response::OnOneLine { .. })));
+        assert_eq!(line.len(), 1);
+        assert!(answers(self.refresh()).is_empty(), "not yet");
+        assert_eq!(self.asked(), 0);
+        line
+    }
+}
+
+#[tokio::test]
+async fn enter_during_a_long_paste_loads_once_it_is_there() {
+    let mut desk = Desk::new().await;
+    let line = desk.slow_paste(Clause::Where, long_filter("id = 5"));
+    desk.tell(line).await;
+    let asked = desk.old.executed.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].ends_with("OR id = 5 LIMIT 200"));
+    assert!(!desk.data().query.running);
+
+    // It was for that paste alone.
+    let paste = Message::Clause {
+        tab: desk.tab,
+        clause: Clause::OrderBy,
+        edit: ClauseEdit::Do(Edits::Edit(Edit::Paste(Arc::new(long_filter("id"))))),
+    };
+    desk.send(paste).await;
+    assert_eq!(desk.asked(), 1);
+}
+
+#[tokio::test]
+async fn enter_waits_for_the_pastes_of_both_fields() {
+    let mut desk = Desk::new().await;
+    let filter = desk.slow_paste(Clause::Where, long_filter("id = 5"));
+    let order = desk.slow_paste(Clause::OrderBy, long_filter("id"));
+    desk.tell(filter).await;
+    assert_eq!(desk.asked(), 0);
+    desk.tell(order).await;
+    let asked = desk.old.executed.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains("OR id = 5 ORDER BY id > 1"));
+}
+
+#[tokio::test]
+async fn enter_is_forgotten_with_the_paste_it_was_for() {
+    // Refused: on one line it would mean something else.
+    let mut desk = Desk::new().await;
+    let line = desk.slow_paste(Clause::Where, long_filter("a = 'two\nlines'"));
+    desk.tell(line).await;
+    assert_eq!(desk.data().filter.text(), "");
+    assert_eq!(desk.asked(), 0);
+
+    // Also when the other field gets its paste, but a load that was asked for
+    // before stays.
+    let mut desk = Desk::new().await;
+    let slow = desk.slow_load();
+    desk.asks_again();
+    desk.old.executed.lock().unwrap().clear();
+    let refused = desk.slow_paste(Clause::Where, long_filter("a = 'two\nlines'"));
+    let order = desk.slow_paste(Clause::OrderBy, long_filter("id"));
+    desk.tell(refused).await;
+    desk.tell(order).await;
+    assert_eq!(desk.asked(), 0);
+    desk.tell(slow).await;
+    let asked = desk.old.executed.lock().unwrap().clone();
+    assert_eq!(asked, ["SELECT * FROM shop.orders WHERE id > 1 LIMIT 200"]);
+
+    // The app puts another order in the field, and loads that.
+    let mut desk = Desk::new().await;
+    let line = desk.slow_paste(Clause::OrderBy, long_filter("id"));
+    desk.send(Message::SortColumn(desk.tab, 0)).await;
+    desk.tell(line).await;
+    assert_eq!(desk.asked(), 1);
+    assert_eq!(desk.data().order_by.text(), "`id` ASC");
+}
+
+#[tokio::test]
+async fn enter_during_a_paste_does_not_connect_again() {
+    #[derive(Clone, Copy, Debug)]
+    enum After {
+        Disconnect,
+        OtherHost,
+        Failed,
+        Quitting,
+    }
+    for after in [
+        After::Disconnect,
+        After::OtherHost,
+        After::Failed,
+        After::Quitting,
+    ] {
+        let mut desk = Desk::new().await;
+        let new = server("new");
+        if matches!(after, After::Failed) {
+            desk.disconnect().await;
+        }
+        let line = desk.slow_paste(Clause::Where, long_filter("id = 5"));
+        match after {
+            After::Disconnect => desk.disconnect().await,
+            After::OtherHost => desk.move_to(Some(new.clone())).await,
+            After::Failed => {
+                desk.connector.switch(None);
+                desk.connect().await;
+            }
+            After::Quitting => {
+                // What is still to be closed waits for the window.
+                let _ = desk.app.update(Message::CloseRequested);
+            }
+        }
+        let connects = desk.connects();
+        desk.tell(line).await;
+        assert_eq!(desk.connects(), connects, "{after:?}");
+        assert_eq!((desk.asked(), new.executed.lock().unwrap().len()), (0, 0));
+        assert!(!desk.data().query.running);
+        assert_eq!(desk.logged("Nothing was loaded"), 1, "{after:?}");
+        // The text is there, for the next Enter.
+        assert!(desk.data().filter.text().ends_with("OR id = 5"));
+    }
 }

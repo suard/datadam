@@ -17,7 +17,7 @@ use iced::keyboard::{self, Key, Modifiers, key};
 use iced::widget::text_editor::{Action as Edits, Edit};
 use iced::{Event, Point, Rectangle, Theme, mouse};
 use iced_test::selector::Candidate;
-use window::{Window, app_with, wait_for};
+use window::{Window, answers, app_with, wait_for};
 
 const LONG: &str = "aaaa = 1 AND bbbb = 2 AND cccc = 3 AND dddd = 4 AND eeee = 5 AND ffff = 6 AND \
                     gggg = 7 AND hhhh = 8 AND iiii = 9 AND jjjj = 10 AND kkkk = 11 AND llll = 12";
@@ -346,6 +346,7 @@ async fn a_long_paste_is_read_by_the_worker() {
         edit(ClauseEdit::Do(Edits::Edit(Edit::Insert('x')))),
         edit(ClauseEdit::Do(Edits::SelectAll)),
         edit(ClauseEdit::Undo),
+        // This one is for later.
         Message::Do(Action::ReloadData(tab)),
     ] {
         let _ = window.app.update(message);
@@ -353,10 +354,16 @@ async fn a_long_paste_is_read_by_the_worker() {
         assert!(!data(&window).query.running);
     }
 
-    window.finish(read).await;
+    for line in answers(read) {
+        let _ = window.app.update(line);
+    }
     let whole = format!("b = 2 {}", long.replace('\n', " "));
     assert!(filter(&window) == whole);
     assert_eq!(caret(&window), whole.len());
+    assert!(data(&window).query.running);
+    assert!(data(&window).unapplied() == Default::default());
+    load(&mut window);
+    assert!(!data(&window).query.running, "once");
     let _ = window.app.update(edit(ClauseEdit::Undo));
     assert_eq!(filter(&window), "b = 2 ", "one step");
     let _ = window.app.update(Message::Do(Action::ReloadData(tab)));

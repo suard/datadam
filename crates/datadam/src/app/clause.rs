@@ -30,7 +30,13 @@ pub struct ClauseText {
     measured: Cell<Option<Measured>>,
     /// The paste that the worker reads. Until it is there, nothing can be edited
     /// and the field is not asked for its rows.
-    reading: Option<u64>,
+    reading: Option<Reading>,
+}
+
+struct Reading {
+    number: u64,
+    /// The user asked for the rows already: they are loaded when it is there.
+    load: bool,
 }
 
 /// The text of a field, measured.
@@ -156,18 +162,30 @@ impl ClauseText {
 
     /// The worker reads a paste, with this number.
     pub(super) fn read(&mut self, number: u64) {
-        self.reading = Some(number);
+        let load = false;
+        self.reading = Some(Reading { number, load });
+    }
+
+    /// The rows are to be loaded when the paste is there, if one is being read.
+    pub(super) fn load_when_read(&mut self) {
+        if let Some(reading) = &mut self.reading {
+            reading.load = true;
+        }
+    }
+
+    /// Not any more. Says whether they were.
+    pub(super) fn forget_load(&mut self) -> bool {
+        let reading = self.reading.as_mut();
+        reading.is_some_and(|r| std::mem::take(&mut r.load))
     }
 
     /// The worker has read the paste with this number: `None` when it would mean
-    /// something else on one line. `false` when another text came first.
-    pub(super) fn paste_line(&mut self, number: u64, line: Option<String>) -> bool {
-        if self.reading != Some(number) {
-            return false;
-        }
-        self.reading = None;
+    /// something else on one line. Says whether to load the rows now; nothing
+    /// when another text came first.
+    pub(super) fn paste_line(&mut self, number: u64, line: Option<String>) -> Option<bool> {
+        let reading = self.reading.take_if(|r| r.number == number)?;
         self.paste(line.unwrap_or_default());
-        true
+        Some(reading.load)
     }
 
     fn paste(&mut self, line: String) {

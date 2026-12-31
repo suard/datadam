@@ -83,14 +83,23 @@ impl App {
             return;
         };
         let refused = matches!(line, Ok(None));
+
         let (line, error) = match line {
             Ok(line) => (line, None),
             Err(e) => (None, Some(e)),
         };
+        let pasted = line.is_some();
         let awaited = d.change(clause, |text| text.paste_line(number, line));
+        if awaited.is_some() && !pasted {
+            // The rows were asked for with this text in the field.
+            d.forget_load_of_paste();
+        }
         self.free_old_clauses(tab);
-        if !awaited {
+        let Some(load) = awaited else {
             return;
+        };
+        if load && pasted && !self.is_leaving() {
+            self.reload_data(tab);
         }
         if refused {
             self.say_not_pasted();
@@ -299,13 +308,17 @@ impl App {
     }
 
     /// Asks for the rows of a data tab with what is in its fields now. While a
-    /// load is running, it waits for that one. Does nothing until a long paste
-    /// is in its field.
+    /// load is running, it waits for that one, and while the worker reads a long
+    /// paste for a field, for that.
     pub(super) fn reload_data(&mut self, tab: TabId) {
-        let reading = |d: &DataTab| d.filter.is_reading() || d.order_by.is_reading();
-        if !self.data_tab(tab).is_some_and(reading) {
-            self.load_with(tab, |_| {});
+        if let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind)
+            && (d.filter.is_reading() || d.order_by.is_reading())
+        {
+            d.filter.load_when_read();
+            d.order_by.load_when_read();
+            return;
         }
+        self.load_with(tab, |_| {});
     }
 
     /// The same, after the app itself put something else in the fields.
@@ -349,15 +362,15 @@ impl App {
         }
     }
 
-    /// Forgets the loads that wait in the data tabs on `conn`, or in all of
-    /// them. Later they would connect again by themselves, maybe to another
+    /// Forgets the loads that wait, for another one or for a long paste, in the
+    /// data tabs on `conn` or in all of them. Later they would connect again by themselves, maybe to another
     /// server than the user saw. Says whether there were any.
     pub(super) fn forget_loads(&mut self, conn: Option<ConnId>, why: &str) -> bool {
         let tabs = self.tabs.iter_mut();
         let tabs = tabs.filter(|t| conn.is_none_or(|conn| conn == t.conn));
         let tabs: Vec<TabId> = tabs
             .filter_map(|t| match &mut t.kind {
-                TabKind::Data(d) => d.loads.again.take().map(|_| t.id),
+                TabKind::Data(d) => d.forget_load().then_some(t.id),
                 _ => None,
             })
             .collect();
