@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -254,6 +254,11 @@ fn answer<T: Clone + Default>(answers: &Answers<T>, wanted: &str) -> Result<T, D
 /// `COMMIT`, `ROLLBACK` and `CLOSE`).
 pub struct FakeDatabase {
     info: ServerInfo,
+    /// When set, the next that a session is asked to run, commit or roll back
+    /// waits until the test ends it.
+    pub held: Arc<Mutex<Option<Arc<Held>>>>,
+    /// The same for the next `in_transaction`.
+    pub probe_held: Arc<Mutex<Option<Arc<Held>>>>,
     pub result: ResultSet,
     /// What `table_structure` answers, for every table.
     pub structure: Arc<Mutex<TableStructure>>,
@@ -323,6 +328,8 @@ impl FakeDatabase {
                 version: version.into(),
                 flavor,
             },
+            held: Arc::default(),
+            probe_held: Arc::default(),
             result: ResultSet::default(),
             structure: Arc::new(Mutex::new(TableStructure {
                 columns: Vec::new(),
@@ -530,6 +537,8 @@ impl Database for FakeDatabase {
             dialect: self.info.flavor.dialect(),
             result: self.result.clone(),
             executed: self.executed.clone(),
+            held: self.held.clone(),
+            probe_held: self.probe_held.clone(),
             error: self.session_error.clone(),
             probe_error: self.probe_error.clone(),
             in_transaction: self.in_transaction.clone(),
@@ -548,6 +557,8 @@ struct FakeSession {
     dialect: Dialect,
     result: ResultSet,
     executed: Arc<Mutex<Vec<String>>>,
+    held: Arc<Mutex<Option<Arc<Held>>>>,
+    probe_held: Arc<Mutex<Option<Arc<Held>>>>,
     error: Arc<Mutex<Option<DbError>>>,
     probe_error: Arc<Mutex<Option<DbError>>>,
     in_transaction: Arc<Mutex<bool>>,
@@ -557,6 +568,56 @@ struct FakeSession {
     panics: Arc<AtomicBool>,
     probe_panics: Arc<AtomicBool>,
     close_panics: Arc<AtomicBool>,
+}
+
+/// How something ends that a session was slow with.
+#[derive(Clone, Debug)]
+pub enum HeldEnd {
+    /// As it would have at once.
+    Runs,
+    Fails(DbError),
+    Panics,
+}
+
+/// Something that a session is slow with, until the test ends it.
+#[derive(Default)]
+pub struct Held(Mutex<(Option<HeldEnd>, Option<Waker>)>);
+
+impl Held {
+    pub fn end(&self, how: HeldEnd) {
+        let waker = {
+            let mut held = self.0.lock().unwrap();
+            held.0 = Some(how);
+            held.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    async fn wait(&self) -> Result<(), DbError> {
+        let how = std::future::poll_fn(|cx| {
+            let mut held = self.0.lock().unwrap();
+            if let Some(how) = held.0.take() {
+                return Poll::Ready(how);
+            }
+            held.1 = Some(cx.waker().clone());
+            Poll::Pending
+        });
+        match how.await {
+            HeldEnd::Runs => Ok(()),
+            HeldEnd::Fails(e) => Err(e),
+            HeldEnd::Panics => panic!("on purpose"),
+        }
+    }
+}
+
+async fn wait_if_held(held: &Mutex<Option<Arc<Held>>>) -> Result<(), DbError> {
+    let held = held.lock().unwrap().take();
+    match held {
+        Some(held) => held.wait().await,
+        None => Ok(()),
+    }
 }
 
 async fn hang_if(hangs: &AtomicBool) {
@@ -597,6 +658,7 @@ impl Session for FakeSession {
         _max_rows: usize,
         first: &FirstRows,
     ) -> Result<Vec<ResultSet>, DbError> {
+        wait_if_held(&self.held).await?;
         self.log(sql)?;
         for range in sql::split_statements(self.dialect, sql) {
             match sql::transaction_effect(self.dialect, &sql[range]) {
@@ -621,6 +683,7 @@ impl Session for FakeSession {
         _database: Option<&str>,
         _max_rows: usize,
     ) -> Result<Vec<ResultSet>, DbError> {
+        wait_if_held(&self.held).await?;
         self.log_again(sql)?;
         Ok(vec![self.result.clone()])
     }
@@ -631,6 +694,7 @@ impl Session for FakeSession {
         _database: Option<&str>,
         sink: &mut dyn RowSink,
     ) -> Result<(), DbError> {
+        wait_if_held(&self.held).await?;
         self.log_again(sql)?;
         sink.rows(&self.result)
             .map_err(|e| DbError::Other(e.to_string()))
@@ -643,18 +707,21 @@ impl Session for FakeSession {
     }
 
     async fn commit(&self) -> Result<(), DbError> {
+        wait_if_held(&self.held).await?;
         self.log("COMMIT")?;
         self.set_in_transaction(false);
         Ok(())
     }
 
     async fn rollback(&self) -> Result<(), DbError> {
+        wait_if_held(&self.held).await?;
         self.log("ROLLBACK")?;
         self.set_in_transaction(false);
         Ok(())
     }
 
     async fn in_transaction(&self) -> Result<bool, DbError> {
+        wait_if_held(&self.probe_held).await?;
         assert!(!self.probe_panics.load(Ordering::SeqCst), "on purpose");
         if let Some(e) = self.probe_error.lock().unwrap().take() {
             return Err(e);

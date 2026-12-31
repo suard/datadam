@@ -135,6 +135,24 @@ impl App {
         }
     }
 
+    /// The answer to a Commit or Rollback on a session that ended meanwhile: it says
+    /// nothing about the transaction that the tab has now.
+    pub(super) fn earlier_transaction_ended(
+        &mut self,
+        tab: TabId,
+        commit: bool,
+        result: Result<(), String>,
+    ) {
+        let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
+            return;
+        };
+        let what = if commit { "commit" } else { "rollback" };
+        self.log(match result {
+            Ok(()) => format!("[{label}] An earlier {what} was done after all"),
+            Err(e) => format!("[{label}] An earlier {what} failed: {e}"),
+        });
+    }
+
     /// Follows a finished run of a SQL tab in its transaction state. `session`
     /// says whether its session was lost, and whether a transaction is open on
     /// it; `None` when that session has ended since.
@@ -165,6 +183,7 @@ impl App {
         let was_open = s.tx.open || began;
         let notice = if lost {
             s.tx.end();
+            s.session_database = SessionDatabase::FromSettings;
             None
         } else {
             s.tx.after_run(RunOutcome {

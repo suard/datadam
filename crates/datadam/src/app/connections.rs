@@ -219,6 +219,13 @@ impl App {
                     response,
                 })
             }
+            Request::EndTransaction { tab, .. } if let Some(t) = self.tab(*tab) => {
+                let run = self.sent_run(t.conn, *tab);
+                Task::perform(self.worker.run(req), move |response| Message::RunAnswered {
+                    run,
+                    response,
+                })
+            }
             _ => Task::perform(self.worker.run(req), Message::Worker),
         };
         self.tasks.push(task);

@@ -297,7 +297,7 @@ pub enum Message {
         run: Option<SentRun>,
         response: Response,
     },
-    /// The answer to a run on a tab's session.
+    /// The answer to a run on a tab's session, or to its Commit or Rollback.
     RunAnswered {
         run: SentRun,
         response: Response,

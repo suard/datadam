@@ -1,7 +1,10 @@
 //! Answers about SQL that come late: after the app gave the run up and another one
 //! began, while it is about to close, or after its connection was deleted.
 
+use std::future::poll_fn;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use datadam::app::{Action, App, Message, TabKind};
 use datadam::worker::Response;
@@ -9,13 +12,15 @@ use datadam_core::domain::export::{Format, Options};
 use datadam_core::domain::{
     Cell, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, ResultSet,
 };
+use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryExports};
+use datadam_core::testing::{FakeConnector, FakeDatabase, Held, HeldEnd, MemoryExports};
 use datadam_core::usecase::export_all::ExportJob;
 use iced::Task;
+use iced::widget::text_editor::{Action as Edit, Edit as Change};
 
 mod window;
-use window::{answers, app_with, run, run_sql};
+use window::{Done, answers, app_with, run, run_sql};
 
 fn server(value: &str) -> Arc<FakeDatabase> {
     let mut server = FakeDatabase::default();
@@ -209,6 +214,186 @@ async fn a_late_answer_to_the_last_run_counts() {
     desk.tell(late).await;
     assert_eq!(desk.query().error_text(), None);
     assert_eq!(desk.shown().as_deref(), Some("old"));
+}
+
+const INSERTS: [&str; 2] = ["INSERT INTO t VALUES ('a')", "INSERT INTO t VALUES ('b')"];
+
+/// What the server has not answered yet.
+struct Slow {
+    held: Arc<Held>,
+    task: Pin<Box<dyn Future<Output = Done>>>,
+}
+
+impl Slow {
+    /// Starts it, up to where the server has it.
+    async fn start(server: &FakeDatabase, start: impl FnOnce() -> Task<Message>) -> Self {
+        let held = Arc::new(Held::default());
+        *server.held.lock().unwrap() = Some(held.clone());
+        let mut task = Box::pin(run(start()));
+        while server.held.lock().unwrap().is_some() {
+            poll_fn(|cx| {
+                assert!(task.as_mut().poll(cx).is_pending(), "it waits");
+                Poll::Ready(())
+            })
+            .await;
+            tokio::task::yield_now().await;
+        }
+        Self { held, task }
+    }
+
+    /// The answers, when it ends like this.
+    async fn end(self, how: HeldEnd) -> Vec<Message> {
+        self.held.end(how);
+        self.task.await.messages
+    }
+}
+
+impl Desk {
+    async fn write(&mut self, sql: &str) {
+        let paste = Edit::Edit(Change::Paste(Arc::new(sql.to_string())));
+        for edit in [Edit::SelectAll, paste] {
+            self.send(Message::Editor(self.tab, edit)).await;
+        }
+    }
+
+    async fn run(&mut self, sql: &str) {
+        self.write(sql).await;
+        let task = run_sql(&mut self.app, self.tab, true);
+        self.settle(task).await;
+        assert!(!self.is_running());
+    }
+
+    /// Whether the app says that a transaction is open, and how many changes are
+    /// in it.
+    fn transaction(&self) -> (bool, usize) {
+        let TabKind::Sql(s) = &self.app.tab(self.tab).unwrap().kind else {
+            panic!("no SQL tab");
+        };
+        (s.tx.open, s.tx.statements)
+    }
+
+    fn ending(&self) -> Option<bool> {
+        let TabKind::Sql(s) = &self.app.tab(self.tab).unwrap().kind else {
+            panic!("no SQL tab");
+        };
+        s.ending
+    }
+
+    fn end_transaction(&mut self, commit: bool) -> Task<Message> {
+        let tab = self.tab;
+        self.app.update(Message::EndTransaction { tab, commit })
+    }
+}
+
+fn ran(server: &FakeDatabase) -> Vec<String> {
+    server.executed.lock().unwrap().clone()
+}
+
+fn broken_pipe() -> DbError {
+    DbError::Unreachable("broken pipe".into())
+}
+
+/// A run outlives its connection, and by then the tab has a transaction on the next.
+#[tokio::test]
+async fn a_run_that_ends_late_leaves_the_new_transaction_open() {
+    for end in [HeldEnd::Fails(broken_pipe()), HeldEnd::Panics] {
+        let (mut desk, _) = Desk::new(true).await;
+        let new = server("new");
+        let old = desk.old.clone();
+        let slow = Slow::start(&old, || run_sql(&mut desk.app, desk.tab, true)).await;
+        desk.move_to(&new).await;
+        desk.run(INSERTS[0]).await;
+        assert_eq!(desk.transaction(), (true, 1));
+
+        let late = slow.end(end.clone()).await;
+        desk.tell(late).await;
+        assert_eq!(desk.transaction(), (true, 1), "{end:?}");
+        desk.run(INSERTS[1]).await;
+        assert_eq!(desk.transaction(), (true, 2), "{end:?}");
+        assert_eq!(
+            ran(&new),
+            ["START TRANSACTION", INSERTS[0], INSERTS[1]],
+            "{end:?}"
+        );
+        let rollback = desk.end_transaction(false);
+        desk.settle(rollback).await;
+        assert_eq!(ran(&new).last().unwrap(), "ROLLBACK");
+        assert_eq!(desk.transaction(), (false, 0));
+    }
+}
+
+/// The answer to an old Commit or Rollback says nothing about a new transaction,
+/// nor about a new Commit.
+#[tokio::test]
+async fn an_ending_that_is_late_leaves_the_new_transaction_open() {
+    for commit in [true, false] {
+        for end in [
+            HeldEnd::Runs,
+            HeldEnd::Fails(DbError::Other("no".into())),
+            HeldEnd::Fails(broken_pipe()),
+            HeldEnd::Panics,
+        ] {
+            let what = format!("commit: {commit}, {end:?}");
+            let (mut desk, _) = Desk::new(true).await;
+            let new = server("new");
+            let old = desk.old.clone();
+            desk.run("DELETE FROM t WHERE id = 1").await;
+            assert_eq!(desk.transaction(), (true, 1));
+            let slow = Slow::start(&old, || desk.end_transaction(commit)).await;
+            assert_eq!(desk.ending(), Some(commit));
+            // It asks first.
+            desk.send(Message::Do(Action::Disconnect(desk.conn))).await;
+            desk.send(Message::ConfirmDiscard).await;
+            assert_eq!(desk.ending(), None);
+            desk.connector.switch(Some(new.clone()));
+            desk.send(Message::Do(Action::Connect(desk.conn))).await;
+            desk.run(INSERTS[0]).await;
+            desk.app.toasts.clear();
+
+            let own = answers(desk.end_transaction(true));
+            let late = slow.end(end).await;
+            desk.tell(late).await;
+            assert_eq!(desk.ending(), Some(true), "{what}");
+            assert_eq!(desk.transaction(), (true, 1), "{what}");
+            assert_eq!(desk.app.toasts.len(), 0, "{what}");
+            let named = if commit { "commit" } else { "rollback" };
+            assert_eq!(desk.logged(&format!("An earlier {named} ")), 1, "{what}");
+
+            desk.tell(own).await;
+            assert_eq!(desk.transaction(), (false, 0), "{what}");
+            assert_eq!(desk.app.toasts.last().unwrap().title, "Committed");
+            let expected = ["START TRANSACTION", INSERTS[0], "COMMIT"];
+            assert_eq!(ran(&new), expected, "{what}");
+        }
+    }
+}
+
+/// The worker could not see that the transaction was open, so it takes the session
+/// for an idle one. The app knows better.
+#[tokio::test]
+async fn nothing_of_a_transaction_runs_on_another_session() {
+    let (mut desk, _) = Desk::new(true).await;
+    let server = desk.old.clone();
+    *server.probe_error.lock().unwrap() = Some(broken_pipe());
+    desk.run(INSERTS[0]).await;
+    assert_eq!(desk.transaction(), (true, 1));
+    *server.probe_error.lock().unwrap() = Some(broken_pipe());
+    desk.app.toasts.clear();
+
+    desk.run(INSERTS[1]).await;
+    assert_eq!(ran(&server), ["START TRANSACTION", INSERTS[0], "CLOSE"]);
+    assert_eq!(desk.transaction(), (false, 0));
+    let error = desk.query().error_text().expect("says why");
+    assert!(error.contains("Nothing was run"), "{error}");
+    let told = desk.app.toasts.iter().map(|t| t.body.as_str());
+    let told: Vec<&str> = told.filter(|b| b.contains("session was closed")).collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+
+    // And then it is a new one.
+    desk.run(INSERTS[1]).await;
+    assert_eq!(desk.transaction(), (true, 1));
+    let expected = ["START TRANSACTION", INSERTS[1]];
+    assert_eq!(ran(&server)[3..], expected);
 }
 
 /// The file is there, and says so. But the tab does something else by now.

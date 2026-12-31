@@ -246,10 +246,40 @@ impl App {
         self.sessions_of(run.sessions.0) == run.sessions && !self.is_overtaken(run)
     }
 
-    /// The answer to a run, or to an export of all rows to the clipboard.
+    /// What an answer says of its session, as far as that still holds: whether it was
+    /// lost, and whether a transaction is open on it. That the session which the tab
+    /// has now was lost always counts, whatever the tab began since.
+    pub(super) fn session_news(
+        &self,
+        run: SentRun,
+        lost: bool,
+        in_transaction: Option<bool>,
+    ) -> Option<(bool, Option<bool>)> {
+        let same_session = self.sessions_of(run.sessions.0) == run.sessions;
+        let counts = same_session && (lost || !self.is_overtaken(run));
+        counts.then_some((lost, in_transaction))
+    }
+
+    /// The answer to a run, to an export of all rows to the clipboard, or to a Commit
+    /// or Rollback.
     pub(super) fn run_answered(&mut self, run: SentRun, resp: Response) -> Task<Message> {
-        if self.is_overtaken(run) {
-            self.overtaken(run.tab, resp);
+        if let Response::TransactionEnded {
+            tab,
+            commit,
+            result,
+            in_transaction,
+            lost_session,
+        } = resp
+        {
+            // Nothing else runs on the session until this answer, so it is current for
+            // as long as the session is.
+            if self.sessions_of(run.sessions.0) == run.sessions {
+                self.transaction_ended(tab, commit, result, in_transaction, lost_session);
+            } else {
+                self.earlier_transaction_ended(tab, commit, result);
+            }
+        } else if self.is_overtaken(run) {
+            self.overtaken(run, resp);
         } else {
             self.handle_answer(resp, self.is_current(run));
         }
@@ -259,10 +289,18 @@ impl App {
     /// An answer to a run that the app gave up, in a tab that began something else
     /// since. Its rows and errors are not those of the tab any more. But it did run,
     /// so the log says how it ended.
-    fn overtaken(&mut self, tab: TabId, resp: Response) {
+    fn overtaken(&mut self, run: SentRun, resp: Response) {
+        let tab = run.tab;
         match resp {
-            Response::QueryDone { sql, result, .. } => {
-                self.follow_transaction(tab, &sql, result.is_ok(), None);
+            Response::QueryDone {
+                sql,
+                result,
+                lost_session,
+                in_transaction,
+                ..
+            } => {
+                let session = self.session_news(run, lost_session, in_transaction);
+                self.follow_transaction(tab, &sql, result.is_ok(), session);
                 if let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) {
                     self.log(match &result {
                         Ok(results) => {
@@ -280,9 +318,15 @@ impl App {
                 self.worker.free(result);
             }
             Response::Exported {
-                sql, copy, result, ..
+                sql,
+                copy,
+                result,
+                lost_session,
+                in_transaction,
+                ..
             } => {
-                self.follow_transaction(tab, &sql, result.is_ok(), None);
+                let session = self.session_news(run, lost_session, in_transaction);
+                self.follow_transaction(tab, &sql, result.is_ok(), session);
                 self.exported(copy, result, false);
             }
             other => self.handle_response(other),

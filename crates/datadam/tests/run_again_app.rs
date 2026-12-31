@@ -4,17 +4,20 @@
 
 mod window;
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use datadam::app::{Action, DbChoice, Message, TabKind};
 use datadam::ui::export_dialog::ExportMessage;
 use datadam_core::domain::{ConnectionConfig, DriverKind};
+use datadam_core::error::DbError;
 use datadam_core::ports::{CHANGES_SOMETHING, Connector, Database, Ports};
 use datadam_mysql::MySqlConnector;
 use datadam_postgres::PgConnector;
 use iced::widget::text_editor::{Action as Edit, Edit as Change};
-use window::{Window, app_with};
+use window::{Window, app_with, run, run_sql};
 
 const ROWS: usize = 3000;
 
@@ -39,6 +42,30 @@ fn configs() -> Vec<ConnectionConfig> {
     mysql.into_iter().chain(postgres).collect()
 }
 
+/// The real one, but a test can have it refuse, as a server that is gone.
+struct Refusing {
+    connector: Arc<dyn Connector>,
+    refuses: Arc<AtomicBool>,
+}
+
+/// What a connect gives, as `async_trait` writes it.
+type Connecting<'a> = Pin<Box<dyn Future<Output = Result<Arc<dyn Database>, DbError>> + Send + 'a>>;
+
+impl Connector for Refusing {
+    fn connect<'a, 'b, 'c>(&'a self, cfg: &'b ConnectionConfig) -> Connecting<'c>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        if self.refuses.load(Ordering::SeqCst) {
+            let refused = DbError::Unreachable("refused by the test".into());
+            return Box::pin(std::future::ready(Err(refused)));
+        }
+        self.connector.connect(cfg)
+    }
+}
+
 struct Live {
     window: Window,
     tab: u64,
@@ -46,6 +73,8 @@ struct Live {
     server: Arc<dyn Database>,
     postgres: bool,
     name: String,
+    /// While set, the app can't connect.
+    refuses: Arc<AtomicBool>,
 }
 
 impl Live {
@@ -104,6 +133,11 @@ impl Live {
         }
 
         let conn = cfg.id;
+        let refuses = Arc::<AtomicBool>::default();
+        let connector = Arc::new(Refusing {
+            connector,
+            refuses: refuses.clone(),
+        });
         let mut app = app_with(Ports {
             connector,
             ..datadam_core::testing::ports()
@@ -124,6 +158,7 @@ impl Live {
             server,
             postgres,
             name,
+            refuses,
         };
         // The tab begins with the one from the settings.
         let none = Message::SetDatabase(tab, DbChoice(None));
@@ -137,12 +172,16 @@ impl Live {
         live
     }
 
-    async fn run(&mut self, sql: &str) {
-        let tab = self.tab;
+    async fn write(&mut self, sql: &str) {
         let paste = Edit::Edit(Change::Paste(Arc::new(sql.to_string())));
         for edit in [Edit::SelectAll, paste] {
-            self.window.update(Message::Editor(tab, edit)).await;
+            self.window.update(Message::Editor(self.tab, edit)).await;
         }
+    }
+
+    async fn run(&mut self, sql: &str) {
+        let tab = self.tab;
+        self.write(sql).await;
         let run = Message::Run { tab, script: true };
         self.window.update(run).await;
         assert!(!self.window.app.tab(tab).unwrap().kind.is_busy());
@@ -359,4 +398,55 @@ async fn a_function_that_writes_does_so_once() {
         assert_eq!(s.loaded(), 1);
         s.clean_up().await;
     }
+}
+
+/// A run outlives the disconnect: closing gives up after two seconds. When its own
+/// session breaks at last, the tab has a transaction on another one.
+#[tokio::test]
+async fn a_run_that_outlives_its_connection_leaves_the_next_transaction_open() {
+    let test = async {
+        for cfg in configs() {
+            let conn = cfg.id;
+            let mut s = Live::new(cfg, "laat").await;
+            let (id, sleep) = match s.postgres {
+                true => ("pg_backend_pid()", "SELECT pg_sleep(60)"),
+                false => ("CONNECTION_ID()", "SELECT SLEEP(60)"),
+            };
+            s.run(&format!("SELECT {id}")).await;
+            let tab = s.window.app.tab(s.tab).unwrap();
+            let shown = tab.kind.query().unwrap().selected_result().unwrap();
+            let session = shown.rows.cell(0, 0).unwrap().to_clipboard();
+            s.write(sleep).await;
+            let slow = run(run_sql(&mut s.window.app, s.tab, true));
+            let slow = tokio::task::spawn_local(slow);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+
+            let connect = Message::Do(Action::Connect(conn));
+            s.window.update(Message::Do(Action::Disconnect(conn))).await;
+            s.refuses.store(true, Ordering::SeqCst);
+            s.window.update(connect.clone()).await;
+            s.refuses.store(false, Ordering::SeqCst);
+            s.window.update(connect).await;
+            assert!(!slow.is_finished(), "it outlives the connection");
+            let insert = |id| format!("INSERT INTO dd_laat.klant VALUES ({id}, 'x')");
+            s.run(&insert(2)).await;
+
+            s.kill(session).await;
+            for late in slow.await.unwrap().messages {
+                s.window.update(late).await;
+            }
+            s.run(&insert(3)).await;
+            let rows = "SELECT count(*) FROM {}.klant";
+            assert_eq!(s.number(rows).await, "1", "nothing is committed yet");
+            let end = Message::EndTransaction {
+                tab: s.tab,
+                commit: true,
+            };
+            s.window.update(end).await;
+            assert_eq!(s.told().0, "Committed");
+            assert_eq!(s.number(rows).await, "3");
+            s.clean_up().await;
+        }
+    };
+    tokio::task::LocalSet::new().run_until(test).await;
 }

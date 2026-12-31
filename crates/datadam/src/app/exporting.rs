@@ -188,8 +188,8 @@ impl App {
                 in_transaction,
             } => {
                 let overtaken = run.is_some_and(|run| self.is_overtaken(run));
-                let current = run.is_some_and(|run| self.is_current(run));
-                let session = current.then_some((lost_session, in_transaction));
+                let session =
+                    run.and_then(|run| self.session_news(run, lost_session, in_transaction));
                 self.follow_transaction(tab, &sql, result.is_ok(), session);
                 if !overtaken {
                     self.export_ended(tab, &result);

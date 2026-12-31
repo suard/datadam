@@ -65,6 +65,9 @@ impl NotAgain {
     }
 }
 
+const TRANSACTION_GONE: &str = "The server closed this tab's session, and with it the open \
+                                transaction. Nothing was run; run it again.";
+
 const SESSION_CLOSED: &str = "The session that these rows came from was closed, so nothing was \
                               loaded. Run the query again.";
 
@@ -436,7 +439,7 @@ impl App {
         }
         let mode = self.mode(conn);
         let server = self.server(conn);
-        let not_on_new = match database {
+        let elsewhere = match database {
             Some(_) => None,
             None => self.elsewhere_on_new_session(tab),
         };
@@ -447,6 +450,9 @@ impl App {
         if s.query.running || s.ending.is_some() {
             return;
         }
+        // On another session it would not be part of the transaction, and nobody
+        // could roll it back.
+        let not_on_new = elsewhere.or_else(|| s.tx.open.then(|| TRANSACTION_GONE.into()));
         s.query.start();
         s.query.asked_with = settings;
         let first = Arc::new(FirstRows::default());
@@ -713,6 +719,43 @@ mod tests {
         app.start_run(tab, conn, database, script(driver.dialect(), sql));
         let _ = app.update(done(tab, Ok(vec![first_of_more()])));
         (app, tab)
+    }
+
+    /// Whatever the tab began since: the transaction went with the session.
+    #[test]
+    fn that_the_session_was_lost_is_heard_of_also_when_the_run_was_overtaken() {
+        let (mut app, tab) = first_rows_of(DriverKind::MariaDb, None, "SELECT 1");
+        let conn = app.tab(tab).unwrap().conn;
+        for (sessions_ended, open) in [(false, false), (true, true)] {
+            let run = app.sent_run(conn, tab);
+            if sessions_ended {
+                app.end_transactions_of(conn);
+            }
+            let t = app.tab_mut(tab).unwrap();
+            let TabKind::Sql(s) = &mut t.kind else {
+                panic!("no SQL tab");
+            };
+            s.tx.open = true;
+            s.query.number += 1;
+            let _ = app.update(Message::RunAnswered {
+                run,
+                response: Response::QueryDone {
+                    tab,
+                    sql: script(Dialect::MySql, "SELECT 1"),
+                    result: Err(failure_of(
+                        &script(Dialect::MySql, "SELECT 1"),
+                        DbError::Unreachable("broken pipe".into()),
+                    )),
+                    lost_session: true,
+                    in_transaction: Some(false),
+                    session_database: Some(SessionDatabase::FromSettings),
+                },
+            });
+            let TabKind::Sql(s) = &app.tab(tab).unwrap().kind else {
+                panic!("no SQL tab");
+            };
+            assert_eq!(s.tx.open, open);
+        }
     }
 
     fn connected(app: &mut App, conn: ConnId, flavor: DriverKind) {
