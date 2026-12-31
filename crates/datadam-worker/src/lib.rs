@@ -503,19 +503,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Owns the open connections. [`Worker::run`] turns a [`Request`] into a
 /// future that the UI runtime executes off the UI thread.
-pub struct Worker {
-    conns: Conns,
-    sessions: SessionMap,
-    connector: Arc<dyn Connector>,
-    secrets: Arc<dyn SecretStore>,
-    releases: Arc<dyn ReleaseSource>,
-    installer: Arc<dyn Installer>,
-    exports: Arc<dyn ExportFiles>,
-    bin: Bin,
-    saving: Saving,
-    /// Held by the job that uses the update folder: one at a time, in order.
-    installing: Arc<tokio::sync::Mutex<()>>,
-}
+pub struct Worker(Env);
 
 /// What a request runs with.
 #[derive(Clone)]
@@ -535,7 +523,7 @@ struct Env {
 
 impl Worker {
     pub fn new(ports: Ports) -> Self {
-        Self {
+        Self(Env {
             conns: Conns::default(),
             sessions: SessionMap::default(),
             connector: ports.connector,
@@ -546,30 +534,16 @@ impl Worker {
             bin: freeing(),
             saving: Saving::new(ports.config, ports.settings),
             installing: Arc::default(),
-        }
+        })
     }
 
     /// Frees what takes long to free, on another thread.
     pub fn free(&self, data: impl Any + Send) {
-        self.bin.free(data);
+        self.0.bin.free(data);
     }
 
     pub fn run(&self, req: Request) -> impl Future<Output = Response> + Send + 'static {
-        handle(
-            req,
-            Env {
-                conns: self.conns.clone(),
-                sessions: self.sessions.clone(),
-                connector: self.connector.clone(),
-                secrets: self.secrets.clone(),
-                releases: self.releases.clone(),
-                installer: self.installer.clone(),
-                exports: self.exports.clone(),
-                bin: self.bin.clone(),
-                saving: self.saving.clone(),
-                installing: self.installing.clone(),
-            },
-        )
+        handle(req, self.0.clone())
     }
 }
 
@@ -2462,7 +2436,7 @@ mod tests {
             let what = format!("{request:?}");
             let (mut worker, connector, _) = worker(&Arc::new(FakeDatabase::default()));
             let (bin, freed) = Bin::new();
-            worker.bin = bin;
+            worker.0.bin = bin;
             connect(&worker, &cfg).await;
             let answer = worker.run(request).await;
             // The fake database has the same rows.
