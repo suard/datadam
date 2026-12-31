@@ -11,6 +11,7 @@ shows it as plain text, so Markdown such as `**bold**` or a link appears as you 
 - The progress of an export is easier to read: "exporting… 1,234,567 rows · 12.5 s". The text no longer moves while the numbers count. (by Tim Fennis)
 - Datadam says "1 row" or "2 rows", and no longer "row(s)". (by Tim Fennis)
 - The note at the right above the rows of a table is no longer squeezed in a window that is just too narrow. (by Tim Fennis)
+- Tooltips wait half a second, and close when you click, type or scroll. They stay next to what they are about, and a long value no longer covers its row or the whole window. (by Tim Fennis)
 
 ## 0.8.1
 

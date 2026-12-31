@@ -45,6 +45,7 @@ use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::highlight::Colours;
 use crate::ui::log::LogView;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
+use crate::ui::tip::Tips;
 use crate::ui::widgets::Pointer;
 pub use crate::worker::LoadedExport;
 use crate::worker::{
@@ -208,6 +209,7 @@ pub struct App {
     /// Whether a result is in the monospaced font.
     pub mono_grid: bool,
     pub pointer: Pointer,
+    pub tips: Tips,
     /// The time for animations, and whether they are on.
     pub motion: Motion,
     /// Keep drawing frames until this moment (one-shot animations).
@@ -328,6 +330,7 @@ impl App {
             theme: settings.view.theme,
             mono_grid: settings.view.mono_grid,
             pointer: Pointer::default(),
+            tips: Tips::default(),
             motion: Motion::new(settings.view.animations),
             animate_until: Instant::now(),
             toasts: Vec::new(),

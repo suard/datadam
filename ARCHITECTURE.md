@@ -201,6 +201,7 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 | change what is on screen | `crates/datadam/src/ui/`; for a list that can be long `ui/in_view.rs` |
 | react to a click or key | the topic module in `crates/datadam/src/app/` |
 | change when Datadam checks, downloads, installs or restarts for an update | `usecase/update.rs` in `datadam-core` |
+| add or change a tooltip | `crates/datadam/src/ui/tip.rs`, through `App::pane_tips` or `App::dialog_tips`; never the one of iced |
 | change the strip, the Help menu or the restart | `ui/updates.rs` and `app/updates.rs` in `crates/datadam/src/` |
 | change how a release is found, downloaded or verified | `releases.rs` and `envelope.rs` in `datadam-infra` |
 | change how the app on disk is replaced | `mac_app.rs` in `datadam-infra` |

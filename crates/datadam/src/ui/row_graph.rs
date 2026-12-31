@@ -7,19 +7,18 @@ use iced::widget::canvas::{self, Frame, Geometry, LineCap, Path, Program, Stroke
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Stack, button, center_y, column, container, mouse_area, pin, row, rule, scrollable, stack,
-    text, tooltip,
+    Stack, button, center_y, column, container, mouse_area, pin, row, rule, scrollable, stack, text,
 };
 use iced::{Alignment, Color, Element, Fill, Point, Rectangle, Renderer, Size, Theme, mouse};
 
 use crate::app::{ActivePane, App, Message, RelationsMessage, RelationsTab, Spot};
 use crate::ui::anim::{self, Motion};
-use crate::ui::navigator::tip;
 use crate::ui::pane_click::pane_click;
 use crate::ui::results::{cell_text, hover_text};
 use crate::ui::scroll_at::scroll_at;
 use crate::ui::style;
 use crate::ui::text_width::{measure, shorten, shorten_lines, text_width, width_within};
+use crate::ui::tip::Tips;
 use crate::worker::TabId;
 use datadam_core::domain::{Cell, ConnId, Dialect};
 use datadam_core::usecase::row_graph::{
@@ -94,6 +93,7 @@ pub fn view<'a>(
     let active = app.active_pane() == ActivePane::Drawing;
     let looks = Looks {
         tab,
+        tips: app.pane_tips(),
         motion: app.motion,
         names_index: app.dialect(conn) == Dialect::Postgres,
         focus: relations.current().filter(|_| active),
@@ -140,6 +140,7 @@ pub fn view<'a>(
 
 struct Looks {
     tab: TabId,
+    tips: Tips,
     motion: Motion,
     /// The server makes no index for a foreign key by itself.
     names_index: bool,
@@ -165,7 +166,7 @@ fn drawing<'a>(looks: &Looks, relations: &'a RelationsTab, origin: Point) -> Ele
     let at = |x: f32, y: f32| Point::new(x - origin.x, y - origin.y);
     for (link, name) in graph.links().iter().zip(&relations.names) {
         if let Some(name) = name {
-            let label = link_label(&link.columns, name.width);
+            let label = link_label(&looks.tips, &link.columns, name.width);
             layers = layers.push(pin(label).position(at(name.x, name.y)));
         }
     }
@@ -249,7 +250,7 @@ fn name_rect(curve: &Curve, t: f32, aside: f32, width: f32) -> Rect {
     }
 }
 
-fn link_label<'a>(columns: &[String], width: f32) -> Element<'a, Message> {
+fn link_label<'a>(tips: &Tips, columns: &[String], width: f32) -> Element<'a, Message> {
     let names = columns.join(", ");
     let (shown, cut) = key_name(columns);
     let shown = text(shown).size(TEXT).font(style::MONO);
@@ -259,7 +260,7 @@ fn link_label<'a>(columns: &[String], width: f32) -> Element<'a, Message> {
         .center_y(NAME_HEIGHT)
         .clip(true)
         .style(style::drawing);
-    with_tip(label, cut.then_some(names))
+    with_tip(tips, label, cut.then_some(names))
 }
 
 impl Looks {
@@ -340,7 +341,7 @@ impl Looks {
         let name = text(shown).size(size).font(style::BOLD);
         let name = name.wrapping(Wrapping::None);
         let name = container(name).width(Fill).clip(true);
-        header = header.push(with_tip(name, cut.then(|| block.label.clone())));
+        header = header.push(with_tip(&self.tips, name, cut.then(|| block.label.clone())));
         if let Some(count) = count {
             let count = text(count).size(TEXT).style(style::block_weak_text);
             header = header.push(count.wrapping(Wrapping::None));
@@ -429,7 +430,7 @@ impl Looks {
             .max_height(SIZES.message)
             .clip(true);
         let full: String = message.chars().take(2000).collect();
-        with_tip(shown, cut.then_some(full))
+        with_tip(&self.tips, shown, cut.then_some(full))
     }
 
     fn field<'a>(
@@ -446,7 +447,7 @@ impl Looks {
         let label = text(shown).size(TEXT).font(font);
         let label = label.style(style::block_weak_text).wrapping(Wrapping::None);
         let label = container(label).width(names).clip(true);
-        let label = with_tip(label, cut.then(|| name.clone()));
+        let label = with_tip(&self.tips, label, cut.then(|| name.clone()));
         let value = self.value(block, part, 0, field.cell, room - names);
         let value = container(value).width(Fill).clip(true);
         row![label, value]
@@ -469,7 +470,7 @@ impl Looks {
         });
         let menu = RelationsMessage::ValueMenu(block, part, n);
         let shown = mouse_area(shown).on_right_press(Message::Relations(self.tab, menu));
-        with_tip(shown, cut.then(|| hover_text(cell).to_string()))
+        with_tip(&self.tips, shown, cut.then(|| hover_text(cell).to_string()))
     }
 
     /// A row of a list: its first values, as many as fit.
@@ -514,6 +515,7 @@ impl Looks {
         if marked.is_some() {
             let mark = text(MARK).size(TEXT).style(style::block_accent_text);
             line = line.push(with_tip(
+                &self.tips,
                 mark,
                 Some("This row is in the drawing already. Click to go there".into()),
             ));
@@ -562,11 +564,12 @@ fn columns_label(row: &RowContent) -> String {
 }
 
 fn with_tip<'a>(
+    tips: &Tips,
     content: impl Into<Element<'a, Message>>,
     full: Option<String>,
 ) -> Element<'a, Message> {
     match full {
-        Some(full) => tooltip(content, tip(full), tooltip::Position::FollowCursor).into(),
+        Some(full) => tips.value(content, full),
         None => content.into(),
     }
 }
@@ -715,6 +718,7 @@ mod tests {
             assert_eq!(graph.blocks().iter().map(lines).max(), Some(50));
             let looks = Looks {
                 tab: 1,
+                tips: Tips::default(),
                 motion: Motion::new(false),
                 names_index: false,
                 focus: None,

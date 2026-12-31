@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use iced::mouse::Interaction;
 use iced::widget::{
-    button, column, container, mouse_area, responsive, row, rule, scrollable, space, text, tooltip,
+    button, column, container, mouse_area, responsive, row, rule, scrollable, space, text,
 };
 use iced::{Alignment, Element, Fill, Padding, Size};
 
@@ -21,6 +21,7 @@ use crate::ui::in_view::{self, Item};
 use crate::ui::place::one_line;
 use crate::ui::style;
 use crate::ui::text_width::{measure, shorten_middle};
+use crate::ui::tip::{Side, Tip};
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode};
 use datadam_core::domain::{TableInfo, TableKind};
 
@@ -54,14 +55,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .font(style::BOLD)
             .size(style::size::HEADING),
         space().width(Fill),
-        explained(
-            app,
+        app.pane_tips().hint(
             button(text("+").size(style::size::HEADING))
                 .style(style::flat)
                 .padding([0, 8])
                 .on_press(Message::ShowMenu(Menu::NewConnection)),
-            "New connection",
-            tooltip::Position::Bottom,
+            Tip::new("New connection"),
+            Side::Below,
         ),
     ]
     .align_y(Alignment::Center);
@@ -242,12 +242,8 @@ fn connection_row<'a>(app: &'a App, cfg: &ConnectionConfig) -> Element<'a, Messa
     };
     let mut label = row![
         anim::status_dot(dot, state.and_then(|s| s.since), app.motion),
-        explained(
-            app,
-            driver_icon(driver),
-            driver.label(),
-            tooltip::Position::Bottom,
-        ),
+        app.pane_tips()
+            .hint(driver_icon(driver), Tip::new(driver.label()), Side::Below),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -261,8 +257,7 @@ fn connection_row<'a>(app: &'a App, cfg: &ConnectionConfig) -> Element<'a, Messa
     };
     if let Some((icon, explanation)) = mode_tip {
         let cautious = app.mode(id) == ConnectionMode::Cautious;
-        label = label.push(explained(
-            app,
+        label = label.push(app.pane_tips().hint(
             text(icon).size(style::size::SMALL).style(move |t| {
                 if cautious {
                     style::caution_text(t)
@@ -270,8 +265,8 @@ fn connection_row<'a>(app: &'a App, cfg: &ConnectionConfig) -> Element<'a, Messa
                     style::weak_text(t)
                 }
             }),
-            explanation,
-            tooltip::Position::Bottom,
+            Tip::new(explanation),
+            Side::Below,
         ));
     }
     // Last, and shortened when it is too long: a second line would run into
@@ -381,12 +376,8 @@ fn table_row<'a>(
     let label = if tip_text.trim().is_empty() {
         label
     } else {
-        explained(
-            app,
-            label,
-            tip_text.trim_end().to_string(),
-            tooltip::Position::Right,
-        )
+        app.pane_tips()
+            .hint(label, Tip::new(tip_text.trim_end()), Side::Right)
     };
 
     let node = Node::Table(conn, db.to_string(), t.name.clone());
@@ -508,30 +499,6 @@ fn error<'a>(app: &App, msg: &'a str, since: Option<Instant>) -> Element<'a, Mes
             left: beside + shake,
             right: beside - shake,
         })
-        .into()
-}
-
-/// Content with a tooltip, but not while a menu or a dialog is open: a tooltip
-/// is on top of everything, and it stays until the mouse moves.
-pub(super) fn explained<'a>(
-    app: &App,
-    content: impl Into<Element<'a, Message>>,
-    explanation: impl text::IntoFragment<'a>,
-    position: tooltip::Position,
-) -> Element<'a, Message> {
-    if app.menu.is_some() || app.modal_open() {
-        return content.into();
-    }
-    tooltip(content, tip(explanation), position).into()
-}
-
-pub fn tip<'a, M: 'a>(content: impl text::IntoFragment<'a>) -> Element<'a, M> {
-    // A name can be one very long word.
-    let content = text(content).wrapping(text::Wrapping::WordOrGlyph);
-    container(content.size(style::size::SMALL))
-        .padding([4, 8])
-        .max_width(600)
-        .style(style::popup)
         .into()
 }
 

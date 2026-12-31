@@ -99,6 +99,21 @@ impl App {
             || self.large_copy.is_some()
     }
 
+    /// For the tooltips of the main window: none while something is on top.
+    pub(crate) fn pane_tips(&self) -> Tips {
+        self.dialog_tips()
+            .blocked(self.menu.is_some() || self.modal_open() || self.fk_peek.is_some())
+    }
+
+    /// For those in a dialog.
+    pub(crate) fn dialog_tips(&self) -> Tips {
+        self.tips
+            .clone()
+            .with(&self.pointer)
+            .fading(self.motion.enabled)
+            .blocked(self.menu.is_some())
+    }
+
     /// The panes Tab moves through, in order: the navigator, the SQL editor
     /// (SQL tab), the drawing (tab with related rows) and the result grid (when
     /// the active tab shows rows).

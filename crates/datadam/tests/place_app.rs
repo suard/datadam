@@ -1064,6 +1064,23 @@ fn has_tooltip(window: &mut Window, label: &str) -> bool {
     window.pixels(&Theme::Light, 1.0).part(below) != with_mouse
 }
 
+/// A tab shows only its table, so this is where its database is.
+#[test]
+fn the_tooltip_of_a_tab_has_all_of_the_longest_name() {
+    for letter in ["W", "漢"] {
+        let (database, table) = (letter.repeat(64), format!("t{}", letter.repeat(63)));
+        let (mut app, conn) = with(MySql, "Bob-db", Normal);
+        open_rows(&mut app, conn, &database, &table, 2);
+        let mut window = Window::new(app, SIZE);
+        let tip = format!("{database}.{table} · Bob-db");
+        assert!(window.visible(&tip).is_none());
+        let tab = window.visible_start(&table[..4]).expect("the tab");
+        window.move_to(tab.center());
+        window.redraw();
+        assert!(window.visible(&tip).is_some(), "{:?}", window.texts());
+    }
+}
+
 #[test]
 fn a_shortened_text_has_a_tooltip() {
     let long = "Production ".repeat(20);

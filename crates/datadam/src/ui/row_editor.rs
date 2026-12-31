@@ -10,7 +10,7 @@ use iced::advanced::widget::Id;
 use iced::widget::text_editor::{Action, Binding, Content};
 use iced::widget::{
     button, checkbox, column, container, row, rule, scrollable, space, text, text_editor,
-    text_input, tooltip,
+    text_input,
 };
 use iced::{Alignment, Element, Fill, Length};
 
@@ -19,11 +19,11 @@ use crate::ui::date_picker::{self, DatePicker, PickerMessage};
 use crate::ui::fill::{AT_ONCE, Editor, Fill as Filling, Room, filling};
 use crate::ui::format::cut;
 use crate::ui::in_view;
-use crate::ui::navigator::tip;
 use crate::ui::place::{self, Named};
 use crate::ui::row_field::Field;
 use crate::ui::style;
 use crate::ui::text_width::text_width;
+use crate::ui::tip::{Side, Tip, Tips};
 use crate::ui::widgets::enter_once;
 use crate::worker::TabId;
 use datadam_core::domain::{Cell, ColumnInfo, Dialect, EditValue, RowEdit, RowKey};
@@ -483,10 +483,13 @@ impl RowEditor {
     }
 
     /// The open popup, for the layer above the dialog.
-    pub fn picker_view(&self) -> Option<Element<'_, RowEditorMessage>> {
+    pub fn picker_view(&self, tips: &Tips) -> Option<Element<'_, RowEditorMessage>> {
         let p = self.picker.as_ref()?;
         let name = &self.specs[p.field].name;
-        Some(p.view(name, now().date()).map(RowEditorMessage::Picker))
+        Some(
+            p.view(name, now().date(), tips)
+                .map(RowEditorMessage::Picker),
+        )
     }
 
     /// The edit to save, or `None` when there is nothing to save. Goes through all of
@@ -675,7 +678,13 @@ impl RowEditor {
 
     /// The dialog, for a row on the connection `on`, in a window of this
     /// height.
-    pub fn view(&self, motion: Motion, on: Named, window: f32) -> Element<'_, RowEditorMessage> {
+    pub fn view(
+        &self,
+        motion: Motion,
+        on: Named,
+        window: f32,
+        tips: &Tips,
+    ) -> Element<'_, RowEditorMessage> {
         let title = match &self.mode {
             Mode::Edit(key) => format!("Edit row {}", key.label()),
             Mode::Insert { from: Some(key) } => format!("Duplicate row {}", key.label()),
@@ -704,15 +713,15 @@ impl RowEditor {
             Status::LoadFailed(_) => space().height(0).into(),
             // When the fields don't fit, the list takes the room the title,
             // preview and buttons leave; otherwise it is as tall as it is.
-            _ => {
-                scrollable(container(self.fields_in_view()).padding(iced::Padding::ZERO.right(14)))
-                    .height(if self.fields_height() > fit {
-                        Length::Fill
-                    } else {
-                        Length::Shrink
-                    })
-                    .into()
-            }
+            _ => scrollable(
+                container(self.fields_in_view(tips)).padding(iced::Padding::ZERO.right(14)),
+            )
+            .height(if self.fields_height() > fit {
+                Length::Fill
+            } else {
+                Length::Shrink
+            })
+            .into(),
         };
 
         let shake = motion.shake(self.failed_at, 500);
@@ -835,7 +844,7 @@ impl RowEditor {
         fields + SPACING * self.fields.len().saturating_sub(1) as f32
     }
 
-    fn fields_in_view(&self) -> Element<'_, RowEditorMessage> {
+    fn fields_in_view(&self, tips: &Tips) -> Element<'_, RowEditorMessage> {
         let filling = self.next_fill().map(|(i, _)| i);
         let list = in_view::Measured {
             count: self.fields.len(),
@@ -855,12 +864,12 @@ impl RowEditor {
             made_for: self.scrolled,
             tell: Box::new(RowEditorMessage::Scrolled),
         };
-        let field = |i| (i, self.field_view(i, filling == Some(i)));
+        let field = |i| (i, self.field_view(i, filling == Some(i), tips));
         in_view::measured(list, on_scroll, self.built().into_iter().map(field))
     }
 
     /// `fills`: text goes into this field now.
-    fn field_view(&self, i: usize, fills: bool) -> Element<'_, RowEditorMessage> {
+    fn field_view(&self, i: usize, fills: bool, tips: &Tips) -> Element<'_, RowEditorMessage> {
         let spec = &self.specs[i];
         let f = &self.fields[i];
         let changed = self.changed(i);
@@ -933,7 +942,7 @@ impl RowEditor {
                 None if insert => String::new(),
                 None => "NULL".into(),
             };
-            tooltip(
+            tips.hint(
                 container(
                     text(if shown.is_empty() {
                         "(binary, not editable)".to_string()
@@ -944,10 +953,9 @@ impl RowEditor {
                 )
                 .padding([5, 0])
                 .width(Fill),
-                tip("Binary columns can't be edited here".to_string()),
-                tooltip::Position::Top,
+                Tip::new("Binary columns can't be edited here"),
+                Side::Above,
             )
-            .into()
         } else if let Some(on) = self.checkbox(i) {
             // Unset (NULL, or the default when adding) shows as a note.
             let unset = f.null || f.line.as_deref() == Some("");
@@ -995,12 +1003,12 @@ impl RowEditor {
                     };
                     row![
                         line,
-                        tooltip(
+                        tips.hint(
                             button(text("📅").size(style::size::SMALL))
                                 .style(style::secondary)
                                 .on_press(RowEditorMessage::OpenPicker(i)),
-                            tip(hint.to_string()),
-                            tooltip::Position::Top,
+                            Tip::new(hint),
+                            Side::Above,
                         ),
                     ]
                     .spacing(6)
@@ -1842,7 +1850,12 @@ mod tests {
             Ok((0..40).map(|i| Cell::Text(i.to_string())).collect()),
             Instant::now(),
         );
-        let view = iced::widget::center(e.view(Motion::new(false), Named::default(), 800.0));
+        let view = iced::widget::center(e.view(
+            Motion::new(false),
+            Named::default(),
+            800.0,
+            &Tips::default(),
+        ));
         let mut ui =
             iced_test::Simulator::with_size(crate::ui::style::settings(), (1280.0, 800.0), view);
         for label in ["Save", "Cancel"] {
