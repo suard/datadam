@@ -4,6 +4,10 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.9.0
+
+- Tooltips wait half a second, and close when you click, type or scroll. They stay next to what they are about, and a long value no longer covers its row or the whole window. (by Tim Fennis)
+
 ## 0.8.1
 
 - A tab shows only the name of its table. The database is in front again when a table that looks the same there is open from another database. The bar above the tab always shows both. (by Tim Fennis)

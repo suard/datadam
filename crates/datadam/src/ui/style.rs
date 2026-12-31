@@ -293,7 +293,7 @@ pub fn menu_title(lit: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Floating panels: menus, dialogs, tooltips.
+/// Floating panels: menus and dialogs.
 pub fn popup(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();
     container::Style {
@@ -310,6 +310,34 @@ pub fn popup(theme: &Theme) -> container::Style {
             blur_radius: 12.0,
         },
         ..container::Style::default()
+    }
+}
+
+/// A tooltip: a bit raised, but calmer than what can be clicked. `alpha` fades
+/// it in.
+pub fn tip(alpha: f32) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let palette = theme.extended_palette();
+        let background = if palette.is_dark {
+            palette.background.weak.color
+        } else {
+            palette.background.base.color
+        };
+        container::Style {
+            background: Some(Background::Color(background.scale_alpha(alpha))),
+            text_color: Some(palette.background.base.text.scale_alpha(alpha)),
+            border: Border {
+                color: palette.background.strong.color.scale_alpha(alpha),
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            shadow: Shadow {
+                color: Color::BLACK.scale_alpha(0.18 * alpha),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 8.0,
+            },
+            ..container::Style::default()
+        }
     }
 }
 

@@ -10,15 +10,16 @@ use iced::advanced::renderer;
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
+use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, window};
 
 /// Where the mouse cursor is in window coordinates, and how big the window
 /// content is. Shared between the view and `update`, so context menus can
 /// open at the cursor without a message for every mouse move.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Pointer {
     position: Rc<Cell<Point>>,
     bounds: Rc<Cell<Size>>,
+    held: Rc<Cell<bool>>,
 }
 
 impl Pointer {
@@ -28,6 +29,11 @@ impl Pointer {
 
     pub fn bounds(&self) -> Size {
         self.bounds.get()
+    }
+
+    /// Whether a button is down, such as while something is dragged.
+    pub fn is_held(&self) -> bool {
+        self.held.get()
     }
 }
 
@@ -158,6 +164,14 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Tracker<'_, Messa
         // further down already sees the up-to-date position.
         if let (Some(pointer), Some(p)) = (&self.pointer, cursor.position()) {
             pointer.position.set(p);
+        }
+        if let Some(pointer) = &self.pointer {
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(_)) => pointer.held.set(true),
+                Event::Mouse(mouse::Event::ButtonReleased(_))
+                | Event::Window(window::Event::Unfocused) => pointer.held.set(false),
+                _ => {}
+            }
         }
         if (self.ignores)(event) {
             return;

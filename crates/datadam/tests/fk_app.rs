@@ -190,3 +190,28 @@ fn late_foreign_keys_do_not_refill_a_cache_that_was_cleared() {
         assert!(app.links(tab)[1].is_some());
     }
 }
+
+#[test]
+fn no_tooltip_covers_the_peek() {
+    let mut app = app();
+    app.motion.enabled = false;
+    let id = add_conn(&mut app);
+    connected(&mut app, id);
+    let tab = orders_tab(&mut app, id);
+    shop_fks(&mut app, id);
+    let mut window = window::Window::new(app, (1280.0, 800.0));
+    let tip = "Click to sort ascending";
+    window.hover("customer_id");
+    assert!(window.visible(tip).is_some());
+    let _ = window.app.update(Message::PeekCell {
+        tab,
+        row: 0,
+        col: 1,
+    });
+    assert!(window.app.fk_peek.is_some());
+    window.redraw();
+    assert!(window.visible(tip).is_none());
+    window.hover("id");
+    window.redraw();
+    assert!(window.visible(tip).is_none());
+}

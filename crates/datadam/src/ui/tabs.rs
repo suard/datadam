@@ -6,7 +6,7 @@ use iced::keyboard::{Key, Modifiers, key};
 use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{
     button, center, column, container, pane_grid, responsive, row, rule, scrollable, space, table,
-    text, text_editor, text_input, tooltip,
+    text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Fill};
 
@@ -24,12 +24,12 @@ use crate::ui::driver_icon::driver_icon;
 use crate::ui::fill::filling;
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::long_pick_list::long_pick_list;
-use crate::ui::navigator::tip;
 use crate::ui::pane_click::{keep_panes, pane_click};
 use crate::ui::place::one_line;
 use crate::ui::query_error;
 use crate::ui::results::{ROW_HEIGHT, result_grid};
 use crate::ui::text_width::{shorten, shorten_middle, text_width};
+use crate::ui::tip::{Side, Tip, Tips};
 use crate::ui::widgets::enter_once;
 use crate::ui::{completion, format, row_graph, style};
 use crate::worker::TabId;
@@ -130,7 +130,12 @@ fn copy_button<'a>(
 
 /// The commit mode switch, and while a transaction is open its size with
 /// Commit and Rollback.
-fn transaction_controls<'a>(id: TabId, t: &'a SqlTab, motion: Motion) -> Element<'a, Message> {
+fn transaction_controls<'a>(
+    id: TabId,
+    t: &'a SqlTab,
+    motion: Motion,
+    tips: &Tips,
+) -> Element<'a, Message> {
     let busy = t.query.running || t.is_analysing() || t.ending.is_some();
     if t.tx.open {
         let (label, hint) = match t.tx.statements {
@@ -147,10 +152,10 @@ fn transaction_controls<'a>(id: TabId, t: &'a SqlTab, motion: Motion) -> Element
                 format!("A transaction is open; {n} statements changed data."),
             ),
         };
-        let count = tooltip(
+        let count = tips.hint(
             text(label).style(style::caution_text),
-            tip(hint),
-            tooltip::Position::Bottom,
+            Tip::new(hint),
+            Side::Below,
         );
         let commit = busy_label(t.ending == Some(true), "Commit", "Committing…", motion);
         let rollback = busy_label(t.ending == Some(false), "Rollback", "Rolling back…", motion);
@@ -183,14 +188,13 @@ fn transaction_controls<'a>(id: TabId, t: &'a SqlTab, motion: Motion) -> Element
             "Every statement commits at once. Click for manual commit.",
         ),
     };
-    tooltip(
+    tips.hint(
         button(label)
             .style(style::secondary)
             .on_press_maybe((!busy).then_some(Message::ToggleCommitMode(id))),
-        tip(hint),
-        tooltip::Position::Bottom,
+        Tip::new(hint),
+        Side::Below,
     )
-    .into()
 }
 
 fn sql_tab<'a>(
@@ -201,31 +205,32 @@ fn sql_tab<'a>(
     conn: Option<&'a ConnState>,
 ) -> Element<'a, Message> {
     let motion = app.motion;
+    let tips = app.pane_tips();
     let can_run = !(t.query.running || t.is_analysing() || t.is_filling());
     // Loading more rows is not something the user asked for.
     let busy = (t.query.running && !matches!(t.query.doing, Doing::More))
         || t.analysis_takes_long(motion.now);
 
     let mut toolbar = row![
-        tooltip(
+        tips.hint(
             button(busy_label(busy, "▶ Run", "Running…", motion))
                 .style(style::primary)
                 .on_press_maybe(can_run.then_some(Message::Run {
                     tab: id,
                     script: false
                 })),
-            tip("Selection or statement under the cursor (Ctrl+Enter)"),
-            tooltip::Position::Bottom,
+            Tip::new("Selection or statement under the cursor").detail("Ctrl+Enter"),
+            Side::Below,
         ),
-        tooltip(
+        tips.hint(
             button("⏩ Script")
                 .style(style::secondary)
                 .on_press_maybe(can_run.then_some(Message::Run {
                     tab: id,
                     script: true
                 })),
-            tip("Run all statements (Ctrl+Shift+Enter)"),
-            tooltip::Position::Bottom,
+            Tip::new("Run all statements").detail("Ctrl+Shift+Enter"),
+            Side::Below,
         ),
         rule::vertical(1),
         text(match dialect {
@@ -247,15 +252,15 @@ fn sql_tab<'a>(
     if conn_mode.is_some_and(ConnectionMode::allows_writes) {
         toolbar = toolbar
             .push(rule::vertical(1))
-            .push(transaction_controls(id, t, motion));
+            .push(transaction_controls(id, t, motion, &tips));
     }
 
     match conn.map(|c| &c.status) {
         Some(ConnStatus::Failed(e)) => {
-            toolbar = toolbar.push(tooltip(
+            toolbar = toolbar.push(tips.hint(
                 text("● not connected").style(style::error_text),
-                tip(e.as_str()),
-                tooltip::Position::Bottom,
+                Tip::new(e.as_str()),
+                Side::Below,
             ));
         }
         Some(ConnStatus::Connecting) => {
@@ -468,14 +473,13 @@ fn edit_controls<'a>(
         Err(reason) => Err(reason),
     };
     match editable {
-        Ok(now) => tooltip(
+        Ok(now) => app.pane_tips().hint(
             button(text("+ Add row"))
                 .style(style::secondary)
                 .on_press_maybe(now.then_some(Message::Do(Action::AddRow(id)))),
-            tip("Double-click a row to edit it; right-click for more"),
-            tooltip::Position::Bottom,
-        )
-        .into(),
+            Tip::new("Double-click a row to edit it; right-click for more"),
+            Side::Below,
+        ),
         Err(reason) => text(reason)
             .size(style::size::SMALL)
             .style(style::weak_text)
@@ -769,7 +773,13 @@ impl ResultChoice {
     /// The line, `width` wide. The selected result and Export are always in it.
     /// `last` is what `about` says when its numbers have counted up: room is kept
     /// for that, so no button moves meanwhile.
-    fn view<'a>(self, width: f32, about: AboutResult, last: &AboutResult) -> Element<'a, Message> {
+    fn view<'a>(
+        self,
+        width: f32,
+        about: AboutResult,
+        last: &AboutResult,
+        tips: &Tips,
+    ) -> Element<'a, Message> {
         let wide = |s: &str, font| text_width(s, style::size::BODY, font) + BAR_GAP;
         let rows_width = last.rows.as_deref().map_or(0.0, |s| wide(s, style::BOLD));
         let took_width = wide(&last.took, style::SANS);
@@ -805,7 +815,7 @@ impl ResultChoice {
                 let step = bar_button(sign)
                     .style(style::secondary)
                     .on_press_maybe(goes.then_some(Message::SelectResult(self.tab, to)));
-                tooltip(step, tip(says), tooltip::Position::Bottom)
+                tips.hint(step, Tip::new(says), Side::Below)
             };
             bar = bar
                 .push(step("«", "First result", before, 0))
@@ -839,7 +849,7 @@ impl ResultChoice {
                 .wrapping(text::Wrapping::None)
                 .width(room);
             bar = bar.push(match cut {
-                true => tooltip(words, tip(rows), tooltip::Position::Bottom).into(),
+                true => tips.hint(words, Tip::new(rows), Side::Below),
                 false => Element::from(words),
             });
         }
@@ -937,6 +947,7 @@ fn query_results<'a>(
         let selection = app.selection_block(id);
         let font = app.grid_font();
         let sorting = q.sort_takes_long(motion.now).then_some(motion);
+        let tips = app.pane_tips();
         let grid = container(responsive(move |size| {
             result_grid(
                 id,
@@ -950,6 +961,7 @@ fn query_results<'a>(
                 q.links(),
                 font,
                 size,
+                &tips,
             )
         }))
         .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
@@ -1030,7 +1042,8 @@ fn query_results<'a>(
             count: q.results.len(),
             selected: q.selected.min(q.results.len() - 1),
         };
-        let bar = responsive(move |size| choice.view(size.width, about(count), &about(1.0)));
+        let tips = app.pane_tips();
+        let bar = responsive(move |size| choice.view(size.width, about(count), &about(1.0), &tips));
         return with_grid(bar.into());
     }
     let in_table = table.and_then(|t| t.in_table).filter(|_| rs.has_rows());
