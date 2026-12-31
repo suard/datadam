@@ -99,11 +99,37 @@ pub fn success_text(_theme: &Theme) -> text::Style {
     }
 }
 
+/// The corners of every button, except an editor [`tab`] and what fills a cell
+/// of a header. iced's own buttons have 2, so use the styles here instead.
+const BUTTON_RADIUS: f32 = 4.0;
+
+fn with_button_corners(style: button::Style) -> button::Style {
+    button::Style {
+        border: style.border.rounded(BUTTON_RADIUS),
+        ..style
+    }
+}
+
+/// The main button of a dialog or toolbar.
+pub fn primary(theme: &Theme, status: button::Status) -> button::Style {
+    with_button_corners(button::primary(theme, status))
+}
+
+/// A button that deletes something.
+pub fn danger(theme: &Theme, status: button::Status) -> button::Style {
+    with_button_corners(button::danger(theme, status))
+}
+
+/// A button that says that it worked.
+pub fn success(theme: &Theme, status: button::Status) -> button::Style {
+    with_button_corners(button::success(theme, status))
+}
+
 /// A button that looks pressed while `active` (tabs, toggles, view switches).
 pub fn toggle(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
         if active {
-            button::primary(theme, status)
+            primary(theme, status)
         } else {
             secondary(theme, status)
         }
@@ -121,7 +147,7 @@ pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: palette.background.strong.color,
             width: 1.0,
-            radius: 4.0.into(),
+            radius: BUTTON_RADIUS.into(),
         },
         ..button::Style::default()
     };
@@ -195,7 +221,7 @@ pub fn tab_close(active: bool, lit: bool) -> impl Fn(&Theme, button::Status) -> 
             } else {
                 weak_color(theme)
             },
-            border: Border::default().rounded(4),
+            border: Border::default().rounded(BUTTON_RADIUS),
             ..button::Style::default()
         }
     }
@@ -232,7 +258,7 @@ pub fn flat(theme: &Theme, status: button::Status) -> button::Style {
     let base = button::Style {
         background: None,
         text_color: palette.background.base.text,
-        border: Border::default().rounded(4),
+        border: Border::default().rounded(BUTTON_RADIUS),
         ..button::Style::default()
     };
     match status {
@@ -469,7 +495,7 @@ fn notice_outline(theme: &Theme) -> Border {
     Border {
         color: super::anim::mix(base.color, base.text, 0.55),
         width: 1.0,
-        radius: 4.0.into(),
+        radius: BUTTON_RADIUS.into(),
     }
 }
 
@@ -622,7 +648,7 @@ pub fn caution_box(theme: &Theme) -> container::Style {
 
 /// Orange "do it anyway" button.
 pub fn caution_button(theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::primary(theme, status);
+    let base = primary(theme, status);
     let color = match status {
         button::Status::Hovered | button::Status::Pressed => {
             super::anim::mix(caution_color(), Color::BLACK, 0.15)
@@ -764,6 +790,33 @@ mod tests {
         match background {
             Some(Background::Color(color)) => color,
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// They are next to each other, and a toggle changes from one to another.
+    #[test]
+    fn buttons_have_the_same_corners() {
+        let theme = Theme::Light;
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ] {
+            for (name, style) in [
+                ("primary", primary(&theme, status)),
+                ("secondary", secondary(&theme, status)),
+                ("danger", danger(&theme, status)),
+                ("success", success(&theme, status)),
+                ("caution", caution_button(&theme, status)),
+                ("notice", notice_button(&theme, status)),
+                ("flat", flat(&theme, status)),
+                ("toggle on", toggle(true)(&theme, status)),
+                ("toggle off", toggle(false)(&theme, status)),
+            ] {
+                let radius = style.border.radius;
+                assert_eq!(radius, BUTTON_RADIUS.into(), "{name}, {status:?}");
+            }
         }
     }
 

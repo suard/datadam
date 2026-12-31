@@ -65,7 +65,9 @@ pub fn strip(app: &App) -> Element<'_, Message> {
 fn notice(app: &App) -> Option<(Element<'_, Message>, Option<&Release>)> {
     let updater = &app.updates.updater;
     let primary = |label, message: Option<UpdateMessage>| {
-        button(label).on_press_maybe(message.map(Message::Update))
+        button(label)
+            .style(style::primary)
+            .on_press_maybe(message.map(Message::Update))
     };
     let other = |label, message| button(label).style(style::notice_button).on_press(message);
     let whats_new = || other("What's new", Message::Update(UpdateMessage::ToggleNotes));

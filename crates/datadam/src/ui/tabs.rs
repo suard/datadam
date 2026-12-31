@@ -47,6 +47,7 @@ pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
                 let label = text(format!("New {} connection", kind.label()));
                 let label = row![driver_icon(kind), label].spacing(8);
                 button(label.align_y(Alignment::Center))
+                    .style(style::primary)
                     .on_press(Message::Do(Action::NewConnection(kind)))
                     .into()
             }))
@@ -107,7 +108,7 @@ fn copy_button<'a>(
         t == target && app.motion.now.saturating_duration_since(at).as_millis() < 1500
     });
     let (label, style): (&str, fn(&iced::Theme, button::Status) -> button::Style) = if just {
-        ("✔ Copied", button::success)
+        ("✔ Copied", style::success)
     } else {
         (label, style::secondary)
     };
@@ -150,10 +151,12 @@ fn transaction_controls<'a>(id: TabId, t: &'a SqlTab, motion: Motion) -> Element
         let rollback = busy_label(t.ending == Some(false), "Rollback", "Rolling back…", motion);
         return row![
             count,
-            button(commit).on_press_maybe((!busy).then_some(Message::EndTransaction {
-                tab: id,
-                commit: true
-            })),
+            button(commit)
+                .style(style::primary)
+                .on_press_maybe((!busy).then_some(Message::EndTransaction {
+                    tab: id,
+                    commit: true
+                })),
             button(rollback)
                 .style(style::secondary)
                 .on_press_maybe((!busy).then_some(Message::EndTransaction {
@@ -208,12 +211,12 @@ fn sql_tab<'a>(
 
     let mut toolbar = row![
         tooltip(
-            button(busy_label(busy, "▶ Run", "Running…", motion)).on_press_maybe(
-                (!running).then_some(Message::Run {
+            button(busy_label(busy, "▶ Run", "Running…", motion))
+                .style(style::primary)
+                .on_press_maybe((!running).then_some(Message::Run {
                     tab: id,
                     script: false
-                })
-            ),
+                })),
             tip("Selection or statement under the cursor (Ctrl+Enter)"),
             tooltip::Position::Bottom,
         ),
@@ -564,6 +567,7 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
             mark(unapplied.limit, "not applied yet"),
         ),
         button(busy_label(loading, "⟳ Refresh", "Loading…", app.motion))
+            .style(style::primary)
             .on_press_maybe((!busy).then_some(reload)),
     ]
     .spacing(8)

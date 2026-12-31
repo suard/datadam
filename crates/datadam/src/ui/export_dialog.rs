@@ -279,7 +279,9 @@ impl ExportDialog {
         let empty = block.is_empty();
         let buttons = row![
             space().width(Fill),
-            button("Copy").on_press_maybe((!empty).then_some(ExportMessage::Copy)),
+            button("Copy")
+                .style(style::primary)
+                .on_press_maybe((!empty).then_some(ExportMessage::Copy)),
             button("Save…")
                 .style(style::secondary)
                 .on_press_maybe((!empty).then_some(ExportMessage::Save)),
