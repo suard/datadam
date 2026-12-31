@@ -15,10 +15,10 @@ use datadam_core::testing::{FakeConnector, FakeDatabase, script};
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::text_editor;
-use iced::{Event, Task};
+use iced::{Event, Point, Rectangle, Task, mouse};
 
 mod window;
-use window::{Window, answers, app_with};
+use window::{Window, answers, app_with, wait_for};
 
 fn column(name: &str, column_type: &str) -> ColumnInfo {
     ColumnInfo {
@@ -551,4 +551,207 @@ fn enter_is_a_new_line_where_there_were_some() {
         assert!(matches!(editor(&window.app).status, Status::Ready));
         assert!(set(&window.app) == [("name".into(), EditValue::Text(format!("\n{value}")))]);
     }
+}
+
+/// A window with the dialog for a row of this many columns of text, with "value 7" in
+/// the column "c7".
+fn wide_row(columns: usize, column_type: &str) -> Window {
+    let infos: Vec<_> = (0..columns)
+        .map(|i| column(&format!("c{i}"), column_type))
+        .collect();
+    let cells = (0..columns).map(|i| text(&format!("value {i}"))).collect();
+    window_of(Dialect::MySql, &infos, cells)
+}
+
+/// Until nothing follows from what happened any more.
+fn settle(window: &mut Window) {
+    window.redraw();
+    while !window.tasks.is_empty() {
+        let tasks = std::mem::take(&mut window.tasks);
+        wait_for(window.finish(Task::batch(tasks)));
+        window.redraw();
+    }
+}
+
+/// Turns the wheel over the names of the fields: an editor would scroll itself.
+fn wheel(window: &mut Window, y: f32) {
+    window.move_to(Point::new(400.0, 400.0));
+    let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -y };
+    window.send(vec![Event::Mouse(mouse::Event::WheelScrolled { delta })]);
+    settle(window);
+}
+
+#[test]
+fn the_dialog_draws_the_same_for_any_number_of_columns() {
+    for column_type in ["varchar(9)", "text"] {
+        let drawn = |columns: usize| {
+            let mut window = wide_row(columns, column_type);
+            settle(&mut window);
+            assert!(!loads(&window));
+            [0.0, 1_000.0, 1.0e6].map(|y| {
+                wheel(&mut window, y);
+                window.texts().len()
+            })
+        };
+        assert_eq!(drawn(100), drawn(1_000), "{column_type}");
+    }
+}
+
+/// Every field between the first and the last one in view is there, also right after
+/// the list was scrolled.
+#[test]
+fn no_field_is_missing_while_scrolling() {
+    for column_type in [
+        "varchar(9)",
+        "text",
+        "enum('one','two','three','four','five')",
+    ] {
+        let mut window = wide_row(200, column_type);
+        settle(&mut window);
+        let mut last = 0;
+        for y in [0.0, 30.0, 300.0, 2_000.0, -700.0, 1.0e6, -90.0, -1.0e6] {
+            wheel(&mut window, y);
+            let mut seen: Vec<(usize, Rectangle)> = (0..200)
+                .filter_map(|i| Some((i, window.visible(&format!("c{i}"))?)))
+                .collect();
+            seen.sort_by_key(|(i, _)| *i);
+            assert!(seen.len() >= 3, "{column_type} {y}: {seen:?}");
+            for pair in seen.windows(2) {
+                let [(a, above), (b, below)] = pair else {
+                    unreachable!()
+                };
+                assert_eq!(a + 1, *b, "{column_type} {y}");
+                let step = below.y - above.y;
+                assert!((20.0..160.0).contains(&step), "{column_type} {y}: {step}");
+            }
+            // They reach from the top of the list to its end.
+            let line = window.visible("No changes yet").expect("the line below").y;
+            let (top, bottom) = (seen[0].1.y, seen.last().unwrap().1.y);
+            assert!(
+                top < 330.0 && line - bottom < 160.0,
+                "{column_type} {y}: {seen:?}"
+            );
+            last = seen.last().unwrap().0;
+        }
+        assert!(last < 20, "back at the start");
+    }
+}
+
+#[test]
+fn a_field_far_down_can_be_changed_and_saved() {
+    for column_type in ["varchar(9)", "text"] {
+        let mut window = wide_row(1_000, column_type);
+        settle(&mut window);
+        wheel(&mut window, 1.0e6);
+        let label = window.visible("c999").expect("the last field");
+        window.click_at(label.center() + iced::Vector::new(250.0, 8.0));
+        window.key(Named::End);
+        window.send(iced_test::simulator::typewrite("x").collect());
+        let far = ("c999".to_string(), EditValue::Text("value 999x".into()));
+        assert_eq!(set(&window.app), std::slice::from_ref(&far));
+        // It keeps the focus and what was typed while others are in view.
+        wheel(&mut window, -1.0e6);
+        assert!(window.visible("c0").is_some() && window.visible("c999").is_none());
+        window.send(iced_test::simulator::typewrite("y").collect());
+        let far = (far.0, EditValue::Text("value 999xy".into()));
+        assert_eq!(set(&window.app), [far]);
+    }
+}
+
+/// The copy of a row has all of its values, whatever was in view.
+#[test]
+fn a_duplicate_has_the_fields_that_were_never_in_view() {
+    let columns: Vec<_> = (0..300).map(|i| column(&format!("c{i}"), "text")).collect();
+    let value = |i: usize| match i {
+        // One that goes in piece by piece, and one with other line ends.
+        150 => LINE.repeat(30_000),
+        151 => "a\r\nb\rc".into(),
+        _ => format!("value {i}\n").repeat(5),
+    };
+    let mut app = app_with(datadam_core::testing::ports());
+    let mode = Mode::Insert {
+        from: Some(key("7")),
+    };
+    let editor_of = RowEditor::new(
+        1,
+        "shop".into(),
+        "orders".into(),
+        Dialect::MySql,
+        &columns,
+        mode,
+    );
+    app.row_editor = Some(editor_of);
+    let mut window = Window::new(app, (1280.0, 800.0));
+    window.tell(fetched(0, (0..300).map(|i| text(&value(i))).collect()));
+    assert!(loads(&window));
+    settle(&mut window);
+    window.fill_up();
+    assert!(!loads(&window), "it does not stay so");
+    let Some(RowEdit::Insert { values, .. }) = editor(&window.app).edit() else {
+        panic!("expected an insert")
+    };
+    assert_eq!(values.len(), 300);
+    for (i, (name, is)) in values.into_iter().enumerate() {
+        assert_eq!(name, format!("c{i}"));
+        assert!(is == EditValue::Text(value(i)), "{name}");
+    }
+}
+
+/// Many large values that are not in view follow in turn.
+#[test]
+fn large_values_out_of_view_do_not_keep_the_dialog_loading() {
+    let columns: Vec<_> = (0..60).map(|i| column(&format!("c{i}"), "text")).collect();
+    let large = LINE.repeat(20_000);
+    let cells = vec![text(&large); 60];
+    let mut window = window_of(Dialect::MySql, &columns, cells);
+    assert!(loads(&window));
+    window.fill_up();
+    assert!(!loads(&window) && editor(&window.app).edit().is_none());
+    wheel(&mut window, 3_000.0);
+    window.fill_up();
+    let change = text_editor::Action::Edit(text_editor::Edit::Insert('x'));
+    window.tell(Message::RowEditor(RowEditorMessage::Editor(59, change)));
+    let last = ("c59".into(), EditValue::Text(format!("x{large}")));
+    assert!(set(&window.app) == [last]);
+}
+
+/// iced lays out all of a text, also what has to be scrolled to.
+#[test]
+fn the_sql_of_a_copy_of_a_wide_row_is_cut_on_the_screen_only() {
+    let shown = |count: usize| {
+        let columns: Vec<_> = (0..count)
+            .map(|i| column(&format!("c{i}"), "varchar(9)"))
+            .collect();
+        let mode = Mode::Insert {
+            from: Some(key("7")),
+        };
+        let (database, table) = ("shop".into(), "orders".into());
+        let mut app = app_with(datadam_core::testing::ports());
+        app.row_editor = Some(RowEditor::new(
+            1,
+            database,
+            table,
+            Dialect::MySql,
+            &columns,
+            mode,
+        ));
+        let mut window = Window::new(app, (1280.0, 800.0));
+        window.tell(fetched(0, vec![text("value"); count]));
+        let Some(RowEdit::Insert { values, .. }) = editor(&window.app).edit() else {
+            panic!("expected an insert")
+        };
+        assert_eq!(values.len(), count);
+        let sql = editor(&window.app).preview().expect("the SQL").to_string();
+        let texts = window.texts().into_iter();
+        let shown = texts
+            .filter(|t| t.starts_with("INSERT"))
+            .collect::<Vec<_>>();
+        (sql, shown.concat())
+    };
+    let (sql, on_screen) = shown(100);
+    assert_eq!(on_screen, sql);
+    let (sql, on_screen) = shown(3_000);
+    let start = on_screen.split('…').next().unwrap();
+    assert!(sql.starts_with(start) && (4_000..10_000).contains(&start.len()));
+    assert!(on_screen.ends_with(" characters)"), "{on_screen}");
 }

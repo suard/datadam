@@ -1,6 +1,7 @@
 //! The value of one column in the row editor. It keeps what the SQL there shows of it,
 //! and whether it changed, without going through all of a large value.
 
+use std::cell::Cell;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -23,10 +24,22 @@ const SHOWN: usize = 200;
 /// that takes 3 ms, at 8 kB 5 to 6.
 pub(super) const ONE_LINE: usize = 4 * 1024;
 
+/// The most bytes that are counted when a row arrives, over all fields.
+const COUNTED: usize = 4 * 1024 * 1024;
+
 pub(super) struct Field {
-    /// Single-line value, or `None` when the multi-line editor holds it.
+    /// Single-line value, or `None` for a field with the multi-line editor.
     pub(super) line: Option<String>,
+    /// `None` until the field comes into view: to make and lay out one for each of
+    /// 1,000 columns takes long.
     pub(super) editor: Option<Content>,
+    /// The value that goes into the editor, which is also what Save writes as long
+    /// as nobody edited it.
+    pub(super) value: Arc<String>,
+    /// The value is large: it goes in, piece by piece, also out of view.
+    pub(super) large: bool,
+    /// The editor was laid out.
+    pub(super) laid_out: Cell<bool>,
     /// What is not in the editor yet. Until it is, the field keeps its value.
     pub(super) fill: Option<Filling>,
     /// The editor holds a value of one line, only because it is long. No line break
@@ -49,7 +62,10 @@ impl Field {
     pub(super) fn blank(long_text: bool) -> Self {
         Self {
             line: (!long_text).then(String::new),
-            editor: long_text.then(Content::new),
+            editor: None,
+            value: Arc::default(),
+            large: false,
+            laid_out: Cell::new(false),
             fill: None,
             one_line: false,
             null: false,
@@ -61,24 +77,40 @@ impl Field {
         }
     }
 
-    /// Fills a field of a new dialog with the loaded value. What does not fit in the
-    /// `room` follows later.
-    pub(super) fn load(&mut self, spec: &FieldSpec, value: Arc<String>, room: &mut Room) {
+    /// Fills a field of a new dialog with the loaded value. `counted` is how many bytes
+    /// of the values were counted by now.
+    pub(super) fn load(&mut self, spec: &FieldSpec, value: Arc<String>, counted: &mut usize) {
         let breaks = value.contains('\n');
         if !spec.writable() {
             // Only shown, and never with an editor.
-            (self.line, self.editor) = (Some(String::new()), None);
+            self.line = Some(String::new());
             self.shown = shortened(value.chars().take(SHOWN).collect(), value.chars().count());
         } else if spec.long_text || breaks || value.len() > ONE_LINE {
-            let (content, fill) = fill::filled_within(value.clone(), room);
-            let there = fill.as_ref().map_or(&**value, Filling::done);
-            self.chars = there.chars().count();
             self.one_line = !spec.long_text && !value.contains(['\n', '\r']);
-            (self.line, self.editor) = (None, Some(content));
-            self.fill = fill;
+            self.line = None;
+            self.large = value.len() > PER_UPDATE || *counted + value.len() > COUNTED;
+            if !self.large {
+                *counted += value.len();
+                self.chars = value.chars().count();
+            }
+            self.value = value;
         } else {
-            (self.line, self.editor) = (Some(value.to_string()), None);
+            self.line = Some(value.to_string());
         }
+    }
+
+    /// It has the multi-line editor, or gets it once it is in view.
+    pub(super) fn has_editor(&self) -> bool {
+        self.line.is_none()
+    }
+
+    /// Makes the editor. What does not fit in the `room` follows later.
+    pub(super) fn make_editor(&mut self, room: &mut Room) {
+        let (content, fill) = fill::filled_within(self.value.clone(), room);
+        let there = fill.as_ref().map_or(&**self.value, Filling::done);
+        self.chars = there.chars().count();
+        (self.editor, self.fill, self.large) = (Some(content), fill, false);
+        self.laid_out.set(false);
     }
 
     /// What an action does here. `None`: nothing.
@@ -102,8 +134,8 @@ impl Field {
     pub(super) fn text(&self) -> String {
         match (&self.line, &self.editor) {
             (Some(s), _) => s.clone(),
-            (None, Some(e)) => e.text(),
-            (None, None) => String::new(),
+            (None, Some(e)) if self.edited => e.text(),
+            (None, _) => self.value.to_string(),
         }
     }
 
@@ -155,6 +187,7 @@ impl Field {
                 history.old
             };
             self.chars = chars_in(content, 0..=content.line_count());
+            self.laid_out.set(self.laid_out.get() && old.is_none());
             return old;
         }
         // Counts only the lines that can change, and one at each side.
@@ -195,7 +228,7 @@ impl Field {
         let start = match (&self.line, &self.editor) {
             (Some(line), _) => line.chars().take(SHOWN).collect(),
             (None, Some(content)) => first_chars(content, SHOWN),
-            (None, None) => String::new(),
+            (None, None) => self.value.chars().take(SHOWN).collect(),
         };
         self.shown = shortened(start, self.chars);
     }
@@ -209,14 +242,14 @@ impl Field {
         }
         match (&self.line, &self.editor) {
             (Some(line), _) => *line != **original,
-            (None, Some(_)) if !self.edited => false,
+            (None, _) if !self.edited => false,
             // To compare a large one takes long. Writing the same does no harm.
             (None, Some(_)) if original.len() > PER_UPDATE => true,
             // Only what is as long is worth the copy.
             (None, Some(content)) => {
                 self.chars != original.chars().count() || content.text() != **original
             }
-            (None, None) => !original.is_empty(),
+            (None, None) => false,
         }
     }
 }

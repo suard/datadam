@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 
-use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::widget::operation::Focusable;
+use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget};
 use iced::advanced::{layout, mouse, overlay, renderer};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
@@ -24,7 +25,7 @@ pub fn columns<'a, Message: 'a>(
     width: f32,
     items: impl IntoIterator<Item = Item<'a, Message>>,
 ) -> Element<'a, Message> {
-    in_view(Axis::Across, width, items)
+    Element::new(in_view(Axis::Across, width, items))
 }
 
 /// Items below each other, in a list that is `height` high.
@@ -32,17 +33,49 @@ pub fn lines<'a, Message: 'a>(
     height: f32,
     items: impl IntoIterator<Item = Item<'a, Message>>,
 ) -> Element<'a, Message> {
-    in_view(Axis::Down, height, items)
+    Element::new(in_view(Axis::Down, height, items))
+}
+
+/// What a list below each other knows of items whose height is only known once they
+/// were laid out. Their keys count from 0.
+pub struct Measured<'a, Message> {
+    pub count: usize,
+    /// Between two items.
+    pub spacing: f32,
+    /// How high an item is, or about how high when it was never laid out.
+    pub height: Box<dyn Fn(usize) -> f32 + 'a>,
+    /// An item was laid out, and is this high.
+    pub on_layout: Box<dyn Fn(usize, f32) + 'a>,
+    /// The last item that had the focus. Another one that gets it is told, so that
+    /// it can stay in the list: without its widgets the focus is gone.
+    pub focused: Option<usize>,
+    pub on_focus: Box<dyn Fn(usize) -> Message + 'a>,
+}
+
+/// Items below each other, each where the ones before it end.
+pub fn measured<'a, Message: 'a>(
+    list: Measured<'a, Message>,
+    items: impl IntoIterator<Item = (usize, Element<'a, Message>)>,
+) -> Element<'a, Message> {
+    let items = items.into_iter().map(|(i, content)| Item {
+        key: i as u64,
+        at: 0.0,
+        content,
+    });
+    let mut items = in_view(Axis::Down, 0.0, items);
+    items.measured = Some(list);
+    Element::new(items)
 }
 
 fn in_view<'a, Message: 'a>(
     axis: Axis,
     length: f32,
     items: impl IntoIterator<Item = Item<'a, Message>>,
-) -> Element<'a, Message> {
+) -> InView<'a, Message> {
     let mut list = InView {
         axis,
         length,
+        measured: None,
         keys: Vec::new(),
         places: Vec::new(),
         contents: Vec::new(),
@@ -52,7 +85,7 @@ fn in_view<'a, Message: 'a>(
         list.places.push(item.at);
         list.contents.push(item.content);
     }
-    Element::new(list)
+    list
 }
 
 #[derive(Clone, Copy)]
@@ -65,9 +98,79 @@ struct InView<'a, Message> {
     axis: Axis,
     /// That of the whole list.
     length: f32,
+    /// Instead of the `length` and the `places`.
+    measured: Option<Measured<'a, Message>>,
     keys: Vec<u64>,
     places: Vec<f32>,
     contents: Vec<Element<'a, Message>>,
+}
+
+impl<Message> InView<'_, Message> {
+    /// Lays out each item where the ones before it end.
+    fn layout_measured(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let Some(list) = &self.measured else {
+            return layout::Node::default();
+        };
+        let mut size = Size::ZERO;
+        let mut nodes = Vec::new();
+        let items = self.contents.iter_mut().zip(&mut tree.children);
+        let mut items = self.keys.iter().zip(items).peekable();
+        for i in 0..list.count {
+            if i > 0 {
+                size.height += list.spacing;
+            }
+            if let Some((_, (content, tree))) = items.next_if(|(key, _)| **key == i as u64) {
+                let node = content.as_widget_mut().layout(tree, renderer, limits);
+                (list.on_layout)(i, node.size().height);
+                size.width = size.width.max(node.size().width);
+                nodes.push(node.move_to(Point::new(0.0, size.height)));
+            }
+            size.height += (list.height)(i);
+        }
+        layout::Node::with_children(size, nodes)
+    }
+
+    /// Tells which item has the focus, when it is another one.
+    fn tell_focus(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Some(list) = &self.measured else { return };
+        let items = self.contents.iter_mut().zip(&mut tree.children);
+        for ((key, (content, tree)), layout) in self.keys.iter().zip(items).zip(layout.children()) {
+            let mut focus = HasFocus(false);
+            content
+                .as_widget_mut()
+                .operate(tree, layout, renderer, &mut focus);
+            if focus.0 {
+                if list.focused != Some(*key as usize) {
+                    shell.publish((list.on_focus)(*key as usize));
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Whether one of the widgets has the focus.
+struct HasFocus(bool);
+
+impl Operation for HasFocus {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        self.0 |= state.is_focused();
+    }
 }
 
 /// The key of each child of the tree.
@@ -116,6 +219,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for InView<'_, Messag
             Axis::Down => Size::new(room.width, f32::INFINITY),
         };
         let limits = layout::Limits::new(Size::ZERO, room);
+        if self.measured.is_some() {
+            return self.layout_measured(tree, renderer, &limits);
+        }
         let mut size = match self.axis {
             Axis::Across => Size::new(self.length, 0.0),
             Axis::Down => Size::new(0.0, self.length),
@@ -174,6 +280,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for InView<'_, Messag
             content.as_widget_mut().update(
                 tree, event, layout, cursor, renderer, clipboard, shell, viewport,
             );
+        }
+        if matches!(
+            event,
+            Event::Mouse(_) | Event::Touch(_) | Event::Keyboard(_)
+        ) {
+            self.tell_focus(tree, layout, renderer, shell);
         }
     }
 

@@ -17,10 +17,13 @@ use iced::{Alignment, Element, Fill, Length};
 use crate::ui::anim::{self, Motion};
 use crate::ui::date_picker::{self, DatePicker, PickerMessage};
 use crate::ui::fill::{AT_ONCE, Fill as Filling, Room, filling};
+use crate::ui::format::cut;
+use crate::ui::in_view;
 use crate::ui::navigator::tip;
 use crate::ui::place::{self, Named};
 use crate::ui::row_field::Field;
 use crate::ui::style;
+use crate::ui::text_width::text_width;
 use crate::worker::TabId;
 use datadam_core::domain::{Cell, ColumnInfo, Dialect, EditValue, RowEdit, RowKey};
 use datadam_core::usecase::rows::{FieldInput, build_edit};
@@ -28,7 +31,7 @@ use datadam_core::usecase::rows::{FieldInput, build_edit};
 pub use datadam_core::usecase::rows::{FieldSpec, InputKind, Mode};
 
 /// How much of `text` the next frame lays out at most: what is in view.
-fn in_view(text: &str) -> usize {
+fn first_laid_out(text: &str) -> usize {
     const LINES: usize = 8;
     let start = &text.as_bytes()[..text.len().min(AT_ONCE)];
     let mut ends = start.iter().enumerate().filter(|(_, b)| **b == b'\n');
@@ -55,6 +58,13 @@ pub struct RowEditor {
     dialect: Dialect,
     specs: Vec<FieldSpec>,
     fields: Vec<Field>,
+    /// How high each field is. Only those that were in view were laid out: for the
+    /// others it is about right, and not too much.
+    heights: Vec<std::cell::Cell<f32>>,
+    /// How far the list of fields is scrolled.
+    scrolled: f32,
+    /// The last field that had the focus. It stays in the list when it is not in view.
+    focused: Option<usize>,
     pub status: Status,
     /// The answer with the row is there.
     fetched: bool,
@@ -76,6 +86,10 @@ pub struct RowEditor {
 
 #[derive(Debug, Clone)]
 pub enum RowEditorMessage {
+    /// The list of fields is now at this height.
+    Scrolled(f32),
+    /// This field has the focus.
+    Focused(usize),
     Line(usize, String),
     Editor(usize, Action),
     /// More of the text with this id can go into a field.
@@ -108,12 +122,23 @@ const DIALOG_MAX_HEIGHT: f32 = 640.0;
 const FIELDS_FIT: f32 = 360.0;
 /// What is above and below the fields when everything is shown.
 const AROUND_FIELDS: f32 = 370.0;
+/// The most that is in view of the fields, in a dialog of the greatest height.
+const FIELDS_MOST: f32 = 480.0;
+/// How much of the fields above and below what is in view is there too.
+const BEYOND: f32 = 60.0;
+const SPACING: f32 = 10.0;
+/// The most large values that go into their fields at the same time.
+const AT_A_TIME: usize = 8;
 const PADDING: f32 = 16.0;
 const PREVIEW_MAX_HEIGHT: f32 = 90.0;
+/// The most characters of the SQL of a new row that are shown: all of them are laid out.
+const PREVIEW_MOST: usize = 4_000;
 /// Rough height of one field: name and type next to an input, or a
 /// multi-line editor.
 const FIELD_HEIGHT: f32 = 42.0;
 const EDITOR_FIELD_HEIGHT: f32 = 110.0;
+/// Of a text, for each point of its size.
+const LINE_HEIGHT: f32 = 1.3;
 
 impl RowEditor {
     /// The dialog for a table with these `columns`, in the connection's
@@ -144,6 +169,7 @@ impl RowEditor {
     ) -> Self {
         let loading = matches!(mode, Mode::Edit(_) | Mode::Insert { from: Some(_) });
         let fields = specs.iter().map(|s| Field::blank(s.long_text)).collect();
+        let heights = specs.iter().map(|_| Default::default()).collect();
         let mut editor = Self {
             number: 0,
             tab,
@@ -153,6 +179,9 @@ impl RowEditor {
             dialect,
             specs,
             fields,
+            heights,
+            scrolled: 0.0,
+            focused: None,
             status: if loading {
                 Status::Loading
             } else {
@@ -167,6 +196,10 @@ impl RowEditor {
             picker: None,
             picker_opened: None,
         };
+        editor.guess_heights();
+        if !loading {
+            editor.make_editors();
+        }
         editor.make_preview();
         editor
     }
@@ -207,7 +240,7 @@ impl RowEditor {
         self.fetched = true;
         self.status = Status::Loading;
         let duplicate = matches!(self.mode, Mode::Insert { .. });
-        let mut room = Room::at_once();
+        let mut counted = 0;
         for ((field, spec), cell) in self.fields.iter_mut().zip(&mut self.specs).zip(cells) {
             // A PostgreSQL domain over `bytea` has a name of its own, so there
             // the value decides too. Its label must never be written back.
@@ -228,7 +261,7 @@ impl RowEditor {
                 continue;
             }
             field.null = original.is_none();
-            field.load(spec, original.clone().unwrap_or_default(), &mut room);
+            field.load(spec, original.clone().unwrap_or_default(), &mut counted);
             if !duplicate {
                 field.original = original;
             }
@@ -237,10 +270,81 @@ impl RowEditor {
         for i in 0..self.fields.len() {
             self.work_out(i);
         }
+        self.guess_heights();
+        self.make_editors();
         self.finish_loading();
     }
 
+    /// For the fields that are not laid out yet.
+    fn guess_heights(&self) {
+        let letter = text_width("x", style::size::SMALL, style::MONO);
+        let fields = self.specs.iter().zip(&self.fields).zip(&self.heights);
+        for ((spec, field), height) in fields {
+            // The type goes on over several lines when it is long.
+            let letters = spec.column_type.chars().count() as f32;
+            let lines = (letters / (LABEL_WIDTH / letter).floor()).ceil().max(1.0);
+            let label = (style::size::BODY + lines * style::size::SMALL) * LINE_HEIGHT;
+            height.set(if field.has_editor() {
+                label.max(EDITOR_FIELD_HEIGHT)
+            } else {
+                label
+            });
+        }
+    }
+
+    /// The fields that are in view or about to be, in order. The one with the focus
+    /// is there too, and those that text goes into: that needs their layout.
+    fn built(&self) -> Vec<usize> {
+        let all: f32 = self.heights.iter().map(|h| h.get() + SPACING).sum();
+        // More can have fitted when it was scrolled.
+        let from = self.scrolled.min(all - FIELDS_MOST).max(0.0);
+        let seen = from - BEYOND..from + FIELDS_MOST + BEYOND;
+        let mut end = 0.0;
+        let mut built = Vec::new();
+        for (i, (field, height)) in self.fields.iter().zip(&self.heights).enumerate() {
+            let start = end;
+            end += height.get() + SPACING;
+            let in_view = end > seen.start && start < seen.end;
+            if in_view || self.focused == Some(i) || field.fill.is_some() {
+                built.push(i);
+            }
+        }
+        built
+    }
+
+    /// Makes the editors of the fields that are in view now.
+    fn make_editors(&mut self) {
+        let mut room = Room::at_once();
+        for i in self.built() {
+            self.make_editor(i, &mut room);
+        }
+    }
+
+    fn make_editor(&mut self, i: usize, room: &mut Room) {
+        let field = &mut self.fields[i];
+        if field.has_editor() && field.editor.is_none() {
+            let large = field.large;
+            field.make_editor(room);
+            if large {
+                self.work_out(i);
+            }
+        }
+    }
+
+    /// The next large values go in when the ones before them are there.
+    fn start_large_ones(&mut self) {
+        let large = self.fields.iter().enumerate().filter(|(_, f)| f.large);
+        let next: Vec<_> = large.map(|(i, _)| i).take(AT_A_TIME).collect();
+        let mut room = Room::at_once();
+        for i in next {
+            self.make_editor(i, &mut room);
+        }
+    }
+
     fn finish_loading(&mut self) {
+        if self.next_fill().is_none() {
+            self.start_large_ones();
+        }
         if self.next_fill().is_none() {
             if matches!(self.status, Status::Loading) {
                 self.status = Status::Ready;
@@ -263,17 +367,15 @@ impl RowEditor {
         if next != i || fill.id() != id {
             return;
         }
-        // It was laid out, and then so were the others: they are in one list.
-        let laid_out = fill.waits();
         let mut room = Room::per_update();
         let mut seen = 0;
         for i in i..self.fields.len() {
             let field = &mut self.fields[i];
             let Some(fill) = &field.fill else { continue };
-            if fill.waits() && !laid_out {
-                break;
+            if next != i && fill.waits() && !field.laid_out.get() {
+                continue;
             }
-            seen += in_view(fill.rest());
+            seen += first_laid_out(fill.rest());
             if next != i && (seen > AT_ONCE || room.is_used()) {
                 break;
             }
@@ -288,7 +390,7 @@ impl RowEditor {
     /// After a change of field `i`.
     fn work_out(&mut self, i: usize) {
         let field = &mut self.fields[i];
-        if field.fill.is_none() && self.specs[i].writable() {
+        if field.fill.is_none() && !field.large && self.specs[i].writable() {
             field.show();
             field.changed = field.is_changed();
         }
@@ -300,9 +402,11 @@ impl RowEditor {
         self.make_preview();
     }
 
-    /// Text is still going into a field.
+    /// Text that is not in its field yet has to be, before it can be saved. The
+    /// value of a field that only came into view is known.
     fn is_filling(&self) -> bool {
-        self.next_fill().is_some()
+        let mut fields = self.fields.iter();
+        fields.any(|f| f.fill.is_some() && f.edited)
     }
 
     fn fail_load(&mut self, e: String, now: Instant) {
@@ -325,7 +429,7 @@ impl RowEditor {
     /// keeps the text field.
     pub fn checkbox(&self, i: usize) -> Option<bool> {
         let (spec, f) = (self.specs.get(i)?, self.fields.get(i)?);
-        if spec.input != InputKind::Bool || !spec.writable() || f.editor.is_some() {
+        if spec.input != InputKind::Bool || !spec.writable() || f.has_editor() {
             return None;
         }
         match f.line.as_deref()? {
@@ -350,7 +454,7 @@ impl RowEditor {
     /// The popup kind for a field that gets one.
     fn picker_kind(&self, i: usize) -> Option<date_picker::Kind> {
         let spec = self.specs.get(i)?;
-        if !spec.writable() || self.fields.get(i)?.editor.is_some() {
+        if !spec.writable() || self.fields.get(i)?.has_editor() {
             return None;
         }
         match spec.input {
@@ -429,6 +533,14 @@ impl RowEditor {
 
     pub fn update(&mut self, message: RowEditorMessage) -> RowEditorAction {
         match message {
+            RowEditorMessage::Scrolled(y) => {
+                self.scrolled = y;
+                self.make_editors();
+            }
+            RowEditorMessage::Focused(i) => {
+                self.focused = Some(i);
+                self.make_editors();
+            }
             // What is in a field while it loads stays. Only its editor may scroll.
             RowEditorMessage::Line(i, _)
             | RowEditorMessage::Null(i, _)
@@ -573,11 +685,11 @@ impl RowEditor {
             "",
             room,
         );
-        let busy = matches!(self.status, Status::Loading | Status::Saving) || self.is_filling();
+        let busy =
+            matches!(self.status, Status::Loading | Status::Saving) || self.next_fill().is_some();
 
         // In a small window the buttons have to stay in view.
         let fit = FIELDS_FIT.min(window - AROUND_FIELDS);
-        let filling = self.next_fill().map(|(i, _)| i);
         let body: Element<'_, RowEditorMessage> = match &self.status {
             // The fields are there while large values go in: that needs a frame.
             Status::Loading if !self.fetched => {
@@ -589,17 +701,16 @@ impl RowEditor {
             Status::LoadFailed(_) => space().height(0).into(),
             // When the fields don't fit, the list takes the room the title,
             // preview and buttons leave; otherwise it is as tall as it is.
-            _ => scrollable(
-                column((0..self.specs.len()).map(|i| self.field_view(i, filling == Some(i))))
-                    .spacing(10)
-                    .padding(iced::Padding::ZERO.right(14)),
-            )
-            .height(if self.fields_height() > fit {
-                Length::Fill
-            } else {
-                Length::Shrink
-            })
-            .into(),
+            _ => {
+                scrollable(container(self.fields_in_view()).padding(iced::Padding::ZERO.right(14)))
+                    .on_scroll(|viewport| RowEditorMessage::Scrolled(viewport.absolute_offset().y))
+                    .height(if self.fields_height() > fit {
+                        Length::Fill
+                    } else {
+                        Length::Shrink
+                    })
+                    .into()
+            }
         };
 
         let shake = motion.shake(self.failed_at, 500);
@@ -630,10 +741,15 @@ impl RowEditor {
         };
         let preview: Element<'_, RowEditorMessage> = match sql {
             Some(sql) => container(scrollable(
-                text(sql)
-                    .font(style::MONO)
-                    .size(style::size::SMALL)
-                    .style(style::weak_text),
+                // That of an existing row has only what was changed, and its whole key.
+                text(if self.adding() {
+                    cut(sql, PREVIEW_MOST)
+                } else {
+                    sql.into()
+                })
+                .font(style::MONO)
+                .size(style::size::SMALL)
+                .style(style::weak_text),
             ))
             .width(Fill)
             .max_height(PREVIEW_MAX_HEIGHT)
@@ -707,14 +823,32 @@ impl RowEditor {
             .fields
             .iter()
             .map(|f| {
-                if f.editor.is_some() {
+                if f.has_editor() {
                     EDITOR_FIELD_HEIGHT
                 } else {
                     FIELD_HEIGHT
                 }
             })
             .sum();
-        fields + 10.0 * self.fields.len().saturating_sub(1) as f32
+        fields + SPACING * self.fields.len().saturating_sub(1) as f32
+    }
+
+    fn fields_in_view(&self) -> Element<'_, RowEditorMessage> {
+        let filling = self.next_fill().map(|(i, _)| i);
+        let list = in_view::Measured {
+            count: self.fields.len(),
+            spacing: SPACING,
+            height: Box::new(|i| self.heights[i].get()),
+            on_layout: Box::new(|i, height| {
+                self.heights[i].set(height);
+                let field = &self.fields[i];
+                field.laid_out.set(field.editor.is_some());
+            }),
+            focused: self.focused,
+            on_focus: Box::new(RowEditorMessage::Focused),
+        };
+        let field = |i| (i, self.field_view(i, filling == Some(i)));
+        in_view::measured(list, self.built().into_iter().map(field))
     }
 
     /// `fills`: text goes into this field now.
@@ -781,6 +915,9 @@ impl RowEditor {
             filling(editor, f.fill.as_ref().filter(|_| fills), move |id| {
                 RowEditorMessage::GoOnFilling(i, id)
             })
+        } else if f.has_editor() {
+            // It comes into view with the next message.
+            space().width(Fill).height(EDITOR_FIELD_HEIGHT).into()
         } else if spec.binary {
             let shown = match f.original {
                 Some(_) => f.shown.clone(),
@@ -875,7 +1012,7 @@ impl RowEditor {
 
         row![label, input, null]
             .spacing(12)
-            .align_y(if f.editor.is_some() {
+            .align_y(if f.has_editor() {
                 Alignment::Start
             } else {
                 Alignment::Center

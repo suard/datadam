@@ -80,10 +80,12 @@ first, and an update to this file.
    SQL above `COLOURED` bytes has no colours. A paste of more than that in a `WHERE` or
    `ORDER BY` field goes to the worker to be put on one line (`Request::OneLine`); until it
    is back the field can't be edited or run.
-   The fields of the row editor share those limits (`Room`), and Save waits until all are
-   complete. What it writes comes from the whole fields (`RowEditor::edit`). The SQL that it
-   shows has long values cut short, so the `RowEdit` for that never leaves `make_preview`.
-   An editor whose text still goes in has to be on screen, so a field that can't be written has none.
+   The fields of the row editor share those limits (`Room`). A field gets its editor once
+   it is in view (`RowEditor::built`), and stays there while text goes in, since that needs
+   its layout. Large values go in at the start, a few at a time, also those out of view,
+   and Save waits for them. What it writes comes from the whole fields (`RowEditor::edit`):
+   for one that nobody edited that is the value as it was loaded. The SQL that it shows has
+   long values cut short, so the `RowEdit` for that never leaves `make_preview`.
    The answer with a row has the number of the dialog that asked: by then another one can be open.
    Nor does `update` split or judge the SQL that the user runs: a script can be
    megabytes long. Run sends the text to the worker (`Request::Analyse`), which
