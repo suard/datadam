@@ -11,10 +11,15 @@ use iced::{Font, Size};
 /// Characters are measured this large, so that rounding does not matter.
 const MEASURED: f32 = 100.0;
 
+/// How many characters have a place of their own: Latin ones, with accents.
+const COMMON: usize = 0x180;
+
 thread_local! {
     /// The width of a character as a part of the size of the text. A drawing
     /// asks for every value on every frame, so each is measured only once.
     static WIDTHS: RefCell<HashMap<(char, Font), f64>> = RefCell::default();
+    /// The same for the characters of most texts, which is faster to look in.
+    static COMMON_WIDTHS: RefCell<Vec<(Font, [f64; COMMON])>> = RefCell::default();
 }
 
 #[cfg(test)]
@@ -53,18 +58,35 @@ pub fn width_within(s: &str, room: f32, size: f32, font: Font) -> f32 {
 pub(crate) fn char_width(c: char, font: Font) -> f64 {
     #[cfg(test)]
     LOOKED_UP.set(LOOKED_UP.get() + 1);
-    WIDTHS.with_borrow_mut(|widths| {
-        *widths.entry((c, font)).or_insert_with(|| {
-            let width = |s: &str| measure(s, MEASURED, font, f32::INFINITY).width;
-            // White space at an end does not count, so it goes between others.
-            let width = if c.is_whitespace() {
-                width(&format!("|{c}|")) - width("||")
-            } else {
-                width(c.encode_utf8(&mut [0; 4]))
-            };
-            f64::from(width / MEASURED)
-        })
+    let place = c as usize;
+    if place >= COMMON {
+        return WIDTHS
+            .with_borrow_mut(|widths| *widths.entry((c, font)).or_insert_with(|| one(c, font)));
+    }
+    COMMON_WIDTHS.with_borrow_mut(|fonts| {
+        let known = fonts.iter().position(|(f, _)| *f == font);
+        let known = known.unwrap_or_else(|| {
+            fonts.push((font, [f64::NAN; COMMON]));
+            fonts.len() - 1
+        });
+        let width = &mut fonts[known].1[place];
+        if width.is_nan() {
+            *width = one(c, font);
+        }
+        *width
     })
+}
+
+/// Measures a character.
+fn one(c: char, font: Font) -> f64 {
+    let width = |s: &str| measure(s, MEASURED, font, f32::INFINITY).width;
+    // White space at an end does not count, so it goes between others.
+    let width = if c.is_whitespace() {
+        width(&format!("|{c}|")) - width("||")
+    } else {
+        width(c.encode_utf8(&mut [0; 4]))
+    };
+    f64::from(width / MEASURED)
 }
 
 /// The size of a text that wraps within `room`.

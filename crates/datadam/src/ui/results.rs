@@ -15,7 +15,7 @@ use crate::ui::in_view::{self, Item};
 use crate::ui::navigator::tip;
 use crate::ui::sort_icon::{busy_icon, sort_button};
 use crate::ui::style;
-use crate::ui::text_width::{text_width, width_within};
+use crate::ui::text_width::{char_width, text_width};
 use crate::worker::TabId;
 use datadam_core::domain::export::Block;
 use datadam_core::domain::fk::ColumnLink;
@@ -40,6 +40,9 @@ const OVERSCAN: usize = 10;
 /// The same for the columns at each side of it.
 const OVERSCAN_COLUMNS: usize = 2;
 const MAX_INLINE_CHARS: usize = 200;
+/// How much wider the characters of a text can be on their own than together,
+/// where they move closer, as in "To".
+const NARROWEST: f32 = 1.3;
 /// No more of a value is read to find its first line: it can be megabytes long.
 const READ: usize = 4_096;
 /// Left and right of what is in a cell.
@@ -384,16 +387,12 @@ fn cell_view(
     selected: bool,
     linked: bool,
 ) -> Element<'_, Message> {
-    let shorten = |line: &str| match line.char_indices().nth(MAX_INLINE_CHARS) {
-        Some((end, _)) => (format!("{}…", &line[..end]), true),
-        None => (line.to_string(), false),
-    };
-    let (content, cut) = cell_text(cell, TEXT_SIZE, font, shorten);
     let linked = linked && matches!(cell, Cell::Text(_));
-    let hidden = match cell {
-        Cell::Text(s) => cut || !fits(s, width, font, linked),
-        Cell::Null | Cell::Binary { .. } => cut,
-    };
+    let mut room = width - 2.0 * CELL_PADDING;
+    if linked {
+        room -= LINK_GAP + text_width(LINK, TEXT_SIZE, style::SANS);
+    }
+    let (content, hidden) = cell_text(cell, TEXT_SIZE, font, |line| in_cell(line, room, font));
     let hover = hidden.then(|| hover_text(cell));
     let content = if linked {
         row![
@@ -426,11 +425,149 @@ fn cell_view(
     }
 }
 
-/// Whether all of a value on one line can be seen in a cell of this width.
-fn fits(value: &str, width: f32, font: Font, linked: bool) -> bool {
-    let mut room = width - 2.0 * CELL_PADDING;
-    if linked {
-        room -= LINK_GAP + text_width(LINK, TEXT_SIZE, style::SANS);
+/// What a cell with this much room shows of a line, and whether there is more to
+/// it than can be seen. A character past the edge takes as long to lay out as one
+/// before it, so of those only a few are there.
+fn in_cell(line: &str, room: f32, font: Font) -> (String, bool) {
+    let (line, long) = match line.char_indices().nth(MAX_INLINE_CHARS) {
+        Some((end, _)) => (&line[..end], true),
+        None => (line, false),
+    };
+    // Up to the edge of the cell, for a text that is as narrow as can be. Without
+    // kerning (see `unseen`) it is as wide as its characters.
+    let narrowest = if line.is_ascii() && !long {
+        1.0
+    } else {
+        NARROWEST
+    };
+    let enough = f64::from((room + CELL_PADDING) * narrowest + TEXT_SIZE);
+    let size = f64::from(TEXT_SIZE);
+    let mut width = 0.0;
+    let mut end = line.len();
+    for (i, c) in line.char_indices() {
+        if width > enough {
+            end = i;
+            break;
+        }
+        width += char_width(c, font) * size;
     }
-    width_within(value, room, TEXT_SIZE, font) <= room
+    let more = long || width as f32 > room;
+    let (seen, rest) = line.split_at(end);
+    let mut shown = match unseen(seen, rest, long) {
+        Some(far) if end < line.len() => return (format!("{seen}{far}"), more),
+        _ => line.to_string(),
+    };
+    if long {
+        shown.push('…');
+    }
+    (shown, more)
+}
+
+/// What must stay of the `rest` of a line, though it is not seen. iced puts a line
+/// at the height that suits all fonts in it, so one character of each script that
+/// is only there. And it does without ligatures and kerning when all of a text is
+/// ASCII, so one character that is not. None when what is seen can depend on more.
+fn unseen(seen: &str, rest: &str, long: bool) -> Option<String> {
+    let plain = |s: &str| s.bytes().all(|b| (b' '..=b'~').contains(&b));
+    if plain(seen) && plain(rest) {
+        // Mostly.
+        return Some(if long { "…".into() } else { String::new() });
+    }
+    let mut scripts = Vec::new();
+    for c in seen.chars() {
+        let script = Script::of(c)?;
+        if !scripts.contains(&script) {
+            scripts.push(script);
+        }
+    }
+    let mut far = String::new();
+    let mut ascii = seen.is_ascii();
+    for c in rest.chars().chain(long.then_some('…')) {
+        let script = Script::of(c)?;
+        let new = !scripts.contains(&script);
+        if new && script == Script::Mark {
+            return None;
+        }
+        if new {
+            scripts.push(script);
+        }
+        if new || ascii && !c.is_ascii() {
+            far.push(c);
+            ascii &= c.is_ascii();
+        }
+    }
+    Some(far)
+}
+
+/// Characters that come from the same font, go from left to right, and take about
+/// the room that each has on its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Script {
+    /// Those in the font of the grid.
+    Plain,
+    /// On top of the character before it.
+    Mark,
+    Kana,
+    Han,
+    Hangul,
+    Emoji,
+}
+
+impl Script {
+    fn of(c: char) -> Option<Self> {
+        Some(match c {
+            ' '..='~' | '¡'..='¬' | '®'..='ſ' => Self::Plain,
+            'Α'..='Ρ' | 'Σ'..='Ω' | 'α'..='ω' | 'Ѐ'..='џ' => Self::Plain,
+            '–' | '—' | '‘'..='„' | '•' | '…' | '€' => Self::Plain,
+            '\u{300}'..='\u{36f}' => Self::Mark,
+            '、' | '。' | 'ぁ'..='ゖ' | 'ァ'..='ー' => Self::Kana,
+            '一'..='\u{9fff}' => Self::Han,
+            '가'..='힣' => Self::Hangul,
+            // Without the colours of a skin, which change the one before it.
+            '\u{1f300}'..='\u{1f3fa}' | '\u{1f400}'..='\u{1f64f}' => Self::Emoji,
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cell(line: &str) -> (String, bool) {
+        let _ = style::settings();
+        in_cell(line, 348.0, style::SANS)
+    }
+
+    #[test]
+    fn a_line_that_fits_is_all_there() {
+        for line in ["", "a value", "日本語", "e\u{301}"] {
+            assert_eq!(cell(line), (line.to_string(), false));
+        }
+    }
+
+    #[test]
+    fn past_the_edge_only_what_changes_the_rest_stays() {
+        let start = |line: &str, end: &str| {
+            let (shown, more) = cell(line);
+            let start = shown.strip_suffix(end).expect("this at the end");
+            assert!(more && line.starts_with(start), "{shown}");
+            assert!(start.chars().count() < 100, "{shown}");
+        };
+        start(&"x".repeat(150), "x");
+        // Longer than a cell ever shows.
+        start(&"x".repeat(1_000), "x…");
+        start(&"日".repeat(1_000), "日…");
+        start(&format!("{}日本é", "x".repeat(150)), "x日");
+        start(&format!("{}éé日", "x".repeat(150)), "xé日");
+    }
+
+    /// From right to left, or one sign of more than one character.
+    #[test]
+    fn a_line_that_depends_on_what_is_far_away_stays_whole() {
+        for end in ["שלום", "👩\u{200d}👧", "🇳🇱", "e\u{301}", "\t"] {
+            let line = format!("{}{end}", "x".repeat(150));
+            assert_eq!(cell(&line), (line.clone(), true));
+        }
+    }
 }

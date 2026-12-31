@@ -81,7 +81,10 @@ fn window(values: &[&str], linked: bool) -> Window {
 
 /// Whether anything changes in the window while the mouse is on this value.
 fn has_popup(window: &mut Window, value: &str) -> bool {
-    window.hover(value);
+    // Of a long value only the start is there.
+    let start: String = value.chars().take(20).collect();
+    let cell = window.visible_start(&start).expect("the value");
+    window.move_to(cell.center());
     let with_mouse = window.pixels(&Theme::Light, 1.0);
     window.cursor = mouse::Cursor::Unavailable;
     window.send(vec![Event::Mouse(mouse::Event::CursorLeft)]);

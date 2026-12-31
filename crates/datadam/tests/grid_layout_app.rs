@@ -127,7 +127,7 @@ fn a_number_that_does_not_fit_keeps_its_first_digits() {
     let columns = [("a", "NEWDECIMAL"), ("b", "VAR_STRING")];
     let (mut window, _) = window(&columns, vec![vec![text(&long), text("x")]]);
     let left = numbers(&mut window);
-    let shown = window.visible(&long).unwrap();
+    let shown = window.visible_start(&long[..40]).unwrap();
     assert!((shown.x - right(left) - PADDING).abs() < 0.5, "{shown:?}");
 }
 

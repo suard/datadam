@@ -280,6 +280,21 @@ impl Window {
         self.visible_all(label).into_iter().next()
     }
 
+    /// The highest place in view of a text that starts like this, such as a
+    /// value that is cut where its cell ends.
+    pub fn visible_start(&mut self, start: &str) -> Option<Rectangle> {
+        let start = start.to_string();
+        let found = self.select(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text {
+                content,
+                visible_bounds,
+                ..
+            } if content.starts_with(&start) => visible_bounds,
+            _ => None,
+        });
+        found.into_iter().min_by(|a, b| a.y.total_cmp(&b.y))
+    }
+
     /// Where the widget with this id is, before scrolling.
     pub fn with_id(&mut self, wanted: Id) -> Option<Rectangle> {
         let found = self.select(move |candidate: Candidate<'_>| match candidate {

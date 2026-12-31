@@ -3,11 +3,14 @@
 
 mod window;
 
-use datadam::app::{Action, App, GridSelection, Message, Node, QueryState, grid_body_id};
+use datadam::app::{Action, App, GridSelection, Menu, Message, Node, QueryState, grid_body_id};
+use datadam::ui::style;
+use datadam::ui::text_width::text_width;
 use datadam::worker::Response;
 use datadam_core::domain::{
-    Cell, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, ResultSet, ServerError,
-    ServerInfo, Sort, TableInfo, TableKind,
+    Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnId, ConnectionConfig, Dialect, DriverKind,
+    ForeignKey, IndexInfo, ResultSet, ServerError, ServerInfo, Sort, TableInfo, TableKind,
+    TableStructure,
 };
 use datadam_core::testing::script;
 use iced::keyboard::key::Named;
@@ -298,7 +301,7 @@ fn a_tooltip_does_not_go_to_another_column() {
     wide.rows = rows.into();
     let (mut window, tab) = grid(wide);
     scroll_to(&mut window, grid_body_id(tab), 0.0, 205.0 * ROW_HEIGHT);
-    let cell = at(&mut window, long);
+    let cell = window.visible_start(&long[..10]).expect("the value");
     // The rows, without the scrollbars: those look at the mouse as well.
     let rows = Rectangle::new(Point::new(350.0, 420.0), Size::new(800.0, 145.0));
     let away = Point::new(5.0, 5.0);
@@ -381,6 +384,157 @@ fn a_database_can_be_chosen_from_the_list() {
             assert_eq!(pick(&mut window, i + 1).as_deref(), Some(*name));
         }
         assert_eq!(pick(&mut window, 0), None);
+    }
+}
+
+/// What is past the edge of a cell takes as long to lay out as what is seen.
+#[test]
+fn a_long_value_is_there_as_far_as_it_can_be_seen() {
+    for mono in [false, true] {
+        for part in ["x", "i", "some words ", "日本", "é"] {
+            let value = part.repeat(5_000);
+            let mut set = narrow(3, 2);
+            set.rows = vec![vec![Cell::Text(value.clone()); 2]; 3].into();
+            let (mut window, _, tab) = window();
+            window.app.mono_grid = mono;
+            finish(&mut window, tab, Ok(vec![set]));
+            frame(&mut window);
+            let shown = window.texts();
+            let shown = shown.iter().find(|t| t.starts_with(part)).unwrap();
+            // At least up to the edge, for a column of 360 wide.
+            let font = if mono { style::MONO } else { style::SANS };
+            let wide = text_width(shown, 14.0, font);
+            assert!((354.0..520.0).contains(&wide), "{part} {mono}: {wide}");
+        }
+    }
+}
+
+/// Everything that can be done with a cell, in one of the last columns.
+#[test]
+fn a_cell_far_to_the_right_has_its_link_its_menu_and_its_editor() {
+    let (mut window, conn, _) = window();
+    let _ = window.app.update(Message::Do(Action::OpenData {
+        conn,
+        database: "shop".into(),
+        table: "orders".into(),
+    }));
+    let tab = window.app.active_tab.unwrap();
+    let mut set = set(50, 1_000);
+    for column in &mut set.columns {
+        column.origin = Some(ColumnOrigin {
+            database: "shop".into(),
+            table: "orders".into(),
+            column: column.name.clone(),
+        });
+    }
+    finish(&mut window, tab, Ok(vec![set]));
+    let key = IndexInfo {
+        name: "PRIMARY".into(),
+        columns: vec!["n0".into()],
+        unique: true,
+        primary: true,
+        index_type: "BTREE".into(),
+    };
+    let column = ColumnInfo {
+        name: "n0".into(),
+        column_type: "varchar(20)".into(),
+        key: "PRI".into(),
+        nullable: false,
+        default: None,
+        extra: String::new(),
+        comment: String::new(),
+    };
+    let structure = TableStructure {
+        columns: vec![column],
+        indexes: vec![key],
+        ddl: String::new(),
+    };
+    let structure = Response::Structure(tab, Ok(structure));
+    let _ = window.app.update(Message::Worker(structure));
+    let round = window.app.conns[&conn].round;
+    let key = ForeignKey {
+        name: "fk".into(),
+        table: "orders".into(),
+        columns: vec!["n996".into()],
+        ref_database: "shop".into(),
+        ref_table: "customer".into(),
+        ref_columns: vec!["id".into()],
+    };
+    let _ = window.app.update(Message::Worker(Response::ForeignKeys {
+        conn,
+        round,
+        database: "shop".into(),
+        result: Ok(vec![key]),
+    }));
+    frame(&mut window);
+    scroll_to(&mut window, grid_body_id(tab), 1.0e6, 0.0);
+    // One column has the link, and all of its rows.
+    let links = window.visible_all("↗");
+    let cell = at(&mut window, "r3c996");
+    let next = at(&mut window, "r3c997");
+    assert!(links.iter().all(|l| l.x > cell.x && l.x < next.x));
+
+    let sent = |window: &mut Window, wanted: fn(&Message) -> Option<(u64, usize, usize)>| {
+        let found = window.sent.iter().filter_map(wanted).collect::<Vec<_>>();
+        window.sent.clear();
+        found
+    };
+    window.move_to(next.center());
+    window.sent.clear();
+    let press = mouse::Event::ButtonPressed(mouse::Button::Right);
+    window.send(vec![Event::Mouse(press)]);
+    let menus = sent(&mut window, |m| match m {
+        Message::ShowMenu(Menu::Cell { tab, row, col }) => Some((*tab, *row, *col)),
+        _ => None,
+    });
+    assert_eq!(menus, [(tab, 3, 997)]);
+    wait_for(window.update(Message::CloseMenu));
+
+    let link = links.iter().find(|l| (l.y - cell.y).abs() < 6.0);
+    window.click_at(link.expect("a link in that row").center());
+    let peeks = sent(&mut window, |m| match m {
+        Message::PeekCell { tab, row, col } => Some((*tab, *row, *col)),
+        _ => None,
+    });
+    assert_eq!(peeks, [(tab, 3, 996)]);
+    let peek = window.app.fk_peek.take().expect("the row it refers to");
+    assert_eq!(peek.stack[0].table, "customer");
+
+    window.click_at(next.center());
+    window.send(iced_test::simulator::click().collect());
+    let edits = sent(&mut window, |m| match m {
+        Message::Do(Action::EditRow(tab, row)) => Some((*tab, *row, 0)),
+        _ => None,
+    });
+    assert_eq!(edits, [(tab, 3, 0)]);
+}
+
+/// The place that the app builds around is the one that is drawn, whatever
+/// happens to the size.
+#[test]
+fn the_grid_is_never_empty_after_another_size() {
+    let (mut window, tab) = grid(set(1_000, 200));
+    let over = at(&mut window, "r2c3").center();
+    window.move_to(over);
+    for (x, y) in [(1.0e6, 1.0e6), (-900.0, -900.0)] {
+        wheel(&mut window, x, y);
+        for size in [(2_400.0, 1_400.0), (800.0, 500.0), (1_200.0, 700.0)] {
+            window.size = size.into();
+            frame(&mut window);
+            let scroll = query(&window.app, tab).scroll;
+            let last = scroll.x > 1_000.0 && scroll.y > 1_000.0;
+            assert!(last, "{scroll:?}");
+            let cells = window.select(|c| match c {
+                iced_test::selector::Candidate::Text {
+                    content,
+                    visible_bounds,
+                    ..
+                } if content.starts_with('r') && content.contains('c') => visible_bounds,
+                _ => None,
+            });
+            let seen = cells.iter().filter(|b| b.height > 12.0).count();
+            assert!(seen > 10, "{size:?}: {seen}");
+        }
     }
 }
 
