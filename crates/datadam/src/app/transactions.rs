@@ -39,7 +39,7 @@ impl App {
     pub(super) fn discard_confirmed(&mut self) -> Task<Message> {
         match self.confirm_discard.take() {
             Some(PendingDiscard::CloseTab(id)) => self.close_tab(id),
-            Some(PendingDiscard::Disconnect(id)) => self.send(Request::Disconnect(id)),
+            Some(PendingDiscard::Disconnect(id)) => self.disconnect(id),
             Some(PendingDiscard::Delete(id)) => self.delete_connection(id),
             Some(PendingDiscard::Save(_)) => self.save_agreed(),
             Some(PendingDiscard::Quit) => return self.quit(),

@@ -64,6 +64,7 @@ use datadam_core::usecase::passwords::{self, KeychainChange};
 use datadam_core::usecase::rows;
 use datadam_core::usecase::run::{RunDecision, decide_run};
 use datadam_core::usecase::schema_cache::SchemaCache;
+use datadam_core::usecase::stop::Stop;
 use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, TxNotice};
 
 mod actions;
@@ -201,6 +202,11 @@ pub struct App {
     on_clipboard: u64,
     /// The copies for which a query runs again, by its tab.
     whole_copies: HashMap<TabId, exporting::WholeCopy>,
+    /// The exports and copies for which a query runs again, by its tab.
+    whole_exports: HashMap<TabId, Arc<Stop>>,
+    /// All exports that closing a tab or a connection has to stop, also those
+    /// for which the user still chooses a file.
+    stoppable: Vec<exporting::Stoppable>,
     /// Where exports are saved.
     exports: Arc<dyn ExportFiles>,
     /// When the newest log line arrived (highlight).
@@ -245,6 +251,8 @@ impl App {
             exports: ports.exports.clone(),
             on_clipboard: 0,
             whole_copies: HashMap::new(),
+            whole_exports: HashMap::new(),
+            stoppable: Vec::new(),
             worker: Worker::new(
                 ports.connector,
                 ports.secrets,
