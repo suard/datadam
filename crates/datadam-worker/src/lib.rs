@@ -227,10 +227,12 @@ pub enum Request {
         round: u64,
         lookup: Lookup,
     },
-    /// Saves a row edit from the row editor.
+    /// Changes, adds or deletes a row.
     ApplyEdit {
         conn: ConnId,
         tab: TabId,
+        /// The row editor that it is saved in. Comes back with the answer.
+        number: Option<u64>,
         edit: RowEdit,
     },
     CheckUpdate,
@@ -391,6 +393,7 @@ pub enum Response {
     EditDone {
         conn: ConnId,
         tab: TabId,
+        number: Option<u64>,
         edit: RowEdit,
         result: Result<u64, String>,
     },
@@ -1318,7 +1321,12 @@ async fn handle(req: Request, env: Env) -> Response {
                 answer,
             }
         }
-        Request::ApplyEdit { conn, tab, edit } => {
+        Request::ApplyEdit {
+            conn,
+            tab,
+            number,
+            edit,
+        } => {
             let result = match get(&conns, conn) {
                 Ok(c) => c.apply_edit(&edit).await.map_err(err),
                 Err(e) => Err(e),
@@ -1326,6 +1334,7 @@ async fn handle(req: Request, env: Env) -> Response {
             Response::EditDone {
                 conn,
                 tab,
+                number,
                 edit,
                 result,
             }

@@ -7,11 +7,13 @@ use datadam::app::{
     Action, App, Clause, ClauseEdit, DataTab, FromBefore, LoadedExport, Message, TabKind,
 };
 use datadam::ui::connection_dialog::DialogMessage;
+use datadam::ui::row_editor::{RowEditorMessage, Status};
 use datadam_core::domain::export::{Block, Format, Options};
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, IndexInfo,
-    ResultSet, TableStructure,
+    ResultSet, RowEdit, TableStructure,
 };
+use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase, with_off_ui};
 use iced::Task;
@@ -151,6 +153,35 @@ impl Desk {
             clause,
             edit: ClauseEdit::Do(Edits::Edit(Edit::Paste(Arc::new(text.into())))),
         });
+    }
+
+    /// Opens the dialog for a new row and fills it in.
+    async fn new_row(&mut self, id: &str) {
+        self.send(Message::Do(Action::AddRow(self.tab))).await;
+        self.send(Message::RowEditor(RowEditorMessage::Line(0, id.into())))
+            .await;
+    }
+
+    /// Saves the dialog. The app does not know the answer yet.
+    fn slow_save(&mut self) -> Vec<Message> {
+        let save = Message::RowEditor(RowEditorMessage::Save);
+        let late = answers(self.app.update(save));
+        assert_eq!(late.len(), 1, "{late:?}");
+        late
+    }
+
+    /// Whether the dialog still has a new row with this `id`, and what is wrong.
+    fn typed(&self) -> (String, Option<&str>) {
+        let editor = self.app.row_editor.as_ref().expect("the dialog");
+        let Some(RowEdit::Insert { values, .. }) = editor.edit() else {
+            panic!("a new row");
+        };
+        let error = match &editor.status {
+            Status::Ready => None,
+            Status::Failed(e) => Some(e.as_str()),
+            _ => panic!("it is not saving"),
+        };
+        (format!("{values:?}"), error)
     }
 
     async fn disconnect(&mut self) {
@@ -403,4 +434,96 @@ async fn a_load_that_waits_for_a_password_ends_with_the_connection() {
     assert!(desk.data().query.running);
     desk.settle(disconnect).await;
     assert!(!desk.data().query.running, "nobody will answer it");
+}
+
+/// The answer to a save comes when another row is being typed in the same tab.
+#[tokio::test]
+async fn a_late_answer_to_a_save_is_not_for_the_next_dialog() {
+    for fails in [false, true] {
+        let mut desk = Desk::new().await;
+        desk.new_row("5").await;
+        if fails {
+            let error = DbError::Other("duplicate id".into());
+            *desk.old.edit_error.lock().unwrap() = Some(error);
+        }
+        let late = desk.slow_save();
+        desk.send(Message::RowEditor(RowEditorMessage::Cancel))
+            .await;
+        assert!(desk.app.row_editor.is_none());
+        desk.new_row("6").await;
+        let (values, error) = desk.typed();
+        assert!(values.contains('6') && error.is_none(), "{values}");
+
+        desk.tell(late).await;
+        assert_eq!(desk.typed(), (values, None), "{fails}");
+        // The first one is told all the same, and its row is there to see.
+        let toast = desk.app.toasts.last().expect("says so");
+        let title = if fails { "Saving failed" } else { "Saved" };
+        assert_eq!(toast.title, title);
+        assert_eq!(toast.body.contains("duplicate id"), fails);
+        assert_eq!(desk.logged("duplicate id"), usize::from(fails));
+        assert_eq!(desk.asked(), usize::from(!fails));
+
+        // Its own answer does close it.
+        let own = desk.slow_save();
+        desk.tell(own).await;
+        assert!(desk.app.row_editor.is_none());
+    }
+}
+
+/// It was sent only when there was a connection.
+#[tokio::test]
+async fn a_save_that_waited_for_a_connection_is_not_from_the_next_dialog() {
+    let mut desk = Desk::new().await;
+    desk.disconnect().await;
+    desk.new_row("5").await;
+    let save = Message::RowEditor(RowEditorMessage::Save);
+    let connecting = desk.app.update(save);
+    desk.send(Message::RowEditor(RowEditorMessage::Cancel))
+        .await;
+    desk.new_row("6").await;
+    desk.settle(connecting).await;
+    assert_eq!(desk.app.toasts.last().unwrap().title, "Saved");
+    assert!(desk.typed().0.contains('6'));
+}
+
+/// The rows are only read again where they came from.
+#[tokio::test]
+async fn a_late_save_does_not_connect_again() {
+    for moves in [false, true] {
+        let mut desk = Desk::new().await;
+        let new = server("new");
+        desk.new_row("5").await;
+        let late = desk.slow_save();
+        if moves {
+            desk.move_to(Some(new.clone())).await;
+            desk.connect().await;
+        } else {
+            desk.disconnect().await;
+        }
+        let connects = desk.connects();
+        desk.tell(late).await;
+        assert_eq!(desk.connects(), connects, "does not connect again");
+        assert!(desk.app.toasts.iter().any(|t| t.title == "Saved"));
+        assert_eq!(*new.executed.lock().unwrap(), Vec::<String>::new());
+    }
+}
+
+/// The connection failed, so the question went away, and another was asked.
+#[tokio::test]
+async fn a_late_answer_to_a_delete_is_not_for_the_next_question() {
+    let mut desk = Desk::new().await;
+    let ask = |desk: &mut Desk| {
+        let _ = desk.app.update(Message::Do(Action::DeleteRow(desk.tab, 0)));
+        assert!(desk.app.confirm_delete.is_some());
+    };
+    ask(&mut desk);
+    let late = answers(desk.app.update(Message::ConfirmDelete));
+    desk.disconnect().await;
+    desk.connector.switch(None);
+    desk.connect().await;
+    assert!(desk.app.confirm_delete.is_none());
+    ask(&mut desk);
+    desk.tell(late).await;
+    assert!(desk.app.confirm_delete.is_some());
 }

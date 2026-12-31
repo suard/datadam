@@ -244,6 +244,8 @@ pub struct FakeDatabase {
     pub sessions: Arc<Mutex<usize>>,
     /// When set, the next statement a session executes fails with it.
     pub session_error: Arc<Mutex<Option<DbError>>>,
+    /// When set, the next change of a row fails with it.
+    pub edit_error: Arc<Mutex<Option<DbError>>>,
     /// When set, the next session fails to open with it.
     pub open_error: Arc<Mutex<Option<DbError>>>,
     /// When set, the next `in_transaction` check fails with it.
@@ -302,6 +304,7 @@ impl FakeDatabase {
             executed: Arc::default(),
             sessions: Arc::default(),
             session_error: Arc::default(),
+            edit_error: Arc::default(),
             open_error: Arc::default(),
             probe_error: Arc::default(),
             in_transaction: Arc::default(),
@@ -401,7 +404,7 @@ impl Database for FakeDatabase {
     }
 
     async fn apply_edit(&self, _edit: &RowEdit) -> Result<u64, DbError> {
-        Ok(1)
+        self.edit_error.lock().unwrap().take().map_or(Ok(1), Err)
     }
 
     async fn table_properties(&self, _database: &str, _table: &str) -> Result<TableProps, DbError> {

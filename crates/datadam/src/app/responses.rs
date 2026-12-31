@@ -25,30 +25,49 @@ impl App {
     pub(super) fn edit_answered(&mut self, label: String, response: Response) -> Task<Message> {
         match response {
             Response::EditDone {
-                tab, edit, result, ..
+                tab,
+                number,
+                edit,
+                result,
+                ..
             } => {
-                self.edit_done(&label, tab, &edit, result);
+                self.edit_done(&label, tab, number, &edit, result);
                 Task::none()
             }
             other => self.on_response(other),
         }
     }
 
-    fn edit_done(&mut self, label: &str, tab: TabId, edit: &RowEdit, result: Result<u64, String>) {
+    /// `number` is that of the row editor it was saved in. By now that can be
+    /// closed, or another one can be open.
+    fn edit_done(
+        &mut self,
+        label: &str,
+        tab: TabId,
+        number: Option<u64>,
+        edit: &RowEdit,
+        result: Result<u64, String>,
+    ) {
         let now = self.motion.now;
         let was_delete = matches!(edit, RowEdit::Delete { .. });
+        if let RowEdit::Delete { key, .. } = edit
+            && self.deleting
+            && matches!(&self.confirm_delete, Some((t, k, _)) if (*t, k) == (tab, key))
+        {
+            self.confirm_delete = None;
+            self.deleting = false;
+        }
+        let editor = self.row_editor.as_mut();
+        let editor = editor.filter(|e| Some(e.number) == number);
         match result {
             Ok(_) => {
                 let summary = edit.describe();
-                self.log(format!("[{label}] {summary}"));
-                if was_delete {
-                    self.confirm_delete = None;
-                    self.deleting = false;
-                } else if self.row_editor.as_ref().is_some_and(|e| e.tab == tab) {
+                if editor.is_some() {
                     self.close_row_editor();
                 }
+                self.log(format!("[{label}] {summary}"));
                 self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
-                self.refresh_rows(tab);
+                self.refresh_changed(tab);
             }
             Err(e) => {
                 let what = if was_delete {
@@ -56,17 +75,12 @@ impl App {
                 } else {
                     "Saving failed"
                 };
-                self.log(format!("[{label}] {what}: {e}"));
-                if was_delete {
-                    self.confirm_delete = None;
-                    self.deleting = false;
+                let line = format!("[{label}] {what}: {e}");
+                match editor {
+                    Some(editor) => editor.save_failed(e, now),
+                    None => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
                 }
-                match &mut self.row_editor {
-                    Some(editor) if !was_delete && editor.tab == tab => {
-                        editor.save_failed(e, now);
-                    }
-                    _ => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
-                }
+                self.log(line);
             }
         }
         self.animate(900);
@@ -501,11 +515,12 @@ impl App {
             Response::EditDone {
                 conn,
                 tab,
+                number,
                 edit,
                 result,
             } => {
                 let label = self.edit_label(conn, &edit);
-                self.edit_done(&label, tab, &edit, result);
+                self.edit_done(&label, tab, number, &edit, result);
             }
             Response::Analysed { tab, number, found } => self.analysed(tab, number, found),
             // Those of a file come through `export_answered`.

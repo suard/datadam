@@ -150,8 +150,15 @@ impl App {
             RowEditorAction::Cancel => self.close_row_editor(),
             RowEditorAction::Save(edit) => {
                 let tab = editor.tab;
+                let number = Some(editor.number);
                 if let Some(conn) = self.tab(tab).map(|t| t.conn) {
-                    self.dispatch(conn, Request::ApplyEdit { conn, tab, edit });
+                    let request = Request::ApplyEdit {
+                        conn,
+                        tab,
+                        number,
+                        edit,
+                    };
+                    self.dispatch(conn, request);
                 }
             }
         }
@@ -190,7 +197,13 @@ impl App {
             };
             let tab = *tab;
             self.deleting = true;
-            self.dispatch(conn, Request::ApplyEdit { conn, tab, edit });
+            let request = Request::ApplyEdit {
+                conn,
+                tab,
+                number: None,
+                edit,
+            };
+            self.dispatch(conn, request);
         }
         Task::none()
     }
@@ -318,6 +331,21 @@ impl App {
     pub(super) fn refresh_rows(&mut self, tab: TabId) {
         if let Some(asked) = self.data_tab(tab).map(|d| d.wanted().clone()) {
             self.load_rows(tab, asked, false);
+        }
+    }
+
+    /// After a row was changed. Not when that was on a connection that is gone:
+    /// it would connect again, maybe to another server.
+    pub(super) fn refresh_changed(&mut self, tab: TabId) {
+        let Some(conn) = self.tab(tab).map(|t| t.conn) else {
+            return;
+        };
+        let open = self
+            .conns
+            .get(&conn)
+            .is_some_and(|c| c.is_connected() && !c.closing);
+        if open && !self.rows_outdated(tab) && !self.is_leaving() {
+            self.refresh_rows(tab);
         }
     }
 
