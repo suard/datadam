@@ -1047,5 +1047,20 @@ mod tests {
         let _ = app.update(to(&job));
         let body = &app.toasts.last().unwrap().body;
         assert_eq!(body, "The tab shows another result now.");
+
+        // The rows of a table are kept when a load of others fails.
+        let (mut app, tab) = table_tab("", 2);
+        job.sql = query(&app).unread().unwrap().sql.clone();
+        app.reload_data(tab);
+        let conn = app.tab(tab).unwrap().conn;
+        let gone = Response::Connected(conn, Err("gone".into()));
+        let _ = app.update(Message::Worker(gone));
+        connected(&mut app, conn, DriverKind::MariaDb);
+        let _ = app.update(Message::ExportTo {
+            tab,
+            job: Some(Box::new(job)),
+        });
+        let body = &app.toasts.last().unwrap().body;
+        assert_eq!(body, "The tab shows another result now.");
     }
 }

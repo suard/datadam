@@ -1712,6 +1712,44 @@ async fn a_load_that_waits_uses_what_was_asked_for() {
     assert_eq!(asked(&s), [typed]);
 }
 
+/// Neither the export itself, nor what is loaded after it.
+#[tokio::test]
+async fn an_export_of_a_table_leaves_what_is_half_typed() {
+    let (mut s, tab) = setup_with_rows().await;
+    let asked = |s: &Setup| {
+        let mut asked = std::mem::take(&mut *s.database.executed.lock().unwrap());
+        asked.retain(|sql| sql != "CLOSE");
+        asked
+    };
+    let filter = |s: &Setup| s.app.data_tab(tab).unwrap().filter.text();
+    s.send(typed(tab, "id > 1")).await;
+    s.send(Message::Limit(tab, "1".into())).await;
+    s.refresh(tab).await;
+    asked(&s);
+    let all = "SELECT * FROM shop.orders WHERE id > 1";
+    s.send(typed(tab, " AND id = ")).await;
+    s.send(Message::CopyResult(tab)).await;
+    assert_eq!(asked(&s), [format!("again: {all}")]);
+    assert_eq!(s.app.toasts.last().unwrap().title, "Copied to clipboard");
+    assert_eq!(filter(&s), "id > 1 AND id = ");
+
+    // A click during the export runs after it, with the fields of that moment.
+    s.send(Message::Clause {
+        tab,
+        clause: Clause::Where,
+        edit: ClauseEdit::Do(iced::widget::text_editor::Action::SelectAll),
+    })
+    .await;
+    s.send(typed(tab, "id > 1")).await;
+    let export = s.app.update(Message::CopyResult(tab));
+    s.send(Message::SortColumn(tab, 0)).await;
+    s.send(typed(tab, " AND id = ")).await;
+    s.settle(export).await;
+    let after = format!("{all} ORDER BY `id` ASC LIMIT 1");
+    assert_eq!(asked(&s), [format!("again: {all}"), after]);
+    assert_eq!(filter(&s), "id > 1 AND id = ");
+}
+
 /// Without rows it is the structure alone that can be from another server.
 #[tokio::test]
 async fn a_refresh_reads_the_key_again_when_there_are_no_rows() {

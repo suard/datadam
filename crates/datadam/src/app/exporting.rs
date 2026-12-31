@@ -51,6 +51,9 @@ pub(super) struct WholeCopy {
     number: u64,
     /// Whether the line break at its end stays.
     line_break: bool,
+    /// Says that its rows do not belong to what the fields of the tab said
+    /// when it began.
+    from_before: Option<String>,
 }
 
 /// The text for the clipboard, with the number of its characters.
@@ -275,10 +278,14 @@ impl App {
             written: Arc::default(),
         };
         let Some(file_name) = file_name else {
+            let from_before = self.rows_from_before(tab);
             if self.run_export(tab, job) {
                 self.copies += 1;
-                let number = self.copies;
-                let copy = WholeCopy { number, line_break };
+                let copy = WholeCopy {
+                    number: self.copies,
+                    line_break,
+                    from_before,
+                };
                 self.whole_copies.insert(tab, copy);
             }
             return Task::none();
@@ -310,6 +317,7 @@ impl App {
         // While the user chose a file the tab can have gone on.
         let query = self.tab(tab).and_then(|t| t.kind.query());
         let same = query
+            .filter(|q| q.error.is_none())
             .and_then(|q| q.ran.as_ref())
             .is_some_and(|ran| ran.sql == job.sql && ran.database == job.database);
         let again = match self.can_ask_again(tab) {
@@ -357,10 +365,13 @@ impl App {
                 path: None,
                 text,
             }) => {
-                let what = format!("{} row(s)", thousands(rows));
+                let mut what = format!("{} row(s)", thousands(rows));
                 let Some(copy) = copy else {
                     return self.copy(text, &what);
                 };
+                if let Some(why) = copy.from_before {
+                    what = format!("{what}. {why}");
+                }
                 let text = ready_to_copy(text, copy.line_break);
                 self.copy_ready(copy.number, &what, None, Ok(text))
             }
@@ -407,7 +418,9 @@ impl App {
 
     pub(super) fn open_export(&mut self, tab: TabId) {
         let Some(t) = self.tab(tab) else { return };
-        let Some(rs) = t.kind.query().and_then(QueryState::selected_result) else {
+        // With an error in view, the rows that are kept are older.
+        let query = t.kind.query().filter(|q| q.error.is_none());
+        let Some(rs) = query.and_then(QueryState::selected_result) else {
             return;
         };
         // The first rows of a run are not its result yet.
