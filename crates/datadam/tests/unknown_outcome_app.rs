@@ -19,6 +19,7 @@ use iced::futures::StreamExt;
 use iced::widget::text_editor::{Action as Edit, Edit as Change};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 use window::Window;
 
@@ -144,6 +145,20 @@ enum Does {
     /// A change in Manual, which nobody commits.
     InsertsInManual,
     Reads,
+}
+
+/// Passes on what comes of a task while the test does something else.
+fn follow(task: iced::Task<Message>, heard: UnboundedSender<Message>) {
+    let Some(mut effects) = iced_test::runtime::task::into_stream(task) else {
+        return;
+    };
+    tokio::spawn(async move {
+        while let Some(effect) = effects.next().await {
+            if let iced_test::runtime::Action::Output(message) = effect {
+                let _ = heard.send(message);
+            }
+        }
+    });
 }
 
 struct Live {
@@ -362,23 +377,20 @@ impl Live {
     }
 
     async fn disconnects_during(&mut self, last: Message) {
-        let running = self.window.app.update(last);
-        let mut effects = iced_test::runtime::task::into_stream(running).unwrap();
-        let running = tokio::spawn(async move {
-            let mut answers = Vec::new();
-            while let Some(effect) = effects.next().await {
-                if let iced_test::runtime::Action::Output(message) = effect {
-                    answers.push(message);
-                }
-            }
-            answers
-        });
+        let (heard, mut answers) = unbounded_channel();
+        follow(self.window.app.update(last), heard.clone());
+        // The app looks at the SQL first, apart from the window: what comes of that
+        // has to arrive before anything is sent.
         for _ in 0..500 {
             if self.proxy.answered.load(Ordering::SeqCst) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let next = tokio::time::timeout(Duration::from_millis(20), answers.recv());
+            if let Ok(Some(message)) = next.await {
+                follow(self.window.app.update(message), heard.clone());
+            }
         }
+        drop(heard);
         assert!(
             self.proxy.answered.load(Ordering::SeqCst),
             "{} {:?}",
@@ -391,10 +403,9 @@ impl Live {
             self.window.update(Message::ConfirmDiscard).await;
         }
         // It may take a while, or for ever.
-        if let Ok(late) = tokio::time::timeout(Duration::from_secs(4), running).await {
-            for answer in late.unwrap() {
-                self.window.update(answer).await;
-            }
+        let until = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(late)) = tokio::time::timeout_at(until, answers.recv()).await {
+            self.window.update(late).await;
         }
     }
 
