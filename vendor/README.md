@@ -14,6 +14,9 @@ one that iced 0.14 uses, with one repair of our own.
 - **What is ours:** the direction is a part of `ShapeRunKey`. The commit that
   added this folder has the published files, so `git log -p vendor/cosmic-text`
   shows every change.
+- **Vulnerabilities:** `cargo deny` does not see them for this copy, as it does not
+  come from crates.io. Look for its name on <https://rustsec.org/advisories/> when
+  you change something here, and before a release.
 - **When it can go:** when iced uses a version with the repair. It is known there
   as <https://github.com/pop-os/cosmic-text/issues/568>. Then remove this folder,
   and `[patch.crates-io]` and `exclude` in the `Cargo.toml` of the workspace.
