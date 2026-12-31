@@ -121,7 +121,8 @@ A new view of something that can be long gets a test like the others.
 - **The row editor** (`ui/row_editor.rs`) builds a field once it is in view. What it saves comes
   from the whole values, not from the SQL that it shows: that has long values cut short.
 - **A view builds only what is in view**: `ui/in_view.rs`, and `ui/column_list.rs` for the
-  Structure tab.
+  Structure tab. The navigator has `ui/rows_at.rs`, as its rows fold and stay at the top. Its tree
+  (`app/tree.rs`) is made for each frame, so it copies no names.
 - **What every frame needs of all columns** is worked out at the end of `update` when it
   changed (`App::keep_columns`, `App::keep_peek_links`).
 - **The log** has at most 500 lines of at most 2,000 characters. `ui/log.rs` wraps them.
@@ -217,7 +218,8 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 | put text in an editor, or change how an edit or undo does | `ui/fill.rs` and `app/edit_history.rs` in `crates/datadam/src/` |
 | change what the SQL editor and the `WHERE` and `ORDER BY` fields suggest | `usecase/complete/` in `datadam-core`; the popup is `app/completion.rs` and `ui/completion.rs` in `crates/datadam/src/` |
 | change the `WHERE` and `ORDER BY` fields of the data viewer | `app/clause.rs` and `ui/clause_input.rs` in `crates/datadam/src/` |
-| add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector` (`datadam-worker`), and an icon of our own in `ui/driver_icon.rs` |
+| change the tree of the navigator | which rows there are and how they fold is `app/tree.rs`, opening and closing by click and keeping the view and the selection in place is `app/navigator.rs`, the filter is `app/filter.rs`, and how they look is `ui/navigator.rs`, all in `crates/datadam/src/` |
+| add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector` (`datadam-worker`), and an icon of our own in `assets/icons` and `ui/icon.rs` |
 
 ## Testing
 

@@ -95,8 +95,9 @@ page, put it in Applications, and do step 3 as well.
 - **Keyboard control of the main window**: Tab and Shift+Tab move between the navigator, the
   SQL editor and the result grid; the active pane has a coloured border (a click makes a pane
   active too). In the grid the arrow keys move the selected cell and Shift+arrow grows the
-  block. In the navigator Up and Down move, Right expands, Left collapses or goes up, and
-  Enter opens a table. In the SQL editor Tab indents; Esc leaves the editor.
+  block. In the navigator Up and Down move, Right expands, Left collapses or goes up,
+  Enter opens a table, and Cmd/Ctrl+F goes to the filter: Down leaves it for the first match,
+  and Esc clears it. In the SQL editor Tab indents; Esc leaves the editor.
 - **Paste a database URL** to fill in a new connection: copy it and press *Paste URL* in the
   connection dialog, or `Ctrl+V` (`Cmd+V` on macOS). It takes `postgres://`, `mysql://` and
   `mariadb://`, also as `jdbc:`, with a library (`postgresql+psycopg2://`) or as a line of an `.env`
@@ -123,7 +124,13 @@ page, put it in Applications, and do step 3 as well.
   too, and so has every window that changes data. An SQL tab on MySQL or MariaDB without a chosen
   database shows where its session really is, also after a typed `USE`.
 - **Database Navigator**: connection → databases → tables/views, loaded lazily when expanded.
-  An icon shows the type of each connection: My (MySQL), Ma (MariaDB) or Pg (PostgreSQL).
+  The field above it keeps the tables and views with some text in their name. It only looks in
+  what is loaded.
+  An icon shows the type of each connection: a dolphin (MySQL), a seal (MariaDB) or an elephant
+  (PostgreSQL).
+  The dot on it is the status: green is connected, amber is connecting and red is failed. Without a
+  connection the icon is dimmed. While you scroll, the rows of the database and the connection you
+  are in stay at the top.
   The + makes a new connection, as File > New connection does.
   For PostgreSQL the middle level lists the schemas of the one database you connect to.
   Right-click for context menus, double-click a table to open its data.

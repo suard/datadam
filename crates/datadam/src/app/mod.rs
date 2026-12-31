@@ -7,7 +7,7 @@
 //! - `state`, `message`: the types the UI works with
 //! - `shell`: view, subscriptions, toasts, log, menus, clipboard, quitting
 //! - `keys`: panes, arrow keys and shortcuts
-//! - `navigator`: the tree on the left
+//! - `navigator`: the tree on the left; `tree`: its rows and their places; `filter`: the field above it
 //! - `connections`: connecting, passwords, the connection dialog; `clipboard`: what it pastes
 //! - `query`: the SQL editor; `edit_history`: undo and redo in it; `data`: the data viewer and row edits;
 //!   `clause`: the text of its `WHERE` and `ORDER BY` fields;
@@ -82,6 +82,7 @@ mod connections;
 mod data;
 mod edit_history;
 mod exporting;
+mod filter;
 mod grid;
 mod history;
 mod keys;
@@ -98,6 +99,7 @@ mod shell;
 mod state;
 mod structure;
 mod transactions;
+mod tree;
 pub mod updates;
 
 use grid::{TakeAt, reset_grid_scroll, scroll_grid_to_top};
@@ -116,10 +118,11 @@ pub use grid::{grid_body_id, grid_header_id};
 pub use large_copy::LargeCopy;
 pub use late::Sent;
 pub use message::*;
-pub use navigator::{NavigatorScroll, Run, Said};
+use navigator::parent_of;
 pub use query::{Again, NotAgain};
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
 pub use state::*;
+pub use tree::{Fold, Line, NodeRef, ROW, RowKind, Tree, TreeRow};
 
 pub const DEFAULT_DATA_LIMIT: usize = 200;
 
@@ -203,8 +206,20 @@ pub struct App {
     pub log: Vec<String>,
     pub log_view: LogView,
     pub panes: pane_grid::State<MainPane>,
+    /// What is open without a filter. With one, see [`App::is_open`].
     pub expanded: HashSet<Node>,
+    /// As typed in the field above the navigator.
+    pub nav_filter: String,
+    /// Folded by hand since the filter last changed.
+    pub filter_folded: HashSet<Node>,
+    /// Opened by hand since then, also when folded again. These stay visible, so
+    /// a database that loads without a match does not go from under the user.
+    pub filter_opened: HashSet<Node>,
     pub selected: Option<Node>,
+    pub nav_view: NavView,
+    nav_place: Option<navigator::Place>,
+    /// Another number after each change of that or of a list.
+    nav_places: u64,
     pub menu: Option<OpenMenu>,
     pub theme: ThemeChoice,
     /// Whether a result is in the monospaced font.
@@ -217,10 +232,9 @@ pub struct App {
     animate_until: Instant,
     pub toasts: Vec<Toast>,
     next_toast_id: u64,
-    /// When each tree node was last opened or closed (arrow rotation).
-    pub toggled: HashMap<Node, Instant>,
+    /// The nodes of the tree that open or close now, or just did.
+    pub folds: HashMap<Node, Fold>,
     pub selected_at: Option<Instant>,
-    pub navigator_scroll: NavigatorScroll,
     pub dialog_opened: Option<Instant>,
     pub copied: Option<(CopyTarget, Instant)>,
     /// The suggestions at the caret of the SQL editor.
@@ -326,7 +340,13 @@ impl App {
             log_view: LogView::default(),
             panes,
             expanded: HashSet::new(),
+            nav_filter: String::new(),
+            filter_folded: HashSet::new(),
+            filter_opened: HashSet::new(),
             selected: None,
+            nav_view: NavView::default(),
+            nav_place: None,
+            nav_places: 0,
             menu: None,
             theme: settings.view.theme,
             mono_grid: settings.view.mono_grid,
@@ -336,9 +356,8 @@ impl App {
             animate_until: Instant::now(),
             toasts: Vec::new(),
             next_toast_id: 1,
-            toggled: HashMap::new(),
+            folds: HashMap::new(),
             selected_at: None,
-            navigator_scroll: NavigatorScroll::default(),
             dialog_opened: None,
             copied: None,
             completion: None,
@@ -427,6 +446,11 @@ impl App {
         let in_view = self.active_tab;
         self.motion.now = match message {
             Message::Frame(at) => at,
+            // These come while a frame is made. With another time a list that folds
+            // would have another height, which would be told again.
+            Message::NavigatorView(_)
+            | Message::NavigatorScrolled(_)
+            | Message::NavigatorSettled(_) => self.motion.now,
             _ => Instant::now(),
         };
 
@@ -505,6 +529,9 @@ impl App {
             // What was changed while closing is saved first.
             Message::Exit => self.leave(Leaving::Exit),
             Message::NavKey { key, shift } => self.nav_key(key, shift),
+            Message::NavigatorKey { key, in_filter } => self.on_navigator_key(key, in_filter),
+            Message::NavigatorFilter(text) => self.set_filter(text),
+            Message::FocusNavigatorFilter => self.focus_filter(),
             Message::PaneClicked(pane) => self.pane_clicked(pane),
             Message::Escape => self.escape(),
             Message::CellPress { tab, row, col } => self.cell_press(tab, row, col),
@@ -549,6 +576,9 @@ impl App {
             Message::PaneResized(e) => self.resize_panes(e),
             Message::Toggle(node) => self.on_toggle(node),
             Message::Select(node) => self.on_select(node),
+            Message::NavigatorView(view) => self.navigator_view(view),
+            Message::NavigatorScrolled(top) => self.navigator_scrolled(top),
+            Message::NavigatorSettled(id) => self.navigator_settled(id),
             Message::Editor(tab, action) => self.editor_action(tab, action),
             Message::UndoEdit { tab, redo } => self.undo_edit(tab, redo),
             Message::Completion(at, msg) => self.completion_message(at, msg),
@@ -584,7 +614,6 @@ impl App {
             Message::SplitResized(tab, e) => self.resize_split(tab, e),
             Message::GridHeaderScrolled(tab, x) => self.grid_header_scrolled(tab, x),
             Message::GridScrolled(tab, viewport) => self.grid_scrolled(tab, viewport),
-            Message::NavigatorScrolled(viewport) => self.navigator_scrolled(viewport),
             Message::LogScrolled(from_end) => self.log_scrolled(from_end),
             Message::StructureScrolled(tab, y) => self.structure_scrolled(tab, y),
             Message::PeekScrolled(y) => self.peek_scrolled(y),

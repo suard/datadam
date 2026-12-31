@@ -13,9 +13,13 @@ use datadam_core::testing::column_meta;
 use iced::keyboard::key::Named;
 use iced::widget::text_editor::{self, Edit, Motion};
 use iced::{Point, Rectangle, Size};
+use iced_test::futures::futures::StreamExt;
+
+use iced_test::runtime::Action as RuntimeAction;
+use iced_test::runtime::task::into_stream;
 
 mod window;
-use window::{Window, add_connection, app_with, query_done};
+use window::{Window, add_connection, app_with, query_done, wait_for};
 
 fn app() -> App {
     app_with(datadam_core::testing::ports())
@@ -59,11 +63,29 @@ fn sql_tab(rows: usize) -> (App, u64) {
 }
 
 fn key(app: &mut App, key: Named) {
-    let _ = app.update(Message::NavKey { key, shift: false });
+    press(app, key, false);
+}
+
+/// Also when the app first asks whether the filter of the navigator has the
+/// focus. Nothing has it here.
+fn press(app: &mut App, key: Named, shift: bool) {
+    let mut tasks = vec![app.update(Message::NavKey { key, shift })];
+    while let Some(task) = tasks.pop() {
+        let Some(mut actions) = into_stream(task) else {
+            continue;
+        };
+        while let Some(action) = wait_for(actions.next()) {
+            match action {
+                RuntimeAction::Output(message) => tasks.push(app.update(message)),
+                RuntimeAction::Widget(operation) => drop(operation.finish()),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn shift(app: &mut App, key: Named) {
-    let _ = app.update(Message::NavKey { key, shift: true });
+    press(app, key, true);
 }
 
 fn selection(app: &App, tab: u64) -> Option<GridSelection> {

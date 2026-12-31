@@ -17,6 +17,7 @@ pub mod footer;
 pub mod format;
 pub mod frozen;
 pub mod highlight;
+pub mod icon;
 pub mod in_view;
 pub mod log;
 pub mod long_pick_list;
@@ -28,12 +29,16 @@ pub mod results;
 pub mod row_editor;
 mod row_field;
 pub mod row_graph;
+pub mod row_light;
+pub mod rows_at;
 pub mod scroll_at;
 pub mod sort_icon;
+pub mod stays;
 pub mod style;
 pub mod tab_strip;
 pub mod tabs;
 pub mod text_width;
+pub mod thin_scroll;
 pub mod tip;
 pub mod updates;
 pub mod widgets;
@@ -1221,7 +1226,7 @@ fn submenu_entry<'a>(
         menu: menu.clone(),
         focus,
     };
-    let arrow = anim::arrow(false, None, anim::Motion::new(false));
+    let arrow = anim::arrow(0.0);
     let label = row![label, space().width(Fill), arrow].align_y(Alignment::Center);
     let entry = menu_button(label.into())
         .style(move |theme, status| {

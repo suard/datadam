@@ -1,6 +1,7 @@
 //! Worker responses: what the app does when a request comes back.
 
 use super::late::maybe_edited;
+use super::navigator::Change;
 use super::shell::log_line;
 use super::*;
 use crate::ui::format::count;
@@ -213,14 +214,19 @@ impl App {
         let name = self.conn_name(id);
         self.log(format!("Disconnected from {name}"));
         self.toast(ToastKind::Info, "Disconnected", name);
+        self.hold_view(&Node::Conn(id), Change::Replaced);
         let state = self.conns.entry(id).or_default();
         *state = ConnState {
             round: state.round + 1,
             ..ConnState::default()
         };
-        self.expanded.retain(|n| match n {
+        let other = |n: &Node| match n {
             Node::Conn(c) | Node::Db(c, _) | Node::Table(c, ..) => *c != id,
-        });
+        };
+        self.expanded.retain(other);
+        self.filter_folded.retain(other);
+        self.filter_opened.retain(other);
+        self.folds.retain(|n, _| other(n));
     }
 
     fn refuse_dialect(&mut self, id: ConnId, info: &ServerInfo) {
@@ -328,6 +334,7 @@ impl App {
                 self.load_names_for_tabs(id);
             }
             Response::NeedPassword(id, error) => {
+                self.hold_view(&Node::Conn(id), Change::Replaced);
                 let reason = error.to_string();
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
@@ -357,6 +364,7 @@ impl App {
                     e.clone(),
                 );
                 self.animate(900);
+                self.hold_view(&Node::Conn(id), Change::Arrives);
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.set_status(ConnStatus::Failed(e.clone()), now);
@@ -393,11 +401,24 @@ impl App {
                     self.log(format!("Loading databases failed: {e}"));
                     self.toast(ToastKind::Error, "Loading databases failed", e.clone());
                 }
-                self.animate(800);
-                let now = self.motion.now;
-                let state = self.conns.entry(id).or_default();
-                state.databases_loaded = Some(now);
-                state.set_databases(result.into());
+                match result {
+                    Ok(names) => {
+                        self.list_arrives(Node::Conn(id), |app| {
+                            let state = app.conns.entry(id).or_default();
+                            state.set_databases(Load::Ready(names));
+                            app.keep_open(&Node::Conn(id));
+                        });
+                        self.load_open_databases(id);
+                    }
+                    Err(e) => {
+                        self.hold_view(&Node::Conn(id), Change::Arrives);
+                        let now = self.motion.now;
+                        let state = self.conns.entry(id).or_default();
+                        state.set_databases(Load::Failed(e));
+                        state.databases_failed = Some(now);
+                        self.animate(600);
+                    }
+                }
                 self.refresh_completion(id);
             }
             Response::Tables(id, db, result) => {
@@ -409,11 +430,22 @@ impl App {
                         e.clone(),
                     );
                 }
-                self.animate(800);
-                let now = self.motion.now;
-                let state = self.conns.entry(id).or_default();
-                state.tables_loaded.insert(db.clone(), now);
-                state.tables.insert(db, result.into());
+                match result {
+                    Ok(tables) => self.list_arrives(Node::Db(id, db.clone()), |app| {
+                        app.filter_list(id, &db, &tables);
+                        let state = app.conns.entry(id).or_default();
+                        state.tables.insert(db.clone(), Load::Ready(tables));
+                        app.keep_open(&Node::Db(id, db));
+                    }),
+                    Err(e) => {
+                        self.hold_view(&Node::Db(id, db.clone()), Change::Arrives);
+                        let now = self.motion.now;
+                        let state = self.conns.entry(id).or_default();
+                        state.tables_failed.insert(db.clone(), now);
+                        state.tables.insert(db, Load::Failed(e));
+                        self.animate(600);
+                    }
+                }
             }
             Response::TableProps(tab, result) => {
                 if let Some(s) = self.structure_mut(tab) {

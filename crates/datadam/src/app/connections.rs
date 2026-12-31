@@ -2,6 +2,7 @@
 //! prompt.
 
 use super::late::maybe_edited;
+use super::navigator::Change;
 use super::*;
 
 pub fn password_prompt_id() -> Id {
@@ -27,9 +28,11 @@ impl App {
             let no_password = p.nothing_saved && p.input.is_empty();
             cfg.password = p.input;
             self.config.upsert(cfg.clone());
+            self.hold_view(&Node::Conn(id), Change::Replaced);
             let now = self.motion.now;
             let state = self.conns.entry(id).or_default();
             state.set_status(ConnStatus::Connecting, now);
+            self.keep_open(&Node::Conn(id));
             self.log(format!("Connecting to {}…", cfg.display_name()));
             self.send_connect(cfg, false, no_password);
         }
@@ -254,8 +257,10 @@ impl App {
             self.ask_password(id, reason.into(), false);
             return;
         }
+        self.hold_view(&Node::Conn(id), Change::Replaced);
         let state = self.conns.entry(id).or_default();
         state.set_status(ConnStatus::Connecting, self.motion.now);
+        self.keep_open(&Node::Conn(id));
         self.log(format!("Connecting to {}…", cfg.display_name()));
         let from_keychain = cfg.password.is_empty();
         self.send_connect(cfg, from_keychain, false);

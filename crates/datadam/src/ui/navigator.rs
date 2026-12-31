@@ -1,53 +1,102 @@
 //! Database Navigator: connections → databases → tables/views.
-//! Everything is loaded lazily when you expand a node. Only the lines in view
-//! are built.
+//! Everything is loaded lazily when you expand a node.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::discriminant;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use iced::mouse::Interaction;
+use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
-    button, column, container, mouse_area, responsive, row, rule, scrollable, space, text,
+    Id, button, column, container, mouse_area, responsive, row, rule, scrollable, space, text,
+    text_input,
 };
-use iced::{Alignment, Element, Fill, Padding, Size};
+use iced::{Alignment, Element, Fill, Font, Size};
 
-use crate::app::{Action, App, ConnState, ConnStatus, Menu, Message, Node, Run, Said};
+use crate::app::{Action, App, ConnState, ConnStatus, Load, Menu, Message, Node};
+use crate::app::{NodeRef, ROW, RowKind, TreeRow};
 use crate::ui::anim::{self, Dot};
-use crate::ui::driver_icon::driver_icon;
-use crate::ui::in_view::{self, Item};
+use crate::ui::driver_icon::animal;
+use crate::ui::icon::{Icon, icon};
 use crate::ui::place::one_line;
+use crate::ui::row_light::row_light;
+use crate::ui::rows_at::{LineAt, RowAt, rows_at};
+use crate::ui::stays::{Tell, stays};
 use crate::ui::style;
-use crate::ui::text_width::{measure, shorten_middle};
+use crate::ui::text_width::{measure, shorten, shorten_lines, shorten_middle};
+use crate::ui::thin_scroll::thin_scroll;
 use crate::ui::tip::{Side, Tip};
-use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode};
+use datadam_core::domain::{ConnId, ConnectionMode, DriverKind};
 use datadam_core::domain::{TableInfo, TableKind};
 
-const INDENT: f32 = 16.0;
-pub(crate) const ROW_HEIGHT: f32 = 24.0;
-/// Lines built above and below those in view, so fast scrolling looks smooth.
-const LINES_AROUND: usize = 10;
-/// Around all lines.
-const PADDING: Padding = Padding {
-    top: 0.0,
-    right: 10.0,
-    bottom: 10.0,
-    left: 0.0,
-};
-/// Around a note or an error: above and below, and at each side.
-const NOTE_PADDING: [f32; 2] = [2.0, 20.0];
-const BUSY_PADDING: [f32; 2] = [3.0, 18.0];
-const TRY_AGAIN_PADDING: [f32; 2] = [5.0, 10.0];
-const SPINNER: f32 = 14.0;
-const NO_TABLES: &str = "(no tables)";
-/// Texts whose height is remembered. With more it starts again.
-const MAX_MEASURED: usize = 20_000;
-/// Delay between rows when a freshly loaded list fades in.
-const STAGGER_MS: u64 = 18;
-/// After this many rows the rest of the list appears at once.
-const STAGGER_ROWS: usize = 25;
+const INDENT: f32 = 12.0;
+const ARROW: f32 = 12.0;
+const GAP: f32 = 4.0;
+/// Between the icon of a row and its name.
+const NAME_GAP: f32 = 6.0;
+/// The same after the icon of a connection, which has room for its dot.
+const BADGE_GAP: f32 = 2.0;
+/// The room at the left of a row, and at the right, where the scrollbar is. That
+/// takes the mouse there, and not further to the left.
+const LEFT: f32 = 4.0;
+const RIGHT: f32 = 6.0;
+
+/// Where the icons start on each level. A table has no arrow, so it can be
+/// closer to its database.
+const CONNECTION_X: f32 = LEFT + ARROW + GAP;
+const DATABASE_X: f32 = CONNECTION_X + INDENT;
+const TABLE_X: f32 = DATABASE_X + 8.0;
+
+/// The same by the depth of a row.
+fn icon_x(depth: usize) -> f32 {
+    [CONNECTION_X, DATABASE_X, TABLE_X][depth.min(2)]
+}
+
+/// The icons other than those of the connections.
+const ICON: f32 = 14.0;
+/// A server that says something else than a number as its version does not
+/// get more room than this.
+const VERSION_WIDTH: f32 = 80.0;
+/// An error has no more lines than this; the tooltip has all of it.
+const ERROR_LINES: usize = 3;
+/// Above and below an error.
+const ERROR_SIDE: f32 = 2.0;
+/// Below the last row.
+const BOTTOM: f32 = 10.0;
+/// Rows are drawn this far above and below the view: what the app knows of its
+/// place can be a frame old.
+const EXTRA: f32 = 10.0 * ROW;
+
+/// State shown for connections that were never opened.
+static EMPTY: LazyLock<ConnState> = LazyLock::new(ConnState::default);
+
+/// The field "Filter tables".
+pub fn filter_id() -> Id {
+    Id::new("navigator-filter")
+}
+
+/// The field, and below it that nothing was found.
+fn filter(app: &App) -> Element<'_, Message> {
+    let field = text_input("Filter tables", &app.nav_filter)
+        .id(filter_id())
+        .on_input(Message::NavigatorFilter)
+        .size(style::size::BODY)
+        .padding([5, 8])
+        .style(|theme, status| {
+            let mut look = text_input::default(theme, status);
+            // As the highlight of a row.
+            look.border.radius = 4.0.into();
+            look
+        });
+    let nothing = app.finds_nothing().then(|| {
+        let nothing = text("No loaded table matches").size(style::size::SMALL);
+        container(nothing.style(style::weak_text)).padding([0.0, LEFT])
+    });
+    column![field].push(nothing).spacing(4).into()
+}
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let header = row![
@@ -80,466 +129,472 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .into();
     }
 
-    // The lines are made at the layout, when the size is known.
-    let lines = responsive(move |size| {
-        scrollable(lines_in_view(app, size))
-            .id(scroll_id())
-            .on_scroll(Message::NavigatorScrolled)
-            .height(Fill)
-            .width(Fill)
-            .into()
-    });
-    column![header, progress, lines].spacing(4).into()
+    // The height of an error depends on the width.
+    let tree = responsive(move |room| tree(app, room));
+    column![header, progress, filter(app), tree]
+        .spacing(4)
+        .into()
 }
 
-/// The lines in view with some around them, each at its place among all lines.
-fn lines_in_view(app: &App, size: Size) -> Element<'_, Message> {
-    let runs = app.navigator_runs();
-    let heights: Vec<f32> = runs.iter().map(|run| run_height(run, size.width)).collect();
-    let all: f32 = heights.iter().sum();
-    // The scrollable does not tell a new place when everything fits, so the end
-    // is looked at here too.
-    let end = (all + PADDING.bottom - size.height).max(0.0);
-    let y = app.navigator_scroll.y.min(end);
-    let around = LINES_AROUND as f32 * ROW_HEIGHT;
-    let (from, to) = (y - around, y + size.height + around);
-
-    let mut items = Vec::new();
-    let mut top = 0.0;
-    for (run, height) in runs.iter().zip(heights) {
-        let (start, end) = (top, top + height);
-        top = end;
-        if end <= from || start >= to {
-            continue;
-        }
-        let first = ((from - start) / ROW_HEIGHT).max(0.0) as usize;
-        let last = ((to - start) / ROW_HEIGHT).ceil() as usize;
-        for line in first.min(run.lines() - 1)..last.min(run.lines()) {
-            let (key, content) = line_of_run(app, run, line, size.width);
-            items.push(Item {
-                key,
-                at: start + line as f32 * ROW_HEIGHT,
-                content,
-            });
-        }
-    }
-    let lines = container(in_view::lines(all, items)).width(Fill);
-    lines.padding(PADDING).into()
+/// Where a view of a tree starts, limited to what the tree has: it can have
+/// become shorter since `top` was right.
+pub(crate) fn limit_top(top: f32, tree_height: f32, view_height: f32) -> f32 {
+    top.min(tree_height + BOTTOM - view_height).max(0.0)
 }
 
-/// A line, and what tells it from the others.
-fn line_of_run<'a>(
-    app: &'a App,
-    run: &Run<'a>,
-    line: usize,
-    width: f32,
-) -> (u64, Element<'a, Message>) {
-    match *run {
-        Run::Connection(cfg) => (key_of(&cfg.id), connection_row(app, cfg)),
-        Run::Status {
-            conn,
-            database,
-            status,
-        } => {
-            let key = key_of(&(conn, database, discriminant(&status)));
-            (
-                key,
-                status_line(app, conn, run_depth(database), status, width),
-            )
-        }
-        Run::Databases {
-            conn,
-            first,
-            names,
-            open,
-            loaded,
-        } => {
-            let name = &names[line];
-            let open = open && line + 1 == names.len();
-            let row = database_row(app, conn, name, open, (loaded, first + line));
-            (key_of(&(conn, name)), row)
-        }
-        Run::Tables {
-            conn,
-            database,
-            tables,
-            loaded,
-        } => {
-            let table = &tables[line];
-            let row = table_row(app, conn, database, table, loaded, line);
-            (key_of(&(conn, database, &table.name)), row)
-        }
-    }
-}
-
-fn key_of(line: &impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    line.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// How high the lines of a run are together, in a view of this width.
-pub(crate) fn run_height(run: &Run<'_>, width: f32) -> f32 {
-    match run {
-        Run::Status {
-            database, status, ..
-        } => status_height(*status, run_depth(*database), width),
-        run => run.lines() as f32 * ROW_HEIGHT,
-    }
-}
-
-/// How far a line that only says something is indented.
-fn run_depth(database: Option<&str>) -> usize {
-    1 + usize::from(database.is_some())
-}
-
-/// A status line is as high as its text needs.
-fn status_height(status: Said<'_>, depth: usize, width: f32) -> f32 {
-    let one_line = style::size::SMALL * 1.3;
-    match status {
-        Said::Connecting | Said::LoadingDatabases | Said::LoadingTables => {
-            SPINNER.max(one_line) + 2.0 * BUSY_PADDING[0]
-        }
-        Said::TryAgain => one_line + 2.0 * TRY_AGAIN_PADDING[0],
-        Said::ConnectFailed(text, _)
-        | Said::DatabasesFailed(text, _)
-        | Said::TablesFailed(text, _) => text_height(text, depth, width),
-        Said::Server(info) => text_height(&info.label(), depth, width),
-        Said::NoTables => text_height(NO_TABLES, depth, width),
-    }
-}
-
-/// The height of a note or an error, which can take more than one line.
-fn text_height(text: &str, depth: usize, width: f32) -> f32 {
-    thread_local! {
-        /// Of the texts measured for one width: each frame asks for all of them.
-        static MEASURED: RefCell<(f32, HashMap<u64, f32>)> = RefCell::default();
-    }
-    let beside = PADDING.right + depth as f32 * INDENT + 2.0 * NOTE_PADDING[1];
-    let room = (width - beside).max(0.0);
-    MEASURED.with_borrow_mut(|(of, heights)| {
-        if *of != width || heights.len() > MAX_MEASURED {
-            *of = width;
-            heights.clear();
-        }
-        *heights.entry(key_of(&(depth, text))).or_insert_with(|| {
-            let size = measure(text, style::size::SMALL, style::SANS, room);
-            size.height + 2.0 * NOTE_PADDING[0]
-        })
-    })
-}
-
-fn connection_row<'a>(app: &'a App, cfg: &ConnectionConfig) -> Element<'a, Message> {
-    let (id, driver) = (cfg.id, cfg.driver);
-    let node = Node::Conn(id);
-    let open = app.expanded.contains(&node);
-    let state = app.conns.get(&id);
-    let dot = match state.map(|s| &s.status) {
-        None | Some(ConnStatus::Disconnected) => Dot::Disconnected,
-        Some(ConnStatus::Connecting) => Dot::Connecting,
-        Some(ConnStatus::Connected(_)) => Dot::Connected,
-        Some(ConnStatus::Failed(_)) => Dot::Failed,
+/// The rows in view, with the lines between the levels, in something that
+/// scrolls as if all rows are there. Over it are the rows that stay.
+fn tree<'a>(app: &'a App, room: Size) -> Element<'a, Message> {
+    let tree = app.tree(room.width);
+    let lit = app.lit_level();
+    let line_of = |row: &TreeRow<'_>, top, height| LineAt {
+        // Under the middle of the arrow.
+        x: icon_x(row.depth) - GAP - ARROW / 2.0,
+        top,
+        height,
+        lit: row.is(lit.as_ref()),
     };
-    let mut label = row![
-        anim::status_dot(dot, state.and_then(|s| s.since), app.motion),
-        app.pane_tips()
-            .hint(driver_icon(driver), Tip::new(driver.label()), Side::Below),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-    // Only the icon here, where room is short; the tooltip says what it means.
-    let mode_tip = match app.mode(id) {
-        ConnectionMode::ReadOnly => {
-            Some(("🔒", "Read only: writing SQL and row edits are refused"))
+    let lines = tree.lines().into_iter();
+    let lines = lines.map(|l| line_of(&tree.rows[l.row], l.top, l.height));
+    let lines = lines.collect();
+    let height = tree.height;
+    let wanted = app.nav_wanted(&tree, room);
+    let wanted = wanted.map(|top| limit_top(top, height, room.height));
+    let top = wanted.unwrap_or_else(|| limit_top(app.nav_view.top, height, room.height));
+
+    // iced scrolls by whole pixels.
+    let pinned = tree.pinned(top.round());
+    let stay = pinned.iter().enumerate().map(|(i, (row, at))| {
+        let row = &tree.rows[*row];
+        // The lines of the levels above it, which are those before it.
+        let above = pinned[..i].iter().map(|(row, _)| &tree.rows[*row]);
+        let lines = above.map(|row| line_of(row, 0.0, ROW)).collect();
+        let content = RowAt {
+            key: row_key(row),
+            top: 0.0,
+            height: ROW,
+            shown: ROW,
+            content: tree_row(app, row, room.width),
+        };
+        (*at, rows_at(vec![content], lines, ROW))
+    });
+    let stay = stay.collect();
+
+    let in_view = tree.in_view(top - EXTRA, room.height + 2.0 * EXTRA);
+    let rows = tree.rows[in_view].iter().map(|row| RowAt {
+        key: row_key(row),
+        top: row.top,
+        height: row.height,
+        shown: row.shown,
+        content: tree_row(app, row, room.width),
+    });
+    let rows = rows_at(rows.collect(), lines, height);
+    let rows = scrollable(container(rows).padding(iced::Padding::ZERO.bottom(BOTTOM)))
+        .id("navigator-scroll")
+        .direction(Direction::Vertical(Scrollbar::hidden()))
+        .height(Fill)
+        .width(Fill);
+    let settled = app.nav_settled().map(Message::NavigatorSettled);
+    let tell = Tell {
+        known: app.nav_view,
+        view: Message::NavigatorView,
+        settled,
+    };
+    let rows = stays(rows, stay, wanted, tell);
+    thin_scroll(rows, app.motion.enabled, Message::NavigatorScrolled)
+}
+
+/// What makes a row the same one after the rows above it came or went.
+fn row_key(row: &TreeRow<'_>) -> u64 {
+    let mut key = DefaultHasher::new();
+    let mut node = |node: NodeRef<'_>| match node {
+        NodeRef::Conn(id) => id.hash(&mut key),
+        NodeRef::Db(id, db) => (id, db).hash(&mut key),
+        NodeRef::Table(id, db, table) => (id, db, &table.name).hash(&mut key),
+    };
+    match (row.node(), row.parent) {
+        (Some(own), _) => node(own),
+        (None, Some(parent)) => {
+            node(parent);
+            // There is at most one of each kind below a node.
+            discriminant(&row.kind).hash(&mut key);
         }
-        ConnectionMode::Cautious => Some(("⚠", "Cautious: asks before changing data")),
+        (None, None) => {}
+    }
+    key.finish()
+}
+
+fn tree_row<'a>(app: &'a App, row: &TreeRow<'a>, width: f32) -> Element<'a, Message> {
+    let x = icon_x(row.depth);
+    match row.kind {
+        RowKind::Node(NodeRef::Conn(id)) => connection_row(app, id),
+        RowKind::Node(NodeRef::Db(conn, db)) => database_row(app, conn, db.into()),
+        RowKind::Node(NodeRef::Table(conn, db, table)) => table_row(app, conn, db, table),
+        RowKind::Busy(what) => busy(app, x, what),
+        RowKind::Note(what) => note(x, what),
+        RowKind::Error(all) => {
+            let shown = error_text(all, row.depth, width).0;
+            error(app, x, all, shown, failed_at(app, row.parent))
+        }
+        RowKind::Retry(id) => indent(
+            x,
+            button(text("Try again").size(style::size::SMALL))
+                .style(style::secondary)
+                .on_press(Message::Do(Action::Connect(id))),
+        ),
+    }
+}
+
+/// When the error below a node came.
+fn failed_at(app: &App, node: Option<NodeRef<'_>>) -> Option<Instant> {
+    match node? {
+        NodeRef::Conn(id) => {
+            let state = app.conns.get(&id)?;
+            match state.status {
+                ConnStatus::Failed(_) => state.since,
+                _ => state.databases_failed,
+            }
+        }
+        NodeRef::Db(id, db) => app.conns.get(&id)?.tables_failed.get(db).copied(),
+        NodeRef::Table(..) => None,
+    }
+}
+
+fn connection_row(app: &App, id: ConnId) -> Element<'_, Message> {
+    let Some(config) = app.config.get(id) else {
+        return space().into();
+    };
+    let (name, driver) = (config.display_name(), config.driver);
+    let state = app.conns.get(&id).unwrap_or(&EMPTY);
+    let node = Node::Conn(id);
+    let dot = match &state.status {
+        ConnStatus::Disconnected => None,
+        ConnStatus::Connecting => Some(Dot::Connecting),
+        ConnStatus::Connected(_) => Some(Dot::Connected),
+        ConnStatus::Failed(_) => Some(Dot::Failed),
+    };
+    let behind = style::behind_row(highlight(app, &node));
+    let badge = app.pane_tips().hint(
+        anim::status_badge(animal(driver), dot, state.since, app.motion, behind),
+        Tip::new(status_tip(driver, &state.status)),
+        Side::Below,
+    );
+    let mut label =
+        row![row![badge, name_of(app, None, &name, style::BOLD, String::new())].spacing(BADGE_GAP)];
+    if let ConnStatus::Connected(info) = &state.status {
+        let (version, _) = shorten(
+            &one_line(info.number()),
+            VERSION_WIDTH,
+            style::size::SMALL,
+            style::SANS,
+        );
+        label = label.push(aside(version));
+    }
+    // Only the icon here, where room is short; the tooltip says what it means.
+    let mode = match app.mode(id) {
+        ConnectionMode::ReadOnly => Some((
+            Icon::Lock,
+            "Read only: writing SQL and row edits are refused",
+        )),
+        ConnectionMode::Cautious => Some((Icon::Caution, "Cautious: asks before changing data")),
         ConnectionMode::Normal => None,
     };
-    if let Some((icon, explanation)) = mode_tip {
-        let cautious = app.mode(id) == ConnectionMode::Cautious;
+    if let Some((mark, explanation)) = mode {
         label = label.push(app.pane_tips().hint(
-            text(icon).size(style::size::SMALL).style(move |t| {
-                if cautious {
-                    style::caution_text(t)
-                } else {
-                    style::weak_text(t)
-                }
-            }),
+            icon(mark, ICON, 1.0),
             Tip::new(explanation),
             Side::Below,
         ));
     }
-    // Last, and shortened when it is too long: a second line would run into
-    // the next row, and the mark has to stay visible.
-    let name = one_line(&cfg.display_name());
-    let name = responsive(move |room| {
-        let size = style::size::BODY;
-        let (name, _) = shorten_middle(&name, 1, room.width, size, style::BOLD);
-        let name = text(name).size(size).font(style::BOLD);
-        let name = name.wrapping(text::Wrapping::None);
-        container(name).center_y(Fill).into()
-    });
-    label = label.push(name.height(ROW_HEIGHT));
 
-    tree_row(
+    node_row(
         app,
-        node.clone(),
-        0,
-        Some(open),
-        label.into(),
-        Message::Toggle(node),
-        None,
-        Menu::Conn(id),
-        None,
+        NodeRow {
+            node: node.clone(),
+            icon_x: CONNECTION_X,
+            arrow: true,
+            label: label.spacing(NAME_GAP).align_y(Alignment::Center).into(),
+            on_press: Message::Toggle(node),
+            on_double_click: None,
+            menu: Menu::Conn(id),
+        },
     )
 }
 
-/// `appear` is as in [`tree_row`].
-fn database_row<'a>(
-    app: &'a App,
-    conn: ConnId,
-    name: &'a str,
-    open: bool,
-    appear: (Option<Instant>, usize),
-) -> Element<'a, Message> {
-    let node = Node::Db(conn, name.into());
-    tree_row(
+/// What the tooltip of the icon says, so the status does not depend on colour.
+pub fn status_tip(driver: DriverKind, status: &ConnStatus) -> String {
+    let driver = driver.label();
+    match status {
+        ConnStatus::Disconnected => format!("{driver}, not connected"),
+        ConnStatus::Connecting => format!("{driver}, connecting"),
+        ConnStatus::Connected(info) => format!("{}, connected", info.label()),
+        ConnStatus::Failed(_) => format!("{driver}, connection failed"),
+    }
+}
+
+fn database_row(app: &App, conn: ConnId, db: String) -> Element<'_, Message> {
+    let count = match app.conns.get(&conn).and_then(|s| s.tables.get(&db)) {
+        Some(Load::Ready(tables)) => Some(aside(match app.kept_tables(conn, &db) {
+            Some(kept) => format!("{} of {}", kept.len(), tables.len()),
+            None => tables.len().to_string(),
+        })),
+        _ => None,
+    };
+    let icon = Some(Icon::Database);
+    let label = row![name_of(app, icon, &db, style::SANS, String::new())].push(count);
+    let node = Node::Db(conn, db.clone());
+    node_row(
         app,
-        node.clone(),
-        1,
-        Some(open),
-        row![text("▣").size(style::size::SMALL), text(name)]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
-        Message::Toggle(node),
-        None,
-        Menu::Db(conn, name.into()),
-        Some(appear),
+        NodeRow {
+            node: node.clone(),
+            icon_x: DATABASE_X,
+            arrow: true,
+            label: label.spacing(NAME_GAP).align_y(Alignment::Center).into(),
+            on_press: Message::Toggle(node),
+            on_double_click: None,
+            menu: Menu::Db(conn, db),
+        },
     )
 }
 
-/// As high as [`status_height`] says.
-fn status_line<'a>(
-    app: &App,
-    conn: ConnId,
-    depth: usize,
-    status: Said<'a>,
-    width: f32,
-) -> Element<'a, Message> {
-    let line = match status {
-        Said::Connecting => busy(app, "Connecting…"),
-        Said::LoadingDatabases => busy(app, "Loading databases…"),
-        Said::LoadingTables => busy(app, "Loading tables…"),
-        Said::ConnectFailed(e, since)
-        | Said::DatabasesFailed(e, since)
-        | Said::TablesFailed(e, since) => error(app, e, since),
-        Said::TryAgain => button(text("Try again").size(style::size::SMALL))
-            .style(style::secondary)
-            .padding(TRY_AGAIN_PADDING)
-            .on_press(Message::Do(Action::Connect(conn)))
-            .into(),
-        Said::Server(info) => note(info.label()),
-        Said::NoTables => note(NO_TABLES),
+fn table_row<'a>(app: &'a App, conn: ConnId, db: &str, table: &TableInfo) -> Element<'a, Message> {
+    let (db, name) = (db.to_string(), table.name.clone());
+    let icon = match table.kind {
+        TableKind::View | TableKind::SystemView => Icon::View,
+        TableKind::Table => Icon::Table,
     };
-    let line = container(indent(depth, line));
-    line.height(status_height(status, depth, width)).into()
-}
-
-fn table_row<'a>(
-    app: &'a App,
-    conn: ConnId,
-    db: &str,
-    t: &'a TableInfo,
-    loaded: Option<Instant>,
-    index: usize,
-) -> Element<'a, Message> {
-    let icon = match t.kind {
-        TableKind::Table => "▦",
-        TableKind::View | TableKind::SystemView => "◫",
-    };
-    let label: Element<'a, Message> = row![text(icon).size(style::size::SMALL), text(&t.name)]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into();
-
     let mut tip_text = String::new();
-    if let Some(engine) = &t.engine {
+    if let Some(engine) = &table.engine {
         tip_text.push_str(&format!("Engine: {engine}\n"));
     }
-    if let Some(rows) = t.rows_estimate {
+    if let Some(rows) = table.rows_estimate {
         tip_text.push_str(&format!("± {rows} rows\n"));
     }
-    if !t.comment.is_empty() {
-        tip_text.push_str(&t.comment);
-    }
-    let label = if tip_text.trim().is_empty() {
-        label
-    } else {
-        app.pane_tips()
-            .hint(label, Tip::new(tip_text.trim_end()), Side::Right)
-    };
+    tip_text.push_str(&table.comment);
+    let tip = tip_text.trim_end().to_string();
+    let label = name_of(app, Some(icon), &name, style::SANS, tip);
 
-    let node = Node::Table(conn, db.to_string(), t.name.clone());
-    tree_row(
+    let node = Node::Table(conn, db.clone(), name.clone());
+    node_row(
         app,
-        node.clone(),
-        2,
-        None,
-        label,
-        Message::Select(node),
-        Some(Message::Do(Action::OpenData {
-            conn,
-            database: db.to_string(),
-            table: t.name.clone(),
-        })),
-        Menu::Table(conn, db.to_string(), t.name.clone()),
-        Some((loaded, index)),
+        NodeRow {
+            node: node.clone(),
+            icon_x: TABLE_X,
+            arrow: false,
+            label,
+            on_press: Message::Select(node),
+            on_double_click: Some(Message::Do(Action::OpenData {
+                conn,
+                database: db.clone(),
+                table: name.clone(),
+            })),
+            menu: Menu::Table(conn, db, name),
+        },
     )
 }
 
-/// One clickable line in the tree, with an expand arrow if `open` is `Some`.
-/// `appear` is (when the list was loaded, position in it): new rows fade in
-/// and slide from the left one after another.
-#[allow(clippy::too_many_arguments)]
-fn tree_row<'a>(
-    app: &App,
+/// The name on a row, with its icon before it, in the room that the rest
+/// of the row leaves. It is shortened when it is too long, as a second
+/// line would run into the next row; the tooltip then has all of it, above
+/// `tip`.
+fn name_of<'a>(
+    app: &'a App,
+    lead: Option<Icon>,
+    name: &str,
+    font: Font,
+    tip: String,
+) -> Element<'a, Message> {
+    let name = one_line(name);
+    let label = responsive(move |room| {
+        let size = style::size::BODY;
+        let taken = if lead.is_some() { ICON + NAME_GAP } else { 0.0 };
+        let (shown, cut) = shorten_middle(&name, 1, room.width - taken, size, font);
+        let says = (cut || !tip.is_empty()).then(|| {
+            let about = Tip::new(tip.clone());
+            if cut {
+                about.title(name.clone())
+            } else {
+                about
+            }
+        });
+        let shown = text(shown).size(size).font(font);
+        let label = row![]
+            .push(lead.map(|kind| icon(kind, ICON, 1.0)))
+            .push(shown.wrapping(text::Wrapping::None))
+            .spacing(NAME_GAP)
+            .align_y(Alignment::Center);
+        let label = match says {
+            Some(tip) => app.pane_tips().hint(label, tip, Side::Right),
+            None => label.into(),
+        };
+        container(label).center_y(Fill).into()
+    });
+    label.height(ROW).into()
+}
+
+/// Small text at the right of a row.
+fn aside<'a>(content: String) -> Element<'a, Message> {
+    text(content)
+        .size(style::size::SMALL)
+        .style(style::weak_text)
+        .wrapping(text::Wrapping::None)
+        .into()
+}
+
+/// How strong the highlight of a row is: 0 when it is not selected.
+fn highlight(app: &App, node: &Node) -> f32 {
+    if app.selected.as_ref() == Some(node) {
+        app.motion.progress(app.selected_at, 180)
+    } else {
+        0.0
+    }
+}
+
+/// A row with a node, which can be clicked.
+struct NodeRow<'a> {
     node: Node,
-    depth: usize,
-    open: Option<bool>,
+    icon_x: f32,
+    /// Whether it can open.
+    arrow: bool,
     label: Element<'a, Message>,
     on_press: Message,
     on_double_click: Option<Message>,
     menu: Menu,
-    appear: Option<(Option<Instant>, usize)>,
-) -> Element<'a, Message> {
-    let arrow: Element<'a, Message> = match open {
-        Some(open) => anim::arrow(open, app.toggled.get(&node).copied(), app.motion),
-        None => space().width(12).into(),
+}
+
+fn node_row<'a>(app: &App, line: NodeRow<'a>) -> Element<'a, Message> {
+    let arrow = line
+        .arrow
+        .then(|| anim::arrow(app.arrow_turned(&line.node)));
+    let start = match arrow {
+        Some(_) => line.icon_x - GAP - ARROW,
+        None => line.icon_x,
     };
-    let shown = match appear {
-        Some((loaded, i)) => {
-            app.motion
-                .staggered(loaded, i.min(STAGGER_ROWS) as u64 * STAGGER_MS, 280)
-        }
-        None => 1.0,
-    };
-    let slide = anim::lerp(14.0, 0.0, shown);
-    let content = row![space().width(slide), arrow, label]
-        .spacing(4)
+    let content = row![]
+        .push(arrow)
+        .push(line.label)
+        .spacing(GAP)
         .align_y(Alignment::Center);
 
-    let selected = app.selected.as_ref() == Some(&node);
-    let highlight = app.motion.progress(app.selected_at, 180);
-    let line = container(content)
-        .padding([0, 4])
-        .height(ROW_HEIGHT)
+    let selected = app.selected.as_ref() == Some(&line.node);
+    let highlight = highlight(app, &line.node);
+    // The room at the left is inside, so the highlight spans the row.
+    let content = container(content)
+        .padding(iced::Padding {
+            left: start,
+            right: RIGHT,
+            ..iced::Padding::ZERO
+        })
+        .height(ROW)
         .width(Fill)
         .align_y(Alignment::Center)
         .style(move |theme| {
-            let mut style = if selected {
+            if selected {
                 style::selected_row(highlight)(theme)
             } else {
                 container::Style::default()
-            };
-            if shown < 1.0 {
-                style.text_color = Some(theme.palette().text.scale_alpha(shown));
             }
-            style
         });
-    let mut area = mouse_area(line)
-        .on_press(on_press)
-        .on_right_press(Message::ShowMenu(menu))
+    let mut area = mouse_area(row_light(content))
+        .on_press(line.on_press)
+        .on_right_press(Message::ShowMenu(line.menu))
         .interaction(Interaction::Pointer);
-    if let Some(msg) = on_double_click {
+    if let Some(msg) = line.on_double_click {
         area = area.on_double_click(msg);
     }
-    indent(depth, area.into())
+    area.into()
 }
 
-fn indent(depth: usize, content: Element<'_, Message>) -> Element<'_, Message> {
-    row![space().width(depth as f32 * INDENT), content].into()
+/// A row that is not a node, from `x` on.
+fn indent<'a>(x: f32, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    let content = row![space().width(x), content.into()];
+    container(content).center_y(Fill).into()
 }
 
-fn note<'a>(msg: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+fn note<'a>(x: f32, msg: &'static str) -> Element<'a, Message> {
     let msg = text(msg).size(style::size::SMALL).style(style::weak_text);
-    let msg = msg.wrapping(text::Wrapping::WordOrGlyph);
-    container(msg).padding(NOTE_PADDING).into()
+    indent(x, msg.wrapping(text::Wrapping::None))
 }
 
 /// "Working on it" line: a spinner with a gently pulsing label.
-fn busy<'a>(app: &App, msg: &'a str) -> Element<'a, Message> {
+fn busy<'a>(app: &App, x: f32, msg: &'static str) -> Element<'a, Message> {
     let pulse = app.motion.pulse(1200);
-    container(
-        row![
-            anim::spinner(SPINNER, app.motion),
-            text(msg)
-                .size(style::size::SMALL)
-                .wrapping(text::Wrapping::None)
-                .style(move |t| style::faded(style::weak_text(t), 0.6 + 0.4 * pulse)),
-        ]
+    let msg = text(msg)
+        .size(style::size::SMALL)
+        .style(move |t| style::faded(style::weak_text(t), 0.6 + 0.4 * pulse))
+        .wrapping(text::Wrapping::None);
+    let content = row![anim::spinner(14.0, app.motion), msg]
         .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .padding(BUSY_PADDING)
-    .into()
+        .align_y(Alignment::Center);
+    indent(x, content)
+}
+
+/// Errors of which the text is remembered. With more it starts again.
+const MAX_MEASURED: usize = 20_000;
+
+/// As much of an error as its row shows, and how high that is, in a tree of
+/// this width.
+pub(crate) fn error_text(error: &str, depth: usize, width: f32) -> (String, f32) {
+    measured(error, depth, width, |(shown, height)| {
+        (shown.clone(), *height)
+    })
+}
+
+/// How high the row of an error is.
+pub(crate) fn error_height(error: &str, depth: usize, width: f32) -> f32 {
+    measured(error, depth, width, |(_, height)| *height)
+}
+
+/// Each frame asks for all errors in the tree, also those out of view.
+fn measured<T>(error: &str, depth: usize, width: f32, take: impl Fn(&(String, f32)) -> T) -> T {
+    /// What is shown of each error, and how high that is.
+    type Errors = HashMap<u64, (String, f32)>;
+    thread_local! {
+        /// Of the errors in a tree of one width.
+        static MEASURED: RefCell<(f32, Errors)> = RefCell::default();
+    }
+    let mut key = DefaultHasher::new();
+    (depth, error).hash(&mut key);
+    MEASURED.with_borrow_mut(|(of, errors)| {
+        if *of != width || errors.len() > MAX_MEASURED {
+            *of = width;
+            errors.clear();
+        }
+        let measure = || measure_error(error, depth, width);
+        take(errors.entry(key.finish()).or_insert_with(measure))
+    })
+}
+
+fn measure_error(error: &str, depth: usize, width: f32) -> (String, f32) {
+    let room = (width - icon_x(depth) - RIGHT).max(0.0);
+    let size = style::size::SMALL;
+    let error = one_line(error);
+    let (shown, _) = shorten_lines(&error, ERROR_LINES, room, size, style::SANS);
+    let height = measure(&shown, size, style::SANS, room).height;
+    // Whole pixels, so the rows below it stay sharp.
+    (shown, (height + 2.0 * ERROR_SIDE).ceil().max(ROW))
 }
 
 /// An error line that shakes when it appears.
-fn error<'a>(app: &App, msg: &'a str, since: Option<Instant>) -> Element<'a, Message> {
+fn error<'a>(
+    app: &App,
+    x: f32,
+    all: &str,
+    shown: String,
+    since: Option<Instant>,
+) -> Element<'a, Message> {
     let shake = app.motion.shake(since, 500);
-    let msg = text(msg).size(style::size::SMALL).style(style::error_text);
-    // A name in it can be one very long word.
-    let msg = msg.wrapping(text::Wrapping::WordOrGlyph);
-    let [above, beside] = NOTE_PADDING;
-    container(msg)
-        .padding(Padding {
-            top: above,
-            bottom: above,
-            left: beside + shake,
-            right: beside - shake,
+    let shown = text(shown)
+        .size(style::size::SMALL)
+        .style(style::error_text)
+        .wrapping(text::Wrapping::WordOrGlyph);
+    // The shake needs room at the left too.
+    container(app.pane_tips().hint(shown, Tip::new(all), Side::Below))
+        .padding(iced::Padding {
+            left: x + shake,
+            right: RIGHT - shake,
+            ..iced::Padding::ZERO
         })
+        .center_y(Fill)
         .into()
-}
-
-pub(crate) fn scroll_id() -> iced::widget::Id {
-    iced::widget::Id::from("navigator-scroll")
-}
-
-/// Where a view (from `view_top`, `view_height` high) must start to show a
-/// row from `top` to `bottom`; `None` when it shows the row already.
-pub(crate) fn scroll_to_show(
-    top: f32,
-    bottom: f32,
-    view_top: f32,
-    view_height: f32,
-) -> Option<f32> {
-    if top < view_top {
-        Some(top)
-    } else if bottom > view_top + view_height {
-        Some(bottom - view_height)
-    } else {
-        None
-    }
-}
-
-#[cfg(test)]
-mod reveal_tests {
-    use super::scroll_to_show;
-
-    // A 100 px high view of the content from y = 50.
-    #[test]
-    fn a_row_in_view_needs_no_scroll() {
-        assert_eq!(scroll_to_show(60.0, 84.0, 50.0, 100.0), None);
-    }
-
-    #[test]
-    fn a_row_above_scrolls_up_to_it() {
-        assert_eq!(scroll_to_show(20.0, 44.0, 50.0, 100.0), Some(20.0));
-    }
-
-    #[test]
-    fn a_row_below_scrolls_down_until_it_fits() {
-        assert_eq!(scroll_to_show(160.0, 184.0, 50.0, 100.0), Some(84.0));
-    }
 }

@@ -1,5 +1,6 @@
 //! Actions from menus and buttons.
 
+use super::navigator::Change;
 use super::*;
 
 impl App {
@@ -24,7 +25,7 @@ impl App {
                 }
             }
             Action::Connect(id) => {
-                self.expanded.insert(Node::Conn(id));
+                self.set_open(&Node::Conn(id), true);
                 self.connect(id);
             }
             Action::Disconnect(id) => {
@@ -33,6 +34,8 @@ impl App {
                 }
             }
             Action::RefreshDatabases(id) => {
+                self.hold_view(&Node::Conn(id), Change::Replaced);
+                self.keep_open(&Node::Conn(id));
                 let state = self.conns.entry(id).or_default();
                 state.set_databases(Load::Loading);
                 state.tables.clear();
@@ -51,6 +54,9 @@ impl App {
                 self.load_names_for_tabs(id);
             }
             Action::LoadTables(id, database) => {
+                let node = Node::Db(id, database.clone());
+                self.hold_view(&node, Change::Replaced);
+                self.keep_open(&node);
                 let state = self.conns.entry(id).or_default();
                 state.tables.insert(database.clone(), Load::Loading);
                 self.dispatch(id, Request::ListTables { conn: id, database });
@@ -192,7 +198,8 @@ impl App {
         self.config.remove(id);
         if self.config.connections.is_empty() {
             // The list goes, and a new one starts at the top.
-            self.navigator_scroll = NavigatorScroll::default();
+            self.nav_view = NavView::default();
+            self.set_nav_place(None);
         }
         self.fail_waiting(id, "The connection was deleted.");
         self.conns.remove(&id);
