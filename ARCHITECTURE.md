@@ -208,6 +208,7 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 | change what is in a release | `datadam-release`, and `.github/workflows/release.yml` |
 | change how macOS asks Datadam to quit | `platform.rs` in `crates/datadam/src/`; what then happens is in `app/shell.rs` |
 | change how many rows a query loads, and when more | `usecase/paging.rs` in `datadam-core` |
+| change which database URLs can be pasted | `domain/database_url.rs` in `datadam-core`; reading the clipboard is `app/clipboard.rs` in `crates/datadam/src/`, because iced owns it |
 | add a setting | a field with a default on `ViewSettings` in `domain/settings.rs` or `UpdateSettings` in `domain/update.rs`; an older `settings.json` lacks it |
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect`; `domain/script.rs` keeps the answers per statement |
 | change what is refused or asked before a run | `usecase/run.rs` in `datadam-core`; when that is decided, and what can happen meanwhile, is in `app/query.rs` |

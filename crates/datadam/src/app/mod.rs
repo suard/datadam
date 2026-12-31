@@ -8,7 +8,7 @@
 //! - `shell`: view, subscriptions, toasts, log, menus, clipboard, quitting
 //! - `keys`: panes, arrow keys and shortcuts
 //! - `navigator`: the tree on the left
-//! - `connections`: connecting, passwords, the connection dialog
+//! - `connections`: connecting, passwords, the connection dialog; `clipboard`: what it pastes
 //! - `query`: the SQL editor; `edit_history`: undo and redo in it; `data`: the data viewer and row edits;
 //!   `clause`: the text of its `WHERE` and `ORDER BY` fields;
 //!   `completion`: suggestions while typing; `structure`: the Structure tab; `grid`: the result grid
@@ -76,6 +76,7 @@ use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, Tx
 
 mod actions;
 mod clause;
+mod clipboard;
 mod completion;
 mod connections;
 mod data;
@@ -532,6 +533,7 @@ impl App {
             Message::CopiedInField => self.copied_in_field(),
             Message::CopyCell { tab, row, col } => self.copy_cell(tab, row, col),
             Message::CopyRow { tab, row } => self.copy_row(tab, row),
+            Message::WindowFocused => self.window_focused(),
             Message::PeekCell { tab, row, col } => self.peek_cell(tab, row, col),
             Message::PeekFollow(col) => self.peek_follow(col),
             Message::Navigate { forward } => self.navigate(forward),

@@ -3,7 +3,8 @@
 mod window;
 
 use datadam::app::{Action, App, Menu, Message};
-use datadam::ui::connection_dialog::{DialogMessage, TestState};
+use datadam::ui::connection_dialog::{DialogMessage, Paste, TestState};
+use datadam::worker::Response;
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, Size, mouse};
@@ -429,6 +430,71 @@ fn the_dialog_switches_to_postgres() {
     let cfg = &app.dialog.as_ref().expect("dialog").cfg;
     assert_eq!(cfg.driver, DriverKind::Postgres);
     assert_eq!(cfg.user, "postgres");
+}
+
+const URL: &str = "postgres://app:secret@db.example.com:5433/shop";
+
+/// A window with the dialog for a new MySQL connection, before anything that
+/// the app wants to know about the clipboard.
+fn dialog() -> Window {
+    let mut window = Window::new(app(), WINDOW);
+    let new = Action::NewConnection(DriverKind::MySql);
+    let _ = window.app.update(Message::Do(new));
+    window
+}
+
+fn paste(text: &str) -> Message {
+    Message::Dialog(Paste::Form.answer(Some(text.into())))
+}
+
+#[test]
+fn a_database_url_fills_in_the_dialog() {
+    let mut window = dialog();
+    let _ = window.app.update(paste(URL));
+    assert!(window.shows("✔ Filled in from the clipboard"));
+    let dialog = window.app.dialog.as_ref().expect("dialog");
+    assert_eq!(dialog.cfg.driver, DriverKind::Postgres);
+    assert_eq!(dialog.cfg.host, "db.example.com");
+    assert!(dialog.tested_at.is_some());
+    // Nothing is saved until the user does.
+    assert!(window.app.config.connections.is_empty());
+    assert!(!window.app.log.iter().any(|line| line.contains("secret")));
+
+    window.click("Save");
+    let saved = &window.app.config.connections[0];
+    assert_eq!((saved.port, saved.user.as_str()), (5433, "app"));
+    assert_eq!(saved.database.as_deref(), Some("shop"));
+    assert_eq!(saved.password, "secret");
+}
+
+#[test]
+fn a_test_of_the_fields_before_the_url_says_nothing_anymore() {
+    let mut window = dialog();
+    let _ = window.app.update(Message::Dialog(DialogMessage::Test));
+    let _ = window.app.update(paste(URL));
+    let late = Response::TestResult(Err("No route to host".into()));
+    let _ = window.app.update(Message::Worker(late));
+    assert!(window.shows("✔ Filled in from the clipboard"));
+}
+
+#[test]
+fn an_answer_about_the_clipboard_can_come_after_the_dialog_closed() {
+    let mut window = dialog();
+    window.click("Cancel");
+    let _ = window.app.update(paste(URL));
+    let has_text = DialogMessage::ClipboardHasText(true);
+    let _ = window.app.update(Message::Dialog(has_text));
+    assert!(window.app.dialog.is_none());
+}
+
+#[test]
+fn the_clipboard_is_only_looked_at_for_an_open_dialog() {
+    let mut app = app();
+    assert_eq!(app.update(Message::WindowFocused).units(), 0);
+    let _ = app.update(Message::Do(Action::NewConnection(DriverKind::MySql)));
+    for message in [Message::WindowFocused, Message::CopiedInField] {
+        assert_eq!(app.update(message).units(), 1);
+    }
 }
 
 /// In the smallest window the form scrolls, and its buttons stay.

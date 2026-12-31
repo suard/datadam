@@ -139,6 +139,7 @@ pub enum Message {
     CopyResult(TabId),
     /// A text field or the editor put something on the clipboard itself.
     CopiedInField,
+    WindowFocused,
     PaneResized(pane_grid::ResizeEvent),
     Toggle(Node),
     Select(Node),
