@@ -294,8 +294,10 @@ cargo clippy --workspace --all-targets
 cargo check --workspace   # as users get it: the other two also build what is only for tests
 ```
 
+The tests of the release workflows need `bash` and `jq`.
+
 GitHub runs the format check and all of these on Linux at every push (`ci.yml`); the tests that
-need macOS run there at each release (`release.yml`), except the two that are skipped without
+need macOS run there before each release (`macos.yml`), except the two that are skipped without
 `DATADAM_TEST_UPDATE`: a whole update (see below) and starting the app again after one.
 
 Integration tests against real servers (skipped without `DATADAM_TEST_PORT` or, for
@@ -388,21 +390,25 @@ For each release:
    `CHANGELOG.md`. For the first release, 0.1.0, both are there already. Then run
    `cargo run -p datadam-release -- check --tag v<version>`: it says what is missing, and updates
    `Cargo.lock`. Commit that file too, or the release build stops.
-2. Merge to `main`, with the public key in it, and put the tag on that commit:
+2. Merge to `main`, with the public key in it. The message of the last commit must start with
+   `Prepare version `: that starts the tests on a Mac (`macos.yml`). Put the tag on that commit. You need
+   not wait for the tests:
 
    ```bash
    git switch main && git pull
    git tag v<version> && git push origin v<version>
    ```
-3. `.github/workflows/release.yml` tests and builds, waits for your approval, signs, and makes a draft
-   release. Check that the draft has two files, `Datadam-<version>-macos-arm64.zip` and
-   `datadam-macos-arm64.update`, and that the app in the zip opens. Then publish it as the latest release,
-   not as a pre-release: from then on Datadam finds it.
+3. `.github/workflows/release.yml` waits until those tests have succeeded, builds, waits for your
+   approval, signs, and makes a draft release. Approve it on GitHub. Check that the draft has two files,
+   `Datadam-<version>-macos-arm64.zip` and `datadam-macos-arm64.update`, and that the app in the zip
+   opens. Then publish it as the latest release, not as a pre-release: from then on Datadam finds it.
 
-**When the workflow fails**, nothing is published. If it was a passing problem, run the failed jobs again.
-Otherwise fix it on `main`, delete the draft if there is one, remove the tag with
-`git tag -d v<version> && git push origin --delete v<version>`, and do step 2 again. Never reuse the tag
-of a release that was published.
+**When the workflow fails**, nothing is published. If GitHub had no Mac, it starts again by itself, up to 4
+attempts in all (`no-mac.yml`). If the tests on a Mac never started, and the commit is still the last one on
+`main`, start them with `gh workflow run macos.yml --ref main`. If it was a passing problem, run the failed
+jobs again: first those of "macOS", then those of "Release". Otherwise fix it on `main`, delete the draft if
+there is one, remove the tag with `git tag -d v<version> && git push origin --delete v<version>`, and do
+step 2 again. Never reuse the tag of a release that was published.
 
 **When a published release is bad**, publish a fixed one with a higher version. Datadam never offers an
 older version, so deleting the release only stops others from getting it.

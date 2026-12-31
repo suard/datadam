@@ -212,6 +212,7 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 | change how a release is found, downloaded or verified | `releases.rs` and `envelope.rs` in `datadam-infra` |
 | change how the app on disk is replaced | `mac_app.rs` in `datadam-infra` |
 | change what is in a release | `datadam-release`, and `.github/workflows/release.yml` |
+| change when a release may go on, or starts again | `release.yml`, `macos.yml` and `no-mac.yml` in `.github/workflows/`; `tests/workflows.rs` in `datadam-release` runs their scripts |
 | change how macOS asks Datadam to quit | `platform.rs` in `crates/datadam/src/`; what then happens is in `app/shell.rs` |
 | change how many rows a query loads, and when more | `usecase/paging.rs` in `datadam-core` |
 | change which database URLs can be pasted | `domain/database_url.rs` in `datadam-core`; reading the clipboard is `app/clipboard.rs` in `crates/datadam/src/`, because iced owns it |
