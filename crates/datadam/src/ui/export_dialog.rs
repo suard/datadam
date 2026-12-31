@@ -139,7 +139,8 @@ impl ExportDialog {
         self.preview = text_editor::Content::with_text(&preview);
     }
 
-    fn runs_again(&self) -> bool {
+    /// It is of all rows, for which the query has to run again.
+    pub fn runs_again(&self) -> bool {
         self.whole && self.scope == Scope::All
     }
 

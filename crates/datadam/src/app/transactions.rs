@@ -31,7 +31,7 @@ impl App {
             return false;
         }
         self.confirm_discard = Some(what);
-        self.discards_asked += 1;
+        self.questions_asked += 1;
         self.animate(300);
         true
     }

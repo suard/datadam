@@ -40,9 +40,6 @@ impl Export {
     /// fails or is stopped, a file that was there before is still what it was.
     fn write(&self, files: &dyn ExportFiles, path: &Path, stop: &Stop) -> Result<(), ExportError> {
         let stopped = || ExportError(STOPPED.into());
-        if stop.is_stopped() {
-            return Err(stopped());
-        }
         let mut file = files.create(path)?;
         export::export_to(&self.rs, &self.block, self.format, &self.options, |piece| {
             if stop.is_stopped() {
@@ -160,6 +157,20 @@ impl App {
     }
 
     pub(super) fn export_message(&mut self, msg: ExportMessage) -> Task<Message> {
+        let copies_all = self
+            .export_dialog
+            .as_ref()
+            .filter(|d| matches!(msg, ExportMessage::Copy) && d.runs_again())
+            .map(|d| d.tab);
+        // Until there is an answer the dialog stays: saving is lighter.
+        if copies_all.is_some_and(|tab| self.ask_before_large_copy(tab, true)) {
+            return Task::none();
+        }
+        self.export_chosen(msg)
+    }
+
+    /// [`Self::export_message`], without a question.
+    pub(super) fn export_chosen(&mut self, msg: ExportMessage) -> Task<Message> {
         let Some(dialog) = &mut self.export_dialog else {
             return Task::none();
         };
@@ -621,6 +632,54 @@ mod tests {
         assert_eq!(failed, Err(ExportError("the disk is full".into())));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The tab is closed while the piece with this number is written.
+    struct ClosedAt(usize, Arc<Stop>);
+
+    struct ClosedFile(Box<dyn ExportFile>, usize, Arc<Stop>);
+
+    impl ExportFiles for ClosedAt {
+        fn create(&self, path: &Path) -> Result<Box<dyn ExportFile>, ExportError> {
+            let file = DiskExports.create(path)?;
+            Ok(Box::new(ClosedFile(file, self.0, self.1.clone())))
+        }
+    }
+
+    impl ExportFile for ClosedFile {
+        fn write(&mut self, text: &str) -> Result<(), ExportError> {
+            self.1 = self.1.wrapping_sub(1);
+            if self.1 == 0 {
+                self.2.stop();
+            }
+            self.0.write(text)
+        }
+
+        fn finish(self: Box<Self>) -> Result<(), ExportError> {
+            self.0.finish()
+        }
+    }
+
+    #[test]
+    fn loaded_rows_do_not_replace_a_file_after_closing() {
+        let dir = std::env::temp_dir().join(format!("datadam-closed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.csv");
+        std::fs::write(&path, "old").unwrap();
+        let export = export(3_000);
+        // The last piece too: after that there is nothing left to stop.
+        for piece in 1.. {
+            let stop = Arc::<Stop>::default();
+            let saved = export.write(&ClosedAt(piece, stop.clone()), &path, &stop);
+            if !stop.is_stopped() {
+                assert!(piece > 3 && saved.is_ok(), "{piece}");
+                break;
+            }
+            assert_eq!(saved, Err(ExportError(STOPPED.into())), "{piece}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

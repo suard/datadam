@@ -345,9 +345,16 @@ async fn a_disconnect_stays_a_disconnect() {
         matches!(d.app.conns[&d.conn].status, ConnStatus::Connected(_))
     })
     .await;
+    let loads = || {
+        let ran = db.executed.lock().unwrap();
+        ran.iter().filter(|sql| sql.contains("LIMIT")).count()
+    };
+    let before = loads();
     desk.send(Message::CopyResult(tab));
     desk.until("copied", |d| !d.copied.is_empty()).await;
     assert_eq!(desk.copied, ["id\n1\n2"]);
+    desk.rest(Duration::from_millis(200)).await;
+    assert_eq!(loads(), before, "what waited then does not come now");
 }
 
 fn servers() -> Vec<ConnectionConfig> {

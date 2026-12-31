@@ -249,6 +249,9 @@ pub enum Message {
     /// Go ahead with `App::confirm_discard`, rolling back open transactions.
     ConfirmDiscard,
     CancelDiscard,
+    /// Go ahead with `App::large_copy`.
+    ConfirmLargeCopy,
+    CancelLargeCopy,
     /// Something in the drawing of a row and the rows related to it.
     Relations(TabId, RelationsMessage),
     /// Updating Datadam itself.

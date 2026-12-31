@@ -78,6 +78,7 @@ mod exporting;
 mod grid;
 mod history;
 mod keys;
+mod large_copy;
 mod message;
 mod navigator;
 mod peek;
@@ -100,6 +101,7 @@ pub use completion::{CompletionMessage, OpenCompletion, TypedIn};
 pub use connections::password_prompt_id;
 pub use data::{loaded_before, outdated_reason};
 pub use grid::{grid_body_id, grid_header_id};
+pub use large_copy::LargeCopy;
 pub use message::*;
 pub use query::{Again, NotAgain};
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
@@ -158,8 +160,10 @@ pub struct App {
     /// Closing a tab, disconnecting or quiting would roll back open
     /// transactions: waiting for the user's go-ahead.
     pub confirm_discard: Option<PendingDiscard>,
-    /// How many times that was asked: each question starts with its own focus.
-    pub discards_asked: u64,
+    /// The very large copy that waits for an answer.
+    pub large_copy: Option<LargeCopy>,
+    /// How many times this or [`Self::large_copy`] was asked: each question starts with its own focus.
+    pub questions_asked: u64,
     /// macOS holds up a logout until this gets its answer.
     logout: Option<Logout>,
     /// Quitting has been agreed to and is under way.
@@ -286,7 +290,8 @@ impl App {
             settings_changes: HashMap::new(),
             confirm_run: None,
             confirm_discard: None,
-            discards_asked: 0,
+            large_copy: None,
+            questions_asked: 0,
             logout: None,
             quitting: false,
             modifiers: keyboard::Modifiers::default(),
@@ -428,6 +433,7 @@ impl App {
         if self.export_dialog.is_some() && self.export_source().is_none() {
             self.export_dialog = None;
         }
+        self.close_stale_large_copy();
         task
     }
 
@@ -529,6 +535,8 @@ impl App {
             Message::ConfirmDiscard => self.discard_confirmed(),
             Message::CancelDiscard => self.discard_cancelled(),
             Message::CancelRun => self.run_cancelled(),
+            Message::ConfirmLargeCopy => self.large_copy_confirmed(),
+            Message::CancelLargeCopy => self.large_copy_cancelled(),
             Message::SortColumn(tab, column) => self.sort_column(tab, column),
             Message::StructureView(tab, view) => self.set_structure_view(tab, view),
             Message::SplitResized(tab, e) => self.resize_split(tab, e),
