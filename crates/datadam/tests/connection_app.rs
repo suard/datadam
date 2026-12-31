@@ -1808,9 +1808,15 @@ async fn a_structure_from_before_other_settings_does_not_count() {
             answers.push(message);
         }
     }
-    let (rows, structures): (Vec<_>, Vec<_>) = answers
-        .into_iter()
-        .partition(|m| matches!(m, Message::Worker(Response::QueryDone { .. })));
+    let (rows, structures): (Vec<_>, Vec<_>) = answers.into_iter().partition(|m| {
+        matches!(
+            m,
+            Message::Answered {
+                response: Response::QueryDone { .. },
+                ..
+            }
+        )
+    });
     assert_eq!(structures.len(), 1);
     for message in rows {
         s.send(message).await;

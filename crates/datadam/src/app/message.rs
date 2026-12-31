@@ -49,17 +49,9 @@ pub enum Message {
         no_password: bool,
         response: Response,
     },
-    /// The answer to asking for the structure of a table.
-    StructureAnswered {
-        conn: ConnId,
-        /// [`App::settings_number`] when it was asked.
-        asked_with: u64,
-        response: Response,
-    },
-    /// The answer to a change of a row.
-    EditAnswered {
-        /// The table and the connection, as they were called when it was sent.
-        label: String,
+    /// The answer to what a tab asked for.
+    Answered {
+        sent: Box<Sent>,
         response: Response,
     },
     /// The answer to saving or removing a password.

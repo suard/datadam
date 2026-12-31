@@ -13,6 +13,7 @@ use datadam_core::domain::{ConnectionConfig, DriverKind};
 use datadam_core::ports::{CHANGES_SOMETHING, Connector, Database, Ports};
 use datadam_mysql::MySqlConnector;
 use datadam_postgres::PgConnector;
+use iced::futures::StreamExt;
 use iced::widget::text_editor::{Action as Edit, Edit as Change};
 use window::Window;
 
@@ -421,5 +422,75 @@ async fn an_export_of_a_table_has_more_than_its_limit() {
             assert!(body.starts_with(&format!("{rows} row(s)")), "{body}");
         }
         s.clean_up().await;
+    }
+}
+
+/// The user closes the tab or the connection while a change runs. What is said
+/// about it afterwards is what the server has.
+#[tokio::test]
+async fn what_is_told_about_a_change_that_ends_late_is_true() {
+    for cfg in configs() {
+        for (close_tab, manual) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut s = Live::new(cfg.clone(), "laat").await;
+            let (tab, conn) = (s.tab, cfg.id);
+            if !manual {
+                s.window.update(Message::ToggleCommitMode(tab)).await;
+            }
+            let slow = match s.postgres {
+                true => "pg_sleep(0.7)::text = ''",
+                false => "SLEEP(0.7) = 0",
+            };
+            let sql = format!("UPDATE klant SET naam = 'nieuw' WHERE id = 1 AND {slow}");
+            let paste = Edit::Edit(Change::Paste(Arc::new(sql)));
+            for edit in [Edit::SelectAll, paste] {
+                s.window.update(Message::Editor(tab, edit)).await;
+            }
+            let run = Message::Run { tab, script: true };
+            let running = s.window.app.update(run);
+            let mut effects = iced_test::runtime::task::into_stream(running).unwrap();
+            let answers = tokio::spawn(async move {
+                let mut answers = Vec::new();
+                while let Some(effect) = effects.next().await {
+                    if let iced_test::runtime::Action::Output(message) = effect {
+                        answers.push(message);
+                    }
+                }
+                answers
+            });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let close = match close_tab {
+                true => Action::CloseTab(tab),
+                false => Action::Disconnect(conn),
+            };
+            s.window.update(Message::Do(close)).await;
+            assert_eq!(s.window.app.confirm_discard.is_some(), manual);
+            if manual {
+                s.window.update(Message::ConfirmDiscard).await;
+            }
+            if !close_tab {
+                // No connection comes, so the run is given up.
+                let right = s.window.app.config.get(conn).unwrap().clone();
+                let mut wrong = right.clone();
+                wrong.port = 1;
+                s.window.app.config.upsert(wrong);
+                s.window.update(Message::Do(Action::Connect(conn))).await;
+                s.window.app.config.upsert(right);
+            }
+            s.window.app.toasts.clear();
+            for answer in answers.await.unwrap() {
+                s.window.update(answer).await;
+            }
+            let (title, body) = s.told();
+            assert!(title.starts_with("An earlier run"), "{title}: {body}");
+            let has = s.number("SELECT naam FROM {}.klant WHERE id = 1").await;
+            match title {
+                "An earlier run was done" => assert_eq!(has, "nieuw", "{body}"),
+                "An earlier run was rolled back" => assert_eq!(has, "oud", "{body}"),
+                _ if body.contains("Nothing of it") => assert_eq!(has, "oud", "{body}"),
+                _ => assert!(body.contains("look on the server"), "{body}"),
+            }
+            s.clean_up().await;
+        }
     }
 }

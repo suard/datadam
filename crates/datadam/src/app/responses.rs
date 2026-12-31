@@ -20,23 +20,19 @@ impl App {
         self.label(&format!("{database}.{table}"), conn)
     }
 
-    /// Tells about a change of a row with the name that its connection had when
-    /// it was sent: that can be another server by now.
-    pub(super) fn edit_answered(&mut self, label: String, response: Response) -> Task<Message> {
-        match response {
-            Response::EditDone {
-                tab, edit, result, ..
-            } => {
-                self.edit_done(&label, tab, &edit, result);
-                Task::none()
-            }
-            other => self.on_response(other),
-        }
-    }
-
-    fn edit_done(&mut self, label: &str, tab: TabId, edit: &RowEdit, result: Result<u64, String>) {
+    /// `label` is as it was called when it was sent: that can be another server
+    /// by now.
+    pub(super) fn edit_done(
+        &mut self,
+        label: &str,
+        tab: TabId,
+        edit: &RowEdit,
+        result: Result<u64, String>,
+    ) {
         let now = self.motion.now;
         let was_delete = matches!(edit, RowEdit::Delete { .. });
+        // The one that asked can be closed, and another one opened.
+        let saving = |e: &&mut RowEditor| e.tab == tab && matches!(e.status, Status::Saving);
         match result {
             Ok(_) => {
                 let summary = edit.describe();
@@ -44,7 +40,7 @@ impl App {
                 if was_delete {
                     self.confirm_delete = None;
                     self.deleting = false;
-                } else if self.row_editor.as_ref().is_some_and(|e| e.tab == tab) {
+                } else if self.row_editor.as_mut().filter(saving).is_some() {
                     self.row_editor = None;
                 }
                 self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
@@ -61,10 +57,8 @@ impl App {
                     self.confirm_delete = None;
                     self.deleting = false;
                 }
-                match &mut self.row_editor {
-                    Some(editor) if !was_delete && editor.tab == tab => {
-                        editor.save_failed(e, now);
-                    }
+                match self.row_editor.as_mut().filter(saving) {
+                    Some(editor) if !was_delete => editor.save_failed(e, now),
                     _ => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
                 }
             }

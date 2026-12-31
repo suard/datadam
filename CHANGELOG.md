@@ -11,6 +11,7 @@ Tables open, sort and filter without a flash, and you filter them in fields that
 - When you sort, filter or refresh a table, the rows stay in view until the new ones are there. A refresh stays at the same row, and every tab keeps its place. (by Tim Fennis)
 - While the rows are from before what you asked for, Datadam says so. It also says so when you changed WHERE, ORDER BY or the limit and did not press Enter yet.
 - What you ask for while a table loads is no longer ignored: it comes right after. (by Tim Fennis)
+- After you disconnect and connect again, an answer that comes late is never shown as the answer to what you asked last. If it was to a change, Datadam tells you what became of it.
 - WHERE and ORDER BY are inside their fields, with the colours of SQL, undo, and suggestions with the columns of the table. Tab inserts a suggestion, and goes to the next field when there is none. Enter loads the rows, or inserts the suggestion that you chose with the arrow keys. (by Tim Fennis)
 - The query of a table is in the log now, with its number of rows and its time. (by Tim Fennis)
 - Copy all and Export take all rows of a table, or all that match WHERE, not only those up to the limit. (by Tim Fennis)
