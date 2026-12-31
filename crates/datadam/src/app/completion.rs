@@ -183,8 +183,8 @@ impl App {
         let kind = self.tab_mut(list.at.tab).map(|t| &mut t.kind);
         match (kind, list.at.clause) {
             (Some(TabKind::Sql(s)), None) if !s.is_filling() => {
-                let fill = s.history.insert(&mut s.editor, word, &item.insert, caret);
-                self.edited(list.at.tab, fill);
+                s.history.insert(&mut s.editor, word, &item.insert, caret);
+                self.keep_filling(FillTarget::Sql(list.at.tab));
             }
             (Some(TabKind::Data(d)), Some(clause)) => {
                 d.change(clause, |text| text.insert(word, &item.insert, caret));

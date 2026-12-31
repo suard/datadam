@@ -411,7 +411,7 @@ fn editor<'a>(app: &'a App, id: TabId, dialect: Dialect, t: &'a SqlTab) -> Eleme
     let go_on = move |fill| Message::GoOnFilling(FillTarget::Sql(id), fill);
     filling(
         with_suggestions(editor, list, app.motion),
-        t.fill.as_deref(),
+        t.editor.fill(),
         go_on,
     )
 }
@@ -1010,11 +1010,11 @@ fn structure_tab<'a>(
                     .highlight_with::<SqlHighlighter>(
                         highlight::Settings {
                             dialect: app.dialect(conn),
-                            colours: t.ddl_colours,
+                            colours: highlight::Colours::of_new(&s.ddl),
                         },
                         highlight::format,
                     ),
-                t.ddl_fill.as_ref(),
+                t.ddl.fill(),
                 move |fill| Message::GoOnFilling(FillTarget::Ddl(id), fill),
             ),
         ]

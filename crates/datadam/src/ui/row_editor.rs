@@ -16,7 +16,7 @@ use iced::{Alignment, Element, Fill, Length};
 
 use crate::ui::anim::{self, Motion};
 use crate::ui::date_picker::{self, DatePicker, PickerMessage};
-use crate::ui::fill::{AT_ONCE, Fill as Filling, Room, filling};
+use crate::ui::fill::{AT_ONCE, Editor, Fill as Filling, Room, filling};
 use crate::ui::format::cut;
 use crate::ui::in_view;
 use crate::ui::navigator::tip;
@@ -74,8 +74,6 @@ pub struct RowEditor {
     fetched: bool,
     /// See [`RowEditor::preview`].
     preview: Option<String>,
-    /// Editors that others replaced, for a thread that frees them.
-    pub old: Vec<Content>,
     /// When the last error appeared (it shakes).
     pub failed_at: Option<Instant>,
     /// On a cautious connection: saving asks for confirmation first.
@@ -192,7 +190,6 @@ impl RowEditor {
             },
             fetched: false,
             preview: None,
-            old: Vec::new(),
             failed_at: None,
             cautious: false,
             confirming: false,
@@ -301,7 +298,7 @@ impl RowEditor {
         let heights = self.heights.iter().map(std::cell::Cell::get);
         let seen = in_view::part(heights, SPACING, self.scrolled, FIELDS_MOST);
         let is_built = |i: &usize| {
-            seen.contains(i) || self.focused == Some(*i) || self.fields[*i].fill.is_some()
+            seen.contains(i) || self.focused == Some(*i) || self.fields[*i].is_filling()
         };
         (0..self.fields.len()).filter(is_built).collect()
     }
@@ -334,7 +331,7 @@ impl RowEditor {
         for i in 0..self.fields.len() {
             if self.fields[i].large {
                 self.make_editor(i, &mut room);
-                filling += usize::from(self.fields[i].fill.is_some());
+                filling += usize::from(self.fields[i].is_filling());
             }
             if filling == AT_A_TIME {
                 break;
@@ -357,7 +354,17 @@ impl RowEditor {
     /// The field that text goes into now, one at a time.
     pub fn next_fill(&self) -> Option<(usize, &Filling)> {
         let mut fields = self.fields.iter().enumerate();
-        fields.find_map(|(i, f)| Some((i, f.fill.as_ref()?)))
+        fields.find_map(|(i, f)| Some((i, f.fill()?)))
+    }
+
+    pub(crate) fn editor_mut(&mut self, i: usize) -> Option<&mut Editor> {
+        self.fields.get_mut(i)?.editor.as_mut()
+    }
+
+    /// Editors that others replaced, for a thread that frees them.
+    pub(crate) fn take_old(&mut self) -> impl Iterator<Item = Content> {
+        let editors = self.fields.iter_mut().filter_map(|f| f.editor.as_mut());
+        editors.filter_map(Editor::take_old)
     }
 
     /// Puts more text in the fields, starting with this one.
@@ -372,7 +379,7 @@ impl RowEditor {
         let mut seen = 0;
         for i in i..self.fields.len() {
             let field = &mut self.fields[i];
-            let Some(fill) = &field.fill else { continue };
+            let Some(fill) = field.fill() else { continue };
             if next != i && fill.waits() && !field.laid_out.get() {
                 continue;
             }
@@ -381,7 +388,7 @@ impl RowEditor {
                 break;
             }
             field.go_on(&mut room);
-            if field.fill.is_none() {
+            if !field.is_filling() {
                 self.work_out(i);
             }
         }
@@ -391,7 +398,7 @@ impl RowEditor {
     /// After a change of field `i`.
     fn work_out(&mut self, i: usize) {
         let field = &mut self.fields[i];
-        if field.fill.is_none() && !field.large && self.specs[i].writable() {
+        if !field.is_filling() && !field.large && self.specs[i].writable() {
             field.show();
             field.changed = field.is_changed();
         }
@@ -407,7 +414,7 @@ impl RowEditor {
     /// value of a field that only came into view is known.
     fn is_filling(&self) -> bool {
         let mut fields = self.fields.iter();
-        fields.any(|f| f.fill.is_some() && f.edited)
+        fields.any(|f| f.is_filling() && f.edited)
     }
 
     fn fail_load(&mut self, e: String, now: Instant) {
@@ -613,11 +620,10 @@ impl RowEditor {
                     && let Some(e) = &mut f.editor
                 {
                     if action.is_edit() {
-                        let old = f.edit(action);
-                        self.old.extend(old);
+                        f.edit(action);
                         self.field_changed(i);
                     } else {
-                        e.perform(action);
+                        e.look(action);
                     }
                 }
             }
@@ -665,7 +671,7 @@ impl RowEditor {
     }
 
     fn is_field_filling(&self, i: usize) -> bool {
-        self.fields.get(i).is_some_and(|f| f.fill.is_some())
+        self.fields.get(i).is_some_and(Field::is_filling)
     }
 
     /// The dialog, for a row on the connection `on`, in a window of this
@@ -918,7 +924,7 @@ impl RowEditor {
                 })
                 .height(Length::Fixed(110.0))
                 .font(style::MONO);
-            let editor = filling(editor, f.fill.as_ref().filter(|_| fills), move |id| {
+            let editor = filling(editor, f.fill().filter(|_| fills), move |id| {
                 RowEditorMessage::GoOnFilling(i, id)
             });
             if one_line { enter_once(editor) } else { editor }
@@ -1777,7 +1783,7 @@ mod tests {
                 let action = actions[(random >> 16) as usize % actions.len()].clone();
                 let what = format!("{action:?}");
                 act(&mut e, action);
-                anew += e.old.drain(..).count();
+                anew += e.take_old().count();
                 fill_up(&mut e);
                 let now = e.fields[1].text();
                 assert_eq!(e.fields[1].chars, now.chars().count(), "{what}");
@@ -1798,7 +1804,7 @@ mod tests {
         fill_up(&mut e);
         act(&mut e, Action::SelectAll);
         act(&mut e, paste("new"));
-        assert_eq!(e.old.len(), 1, "it moved every line");
+        assert_eq!(e.take_old().count(), 1, "it moved every line");
         assert_eq!(set(&e), [("body".into(), EditValue::Text("new".into()))]);
         // A part of it too, and what is around that stays.
         let mut e = body_editor(Dialect::MySql, &large);
@@ -1807,7 +1813,7 @@ mod tests {
         act(&mut e, Action::Select(text_editor::Motion::DocumentEnd));
         act(&mut e, Action::Edit(Edit::Backspace));
         fill_up(&mut e);
-        assert_eq!(e.old.len(), 1, "it moved every line");
+        assert_eq!(e.take_old().count(), 1, "it moved every line");
         assert_eq!(set(&e), [("body".into(), EditValue::Text("x".into()))]);
     }
 

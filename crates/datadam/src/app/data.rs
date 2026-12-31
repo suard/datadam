@@ -173,7 +173,7 @@ impl App {
         let Some(editor) = &mut self.row_editor else {
             return Task::none();
         };
-        for old in editor.old.drain(..) {
+        for old in editor.take_old() {
             self.worker.free(old);
         }
         // Not after every message: the next piece can be on its way already.

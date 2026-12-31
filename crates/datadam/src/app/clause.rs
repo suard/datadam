@@ -8,7 +8,7 @@ use std::sync::Arc;
 use iced::widget::text_editor::{Action, Content, Edit};
 
 use super::edit_history::{EditHistory, offset_of};
-use crate::ui::fill::{Fill, filled};
+use crate::ui::fill::Editor;
 use crate::ui::highlight::{COLOURED, Colours};
 use crate::ui::style;
 use crate::ui::text_width::text_width;
@@ -24,7 +24,7 @@ pub enum ClauseEdit {
 }
 
 pub struct ClauseText {
-    content: Content,
+    content: Editor,
     history: EditHistory,
     /// Until the text changes.
     measured: Cell<Option<Measured>>,
@@ -64,29 +64,27 @@ pub(super) enum Edited {
 
 impl ClauseText {
     pub fn new(text: &str) -> Self {
-        let (content, fill) = filled(text);
+        let content = Editor::new(text);
         let mut new = Self {
             content,
             history: EditHistory::new(text.into()),
             measured: Cell::default(),
             reading: None,
         };
-        new.complete(fill);
+        new.complete();
         new
     }
 
     /// For after every change of the text. Puts the rest of a long text in at once:
     /// iced lays out a line as a whole, so in pieces it would only take longer.
-    fn complete(&mut self, fill: Option<Fill>) {
+    fn complete(&mut self) {
         self.measured.take();
-        if let Some(mut fill) = fill {
-            while !fill.go_on(&mut self.content) {}
-        }
+        self.content.finish();
     }
 
     /// What was in the editor before the whole text was put in anew.
     pub(super) fn take_old(&mut self) -> Option<Content> {
-        self.history.old.take()
+        self.content.take_old()
     }
 
     pub fn content(&self) -> &Content {
@@ -143,8 +141,8 @@ impl ClauseText {
     /// Puts a suggestion in the place of the word it is for.
     pub(super) fn insert(&mut self, word: Range<usize>, with: &str, caret: usize) {
         self.reading = None;
-        let fill = self.history.insert(&mut self.content, word, with, caret);
-        self.complete(fill);
+        self.history.insert(&mut self.content, word, with, caret);
+        self.complete();
     }
 
     /// Puts another text in its place, as one step that can be undone.
@@ -191,16 +189,16 @@ impl ClauseText {
     fn paste(&mut self, line: String) {
         if !line.is_empty() {
             let paste = Action::Edit(Edit::Paste(Arc::new(line)));
-            let fill = self.history.perform(&mut self.content, paste);
-            self.complete(fill);
+            self.history.perform(&mut self.content, paste);
+            self.complete();
         }
     }
 
     pub(super) fn edit(&mut self, dialect: Dialect, edit: ClauseEdit) -> Edited {
-        let fill = match edit {
+        match edit {
             ClauseEdit::Undo => self.history.undo(&mut self.content),
             ClauseEdit::Redo => self.history.redo(&mut self.content),
-            ClauseEdit::Do(Action::Edit(Edit::Enter | Edit::Insert('\n' | '\r'))) => None,
+            ClauseEdit::Do(Action::Edit(Edit::Enter | Edit::Insert('\n' | '\r'))) => {}
             ClauseEdit::Do(Action::Edit(Edit::Paste(text))) => {
                 let before = self.before_paste();
                 if before.len() + text.len() > COLOURED && text.contains(['\r', '\n']) {
@@ -211,18 +209,16 @@ impl ClauseText {
                     return Edited::Refused;
                 };
                 self.paste(line);
-                None
             }
             ClauseEdit::Do(action) => {
                 let changes = action.is_edit();
-                let fill = self.history.perform(&mut self.content, action);
+                self.history.perform(&mut self.content, action);
                 if !changes {
                     return Edited::Done;
                 }
-                fill
             }
-        };
-        self.complete(fill);
+        }
+        self.complete();
         Edited::Done
     }
 

@@ -48,11 +48,8 @@ impl App {
 
     pub(super) fn ddl_action(&mut self, tab: TabId, action: text_editor::Action) -> Task<Message> {
         // Read-only: allow selecting and copying, but no edits.
-        if !action.is_edit()
-            && let Some(s) = self.structure_mut(tab)
-            && (s.ddl_fill.is_none() || matches!(action, text_editor::Action::Scroll { .. }))
-        {
-            s.ddl.perform(action);
+        if let Some(s) = self.structure_mut(tab) {
+            s.ddl.look(action);
         }
         Task::none()
     }

@@ -3,26 +3,23 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use iced::advanced::text::editor::{Cursor, LineEnding, Position};
-use iced::widget::text_editor::{Action, Content, Edit, Motion};
+use iced::advanced::text::editor::{Cursor, Position};
+use iced::widget::text_editor::{Action, Content, Edit, Line, Motion};
 
 use crate::ui::fill::{
-    Fill, MAX_MOVED, PER_UPDATE, Then, endings, fill, inserts, lines_moved, lines_moved_in, refill,
+    Editor, MAX_MOVED, PER_UPDATE, Then, ending, endings, inserts, lines_moved, lines_moved_in,
 };
 use crate::ui::highlight::Colours;
 
 const MAX_STEPS: usize = 200;
 
 /// What was edited in one text editor. Only sees what goes through
-/// [`EditHistory::perform`]. Large text follows in the editor in pieces: while a
-/// [`Fill`] goes on, only [`Fill::go_on`] and scrolling are allowed.
+/// [`EditHistory::perform`]. Not to be used while the editor is filling.
 pub struct EditHistory {
     /// The text as it is now, to see what the next edit changes. All of it, also
     /// while the editor does not have all.
     text: String,
     colours: Colours,
-    /// The editor that a large edit put aside, for a thread that frees it.
-    pub old: Option<Content>,
     /// [`MAX_MOVED`], or less in a test.
     max_moved: usize,
     done: VecDeque<Step>,
@@ -60,7 +57,6 @@ impl EditHistory {
         Self {
             colours: Colours::of_new(&text),
             text,
-            old: None,
             max_moved: MAX_MOVED,
             done: VecDeque::new(),
             undone: Vec::new(),
@@ -76,42 +72,38 @@ impl EditHistory {
         self.colours
     }
 
-    /// Performs an action on the editor, and remembers what it changed. Gives
-    /// what is not in the editor yet.
-    pub fn perform(&mut self, content: &mut Content, action: Action) -> Option<Fill> {
+    /// Performs an action on the editor, and remembers what it changed.
+    pub fn perform(&mut self, content: &mut Editor, action: Action) {
         let Action::Edit(edit) = &action else {
             // Going elsewhere ends a step; scrolling does not go anywhere.
             self.open &= matches!(action, Action::Scroll { .. });
             content.perform(action);
-            return None;
+            return;
         };
         let kind = kind(edit);
         let with = inserts(edit);
         if let Some(with) = &with
-            && self.takes_long_in(content, with)
+            && self.takes_long(lines_moved_in(content, with), with)
         {
             return self.perform_anew(content, with, kind);
         }
         let len = with.map(|with| with.len());
         let before = content.cursor();
-        let fill = match action {
-            Action::Edit(Edit::Paste(text)) => fill(content, text, Then::Stay),
-            action => {
-                content.perform(action);
-                None
-            }
-        };
+        match action {
+            Action::Edit(Edit::Paste(text)) => content.put(text, Then::Stay),
+            action => content.perform(action),
+        }
         let after = content.cursor();
         let mut text = content.text();
         let mut caret = offset_of(content, after.position, text.len());
-        if let Some(fill) = &fill {
+        if let Some(fill) = content.fill() {
             text.insert_str(caret, fill.rest());
             caret += fill.rest().len();
         }
         let start = len.map(|len| caret.saturating_sub(len));
         let (from, to) = changed(&self.text, &text, caret, start);
         if from.is_empty() && to.is_empty() {
-            return fill;
+            return;
         }
         let selected = before.selection.is_some();
         let step = Step {
@@ -133,26 +125,16 @@ impl EditHistory {
         self.text = text;
         self.colours = self.colours.of_edited(&self.text);
         self.remember(step);
-        fill
     }
 
-    /// Whether the editor would have to move many lines to put `with` over its
-    /// selection. Also when it would have to take many colours away.
-    fn takes_long_in(&self, content: &Content, with: &str) -> bool {
-        lines_moved_in(content, with) > self.max_moved || self.fades(with)
-    }
-
-    /// The same for `with` in the place of so many lines, before so many others.
-    fn takes_long(&self, removed: usize, with: &str, after: usize) -> bool {
-        lines_moved(removed, with, after) > self.max_moved || self.fades(with)
-    }
-
-    fn fades(&self, with: &str) -> bool {
-        with.len() > PER_UPDATE && self.colours != Colours::Off
+    /// Whether an edit that puts `with` in the editor would have to move so many lines
+    /// that it takes long. Also when it would have to take many colours away.
+    fn takes_long(&self, moved: usize, with: &str) -> bool {
+        moved > self.max_moved || with.len() > PER_UPDATE && self.colours != Colours::Off
     }
 
     /// Like [`EditHistory::perform`], but with the text in an empty editor.
-    fn perform_anew(&mut self, content: &mut Content, with: &str, kind: Kind) -> Option<Fill> {
+    fn perform_anew(&mut self, content: &mut Editor, with: &str, kind: Kind) {
         let selected = content.cursor().selection.is_some();
         let (start, end) = take_selection(content);
         let from = offset_of(content, start, self.text.len());
@@ -163,7 +145,7 @@ impl EditHistory {
                 position: end,
                 selection: None,
             });
-            return None;
+            return;
         }
         // What is the same at the start did not change: see `changed`.
         let pairs = removed.chars().zip(with.chars());
@@ -188,15 +170,13 @@ impl EditHistory {
             position: from + with.len(),
             selection: None,
         };
-        self.start_anew(content, caret)
+        self.start_anew(content, caret);
     }
 
     /// Has the whole text go into an empty editor.
-    fn start_anew(&mut self, content: &mut Content, then: Then) -> Option<Fill> {
+    fn start_anew(&mut self, content: &mut Editor, then: Then) {
         self.colours = Colours::of_new(&self.text);
-        let (old, fill) = refill(content, self.text.clone().into(), then);
-        self.old = Some(old);
-        fill
+        content.start_over(self.text.clone().into(), then);
     }
 
     fn remember(&mut self, mut step: Step) {
@@ -226,13 +206,7 @@ impl EditHistory {
     /// Puts `with` in the place of a part of the text, as one step, and the
     /// caret at `caret` in the new text. Undoing it brings the caret back to
     /// where it is now.
-    pub fn insert(
-        &mut self,
-        content: &mut Content,
-        range: Range<usize>,
-        with: &str,
-        caret: usize,
-    ) -> Option<Fill> {
+    pub fn insert(&mut self, content: &mut Editor, range: Range<usize>, with: &str, caret: usize) {
         let before = content.cursor();
         let selected = before.selection.is_some();
         let before = offset_of(content, before.position, self.text.len());
@@ -241,7 +215,7 @@ impl EditHistory {
             position: caret - range.start,
             selection: None,
         };
-        let fill = self.replace(content, range.clone(), with, then);
+        self.replace(content, range.clone(), with, then);
         self.undone.clear();
         self.push(Step {
             at: range.start,
@@ -252,41 +226,36 @@ impl EditHistory {
             selected,
             after: caret,
         });
-        fill
     }
 
     /// Takes the last step back.
-    pub fn undo(&mut self, content: &mut Content) -> Option<Fill> {
-        let step = self.done.pop_back()?;
+    pub fn undo(&mut self, content: &mut Editor) {
+        let Some(step) = self.done.pop_back() else {
+            return;
+        };
         let range = step.at..step.at + step.inserted.len();
         let then = step.caret(step.before, step.selected);
-        let fill = self.replace(content, range, &step.removed, then);
+        self.replace(content, range, &step.removed, then);
         self.undone.push(step);
-        fill
     }
 
     /// Does the step again that was last undone.
-    pub fn redo(&mut self, content: &mut Content) -> Option<Fill> {
-        let step = self.undone.pop()?;
+    pub fn redo(&mut self, content: &mut Editor) {
+        let Some(step) = self.undone.pop() else {
+            return;
+        };
         let range = step.at..step.at + step.removed.len();
         let then = step.caret(step.after, false);
-        let fill = self.replace(content, range, &step.inserted, then);
+        self.replace(content, range, &step.inserted, then);
         self.done.push_back(step);
-        fill
     }
 
     /// The offsets of `then` are those in `with`.
-    fn replace(
-        &mut self,
-        content: &mut Content,
-        range: Range<usize>,
-        with: &str,
-        then: Then,
-    ) -> Option<Fill> {
+    fn replace(&mut self, content: &mut Editor, range: Range<usize>, with: &str, then: Then) {
         self.open = false;
         let removed = endings(&self.text[range.clone()]);
         let after = endings(&self.text[range.end..]);
-        if self.takes_long(removed, with, after) {
+        if self.takes_long(lines_moved(removed, with, after), with) {
             self.text.replace_range(range.clone(), with);
             return self.start_anew(content, then.after(range.start));
         }
@@ -307,8 +276,8 @@ impl EditHistory {
             position: end,
             selection: (!range.is_empty()).then_some(start),
         });
-        let fill = fill(content, with.to_string().into(), then);
-        let rest = fill.as_ref().map_or(0, |fill| fill.rest().len());
+        content.put(with.to_string().into(), then);
+        let rest = content.fill().map_or(0, |fill| fill.rest().len());
         let (there, all) = (content.text(), self.text.as_bytes());
         let at = range.start + with.len() - rest;
         let there = there.as_bytes();
@@ -318,9 +287,8 @@ impl EditHistory {
         if !right {
             // The editor made something else of it, such as of a rare line
             // ending. The right text matters more than the scroll position.
-            return self.start_anew(content, then.after(range.start));
+            self.start_anew(content, then.after(range.start));
         }
-        fill
     }
 }
 
@@ -433,7 +401,7 @@ fn in_ending(text: &str, at: usize) -> bool {
 
 /// Where the selection starts and ends, or twice where the cursor is. Nothing is
 /// selected any more after this.
-fn take_selection(content: &mut Content) -> (Position, Position) {
+fn take_selection(content: &mut Editor) -> (Position, Position) {
     let cursor = content.cursor();
     let (Some(anchor), Some(selected)) = (cursor.selection, content.selection()) else {
         return (cursor.position, cursor.position);
@@ -495,42 +463,32 @@ fn position_of(content: &Content, offset: usize, len: usize) -> Option<Position>
     (column <= content.line(line)?.text.len()).then_some(Position { line, column })
 }
 
-/// How many bytes a line takes in `content.text()`, which has no ending for the
-/// last one.
+/// How many bytes a line takes in `content.text()`.
 fn line_size(content: &Content, line: usize) -> usize {
-    let last = line + 1 >= content.line_count();
-    content.line(line).map_or(0, |l| {
-        l.text.len() + if last { 0 } else { ending(l.ending).len() }
-    })
-}
-
-fn ending(ending: LineEnding) -> &'static str {
-    match ending {
-        // How `Content::text` writes it.
-        LineEnding::None => LineEnding::default().as_str(),
-        ending => ending.as_str(),
-    }
+    let size = |l: Line<'_>| l.text.len() + ending(content, line, l.ending).len();
+    content.line(line).map_or(0, size)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use iced::advanced::text::editor::LineEnding;
     use iced::widget::text_editor::Motion;
 
     use super::*;
 
-    struct Editor {
-        content: Content,
+    struct Tested {
+        content: Editor,
         history: EditHistory,
-        /// How many times text went in since the last [`Editor::updates`].
+        /// How many times text went in since the last [`Tested::updates`].
         updates: usize,
     }
 
-    impl Editor {
+    impl Tested {
         fn new(text: &str) -> Self {
-            let (mut content, mut fill) = crate::ui::fill::filled(text);
-            while fill.as_mut().is_some_and(|f| !f.go_on(&mut content)) {}
+            let mut content = Editor::new(text);
+            content.finish();
             content.perform(Action::Move(Motion::DocumentEnd));
             Self {
                 content,
@@ -546,14 +504,11 @@ mod tests {
             editor
         }
 
-        fn finish(&mut self, fill: Option<Fill>) {
+        fn finish(&mut self) {
             self.updates += 1;
-            let Some(mut fill) = fill else { return };
-            loop {
+            while let Some(id) = self.content.fill().map(|fill| fill.id().clone()) {
                 self.updates += 1;
-                if fill.go_on(&mut self.content) {
-                    return;
-                }
+                self.content.go_on(&id);
             }
         }
 
@@ -563,12 +518,12 @@ mod tests {
 
         /// Whether the last edits were done in the editor that was there.
         fn kept(&mut self) -> bool {
-            self.history.old.take().is_none()
+            self.content.take_old().is_none()
         }
 
         fn act(&mut self, action: Action) {
-            let fill = self.history.perform(&mut self.content, action);
-            self.finish(fill);
+            self.history.perform(&mut self.content, action);
+            self.finish();
         }
 
         fn typed(&mut self, text: &str) {
@@ -583,26 +538,26 @@ mod tests {
 
         fn insert(&mut self, range: Range<usize>, with: &str, caret: usize) {
             let content = &mut self.content;
-            let fill = self.history.insert(content, range, with, caret);
-            self.finish(fill);
+            self.history.insert(content, range, with, caret);
+            self.finish();
         }
 
         fn undo(&mut self) -> String {
-            let fill = self.history.undo(&mut self.content);
-            self.finish(fill);
+            self.history.undo(&mut self.content);
+            self.finish();
             self.content.text()
         }
 
         fn redo(&mut self) -> String {
-            let fill = self.history.redo(&mut self.content);
-            self.finish(fill);
+            self.history.redo(&mut self.content);
+            self.finish();
             self.content.text()
         }
     }
 
     #[test]
     fn typing_is_undone_word_by_word() {
-        let mut e = Editor::new("");
+        let mut e = Tested::new("");
         e.typed("SELECT a  FROM");
         assert_eq!(e.undo(), "SELECT a  ");
         assert_eq!(e.undo(), "SELECT ");
@@ -618,7 +573,7 @@ mod tests {
 
     #[test]
     fn a_paste_and_a_new_line_are_steps_of_their_own() {
-        let mut e = Editor::new("");
+        let mut e = Tested::new("");
         e.typed("a");
         e.paste("b c");
         e.typed("d");
@@ -632,7 +587,7 @@ mod tests {
 
     #[test]
     fn erasing_goes_word_by_word_in_both_directions() {
-        let mut e = Editor::new("one two");
+        let mut e = Tested::new("one two");
         for _ in 0..5 {
             e.act(Action::Edit(Edit::Backspace));
         }
@@ -650,7 +605,7 @@ mod tests {
 
     #[test]
     fn going_elsewhere_starts_a_new_step_but_scrolling_does_not() {
-        let mut e = Editor::new("");
+        let mut e = Tested::new("");
         e.typed("ab");
         e.act(Action::Scroll { lines: 1 });
         e.typed("cd");
@@ -664,7 +619,7 @@ mod tests {
 
     #[test]
     fn a_replaced_selection_comes_back_selected() {
-        let mut e = Editor::new("SELECT 1");
+        let mut e = Tested::new("SELECT 1");
         e.act(Action::SelectAll);
         e.typed("x");
         assert_eq!(e.undo(), "SELECT 1");
@@ -677,7 +632,7 @@ mod tests {
 
     #[test]
     fn a_replaced_word_comes_back_selected() {
-        let mut e = Editor::new("SELECT total");
+        let mut e = Tested::new("SELECT total");
         e.act(Action::SelectWord);
         assert_eq!(e.content.selection().as_deref(), Some("total"));
         e.typed("x");
@@ -687,7 +642,7 @@ mod tests {
 
     #[test]
     fn the_caret_returns_to_where_it_was_between_equal_letters() {
-        let mut e = Editor::new("aaaa");
+        let mut e = Tested::new("aaaa");
         e.act(Action::Move(Motion::DocumentStart));
         e.act(Action::Move(Motion::Right));
         e.typed("aa");
@@ -699,7 +654,7 @@ mod tests {
 
     #[test]
     fn a_new_edit_drops_what_was_undone_and_a_vain_one_does_not() {
-        let mut e = Editor::new("");
+        let mut e = Tested::new("");
         e.typed("a");
         e.undo();
         e.act(Action::Edit(Edit::Backspace));
@@ -711,7 +666,7 @@ mod tests {
 
     #[test]
     fn only_so_many_steps_are_kept() {
-        let mut e = Editor::new("");
+        let mut e = Tested::new("");
         for _ in 0..MAX_STEPS + 10 {
             e.paste("ab");
         }
@@ -765,7 +720,7 @@ mod tests {
         let mut random = random();
         for start in ["", "SELECT 1;\nSELECT 'é';\n", "a\r\nb\r\n\r\nc"] {
             for _ in 0..12 {
-                let mut e = Editor::new(start);
+                let mut e = Tested::new(start);
                 let first = e.content.text();
                 for _ in 0..80 {
                     e.act(any_action(&mut random));
@@ -789,12 +744,12 @@ mod tests {
 
     #[test]
     fn an_inserted_suggestion_is_one_step_and_gives_the_caret_back() {
-        let mut e = Editor::new("é cou FROM");
+        let mut e = Tested::new("é cou FROM");
         e.act(Action::Move(Motion::DocumentStart));
         for _ in 0..5 {
             e.act(Action::Move(Motion::Right));
         }
-        let at = |e: &Editor| {
+        let at = |e: &Tested| {
             let text = e.content.text();
             offset_of(&e.content, e.content.cursor().position, text.len())
         };
@@ -814,7 +769,7 @@ mod tests {
     }
 
     /// The text, and the bytes where the caret is and where the selection starts.
-    fn state(e: &Editor) -> (String, usize, usize) {
+    fn state(e: &Tested) -> (String, usize, usize) {
         let cursor = e.content.cursor();
         let text = e.content.text();
         let at = |position| offset_of(&e.content, position, text.len());
@@ -824,7 +779,7 @@ mod tests {
     }
 
     /// What the last step did, and whether more can join it.
-    fn steps(e: &Editor) -> String {
+    fn steps(e: &Tested) -> String {
         let last = e.history.done.back().map(|s| {
             let caret = (s.before, s.selected, s.after);
             format!("{} {:?} {:?} {caret:?}", s.at, s.removed, s.inserted)
@@ -832,10 +787,16 @@ mod tests {
         format!("{} {} {last:?}", e.history.done.len(), e.history.open)
     }
 
-    fn lines(e: &Editor) -> Vec<(String, &'static str)> {
+    fn lines(e: &Tested) -> Vec<(String, &'static str)> {
         let lines = e.content.lines();
         lines
-            .map(|l| (l.text.to_string(), ending(l.ending)))
+            .map(|l| {
+                let ending = match l.ending {
+                    LineEnding::None => LineEnding::default(),
+                    ending => ending,
+                };
+                (l.text.to_string(), ending.as_str())
+            })
             .collect()
     }
 
@@ -844,7 +805,7 @@ mod tests {
     /// one ending stops. With "\n" and "\r\n" only, that takes a "\n" before more than
     /// about 2,048 empty lines with "\r\n": `taking_turns` looks no further. The texts
     /// here have no such row.
-    fn has_unclear_endings(e: &Editor) -> bool {
+    fn has_unclear_endings(e: &Tested) -> bool {
         let lines = lines(e);
         let taking_turns = lines.chunk_by(|(_, a), (text, b)| {
             text.is_empty() && a.chars().next_back() != b.chars().next()
@@ -881,7 +842,7 @@ mod tests {
         ];
         for start in starts {
             for _ in 0..60 {
-                let (mut a, mut b) = (Editor::new(start), Editor::anew(start));
+                let (mut a, mut b) = (Tested::new(start), Tested::anew(start));
                 for _ in 0..60 {
                     let action = match any_action(&mut random) {
                         // cosmic-text goes to a column from before the last edit.
@@ -931,7 +892,7 @@ mod tests {
     #[test]
     fn a_large_edit_before_an_empty_line_keeps_the_caret() {
         let text = "SELECT 1;\r\n\r\n".repeat(5_000);
-        let (mut a, mut b) = (Editor::new(&text), Editor::new(&text));
+        let (mut a, mut b) = (Tested::new(&text), Tested::new(&text));
         a.history.max_moved = usize::MAX;
         for e in [&mut a, &mut b] {
             e.act(Action::Move(Motion::DocumentStart));
@@ -972,7 +933,7 @@ mod tests {
     fn a_selection_by_word_or_line_is_replaced_as_a_whole() {
         for select in [Action::SelectWord, Action::SelectLine] {
             let text = "one two\nthree four\nfive six";
-            let (mut a, mut b) = (Editor::new(text), Editor::anew(text));
+            let (mut a, mut b) = (Tested::new(text), Tested::anew(text));
             for e in [&mut a, &mut b] {
                 e.act(Action::Move(Motion::Up));
                 e.act(select.clone());
@@ -991,15 +952,15 @@ mod tests {
     #[test]
     fn a_large_edit_goes_in_piece_by_piece_and_stays_one_step() {
         let large = LINE.repeat(20_000);
-        let mut e = Editor::new("ab");
+        let mut e = Tested::new("ab");
         e.act(Action::Move(Motion::Left));
-        let fill = e.history.perform(
+        e.history.perform(
             &mut e.content,
             Action::Edit(Edit::Paste(Arc::new(large.clone()))),
         );
         assert!(e.history.text() == format!("a{large}b"), "all at once");
         assert!(e.content.text().len() < large.len());
-        e.finish(fill);
+        e.finish();
         assert!(e.content.text() == e.history.text());
         let end = e.content.cursor().position;
         assert_eq!((end.line, end.column), (20_000, 0));
@@ -1013,7 +974,7 @@ mod tests {
     /// In an empty editor there are no lines to move.
     #[test]
     fn a_large_paste_before_many_lines_is_quick() {
-        let mut e = Editor::new(&LINE.repeat(30_000));
+        let mut e = Tested::new(&LINE.repeat(30_000));
         // Small edits stay in the editor, wherever they are.
         e.act(Action::Move(Motion::DocumentStart));
         e.typed("x");
@@ -1036,7 +997,7 @@ mod tests {
     fn deleting_all_of_a_large_text_is_quick() {
         let text = LINE.repeat(30_000);
         for edit in [Edit::Backspace, Edit::Delete] {
-            let mut e = Editor::new(&text);
+            let mut e = Tested::new(&text);
             e.act(Action::SelectAll);
             e.updates();
             e.act(Action::Edit(edit));
@@ -1051,7 +1012,7 @@ mod tests {
     #[test]
     fn pasting_the_same_over_a_large_selection_is_no_step() {
         let text = LINE.repeat(2_000);
-        let mut e = Editor::new(&text);
+        let mut e = Tested::new(&text);
         e.typed("x");
         e.undo();
         e.act(Action::SelectAll);
@@ -1066,7 +1027,7 @@ mod tests {
 
     #[test]
     fn a_text_loses_its_colours_when_it_gets_too_long() {
-        let mut e = Editor::new("SELECT 1");
+        let mut e = Tested::new("SELECT 1");
         assert_eq!(e.history.colours(), Colours::On);
         e.paste(&LINE.repeat(4_000));
         assert_eq!(e.history.colours(), Colours::Fading);
@@ -1084,7 +1045,7 @@ mod tests {
     #[test]
     fn offsets_and_positions_are_the_same_from_both_ends() {
         for text in ["", "a", "\n", "ab\r\né\n\nlonger line\r\nx", "a\n\n\n\nb\n"] {
-            let e = Editor::new(text);
+            let e = Tested::new(text);
             let mut line = 0;
             let mut start = 0;
             for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {

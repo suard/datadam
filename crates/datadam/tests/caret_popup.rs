@@ -1,7 +1,8 @@
 //! The popup at the caret, with a real editor in a window without a screen.
 
+use std::sync::Arc;
+
 use datadam::ui::caret_popup::{Popup, caret_popup};
-use datadam::ui::fill::filled;
 use datadam::ui::highlight::{self, SqlHighlighter};
 use datadam::ui::style;
 use datadam::ui::text_width::text_width;
@@ -91,8 +92,9 @@ impl Host {
         ));
         let renderer =
             block_on(<iced::Renderer as Headless>::new(font, size, None)).expect("a renderer");
-        let (mut editor, _) = filled(sql);
-        editor.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        let mut editor = text_editor::Content::new();
+        let paste = text_editor::Edit::Paste(Arc::new(sql.into()));
+        editor.perform(text_editor::Action::Edit(paste));
         let mut host = Self {
             editor,
             word,

@@ -86,86 +86,54 @@ impl App {
     ) -> Task<Message> {
         if let Some(s) = self.sql_mut(tab) {
             if s.is_filling() {
-                // The next piece goes in where the cursor is, so that stays there.
-                if matches!(action, text_editor::Action::Scroll { .. }) {
-                    s.editor.perform(action);
-                }
+                s.editor.look(action);
                 return Task::none();
             }
             let typed = Typed::by(&action);
-            let fill = s.history.perform(&mut s.editor, action);
-            self.edited(tab, fill);
+            s.history.perform(&mut s.editor, action);
+            self.keep_filling(FillTarget::Sql(tab));
             self.follow_typing(tab.into(), typed);
         }
         Task::none()
     }
 
-    /// After an edit in the SQL editor: `fill` is what is not in there yet.
-    pub(super) fn edited(&mut self, tab: TabId, fill: Option<Fill>) {
-        if let Some(s) = self.sql_mut(tab) {
-            s.fill = fill.map(Box::new);
-            if let Some(old) = s.history.old.take() {
-                self.worker.free(old);
-            }
-            self.keep_filling(FillTarget::Sql(tab));
+    fn editor_mut(&mut self, target: FillTarget) -> Option<&mut Editor> {
+        match target {
+            FillTarget::Sql(tab) => Some(&mut self.sql_mut(tab)?.editor),
+            FillTarget::Ddl(tab) => Some(&mut self.structure_mut(tab)?.ddl),
+            FillTarget::RowField(i) => self.row_editor.as_mut()?.editor_mut(i),
         }
     }
 
-    /// More goes in with the next message. An editor that has to be laid out first
-    /// asks for it itself: see [`ui::fill::filling`].
+    /// After text was put in an editor: more goes in with the next message. One that
+    /// has to be laid out first asks for it itself: see [`ui::fill::filling`].
     pub(super) fn keep_filling(&mut self, target: FillTarget) {
-        let fill = match target {
-            FillTarget::Sql(tab) => match self.tab(tab).map(|t| &t.kind) {
-                Some(TabKind::Sql(s)) => s.fill.as_deref(),
-                _ => None,
-            },
-            FillTarget::Ddl(tab) => match self.tab(tab).map(|t| &t.kind) {
-                Some(TabKind::Structure(s)) => s.ddl_fill.as_ref(),
-                _ => None,
-            },
-            FillTarget::RowField(i) => {
-                let next = self.row_editor.as_ref().and_then(RowEditor::next_fill);
-                next.filter(|(next, _)| *next == i).map(|(_, fill)| fill)
-            }
+        let Some(editor) = self.editor_mut(target) else {
+            return;
         };
-        if let Some(fill) = fill.filter(|fill| !fill.waits()) {
-            let go_on = Message::GoOnFilling(target, fill.id().clone());
+        let old = editor.take_old();
+        let next = editor.fill().filter(|fill| !fill.waits());
+        let next = next.map(|fill| fill.id().clone());
+        if let Some(old) = old {
+            self.worker.free(old);
+        }
+        if let Some(id) = next {
+            let go_on = Message::GoOnFilling(target, id);
             self.tasks.push(Task::done(go_on));
         }
     }
 
     pub(super) fn go_on_filling(&mut self, target: FillTarget, id: &Id) -> Task<Message> {
-        match target {
-            FillTarget::Sql(tab) => {
-                if let Some(s) = self.sql_mut(tab)
-                    && let Some(fill) = &mut s.fill
-                {
-                    if fill.id() != id {
-                        return Task::none();
-                    }
-                    if fill.go_on(&mut s.editor) {
-                        s.fill = None;
-                    }
-                }
-            }
-            FillTarget::Ddl(tab) => {
-                if let Some(s) = self.structure_mut(tab)
-                    && let Some(fill) = &mut s.ddl_fill
-                {
-                    if fill.id() != id {
-                        return Task::none();
-                    }
-                    if fill.go_on(&mut s.ddl) {
-                        s.ddl_fill = None;
-                    }
-                }
-            }
-            FillTarget::RowField(i) => {
-                // It says itself which field is next.
-                return self.row_editor_message(RowEditorMessage::GoOnFilling(i, id.clone()));
-            }
+        if let FillTarget::RowField(i) = target {
+            // It says itself which field is next.
+            return self.row_editor_message(RowEditorMessage::GoOnFilling(i, id.clone()));
         }
-        self.keep_filling(target);
+        if self
+            .editor_mut(target)
+            .is_some_and(|editor| editor.go_on(id))
+        {
+            self.keep_filling(target);
+        }
         Task::none()
     }
 
@@ -174,12 +142,12 @@ impl App {
             if s.is_filling() {
                 return Task::none();
             }
-            let fill = if redo {
-                s.history.redo(&mut s.editor)
+            if redo {
+                s.history.redo(&mut s.editor);
             } else {
-                s.history.undo(&mut s.editor)
-            };
-            self.edited(tab, fill);
+                s.history.undo(&mut s.editor);
+            }
+            self.keep_filling(FillTarget::Sql(tab));
         }
         self.completion = None;
         Task::none()

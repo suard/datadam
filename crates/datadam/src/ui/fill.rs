@@ -2,10 +2,11 @@
 //! every line after the ones that change, so a large text goes in piece by piece.
 
 use std::borrow::Cow;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use iced::Element;
-use iced::advanced::text::editor::{Cursor, Position};
+use iced::advanced::text::editor::{Cursor, LineEnding, Position};
 use iced::advanced::widget::Id;
 use iced::widget::sensor;
 use iced::widget::text_editor::{Action, Content, Edit};
@@ -57,8 +58,138 @@ impl Room {
 /// The most lines that one edit may move in the editor: about 1.5 ms.
 pub const MAX_MOVED: usize = 500_000;
 
-/// Text that is still going into an editor. The cursor of the editor is where it
-/// goes on, so nothing may move that or change the text meanwhile.
+/// A text editor, and the text that is still going into it. Meanwhile it only scrolls:
+/// it goes on where the cursor is.
+#[derive(Default)]
+pub struct Editor {
+    content: Content,
+    fill: Option<Box<Fill>>,
+    /// What [`Editor::start_over`] put aside.
+    old: Option<Content>,
+}
+
+/// Only to read it.
+impl Deref for Editor {
+    type Target = Content;
+
+    fn deref(&self) -> &Content {
+        &self.content
+    }
+}
+
+impl Editor {
+    /// With `text`, and the cursor at its start.
+    pub fn new(text: &str) -> Self {
+        Self::within(Arc::new(text.into()), &mut Room::at_once())
+    }
+
+    /// The same for one of several new editors, which share the `room`.
+    pub fn within(text: Arc<String>, room: &mut Room) -> Self {
+        let mut editor = Self::default();
+        editor.start(text, Then::Start, room, true);
+        editor
+    }
+
+    /// What is not in there yet.
+    pub fn fill(&self) -> Option<&Fill> {
+        self.fill.as_deref()
+    }
+
+    pub fn is_filling(&self) -> bool {
+        self.fill.is_some()
+    }
+
+    /// Selects or scrolls: this never edits. Only scrolls while it is filling.
+    pub(crate) fn look(&mut self, action: Action) {
+        let scrolls = matches!(action, Action::Scroll { .. });
+        if scrolls || !action.is_edit() && !self.is_filling() {
+            self.content.perform(action);
+        }
+    }
+
+    /// Not while it is filling.
+    pub(crate) fn perform(&mut self, action: Action) {
+        self.content.perform(action);
+    }
+
+    /// Not while it is filling.
+    pub(crate) fn move_to(&mut self, cursor: Cursor) {
+        self.content.move_to(cursor);
+    }
+
+    /// Puts `text` over the selection.
+    pub(crate) fn put(&mut self, text: Arc<String>, then: Then) {
+        self.start(text, then, &mut Room::per_update(), false);
+    }
+
+    /// Goes on with an empty editor, where nothing has to move for `text`. The
+    /// old one is for [`Editor::take_old`].
+    pub(crate) fn start_over(&mut self, text: Arc<String>, then: Then) {
+        self.old = Some(std::mem::take(&mut self.content));
+        self.start(text, then, &mut Room::at_once(), true);
+    }
+
+    /// The editor that another one replaced, for a thread that frees it: that can
+    /// take long.
+    pub(crate) fn take_old(&mut self) -> Option<Content> {
+        self.old.take()
+    }
+
+    pub(crate) fn has_old(&self) -> bool {
+        self.old.is_some()
+    }
+
+    fn start(&mut self, text: Arc<String>, then: Then, room: &mut Room, waits: bool) {
+        let content = &mut self.content;
+        let mut fill = Box::new(Fill {
+            text,
+            done: 0,
+            then,
+            position: None,
+            selection: None,
+            id: Id::unique(),
+            waits,
+        });
+        // First what was selected goes, so that the cursor is where the text starts.
+        let selected = content.cursor().selection.is_some();
+        content.perform(Action::Edit(if selected {
+            Edit::Delete
+        } else {
+            // Changes nothing, but it has the colours start over.
+            paste("")
+        }));
+        fill.find_offsets(content);
+        self.fill = (!fill.put(content, room)).then_some(fill);
+    }
+
+    /// Puts more of the text with this id in. Says whether that is the one that is
+    /// going in.
+    pub(crate) fn go_on(&mut self, id: &Id) -> bool {
+        let is_it = self.fill().is_some_and(|fill| fill.id() == id);
+        if is_it {
+            self.go_on_within(&mut Room::per_update());
+        }
+        is_it
+    }
+
+    /// Puts more in. The `room` can be shared with other editors.
+    pub(crate) fn go_on_within(&mut self, room: &mut Room) {
+        if let Some(fill) = &mut self.fill
+            && fill.go_on(&mut self.content, room)
+        {
+            self.fill = None;
+        }
+    }
+
+    /// Puts all of the rest in at once.
+    pub(crate) fn finish(&mut self) {
+        while self.is_filling() {
+            self.go_on_within(&mut Room::per_update());
+        }
+    }
+}
+
+/// Text that is still going into an [`Editor`].
 pub struct Fill {
     text: Arc<String>,
     /// How much of `text` is in the editor.
@@ -101,69 +232,16 @@ impl Then {
     }
 }
 
-/// Puts `text` over the selection. `None`: complete.
-pub fn fill(content: &mut Content, text: Arc<String>, then: Then) -> Option<Fill> {
-    start(content, text, then, &mut Room::per_update(), false)
-}
-
-/// A new editor with `text`, and the cursor at its start.
-pub fn filled(text: &str) -> (Content, Option<Fill>) {
-    filled_within(Arc::new(text.into()), &mut Room::at_once())
-}
-
-/// The same for one of several new editors, which share the `room`.
-pub fn filled_within(text: Arc<String>, room: &mut Room) -> (Content, Option<Fill>) {
-    let mut content = Content::new();
-    let fill = start(&mut content, text, Then::Start, room, true);
-    (content, fill)
-}
-
-/// Starts over with an empty editor, where nothing has to move for `text`. Also
-/// gives the old one: to free it can take long.
-pub fn refill(content: &mut Content, text: Arc<String>, then: Then) -> (Content, Option<Fill>) {
-    let old = std::mem::take(content);
-    let fill = start(content, text, then, &mut Room::at_once(), true);
-    (old, fill)
-}
-
-fn start(
-    content: &mut Content,
-    text: Arc<String>,
-    then: Then,
-    room: &mut Room,
-    waits: bool,
-) -> Option<Fill> {
-    let mut fill = Fill {
-        text,
-        done: 0,
-        then,
-        position: None,
-        selection: None,
-        id: Id::unique(),
-        waits,
-    };
-    // First what was selected goes, so that the cursor is where the text starts.
-    let selected = content.cursor().selection.is_some();
-    content.perform(Action::Edit(if selected {
-        Edit::Delete
-    } else {
-        // Changes nothing, but it has the colours start over.
-        paste("")
-    }));
-    fill.find_offsets(content);
-    (!fill.put(content, room)).then_some(fill)
-}
-
 impl Fill {
     /// Says whether it is complete.
-    pub fn go_on(&mut self, content: &mut Content) -> bool {
-        self.go_on_within(content, &mut Room::per_update())
-    }
-
-    /// The same for one of several editors, which share the `room`.
-    pub fn go_on_within(&mut self, content: &mut Content, room: &mut Room) -> bool {
+    fn go_on(&mut self, content: &mut Content, room: &mut Room) -> bool {
         self.waits = false;
         self.put(content, room)
+    }
+
+    /// All of it.
+    pub fn text(&self) -> &Arc<String> {
+        &self.text
     }
 
     /// What is in the editor by now.
@@ -309,6 +387,17 @@ fn move_to(content: &mut Content, position: Position) {
     });
 }
 
+/// What ends this line in `content.text()`: nothing for the last one.
+pub fn ending(content: &Content, line: usize, ending: LineEnding) -> &'static str {
+    if line + 1 >= content.line_count() {
+        ""
+    } else if ending == LineEnding::None {
+        LineEnding::default().as_str()
+    } else {
+        ending.as_str()
+    }
+}
+
 /// How many lines end in `text`. Too many when some end with two characters.
 pub fn endings(text: impl AsRef<[u8]>) -> usize {
     let text = text.as_ref();
@@ -415,16 +504,11 @@ mod tests {
     ];
 
     /// How the text grew with each `update`, the first included.
-    fn fill_up(content: &mut Content, fill: Option<Fill>) -> Vec<usize> {
-        let mut sizes = vec![content.text().len()];
-        if let Some(mut fill) = fill {
-            loop {
-                let done = fill.go_on(content);
-                sizes.push(content.text().len() - sizes.iter().sum::<usize>());
-                if done {
-                    break;
-                }
-            }
+    fn fill_up(editor: &mut Editor) -> Vec<usize> {
+        let mut sizes = vec![editor.text().len()];
+        while let Some(id) = editor.fill().map(|fill| fill.id().clone()) {
+            assert!(editor.go_on(&id));
+            sizes.push(editor.text().len() - sizes.iter().sum::<usize>());
         }
         sizes
     }
@@ -446,8 +530,8 @@ mod tests {
         }
         for text in texts {
             let start = text.chars().take(9).collect::<String>();
-            let (mut content, fill) = filled(&text);
-            fill_up(&mut content, fill);
+            let mut content = Editor::new(&text);
+            fill_up(&mut content);
             assert!(content.text() == text, "opened: {start:?}");
 
             // The lines are the same as when it goes in at once.
@@ -455,14 +539,14 @@ mod tests {
             whole.perform(Action::Edit(paste(&text)));
             assert_eq!(content.line_count(), whole.line_count(), "{start:?}");
 
-            let mut content = Content::new();
+            let mut content = Editor::default();
             content.perform(Action::Edit(paste("[old]")));
             content.perform(Action::Move(Motion::Left));
             for _ in 0..3 {
                 content.perform(Action::Select(Motion::Left));
             }
-            let fill = super::fill(&mut content, Arc::new(text.clone()), Then::Stay);
-            fill_up(&mut content, fill);
+            content.put(Arc::new(text.clone()), Then::Stay);
+            fill_up(&mut content);
             assert!(content.text() == format!("[{text}]"), "pasted: {start:?}");
             content.perform(Action::Edit(Edit::Insert('!')));
             assert!(content.text() == format!("[{text}!]"), "{start:?}");
@@ -491,9 +575,9 @@ mod tests {
     fn one_update_takes_at_most_256_kb() {
         let text = "x".repeat(79) + "\n";
         let text = text.repeat(600 * 1024 / text.len());
-        let mut content = Content::new();
-        let fill = super::fill(&mut content, Arc::new(text.clone()), Then::Stay);
-        let sizes = fill_up(&mut content, fill);
+        let mut content = Editor::default();
+        content.put(Arc::new(text.clone()), Then::Stay);
+        let sizes = fill_up(&mut content);
         assert_eq!(sizes.len(), 3, "{sizes:?}");
         assert!(sizes.iter().all(|s| *s <= PER_UPDATE), "{sizes:?}");
         assert!(content.text() == text);
@@ -502,9 +586,9 @@ mod tests {
     #[test]
     fn one_update_takes_only_so_many_lines() {
         let text = "a\n".repeat(LINES_PER_UPDATE * 5 / 2);
-        let mut content = Content::new();
-        let fill = super::fill(&mut content, Arc::new(text.clone()), Then::Stay);
-        let sizes = fill_up(&mut content, fill);
+        let mut content = Editor::default();
+        content.put(Arc::new(text.clone()), Then::Stay);
+        let sizes = fill_up(&mut content);
         assert_eq!(sizes.len(), 3, "{sizes:?}");
         assert!(content.text() == text);
     }
@@ -514,20 +598,20 @@ mod tests {
     fn a_long_line_goes_in_as_a_whole() {
         let line = "é".repeat(2 * PER_UPDATE);
         let text = format!("a\n{line}\r\nb");
-        let (mut content, fill) = filled(&text);
-        let sizes = fill_up(&mut content, fill);
+        let mut content = Editor::new(&text);
+        let sizes = fill_up(&mut content);
         assert_eq!(sizes[0], AT_ONCE);
         assert!(sizes.len() <= 3, "{sizes:?}");
         assert!(content.text() == text);
 
         // The cursor can go within it.
-        let mut content = Content::new();
+        let mut content = Editor::default();
         let then = Then::Offsets {
             position: 2 + 2 * PER_UPDATE,
             selection: Some(4),
         };
-        let fill = super::fill(&mut content, Arc::new(text.clone()), then);
-        fill_up(&mut content, fill);
+        content.put(Arc::new(text.clone()), then);
+        fill_up(&mut content);
         assert!(content.text() == text);
         let at = |column| Position { line: 1, column };
         assert_eq!(content.cursor().position, at(2 * PER_UPDATE));
@@ -538,39 +622,37 @@ mod tests {
     fn editors_share_the_room() {
         let text = Arc::new("x".repeat(AT_ONCE / 2 + 1));
         let mut room = Room::at_once();
-        let (_, first) = filled_within(text.clone(), &mut room);
-        let (mut content, second) = filled_within(text.clone(), &mut room);
-        assert!(first.is_none() && room.is_used());
-        assert_eq!(content.text().len(), AT_ONCE / 2 - 1);
-        let mut second = second.expect("no room for all");
-        assert_eq!(second.done(), content.text());
-        assert!(second.waits());
-        assert!(second.go_on_within(&mut content, &mut Room::per_update()));
-        assert!(content.text() == *text);
+        let first = Editor::within(text.clone(), &mut room);
+        let mut second = Editor::within(text.clone(), &mut room);
+        assert!(!first.is_filling() && room.is_used());
+        assert_eq!(second.text().len(), AT_ONCE / 2 - 1);
+        let fill = second.fill().expect("no room for all");
+        assert_eq!(fill.done(), second.text());
+        assert!(fill.waits());
+        second.go_on_within(&mut Room::per_update());
+        assert!(!second.is_filling());
+        assert!(second.text() == *text);
     }
 
     #[test]
     fn a_new_editor_waits_until_it_is_laid_out() {
-        let (content, fill) = filled(&"x".repeat(AT_ONCE));
-        assert!(fill.is_none());
+        let content = Editor::new(&"x".repeat(AT_ONCE));
+        assert!(!content.is_filling());
         assert_eq!(content.text().len(), AT_ONCE);
-        let (mut content, fill) = filled(&"x".repeat(AT_ONCE + 1));
-        let mut fill = fill.expect("more than fits");
-        assert!(fill.waits());
-        assert_eq!(content.text().len(), AT_ONCE);
-        assert!(fill.go_on(&mut content));
-        assert_eq!(content.text().len(), AT_ONCE + 1);
+        let mut content = Editor::new(&"x".repeat(AT_ONCE + 1));
+        assert!(content.fill().expect("more than fits").waits());
+        assert_eq!(fill_up(&mut content), [AT_ONCE, 1]);
 
-        let (content, fill) = filled(&"a\n".repeat(LINES_AT_ONCE + 1));
-        assert!(fill.is_some_and(|fill| fill.waits()));
+        let content = Editor::new(&"a\n".repeat(LINES_AT_ONCE + 1));
+        assert!(content.fill().is_some_and(Fill::waits));
         assert_eq!(content.line_count(), LINES_AT_ONCE + 1);
     }
 
     #[test]
     fn the_cursor_ends_at_the_start() {
         for size in [10, 3 * PIECE] {
-            let (mut content, fill) = filled(&"a\n".repeat(size / 2));
-            fill_up(&mut content, fill);
+            let mut content = Editor::new(&"a\n".repeat(size / 2));
+            fill_up(&mut content);
             let cursor = content.cursor();
             assert_eq!(cursor.position, Position { line: 0, column: 0 });
             assert_eq!(cursor.selection, None);
@@ -587,13 +669,13 @@ mod tests {
         };
         let offset = |n: usize| n * line + "é\r\na".len();
         for (position, selection) in [(3, 9_000), (9_000, 3)] {
-            let mut content = Content::new();
+            let mut content = Editor::default();
             let then = Then::Offsets {
                 position: offset(position) - 7,
                 selection: Some(offset(selection) - 7),
             };
-            let (_, fill) = refill(&mut content, Arc::new(text.clone()), then.after(7));
-            fill_up(&mut content, fill);
+            content.start_over(Arc::new(text.clone()), then.after(7));
+            fill_up(&mut content);
             assert_eq!(content.cursor().position, at(position));
             assert_eq!(content.cursor().selection, Some(at(selection)));
         }

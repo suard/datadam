@@ -5,12 +5,12 @@ use std::cell::Cell;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use iced::advanced::text::editor::{LineEnding, Position};
+use iced::advanced::text::editor::Position;
 use iced::widget::text_editor::{Action, Content, Edit};
 
 use crate::app::EditHistory;
 use crate::ui::fill::{
-    self, Fill as Filling, MAX_MOVED, PER_UPDATE, Room, Then, inserts, lines_moved_in,
+    Editor, Fill, MAX_MOVED, PER_UPDATE, Room, Then, ending, inserts, lines_moved_in,
 };
 use crate::ui::format::start_of;
 use datadam_core::domain::EditValue;
@@ -31,8 +31,8 @@ pub(super) struct Field {
     /// Single-line value, or `None` for a field with the multi-line editor.
     pub(super) line: Option<String>,
     /// `None` until the field comes into view: to make and lay out one for each of
-    /// 1,000 columns takes long.
-    pub(super) editor: Option<Content>,
+    /// 1,000 columns takes long. Until it is complete, the field keeps its value.
+    pub(super) editor: Option<Editor>,
     /// The value that goes into the editor, which is also what Save writes as long
     /// as nobody edited it.
     pub(super) value: Arc<String>,
@@ -41,8 +41,6 @@ pub(super) struct Field {
     pub(super) large: bool,
     /// The editor was laid out.
     pub(super) laid_out: Cell<bool>,
-    /// What is not in the editor yet. Until it is, the field keeps its value.
-    pub(super) fill: Option<Filling>,
     /// The editor holds a value of one line, only because it is long. No line break
     /// goes in, and Enter saves.
     pub(super) one_line: bool,
@@ -67,7 +65,6 @@ impl Field {
             value: Arc::default(),
             large: false,
             laid_out: Cell::new(false),
-            fill: None,
             one_line: false,
             null: false,
             original: None,
@@ -107,11 +104,20 @@ impl Field {
 
     /// Makes the editor. What does not fit in the `room` follows later.
     pub(super) fn make_editor(&mut self, room: &mut Room) {
-        let (content, fill) = fill::filled_within(self.value.clone(), room);
-        let there = fill.as_ref().map_or(&**self.value, Filling::done);
+        let editor = Editor::within(self.value.clone(), room);
+        let there = editor.fill().map_or(&**self.value, Fill::done);
         self.chars = there.chars().count();
-        (self.editor, self.fill, self.large) = (Some(content), fill, false);
+        (self.editor, self.large) = (Some(editor), false);
         self.laid_out.set(false);
+    }
+
+    /// What is not in the editor yet.
+    pub(super) fn fill(&self) -> Option<&Fill> {
+        self.editor.as_ref()?.fill()
+    }
+
+    pub(super) fn is_filling(&self) -> bool {
+        self.fill().is_some()
     }
 
     /// What an action does here. `None`: nothing.
@@ -161,10 +167,11 @@ impl Field {
         self.null = false;
     }
 
-    /// Performs an edit in the multi-line editor. Gives the editor that another one
-    /// replaced, if any: to free it can take long.
-    pub(super) fn edit(&mut self, action: Action) -> Option<Content> {
-        let content = self.editor.as_mut()?;
+    /// Performs an edit in the multi-line editor.
+    pub(super) fn edit(&mut self, action: Action) {
+        let Some(content) = &mut self.editor else {
+            return;
+        };
         self.edited = true;
         self.null = false;
         let anew = match &action {
@@ -174,22 +181,19 @@ impl Field {
             _ => None,
         };
         if let Some(with) = anew {
-            let old = if all_selected(content) {
+            if all_selected(content) {
                 let with = match &action {
                     Action::Edit(Edit::Paste(text)) => text.clone(),
                     _ => Arc::new(with.into_owned()),
                 };
-                let (old, fill) = fill::refill(content, with, Then::Stay);
-                self.fill = fill;
-                Some(old)
+                content.start_over(with, Then::Stay);
             } else {
                 let mut history = EditHistory::new(content.text());
-                self.fill = history.perform(content, action);
-                history.old
-            };
+                history.perform(content, action);
+            }
+            self.laid_out.set(self.laid_out.get() && !content.has_old());
             self.chars = chars_in(content, 0..=content.line_count());
-            self.laid_out.set(self.laid_out.get() && old.is_none());
-            return old;
+            return;
         }
         // Counts only the lines that can change, and one at each side.
         let cursor = content.cursor();
@@ -198,27 +202,25 @@ impl Field {
         let to = a.line.max(b.line) + 1;
         let (lines, before) = (content.line_count(), chars_in(content, from..=to));
         match action {
-            Action::Edit(Edit::Paste(text)) => {
-                self.fill = fill::fill(content, text, Then::Stay);
-            }
+            Action::Edit(Edit::Paste(text)) => content.put(text, Then::Stay),
             action => content.perform(action),
         }
         let to = (to + content.line_count()).saturating_sub(lines);
         self.chars = self.chars + chars_in(content, from..=to) - before;
-        None
     }
 
     /// Puts more in the editor, as far as there is room.
     pub(super) fn go_on(&mut self, room: &mut Room) {
-        let (Some(fill), Some(content)) = (&mut self.fill, &mut self.editor) else {
+        let Some(editor) = &mut self.editor else {
             return;
         };
-        let before = fill.done().len();
-        let complete = fill.go_on_within(content, room);
-        self.chars += fill.done()[before..].chars().count();
-        if complete {
-            self.fill = None;
-        }
+        let Some(fill) = editor.fill() else {
+            return;
+        };
+        let (text, before) = (fill.text().clone(), fill.done().len());
+        editor.go_on_within(room);
+        let done = editor.fill().map_or(text.len(), |fill| fill.done().len());
+        self.chars += text[before..done].chars().count();
     }
 
     /// Works out what the preview shows of the text.
@@ -276,17 +278,6 @@ fn all_selected(content: &Content) -> bool {
         let ends = [anchor, cursor.position];
         ends == [start, end] || ends == [end, start]
     })
-}
-
-/// What ends this line in `content.text()`.
-fn ending(content: &Content, line: usize, ending: LineEnding) -> &'static str {
-    if line + 1 >= content.line_count() {
-        ""
-    } else if ending == LineEnding::None {
-        LineEnding::default().as_str()
-    } else {
-        ending.as_str()
-    }
 }
 
 /// How many characters these lines have in `content.text()`, as far as they are there.

@@ -40,7 +40,7 @@ use crate::ui::connection_dialog::{
     ConnectionDialog, DialogAction, DialogMessage, SavedDialog, TestState, name_input_id,
 };
 use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
-use crate::ui::fill::{Fill, filled};
+use crate::ui::fill::{Editor, Then};
 use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::highlight::Colours;
 use crate::ui::log::LogView;

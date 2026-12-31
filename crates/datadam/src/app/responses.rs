@@ -547,7 +547,6 @@ impl App {
                 let active = self.active_tab == Some(tab);
                 let label = self.tab(tab).map(|t| self.tab_label(t));
                 let mut failed = None;
-                let mut old = None;
                 if let Some(t) = self.tab_mut(tab) {
                     match &mut t.kind {
                         TabKind::Data(d) => {
@@ -559,10 +558,7 @@ impl App {
                             s.loaded = Some(now);
                             match &result {
                                 Ok(v) => {
-                                    let (ddl, fill) = filled(&v.ddl);
-                                    old = Some(std::mem::replace(&mut s.ddl, ddl));
-                                    s.ddl_fill = fill;
-                                    s.ddl_colours = Colours::of_new(&v.ddl);
+                                    s.ddl.start_over(v.ddl.clone().into(), Then::Start);
                                     s.columns = ColumnList::new(&v.columns);
                                 }
                                 Err(e) => failed = Some(e.clone()),
@@ -572,9 +568,7 @@ impl App {
                         _ => {}
                     }
                 }
-                if let Some(old) = old {
-                    self.worker.free(old);
-                }
+                self.keep_filling(FillTarget::Ddl(tab));
                 if let (Some(label), Some(e)) = (label, failed) {
                     self.toast(ToastKind::Error, format!("Loading {label} failed"), e);
                 }
