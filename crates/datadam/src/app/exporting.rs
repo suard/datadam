@@ -199,6 +199,7 @@ impl App {
     /// What a widget copied is the newest copy too.
     pub(super) fn copied_in_field(&mut self) -> Task<Message> {
         self.copied_elsewhere();
+        self.check_clipboard();
         Task::none()
     }
 

@@ -17,6 +17,7 @@ pub(super) fn shortcut(
         Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
             return Some(Message::MouseReleased);
         }
+        Event::Window(window::Event::Focused) => return Some(Message::WindowFocused),
         Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => {
             return Some(Message::Navigate { forward: false });
         }

@@ -351,7 +351,16 @@ impl App {
         self.dialog_opened = Some(self.motion.now);
         // Also takes the focus from inputs behind the dialog.
         self.tasks.push(operation::focus(name_input_id()));
+        self.check_clipboard();
         self.animate(300);
+    }
+
+    /// The dialog has a new result, which moves in.
+    pub(super) fn show_dialog_result(&mut self) {
+        if let Some(dialog) = &mut self.dialog {
+            dialog.tested_at = Some(self.motion.now);
+            self.animate(600);
+        }
     }
 
     pub(super) fn handle_dialog(&mut self, msg: DialogMessage) {
@@ -361,6 +370,8 @@ impl App {
         match dialog.update(msg) {
             DialogAction::None => {}
             DialogAction::Cancel => self.dialog = None,
+            DialogAction::ReadClipboard(paste) => self.read_clipboard(paste),
+            DialogAction::Tell => self.show_dialog_result(),
             DialogAction::Test { cfg, from_keychain } => {
                 self.send(Request::TestConnection { cfg, from_keychain })
             }

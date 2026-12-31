@@ -76,6 +76,7 @@ first, and an update to this file.
 | change what is in a release | `datadam-release`, and `.github/workflows/release.yml` |
 | change how macOS asks Datadam to quit | `platform.rs` in `crates/datadam/src/`; what then happens is in `app/shell.rs` |
 | change how many rows a query loads, and when more | `usecase/paging.rs` in `datadam-core` |
+| change which database URLs can be pasted | `domain/database_url.rs` in `datadam-core`; reading the clipboard is `app/clipboard.rs` in `crates/datadam/src/`, because iced owns it |
 | add a setting | a field with a default on `ViewSettings` in `domain/settings.rs` or `UpdateSettings` in `domain/update.rs`; an older `settings.json` lacks it |
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect` |
 | change what the SQL editor and the `WHERE` and `ORDER BY` fields suggest | `usecase/complete/` in `datadam-core`; the popup is `app/completion.rs` and `ui/completion.rs` in `crates/datadam/src/` |

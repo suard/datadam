@@ -36,6 +36,8 @@ enum Role<'a, Message> {
         back: Option<Message>,
         beside: Option<Beside<Message>>,
     },
+    /// Sends this for a paste that no field inside it used.
+    Paste(Message),
     /// Keeps key presses from what is below it.
     Trap,
 }
@@ -246,6 +248,15 @@ pub fn trap<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     Element::new(keys(content, Role::Trap))
+}
+
+/// Ctrl+V (Cmd+V on macOS) sends `message`, unless a text field in `content` has
+/// the focus: that takes the text itself.
+pub fn on_paste<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    message: Message,
+) -> Element<'a, Message> {
+    Element::new(keys(content, Role::Paste(message)))
 }
 
 #[derive(Default)]
@@ -710,6 +721,26 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
             shell.capture_event();
             return;
         }
+        if let (
+            Role::Paste(message),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                repeat,
+                ..
+            }),
+        ) = (&self.role, event)
+            && key.to_latin(*physical_key) == Some('v')
+            && modifiers.command()
+            && !modifiers.alt()
+        {
+            if !repeat {
+                shell.publish(message.clone());
+            }
+            shell.capture_event();
+            return;
+        }
         let Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(key),
             modifiers,
@@ -727,7 +758,7 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
         let held = *repeat && matches!(key, Named::Enter | Named::Space);
 
         match &self.role {
-            Role::Trap => return,
+            Role::Trap | Role::Paste(_) => return,
             Role::Stop { on_key, .. } => {
                 let state = tree.state.downcast_mut::<State>();
                 if !state.focused {

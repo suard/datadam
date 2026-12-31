@@ -3,6 +3,7 @@
 
 pub mod calls;
 pub mod connection;
+pub mod database_url;
 pub mod dialect;
 pub mod edit;
 mod escape;

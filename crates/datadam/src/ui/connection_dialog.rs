@@ -12,10 +12,13 @@ use crate::ui::anim::{self, Motion};
 use crate::ui::driver_icon::driver_icon;
 use crate::ui::footer::with_footer;
 use crate::ui::{focus, style};
+use datadam_core::domain::database_url::{self, ConnectionParts, NotFound};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind, is_this_computer};
 
 pub enum TestState {
     Idle,
+    /// Not tested since the fields were filled in from the clipboard.
+    Filled,
     Running,
     Ok(String),
     Failed(String),
@@ -25,7 +28,7 @@ pub struct ConnectionDialog {
     pub cfg: ConnectionConfig,
     pub is_new: bool,
     pub test: TestState,
-    /// When the last test result arrived (it slides in; an error shakes).
+    /// When the last result arrived (it slides in; an error shakes).
     pub tested_at: Option<Instant>,
     port_text: String,
     database_text: String,
@@ -40,6 +43,30 @@ pub struct ConnectionDialog {
     /// Whether the mode follows the host: only for a new connection, and only
     /// until the user chooses a mode.
     suggests_mode: bool,
+    /// Whether there is something to paste, as far as we know.
+    clipboard_has_text: bool,
+}
+
+/// What asked for the text on the clipboard.
+#[derive(Debug, Clone)]
+pub enum Paste {
+    /// The button, or the key while no field has the focus.
+    Form,
+    /// A field, with the message for when the text is only meant for that.
+    Field(Box<DialogMessage>),
+}
+
+impl Paste {
+    /// The answer for the dialog. It only has what was found: the text itself
+    /// can be anything.
+    pub fn answer(self, clipboard: Option<String>) -> DialogMessage {
+        let text = clipboard.unwrap_or_default();
+        let found = match self {
+            Paste::Form => database_url::find_any(&text),
+            Paste::Field(_) => database_url::find_url(&text),
+        };
+        DialogMessage::ClipboardRead(self, found)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +82,9 @@ pub enum DialogMessage {
     UseTls(bool),
     AcceptInvalidCerts(bool),
     Mode(ConnectionMode),
+    Paste(Paste),
+    ClipboardRead(Paste, Result<ConnectionParts, NotFound>),
+    ClipboardHasText(bool),
     Test,
     Save,
     Cancel,
@@ -69,6 +99,10 @@ pub enum DialogAction {
         from_keychain: bool,
     },
     Save(Box<SavedDialog>),
+    /// Read the clipboard and send [`Paste::answer`].
+    ReadClipboard(Paste),
+    /// There is something new to tell in [`ConnectionDialog::test`].
+    Tell,
     Cancel,
 }
 
@@ -100,6 +134,7 @@ impl ConnectionDialog {
             was_saving: cfg.save_password,
             password_lost,
             suggests_mode: is_new,
+            clipboard_has_text: false,
             cfg,
             is_new,
             test: TestState::Idle,
@@ -147,6 +182,50 @@ impl ConnectionDialog {
         }
     }
 
+    /// Takes over what a database URL says. What it leaves out stays, but for
+    /// the port: without one it means the default.
+    fn fill(&mut self, parts: ConnectionParts) {
+        self.set_driver(parts.driver_after(self.cfg.driver));
+        let port = parts.port.unwrap_or(self.cfg.driver.default_port());
+        self.port_text = port.to_string();
+        if let Some(host) = parts.host {
+            self.set_host(host);
+        }
+        if let Some(user) = parts.user {
+            self.cfg.user = user;
+        }
+        if let Some(password) = parts.password {
+            self.password_text = password;
+        }
+        if let Some(database) = parts.database {
+            self.database_text = database;
+        }
+        if let Some(use_tls) = parts.use_tls {
+            self.cfg.use_tls = use_tls;
+        }
+    }
+
+    fn clipboard_read(
+        &mut self,
+        paste: Paste,
+        found: Result<ConnectionParts, NotFound>,
+    ) -> DialogAction {
+        self.test = match (found, paste) {
+            (Ok(parts), _) => {
+                self.fill(parts);
+                TestState::Filled
+            }
+            (Err(_), Paste::Field(message)) => return self.update(*message),
+            (Err(NotFound::NoUrl), Paste::Form) => {
+                TestState::Failed("No database URL on the clipboard".into())
+            }
+            (Err(NotFound::Unsupported(name)), Paste::Form) => {
+                TestState::Failed(format!("Datadam can't connect to {name}"))
+            }
+        };
+        DialogAction::Tell
+    }
+
     fn build(&self) -> Result<ConnectionConfig, String> {
         let mut cfg = self.cfg.clone();
         cfg.port = self
@@ -178,6 +257,11 @@ impl ConnectionDialog {
                 self.cfg.mode = m;
                 self.suggests_mode = false;
             }
+            DialogMessage::Paste(paste) => return DialogAction::ReadClipboard(paste),
+            DialogMessage::ClipboardRead(paste, found) => {
+                return self.clipboard_read(paste, found);
+            }
+            DialogMessage::ClipboardHasText(v) => self.clipboard_has_text = v,
             DialogMessage::Test => match self.build() {
                 Ok(mut cfg) => {
                     self.test = TestState::Running;
@@ -233,13 +317,9 @@ impl ConnectionDialog {
 
         let hint = format!("{}@{}:{}", self.cfg.user, self.cfg.host, self.port_text);
         let host_port = row![
-            text_input("", &self.cfg.host)
-                .on_input(DialogMessage::Host)
-                .width(Fill),
+            input("", &self.cfg.host, DialogMessage::Host).width(Fill),
             text("Port"),
-            text_input("", &self.port_text)
-                .on_input(DialogMessage::Port)
-                .width(70),
+            input("", &self.port_text, DialogMessage::Port).width(70),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -280,6 +360,7 @@ impl ConnectionDialog {
             "Saved in keychain — leave empty to keep"
         };
         let password = column![
+            // Not an `input`: a password can look like a URL.
             text_input(password_hint, &self.password_text)
                 .secure(true)
                 .on_input(DialogMessage::Password),
@@ -337,11 +418,8 @@ impl ConnectionDialog {
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into(),
-            TestState::Ok(v) => offset(
-                slide,
-                text(format!("✔ Connected: {v}"))
-                    .style(move |t| style::faded(style::success_text(t), shown)),
-            ),
+            TestState::Filled => offset(slide, success("Filled in from the clipboard", shown)),
+            TestState::Ok(v) => offset(slide, success(&format!("Connected: {v}"), shown)),
             TestState::Failed(e) => offset(
                 slide + shake,
                 container(scrollable(
@@ -390,20 +468,18 @@ impl ConnectionDialog {
             field("Type", drivers),
             field(
                 "Name",
-                text_input(&hint, &self.cfg.name)
-                    .id(name_input_id())
-                    .on_input(DialogMessage::Name)
+                input(&hint, &self.cfg.name, DialogMessage::Name).id(name_input_id())
             ),
             field("Host", host_port),
-            field(
-                "User",
-                text_input("", &self.cfg.user).on_input(DialogMessage::User)
-            ),
+            field("User", input("", &self.cfg.user, DialogMessage::User)),
             field("Password", password).align_y(Alignment::Start),
             field(
                 "Database",
-                text_input(self.database_hint(), &self.database_text)
-                    .on_input(DialogMessage::Database)
+                input(
+                    self.database_hint(),
+                    &self.database_text,
+                    DialogMessage::Database
+                )
             ),
             field("TLS", tls).align_y(Alignment::Start),
             field("Mode", mode).align_y(Alignment::Start),
@@ -418,8 +494,14 @@ impl ConnectionDialog {
             buttons,
         ]
         .spacing(10);
-        let form = column![
+        let header = row![
             text(title).size(style::size::TITLE).font(style::BOLD),
+            space().width(Fill),
+            self.paste_button(),
+        ]
+        .align_y(Alignment::Center);
+        let form = column![
+            header,
             anim::progress_line(testing, motion),
             with_footer(scrollable(fields).spacing(4), footer, 6.0),
         ]
@@ -429,8 +511,41 @@ impl ConnectionDialog {
             .padding(16)
             .width(Length::Fixed(480.0))
             .style(style::popup);
-        focus::scope(dialog, Some(DialogMessage::Save))
+        focus::on_paste(
+            focus::scope(dialog, Some(DialogMessage::Save)),
+            DialogMessage::Paste(Paste::Form),
+        )
     }
+
+    /// Without text on the clipboard it is grey, and Tab skips it.
+    fn paste_button(&self) -> Element<'_, DialogMessage> {
+        let paste = (self.clipboard_has_text).then_some(DialogMessage::Paste(Paste::Form));
+        let shown = button(text("Paste URL").size(style::size::SMALL))
+            .padding([3, 8])
+            .style(style::secondary)
+            .on_press_maybe(paste.clone());
+        if paste.is_some() {
+            focus::button(shown, paste)
+        } else {
+            shown.into()
+        }
+    }
+}
+
+/// A text field. A database URL that is pasted in it is for the whole form.
+fn input<'a>(
+    hint: &str,
+    value: &str,
+    on_input: fn(String) -> DialogMessage,
+) -> text_input::TextInput<'a, DialogMessage> {
+    text_input(hint, value)
+        .on_input(on_input)
+        .on_paste(move |v| DialogMessage::Paste(Paste::Field(Box::new(on_input(v)))))
+}
+
+/// Good news that fades in while `shown` goes from 0 to 1.
+fn success<'a>(news: &str, shown: f32) -> iced::widget::Text<'a> {
+    text(format!("✔ {news}")).style(move |t| style::faded(style::success_text(t), shown))
 }
 
 /// A checkbox that also works with the keyboard; `None` disables it.
@@ -491,6 +606,18 @@ mod tests {
         size: Size,
         /// "test", "save" and "cancel", as the app was asked to do.
         actions: Vec<&'static str>,
+        clipboard: Text,
+    }
+
+    /// A clipboard with this text.
+    struct Text(&'static str);
+
+    impl iced::advanced::Clipboard for Text {
+        fn read(&self, _kind: clipboard::Kind) -> Option<String> {
+            Some(self.0.into())
+        }
+
+        fn write(&mut self, _kind: clipboard::Kind, _contents: String) {}
     }
 
     const SIZE: Size = Size::new(600.0, 700.0);
@@ -510,6 +637,7 @@ mod tests {
                 renderer,
                 size: SIZE,
                 actions: Vec::new(),
+                clipboard: Text(""),
             }
         }
 
@@ -529,17 +657,24 @@ mod tests {
                 &[event],
                 cursor,
                 &mut self.renderer,
-                &mut clipboard::Null,
+                &mut self.clipboard,
                 &mut messages,
             );
             self.cache = ui.into_cache();
             for message in messages {
-                match self.dialog.update(message) {
-                    DialogAction::None => {}
-                    DialogAction::Test { .. } => self.actions.push("test"),
-                    DialogAction::Save(_) => self.actions.push("save"),
-                    DialogAction::Cancel => self.actions.push("cancel"),
+                self.handle(message);
+            }
+        }
+
+        fn handle(&mut self, message: DialogMessage) {
+            match self.dialog.update(message) {
+                DialogAction::None | DialogAction::Tell => {}
+                DialogAction::ReadClipboard(paste) => {
+                    self.handle(paste.answer(Some(self.clipboard.0.into())));
                 }
+                DialogAction::Test { .. } => self.actions.push("test"),
+                DialogAction::Save(_) => self.actions.push("save"),
+                DialogAction::Cancel => self.actions.push("cancel"),
             }
         }
 
@@ -614,6 +749,148 @@ mod tests {
         assert_eq!(h.dialog.cfg.user, "app");
         assert_eq!(h.dialog.password_text, "secret");
         assert_eq!(h.dialog.database_text, "shop");
+    }
+
+    const URL: &str = "postgres://app:secret@db.example.com:5433/shop?sslmode=require";
+    const FILLED: &str = "✔ Filled in from the clipboard";
+
+    impl Harness {
+        fn paste(&mut self, text: &'static str) {
+            self.clipboard = Text(text);
+            let mut event = press_key(keyboard::Key::Character("v".into()), None);
+            if let Event::Keyboard(keyboard::Event::KeyPressed { modifiers, .. }) = &mut event {
+                *modifiers = Modifiers::COMMAND;
+            }
+            // A field goes by this, and not by the key press.
+            let held = |m| Event::Keyboard(keyboard::Event::ModifiersChanged(m));
+            self.send(held(Modifiers::COMMAND));
+            self.send(event);
+            self.send(held(Modifiers::empty()));
+        }
+
+        /// Type, host, port, user, password and database.
+        fn fields(&self) -> (DriverKind, [&str; 5]) {
+            let d = &self.dialog;
+            let texts = [
+                &d.cfg.host,
+                &d.port_text,
+                &d.cfg.user,
+                &d.password_text,
+                &d.database_text,
+            ];
+            (d.cfg.driver, texts.map(String::as_str))
+        }
+
+        fn is_filled(&self) -> bool {
+            let all = ["db.example.com", "5433", "app", "secret", "shop"];
+            self.fields() == (DriverKind::Postgres, all) && self.dialog.cfg.use_tls
+        }
+    }
+
+    const UNTOUCHED: (DriverKind, [&str; 5]) =
+        (DriverKind::MySql, ["localhost", "3306", "root", "", ""]);
+
+    #[test]
+    fn the_button_fills_in_the_form() {
+        let mut h = Harness::new();
+        h.clipboard = Text(URL);
+        h.dialog.update(DialogMessage::ClipboardHasText(true));
+        h.press_on(
+            "Paste URL",
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        );
+        h.press_on(
+            "Paste URL",
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        );
+        assert!(h.is_filled(), "{:?}", h.fields());
+        assert!(h.shows(FILLED));
+        assert_eq!(h.dialog.cfg.name, "");
+        assert_eq!(h.dialog.cfg.mode, ConnectionMode::Cautious);
+        assert!(h.actions.is_empty());
+    }
+
+    #[test]
+    fn the_button_is_a_stop_only_with_text_on_the_clipboard() {
+        let mut h = Harness::new();
+        h.clipboard = Text(URL);
+        h.tab(1);
+        h.press(Named::Space);
+        assert_eq!(h.fields(), UNTOUCHED);
+
+        let mut h = Harness::new();
+        h.clipboard = Text(URL);
+        h.dialog.update(DialogMessage::ClipboardHasText(true));
+        h.tab(1);
+        h.press(Named::Space);
+        assert!(h.is_filled(), "{:?}", h.fields());
+    }
+
+    #[test]
+    fn the_paste_key_fills_in_the_form() {
+        // Without focus, on the type, in each field but the password, and on
+        // the first checkbox.
+        for stop in [0, 1, 2, 3, 4, 5, 7, 8] {
+            let mut h = Harness::new();
+            h.tab(stop);
+            h.paste(URL);
+            assert!(h.is_filled(), "stop {stop}: {:?}", h.fields());
+            assert_eq!(h.dialog.cfg.name, "", "stop {stop}");
+            assert!(h.shows(FILLED), "stop {stop}");
+        }
+    }
+
+    #[test]
+    fn the_password_takes_any_text_itself() {
+        let mut h = Harness::new();
+        h.tab(6);
+        h.paste(URL);
+        assert_eq!(h.dialog.password_text, URL);
+        assert_eq!(h.dialog.cfg.host, "localhost");
+    }
+
+    #[test]
+    fn other_text_is_a_normal_paste_in_a_field() {
+        for text in ["shop", "app:x@db:5432/shop", "mongodb://db"] {
+            let mut h = Harness::new();
+            h.focus_initial();
+            h.type_text("my ");
+            h.paste(text);
+            h.type_text("!");
+            assert_eq!(h.dialog.cfg.name, format!("my {text}!"));
+            assert_eq!(h.fields(), UNTOUCHED);
+            assert!(matches!(h.dialog.test, TestState::Idle));
+        }
+    }
+
+    #[test]
+    fn the_form_says_why_nothing_was_filled_in() {
+        for (text, reason) in [
+            ("", "✖ No database URL on the clipboard"),
+            ("hunter2", "✖ No database URL on the clipboard"),
+            ("mongodb://db", "✖ Datadam can't connect to MongoDB"),
+        ] {
+            let mut h = Harness::new();
+            h.paste(text);
+            assert!(h.shows(reason), "{text}");
+            assert_eq!(h.fields(), UNTOUCHED);
+        }
+    }
+
+    #[test]
+    fn what_the_url_leaves_out_stays() {
+        let mut h = Harness::new();
+        h.paste(URL);
+        h.dialog.update(DialogMessage::Name("Shop".into()));
+        h.dialog
+            .update(DialogMessage::Mode(ConnectionMode::ReadOnly));
+        h.paste("mariadb://localhost");
+        let kept = ["localhost", "3306", "app", "secret", "shop"];
+        assert_eq!(h.fields(), (DriverKind::MariaDb, kept));
+        assert_eq!(h.dialog.cfg.name, "Shop");
+        assert_eq!(h.dialog.cfg.mode, ConnectionMode::ReadOnly);
+        assert!(h.dialog.cfg.use_tls);
+        assert!(!h.dialog.cfg.tls_accept_invalid_certs);
     }
 
     #[test]

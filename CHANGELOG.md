@@ -18,6 +18,7 @@ Tables open, sort and filter without a flash, and you filter them in fields that
 - Numbers are at the right of their column, so they are easier to compare. The row numbers stay in view when you scroll to the right. (by Tim Fennis)
 - The popup with all of a value only comes when the value is cut off in its cell. (by Tim Fennis)
 - Tabs that do not fit scroll with the mouse wheel, under a thin scrollbar at the top, and the active tab comes into view. (by Tim Fennis)
+- Paste URL in the connection dialog fills in all fields from a database URL on the clipboard. Ctrl+V (Cmd+V on macOS) does too. (by Tim Fennis)
 - Datadam remembers the theme, the font of the tables and the animations you chose in the View menu. (by Tim Fennis)
 - A settings file that can't be read is kept under another name, and Datadam says so. One wrong value in it no longer resets the others.
 - The monospaced table font is also for the column names. (by Tim Fennis)
