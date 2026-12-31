@@ -21,7 +21,6 @@
 //!
 //! The topic modules share the imports below through `use super::*`.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -43,6 +42,7 @@ use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
 use crate::ui::fill::{Fill, filled};
 use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::highlight::Colours;
+use crate::ui::log::LogView;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
 use crate::worker::{
@@ -113,6 +113,9 @@ pub use state::*;
 pub const DEFAULT_DATA_LIMIT: usize = 200;
 
 const MAX_LOG: usize = 500;
+/// The most characters of a line in the log. An error or a `WHERE` in it can be
+/// megabytes long.
+const LOG_LINE: usize = 2_000;
 
 const MAX_TOASTS: usize = 5;
 
@@ -187,6 +190,7 @@ pub struct App {
     /// has launched is then done.
     launched: bool,
     pub log: Vec<String>,
+    pub log_view: LogView,
     pub panes: pane_grid::State<MainPane>,
     pub expanded: HashSet<Node>,
     pub selected: Option<Node>,
@@ -300,6 +304,7 @@ impl App {
             exports: ExportsOut::default(),
             modifiers: keyboard::Modifiers::default(),
             log: Vec::new(),
+            log_view: LogView::default(),
             panes,
             expanded: HashSet::new(),
             selected: None,
@@ -560,6 +565,7 @@ impl App {
             Message::GridHeaderScrolled(tab, x) => self.grid_header_scrolled(tab, x),
             Message::GridScrolled(tab, viewport) => self.grid_scrolled(tab, viewport),
             Message::NavigatorScrolled(viewport) => self.navigator_scrolled(viewport),
+            Message::LogScrolled(from_end) => self.log_scrolled(from_end),
             Message::Dialog(msg) => self.dialog_message(msg),
             Message::Relations(tab, msg) => self.relations_message(tab, msg),
             Message::Update(msg) => self.update_message(msg),
@@ -569,18 +575,6 @@ impl App {
         self.refuse_prompts();
         let worker = Task::batch(std::mem::take(&mut self.tasks));
         Task::batch([task, worker])
-    }
-}
-
-/// The most characters of a query of the app itself in the log panel. The
-/// `WHERE` in it can be pasted text of megabytes.
-const LOGGED_SQL: usize = 2_000;
-
-/// The first `max` characters of `s`.
-fn cut(s: &str, max: usize) -> Cow<'_, str> {
-    match s.char_indices().nth(max) {
-        Some((end, _)) => format!("{}…", &s[..end]).into(),
-        None => s.into(),
     }
 }
 

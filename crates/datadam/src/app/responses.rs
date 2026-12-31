@@ -1,5 +1,6 @@
 //! Worker responses: what the app does when a request comes back.
 
+use super::shell::log_line;
 use super::*;
 use crate::ui::format::thousands;
 use datadam_core::domain::RowEdit;
@@ -627,7 +628,7 @@ impl App {
                 }
                 let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
                 let ms = elapsed.as_millis();
-                let (log_line, toast) = match result {
+                let (line, toast) = match result {
                     Ok(results) => {
                         query.selected = results.shown;
                         let summary = if results.has_rows {
@@ -642,8 +643,8 @@ impl App {
                         query.error = None;
                         let line = if is_table {
                             // Nobody typed this query, so say what it was.
-                            let sql = cut(sql.text(), LOGGED_SQL);
-                            format!("[{label}] {sql} · {summary} in {ms} ms")
+                            let after = format!(" · {summary} in {ms} ms");
+                            log_line(&format!("[{label}] "), sql.text(), &after)
                         } else {
                             format!("[{label}] {n} statement(s) executed in {ms} ms")
                         };
@@ -657,12 +658,12 @@ impl App {
                         )
                     }
                     Err(failure) => {
-                        let log_line = format!("[{label}] {}", failure.full_text());
+                        let line = format!("[{label}] {}", failure.full_text());
                         let summary = failure.summary();
                         query.error = Some(*failure);
                         query.set_results(Results::default());
                         (
-                            log_line,
+                            log_line("", &line, ""),
                             (ToastKind::Error, format!("Failed: {label}"), summary),
                         )
                     }
@@ -679,7 +680,7 @@ impl App {
                 if !seen && self.menu.as_ref().is_some_and(of_cell) {
                     self.menu = None;
                 }
-                self.log(log_line);
+                self.log_cut(line);
                 if quiet && toast.0 == ToastKind::Success {
                     // The rows are the news, not the line about them.
                     self.log_at = None;

@@ -50,7 +50,7 @@ pub fn width_within(s: &str, room: f32, size: f32, font: Font) -> f32 {
 
 /// For a text of size 1. Not an `f32`: the rounding of a long text would add up,
 /// and then two sums of the same text differ.
-fn char_width(c: char, font: Font) -> f64 {
+pub(crate) fn char_width(c: char, font: Font) -> f64 {
     #[cfg(test)]
     LOOKED_UP.set(LOOKED_UP.get() + 1);
     WIDTHS.with_borrow_mut(|widths| {

@@ -1,4 +1,6 @@
-//! Numbers and sizes for people.
+//! Numbers, sizes and long texts for people.
+
+use std::borrow::Cow;
 
 /// `1,234,567`.
 pub fn thousands(n: u64) -> String {
@@ -11,6 +13,19 @@ pub fn thousands(n: u64) -> String {
         out.push(d);
     }
     out
+}
+
+/// The start of a text of so many characters, that says how long it is.
+pub fn start_of(start: &str, chars: usize) -> String {
+    format!("{start}… ({} characters)", thousands(chars as u64))
+}
+
+/// A text of at most `max` characters, or as many of its first ones.
+pub fn cut(s: &str, max: usize) -> Cow<'_, str> {
+    match s.char_indices().nth(max) {
+        Some((end, _)) => start_of(&s[..end], s.chars().count()).into(),
+        None => s.into(),
+    }
 }
 
 /// `0 B`, `1023 B`, `1.5 KiB`, `12.4 MiB`: binary units, one decimal above
@@ -40,6 +55,13 @@ mod tests {
         assert_eq!(thousands(1204), "1,204");
         assert_eq!(thousands(1_234_567), "1,234,567");
         assert_eq!(thousands(u64::MAX), "18,446,744,073,709,551,615");
+    }
+
+    #[test]
+    fn a_long_text_says_how_long_it_is() {
+        assert_eq!(cut("één", 3), "één");
+        assert_eq!(cut("drie", 3), "dri… (4 characters)");
+        assert_eq!(cut(&"é".repeat(1204), 1), "é… (1,204 characters)");
     }
 
     #[test]

@@ -211,6 +211,8 @@ pub enum Message {
     SplitResized(TabId, pane_grid::ResizeEvent),
     GridScrolled(TabId, scrollable::Viewport),
     NavigatorScrolled(scrollable::Viewport),
+    /// How far the log is from its end.
+    LogScrolled(f32),
     /// The header row of a grid was scrolled (horizontal offset).
     GridHeaderScrolled(TabId, f32),
     Dialog(DialogMessage),

@@ -562,3 +562,129 @@ fn tables_that_come_back_are_drawn_at_once() {
     wait_for(window.update(node()));
     assert_eq!(at(&mut window, "t5005"), before);
 }
+
+// --- The log ----------------------------------------------------------------
+
+fn fails(window: &mut Window, tab: u64, message: &str) {
+    finish(window, tab, Err(ServerError::from(message)));
+    window.app.toasts.clear();
+}
+
+/// The place of a line of the log in which this is.
+fn logged(window: &Window, text: &str) -> String {
+    let line = window.app.log.iter().rev().find(|l| l.contains(text));
+    line.unwrap_or_else(|| panic!("{text} is not in the log"))
+        .clone()
+}
+
+#[test]
+fn a_long_line_in_the_log_is_cut() {
+    let (mut window, _, tab) = window();
+    fails(&mut window, tab, &"é".repeat(10_000));
+    let line = window.app.log.last().unwrap();
+    let (start, rest) = line.split_once('…').expect("it was cut");
+    assert_eq!(start.chars().count(), 2_000);
+    let all = 10_000 + start.chars().filter(|c| *c != 'é').count();
+    assert_eq!(rest, format!(" ({}{} characters)", "10,0", all - 10_000));
+    // All of the error is still there.
+    assert_eq!(
+        query(&window.app, tab)
+            .error_text()
+            .unwrap()
+            .chars()
+            .count(),
+        10_000
+    );
+
+    fails(&mut window, tab, "short");
+    assert!(logged(&window, "short").ends_with("Error: short"));
+}
+
+#[test]
+fn the_log_draws_the_same_for_any_number_of_lines() {
+    let texts = |lines: usize| {
+        let (mut window, _, tab) = window();
+        for i in 0..lines {
+            fails(&mut window, tab, &format!("line {i}"));
+        }
+        window.texts().len()
+    };
+    assert_eq!(texts(50), texts(500));
+    // And it keeps no more than that.
+    assert_eq!(texts(500), texts(510));
+}
+
+#[test]
+fn the_log_stays_at_the_newest_line() {
+    let (mut window, _, tab) = window();
+    let long = "a word and ".repeat(60);
+    for i in 0..60 {
+        fails(&mut window, tab, &format!("{i} {long}end of {i}"));
+        frame(&mut window);
+    }
+    let pane = |window: &mut Window| {
+        let log = at(window, "Log");
+        Rectangle::new(
+            Point::new(log.x, log.y + log.height),
+            Size::new(800.0, window.size.height - log.y - log.height),
+        )
+    };
+    let area = pane(&mut window);
+    // The last row of the newest line is at the bottom.
+    let end = |window: &mut Window, i: usize| {
+        let wanted = format!("end of {i}");
+        let rows = window.select(move |c| match c {
+            iced_test::selector::Candidate::Text {
+                content,
+                visible_bounds,
+                ..
+            } if content.contains("word") && content.ends_with(&wanted) => visible_bounds,
+            _ => None,
+        });
+        // The error is above the log too.
+        rows.into_iter().find(|r| r.y >= area.y)
+    };
+    let bottom = |r: Rectangle| r.y + r.height;
+    let newest = end(&mut window, 59).expect("the newest line");
+    assert!(window.size.height - bottom(newest) < 10.0, "{newest:?}");
+    assert!(newest.height > 40.0, "on more than one row: {newest:?}");
+
+    // Scrolled up, it goes on showing older lines.
+    window.move_to(area.center());
+    wheel(&mut window, 0.0, -2_000.0);
+    assert!(end(&mut window, 59).is_none());
+    let seen = |window: &mut Window| (0..70).filter(|i| end(window, *i).is_some()).count();
+    assert!(seen(&mut window) > 0, "there are lines in view");
+    fails(&mut window, tab, &format!("{long}end of 60"));
+    frame(&mut window);
+    assert!(end(&mut window, 60).is_none());
+    assert!(seen(&mut window) > 0);
+
+    // And back at the end it follows again.
+    wheel(&mut window, 0.0, 1.0e6);
+    assert!(end(&mut window, 60).is_some());
+    fails(&mut window, tab, &format!("{long}end of 61"));
+    frame(&mut window);
+    assert!(end(&mut window, 61).is_some());
+}
+
+/// The oldest line is at the top, and all of it.
+#[test]
+fn the_log_can_be_read_from_its_start() {
+    let (mut window, _, tab) = window();
+    for i in 0..60 {
+        fails(
+            &mut window,
+            tab,
+            &format!("{i} {}", "wide words ".repeat(50)),
+        );
+    }
+    frame(&mut window);
+    let log = at(&mut window, "Log");
+    window.move_to(Point::new(log.x + 100.0, log.y + 60.0));
+    wheel(&mut window, 0.0, -1.0e6);
+    let first = window.app.log[0].clone();
+    let line = at(&mut window, &first);
+    let gap = line.y - (log.y + log.height);
+    assert!((0.0..10.0).contains(&gap), "{gap}");
+}

@@ -11,7 +11,7 @@ use crate::app::EditHistory;
 use crate::ui::fill::{
     self, Fill as Filling, MAX_MOVED, PER_UPDATE, Room, Then, inserts, lines_moved_in,
 };
-use crate::ui::format::thousands;
+use crate::ui::format::start_of;
 use datadam_core::domain::EditValue;
 use datadam_core::usecase::rows::FieldSpec;
 
@@ -224,7 +224,7 @@ impl Field {
 /// A value of so many characters, of which this is the start.
 fn shortened(start: String, chars: usize) -> String {
     if chars > SHOWN {
-        format!("{start}… ({} characters)", thousands(chars as u64))
+        start_of(&start, chars)
     } else {
         start
     }

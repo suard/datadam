@@ -4,11 +4,22 @@
 use iced::Font;
 
 use super::*;
+use crate::ui::format::cut;
 use crate::ui::style;
 
 /// The largest part of the width for the navigator. In the smallest window the
 /// tabs then keep 200 points.
 const NAVIGATOR_MAX: f32 = 0.75;
+
+/// A line for the log, with a text in it that can be long. Of that no more is
+/// shown than the line has room for, and then how long it is.
+pub(super) fn log_line(before: &str, long: &str, after: &str) -> String {
+    let around = before.chars().count() + after.chars().count();
+    match LOG_LINE.checked_sub(around) {
+        Some(room) => format!("{before}{}{after}", cut(long, room)),
+        None => cut(&format!("{before}{long}{after}"), LOG_LINE).into_owned(),
+    }
+}
 
 impl App {
     pub(super) fn on_frame(&mut self) -> Task<Message> {
@@ -326,13 +337,26 @@ impl App {
         });
     }
 
-    pub(super) fn log(&mut self, msg: impl Into<String>) {
+    /// A long line is cut. What must be seen of it does not go at its end: for
+    /// that there is [`log_line`].
+    pub(super) fn log(&mut self, msg: impl AsRef<str>) {
+        self.log_cut(log_line("", msg.as_ref(), ""));
+    }
+
+    /// Logs what [`log_line`] made.
+    pub(super) fn log_cut(&mut self, line: String) {
         self.log_at = Some(self.motion.now);
         self.animate(1500);
-        self.log.push(msg.into());
+        self.log.push(line);
+        self.log_view.logged += 1;
         if self.log.len() > MAX_LOG {
             self.log.remove(0);
         }
+    }
+
+    pub(super) fn log_scrolled(&mut self, from_end: f32) -> Task<Message> {
+        self.log_view.from_end = from_end;
+        Task::none()
     }
 
     pub(super) fn open_menu(&mut self, menu: Menu, at: Point) {
@@ -417,5 +441,27 @@ impl App {
             }
             None => iced::exit(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_behind_a_long_text_stays_in_its_line() {
+        assert_eq!(
+            log_line("[a] ", "SELECT 1", " · 3 rows"),
+            "[a] SELECT 1 · 3 rows"
+        );
+        let line = log_line("[a] ", &"é".repeat(5_000), " · 3 rows");
+        let start = format!("[a] {}", "é".repeat(LOG_LINE - 4 - 9));
+        assert_eq!(line, format!("{start}… (5,000 characters) · 3 rows"));
+        // Even when that is what is long.
+        let line = log_line(&"a".repeat(3_000), "SELECT 1", "");
+        assert_eq!(
+            line,
+            format!("{}… (3,008 characters)", "a".repeat(LOG_LINE))
+        );
     }
 }

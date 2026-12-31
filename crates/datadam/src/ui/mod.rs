@@ -17,6 +17,7 @@ pub mod format;
 pub mod frozen;
 pub mod highlight;
 pub mod in_view;
+pub mod log;
 pub mod long_pick_list;
 pub mod navigator;
 pub mod pane_click;
@@ -265,23 +266,7 @@ fn log_pane(app: &App) -> Element<'_, Message> {
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    // The newest line lights up, so you see that something was logged.
-    let flash = 1.0 - app.motion.progress(app.log_at, 1500);
-    let last = app.log.len().saturating_sub(1);
-    let lines = column(app.log.iter().enumerate().map(|(i, line)| {
-        let line = container(text(line).size(style::size::SMALL).font(style::MONO)).width(Fill);
-        if i == last && flash > 0.0 {
-            line.style(style::flash(flash)).into()
-        } else {
-            line.into()
-        }
-    }));
-    column![
-        header,
-        scrollable(lines).anchor_bottom().width(Fill).height(Fill)
-    ]
-    .spacing(4)
-    .into()
+    column![header, log::view(app)].spacing(4).into()
 }
 
 /// Asks for a password the keychain could not provide.
