@@ -8,7 +8,7 @@ shows it as plain text, so Markdown such as `**bold**` or a link appears as you 
 
 Datadam goes on working while it handles a lot of data, long scripts and large values.
 
-- Sorting, copying and exporting a big result no longer stop the window. You can go on meanwhile. A newer copy wins from an older one that is still being made.
+- Sorting a big result no longer stops the window. You can go on meanwhile.
 - A table or a result with hundreds of columns scrolls as smoothly as a small one. So do a server with thousands of tables, the Structure tab, the row editor and the window with the row behind a foreign key.
 - An SQL script of a few MB opens, runs and undoes without a pause. A large text goes into the editor in parts: until all of it is there you can scroll, but not type or run it.
 - Typing in a long script is faster.
@@ -29,6 +29,7 @@ Some things work in another way now:
 Also better:
 
 - After you disconnect, Datadam no longer connects again by itself because a table was still loading.
+- When you close the editor of a row and open that of another, a late answer no longer puts the values of the first row in it. Saving wrote those to the wrong row.
 - A late answer to a save no longer closes the editor of another row.
 - When the connection breaks while a row is saved or deleted, Datadam no longer says that it failed. It says that it does not know, and to look at the table first. Else you could add a row twice.
 - The same goes for Commit, and for a script that commits. Datadam used to say that the transaction was rolled back.
