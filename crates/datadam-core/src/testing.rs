@@ -25,6 +25,7 @@ use crate::ports::{
 
 thread_local! {
     static READINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CELLS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How often this thread read SQL for the suggestions. A long script takes
@@ -35,6 +36,17 @@ pub fn readings() -> usize {
 
 pub(crate) fn count_reading() {
     READINGS.set(READINGS.get() + 1);
+}
+
+/// How many cells of results this thread read: all of a row for `Rows::row`, one
+/// for `Rows::cell`, and those of the first rows when `Rows::widest` works out
+/// how wide they are. The UI may not read more of them for a bigger result.
+pub fn cells_read() -> usize {
+    CELLS_READ.get()
+}
+
+pub(crate) fn count_cells(cells: usize) {
+    CELLS_READ.set(CELLS_READ.get() + cells);
 }
 
 /// Runs `job` with an [`OffUi`], for a test that looks at all rows.

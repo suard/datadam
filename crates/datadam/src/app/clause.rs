@@ -75,8 +75,8 @@ impl ClauseText {
         new
     }
 
-    /// For after every change of the text. Puts the rest of a long text in at once: iced lays
-    /// out a line as a whole, so in pieces it would only take longer.
+    /// For after every change of the text. Puts the rest of a long text in at once:
+    /// iced lays out a line as a whole, so in pieces it would only take longer.
     fn complete(&mut self, fill: Option<Fill>) {
         self.measured.take();
         if let Some(mut fill) = fill {

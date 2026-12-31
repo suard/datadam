@@ -1348,7 +1348,8 @@ mod tests {
     use datadam_core::domain::{Blocked, DriverKind, ServerError, TableColumn, TableKind};
     use datadam_core::ports::IN_TRANSACTION;
     use datadam_core::testing::{
-        FakeConnector, FakeDatabase, FakeInstaller, MemoryExports, MemorySecrets, script,
+        FakeConnector, FakeDatabase, FakeInstaller, MemoryExports, MemorySecrets, cells_read,
+        script,
     };
     use std::path::Path;
     use std::sync::atomic::Ordering;
@@ -2160,11 +2161,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn what_the_app_gets_is_freed_on_the_other_thread() {
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        let table = Request::SelectTable {
-            conn: cfg.id,
+    fn select_table(conn: ConnId) -> Request {
+        Request::SelectTable {
+            conn,
             tab: 1,
             database: "shop".into(),
             table: "orders".into(),
@@ -2172,7 +2171,33 @@ mod tests {
             order_by: String::new(),
             limit: 10,
             mode: ConnectionMode::Normal,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn rows_come_with_their_widest_values() {
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        for request in [execute(cfg.id, 1, "SELECT 1", false), select_table(cfg.id)] {
+            let what = format!("{request:?}");
+            // New rows for each: they would remember it.
+            let mut db = FakeDatabase::default();
+            db.result.rows = vec![vec![Cell::Text("four".into())]; 3].into();
+            let (worker, _, _) = worker(&Arc::new(db));
+            connect(&worker, &cfg).await;
+            let Response::QueryDone { result, .. } = worker.run(request).await else {
+                panic!("another answer to {what}");
+            };
+            let sets = result.unwrap().sets;
+            let before = cells_read();
+            assert_eq!(sets[0].rows.widest(), [4], "{what}");
+            assert_eq!(cells_read(), before, "worked out again after {what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_app_gets_is_freed_on_the_other_thread() {
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        let table = select_table(cfg.id);
         let names = Request::LoadSchema {
             conn: cfg.id,
             round: 1,

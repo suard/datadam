@@ -363,8 +363,9 @@ impl App {
     }
 
     /// Forgets the loads that wait, for another one or for a long paste, in the
-    /// data tabs on `conn` or in all of them. Later they would connect again by themselves, maybe to another
-    /// server than the user saw. Says whether there were any.
+    /// data tabs on `conn` or in all of them. Later they would connect again by
+    /// themselves, maybe to another server than the user saw. Says whether there
+    /// were any.
     pub(super) fn forget_loads(&mut self, conn: Option<ConnId>, why: &str) -> bool {
         let tabs = self.tabs.iter_mut();
         let tabs = tabs.filter(|t| conn.is_none_or(|conn| conn == t.conn));

@@ -1,8 +1,8 @@
 //! Work that takes longer the more rows a result has: sorting it, making text
 //! of it, writing it to a file and comparing it. And reading SQL, to run it or
-//! to explain why it was refused, which takes longer the more text there is. The app asks for it and goes on meanwhile. What
-//! goes through all of it needs an [`OffUi`], and only [`run`] and [`no_sql`]
-//! give one.
+//! to explain why it was refused, which takes longer the more text there is. The
+//! app asks for it and goes on meanwhile. What goes through all of it needs an
+//! [`OffUi`], and only [`run`] and [`no_sql`] give one.
 
 use std::path::PathBuf;
 use std::sync::Arc;

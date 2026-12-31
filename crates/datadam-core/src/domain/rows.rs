@@ -115,15 +115,25 @@ impl Rows {
 
     /// In the order shown.
     pub fn row(&self, row: usize) -> Option<&[Cell]> {
+        let cells = self.get(row)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::testing::count_cells(cells.len());
+        Some(cells)
+    }
+
+    pub fn cell(&self, row: usize, column: usize) -> Option<&Cell> {
+        let cell = self.get(row)?.get(column)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::testing::count_cells(1);
+        Some(cell)
+    }
+
+    fn get(&self, row: usize) -> Option<&[Cell]> {
         let row = match &self.order {
             Some(order) => *order.get(row)? as usize,
             None => row,
         };
         self.data.rows.get(row).map(Vec::as_slice)
-    }
-
-    pub fn cell(&self, row: usize, column: usize) -> Option<&Cell> {
-        self.row(row)?.get(column)
     }
 
     /// Characters of the widest value per column, of the first 200 rows as they
@@ -136,6 +146,8 @@ impl Rows {
                 if widest.len() < row.len() {
                     widest.resize(row.len(), 0);
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                crate::testing::count_cells(row.len());
                 for (widest, cell) in widest.iter_mut().zip(row) {
                     *widest = (*widest).max(shown_chars(cell));
                 }
@@ -166,7 +178,7 @@ impl Rows {
     /// assert_eq!(rows.iter().count(), 0);
     /// ```
     pub fn iter(&self, _: &OffUi) -> impl ExactSizeIterator<Item = &[Cell]> {
-        (0..self.len()).map(|row| self.row(row).expect("the order has every row once"))
+        (0..self.len()).map(|row| self.get(row).expect("the order has every row once"))
     }
 
     /// The same rows in another order. Equal values stay in the order they came
@@ -366,6 +378,23 @@ mod tests {
         assert_eq!(rows.cell(1, 1), None);
         assert_eq!(rows.row(1), Some(&[text("c")][..]));
         assert_eq!((rows.row(2), rows.cell(2, 0)), (None, None));
+    }
+
+    #[test]
+    fn the_cells_that_were_read_are_counted() {
+        use crate::testing::cells_read;
+        let rows = Rows::from(vec![vec![text("a"), text("b")], vec![text("c")]]);
+        let read = |finds: &dyn Fn() -> bool| {
+            let before = cells_read();
+            (finds(), cells_read() - before)
+        };
+        assert_eq!(read(&|| rows.row(0).is_some()), (true, 2));
+        assert_eq!(read(&|| rows.row(1).is_some()), (true, 1));
+        assert_eq!(read(&|| rows.cell(0, 1).is_some()), (true, 1));
+        assert_eq!(read(&|| rows.row(2).is_some()), (false, 0));
+        assert_eq!(read(&|| rows.cell(1, 1).is_some()), (false, 0));
+        assert_eq!(read(&|| rows.widest() == [1, 1]), (true, 3));
+        assert_eq!(read(&|| rows.widest() == [1, 1]), (true, 0));
     }
 
     #[test]

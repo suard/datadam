@@ -4,23 +4,27 @@
 mod window;
 
 use datadam::app::{
-    Action, App, GridSelection, Menu, Message, Node, QueryState, StructureView, grid_body_id,
+    Action, ActivePane, App, GridSelection, LoadedExport, Menu, Message, Node, QueryState,
+    StructureView, grid_body_id,
 };
+use datadam::ui::export_dialog::{ExportMessage, Scope};
 use datadam::ui::fk_peek::FkPeek;
 use datadam::ui::style;
 use datadam::ui::text_width::text_width;
-use datadam::worker::Response;
+use datadam::worker::{Response, Results};
+use datadam_core::domain::export::{Block, Format, Options};
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnId, ConnectionConfig, Dialect, DriverKind,
     ForeignKey, IndexInfo, ResultSet, RowKey, ServerError, ServerInfo, Sort, TableInfo, TableKind,
     TableStructure,
 };
-use datadam_core::testing::script;
+use datadam_core::testing::{cells_read, script};
 use iced::keyboard::key::Named;
 use iced::widget::Id;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::{Event, Point, Rectangle, Size, Task, Theme, mouse};
 use iced_test::selector::Candidate;
+use std::time::Instant;
 use window::{Window, app_with, wait_for};
 
 const ROW_HEIGHT: f32 = 24.0;
@@ -413,9 +417,9 @@ fn a_long_value_is_there_as_far_as_it_can_be_seen() {
     }
 }
 
-/// Everything that can be done with a cell, in one of the last columns.
-#[test]
-fn a_cell_far_to_the_right_has_its_link_its_menu_and_its_editor() {
+/// A window with the rows of the table orders. Column 0 is the key, and `link`
+/// refers to another table.
+fn data(mut set: ResultSet, link: &str) -> (Window, u64) {
     let (mut window, conn, _) = window();
     let _ = window.app.update(Message::Do(Action::OpenData {
         conn,
@@ -423,7 +427,6 @@ fn a_cell_far_to_the_right_has_its_link_its_menu_and_its_editor() {
         table: "orders".into(),
     }));
     let tab = window.app.active_tab.unwrap();
-    let mut set = set(50, 1_000);
     for column in &mut set.columns {
         column.origin = Some(ColumnOrigin {
             database: "shop".into(),
@@ -459,7 +462,7 @@ fn a_cell_far_to_the_right_has_its_link_its_menu_and_its_editor() {
     let key = ForeignKey {
         name: "fk".into(),
         table: "orders".into(),
-        columns: vec!["n996".into()],
+        columns: vec![link.into()],
         ref_database: "shop".into(),
         ref_table: "customer".into(),
         ref_columns: vec!["id".into()],
@@ -471,6 +474,13 @@ fn a_cell_far_to_the_right_has_its_link_its_menu_and_its_editor() {
         result: Ok(vec![key]),
     }));
     frame(&mut window);
+    (window, tab)
+}
+
+/// Everything that can be done with a cell, in one of the last columns.
+#[test]
+fn a_cell_far_to_the_right_has_its_link_its_menu_and_its_editor() {
+    let (mut window, tab) = data(set(50, 1_000), "n996");
     scroll_to(&mut window, grid_body_id(tab), 1.0e6, 0.0);
     // One column has the link, and all of its rows.
     let links = window.visible_all("↗");
@@ -1131,4 +1141,393 @@ fn a_grid_is_laid_out_once_when_its_tab_comes_into_view() {
     // A grid tells its place when it is new, and when that changes.
     let told = |m: &&Message| matches!(m, Message::GridScrolled(..));
     assert_eq!(window.sent.iter().filter(told).count(), 1);
+}
+
+// --- What a message reads -------------------------------------------------------
+
+/// What the messages are about.
+struct Shown<'a> {
+    app: &'a App,
+    tab: u64,
+    /// The rows that come in again.
+    result: ResultSet,
+    /// The last row.
+    last: usize,
+}
+
+/// What happens, the message for it, and whether that did something.
+type Step = (
+    &'static str,
+    fn(&Shown<'_>) -> Message,
+    fn(&App, u64) -> bool,
+);
+
+fn selected(app: &App, tab: u64) -> bool {
+    query(app, tab).selection.is_some()
+}
+
+/// The text was made, or the file was written.
+fn said(app: &App, _: u64) -> bool {
+    let titles: Vec<&str> = app.toasts.iter().map(|t| t.title.as_str()).collect();
+    matches!(titles[..], ["Copied to clipboard"] | ["Exported"])
+}
+
+fn exports(app: &App, _: u64) -> bool {
+    app.export_dialog.is_some()
+}
+
+fn nothing_open(app: &App, _: u64) -> bool {
+    app.menu.is_none()
+        && app.export_dialog.is_none()
+        && app.row_editor.is_none()
+        && app.fk_peek.is_none()
+        && app.confirm_delete.is_none()
+}
+
+fn query_done(tab: u64, sets: Vec<ResultSet>, goes_on: bool) -> Response {
+    let mut results = Results::from(sets);
+    results.goes_on = goes_on;
+    Response::QueryDone {
+        tab,
+        sql: script(Dialect::MySql, "SELECT 1"),
+        result: Ok(results),
+        lost_session: false,
+        in_transaction: None,
+        session_database: None,
+    }
+}
+
+/// How many cells the app reads for each step, and for the frames after it. With
+/// `works` the worker does its part, on its own threads: those do not count.
+/// Without it, nobody answers.
+fn cells_read_in(
+    window: &mut Window,
+    tab: u64,
+    result: &ResultSet,
+    steps: &[Step],
+    works: bool,
+) -> Vec<(&'static str, usize, usize)> {
+    let step = |(what, message, did): &Step| {
+        window.app.toasts.clear();
+        let shown = Shown {
+            app: &window.app,
+            tab,
+            result: result.clone(),
+            last: result.rows.len() - 1,
+        };
+        let message = message(&shown);
+        let before = cells_read();
+        window.tell(message);
+        let told = cells_read();
+        if !works {
+            window.tasks.clear();
+        }
+        frame(window);
+        let drawn = cells_read();
+        assert!(did(&window.app, tab), "{what}: nothing happened");
+        (*what, told - before, drawn - told)
+    };
+    steps.iter().map(step).collect()
+}
+
+/// A new message on results, or on a part of them, belongs in one of these two
+/// lists. `ExportMessage::Save` is not there: it opens a window of the system,
+/// and `ExportLoadedTo` is what follows from it.
+const ON_RESULTS: &[Step] = &[
+    (
+        "a result",
+        |s| {
+            let sets = vec![s.result.clone(), s.result.clone()];
+            Message::Worker(query_done(s.tab, sets, false))
+        },
+        |app, tab| query(app, tab).results.len() == 2,
+    ),
+    ("a frame", |_| Message::Frame(Instant::now()), |_, _| true),
+    (
+        "a click on a cell",
+        |s| Message::CellPress {
+            tab: s.tab,
+            row: 1,
+            col: 1,
+        },
+        selected,
+    ),
+    (
+        "a drag to the last row",
+        |s| Message::CellEnter {
+            tab: s.tab,
+            row: s.last,
+            col: 3,
+        },
+        |app, tab| query(app, tab).selection.unwrap().focus.0 > 1,
+    ),
+    ("the end of a drag", |_| Message::MouseReleased, selected),
+    (
+        "a copy of a big selection",
+        |_| Message::CopySelection,
+        said,
+    ),
+    (
+        "a click on a row number",
+        |s| Message::RowPress { tab: s.tab, row: 2 },
+        selected,
+    ),
+    (
+        "a click in the grid",
+        |_| Message::PaneClicked(ActivePane::Grid),
+        |app, _| app.active_pane() == ActivePane::Grid,
+    ),
+    (
+        "an arrow down",
+        |_| Message::NavKey {
+            key: Named::ArrowDown,
+            shift: false,
+        },
+        |app, tab| query(app, tab).selection.unwrap().focus.0 == 3,
+    ),
+    (
+        "an arrow to the right with Shift",
+        |_| Message::NavKey {
+            key: Named::ArrowRight,
+            shift: true,
+        },
+        selected,
+    ),
+    ("all selected", |_| Message::SelectAll, selected),
+    (
+        "a copy of all that is selected",
+        |_| Message::CopySelection,
+        said,
+    ),
+    (
+        "a copy of a cell",
+        |s| Message::CopyCell {
+            tab: s.tab,
+            row: s.last,
+            col: 1,
+        },
+        said,
+    ),
+    (
+        "a copy of a row",
+        |s| Message::CopyRow {
+            tab: s.tab,
+            row: s.last,
+        },
+        said,
+    ),
+    ("a copy of a result", |s| Message::CopyResult(s.tab), said),
+    (
+        "the menu of a cell",
+        |s| {
+            Message::ShowMenu(Menu::Cell {
+                tab: s.tab,
+                row: s.last,
+                col: 1,
+            })
+        },
+        |app, _| app.menu.is_some(),
+    ),
+    ("the menu closed", |_| Message::CloseMenu, nothing_open),
+    ("the export dialog", |s| Message::OpenExport(s.tab), exports),
+    (
+        "an export of the selection",
+        |_| Message::Export(ExportMessage::Scope(Scope::Selection)),
+        |app, _| app.export_dialog.as_ref().unwrap().scope == Scope::Selection,
+    ),
+    (
+        "an export of all",
+        |_| Message::Export(ExportMessage::Scope(Scope::All)),
+        |app, _| app.export_dialog.as_ref().unwrap().scope == Scope::All,
+    ),
+    (
+        "an export without a header",
+        |_| Message::Export(ExportMessage::Header(false)),
+        |app, _| !app.export_dialog.as_ref().unwrap().header,
+    ),
+    (
+        "an export as TSV",
+        |_| Message::Export(ExportMessage::Format(Format::Tsv)),
+        exports,
+    ),
+    (
+        "an export as CSV",
+        |_| Message::Export(ExportMessage::Format(Format::Csv)),
+        exports,
+    ),
+    (
+        "an export as JSON",
+        |_| Message::Export(ExportMessage::Format(Format::Json)),
+        exports,
+    ),
+    (
+        "an export as SQL",
+        |_| Message::Export(ExportMessage::Format(Format::SqlInsert)),
+        exports,
+    ),
+    (
+        "the table of an export",
+        |_| Message::Export(ExportMessage::Table("t".into())),
+        exports,
+    ),
+    (
+        "a copy from the dialog",
+        |_| Message::Export(ExportMessage::Copy),
+        said,
+    ),
+    (
+        "an export to a file",
+        |s| {
+            let result = query(s.app, s.tab).selected_result().unwrap().clone();
+            let options = Options {
+                dialect: Dialect::MySql,
+                header: true,
+                table: "t".into(),
+                null: "",
+            };
+            Message::ExportLoadedTo(Some(Box::new(LoadedExport {
+                block: Block::all(&result),
+                result,
+                format: Format::Csv,
+                options,
+                path: "/nowhere/t.csv".into(),
+            })))
+        },
+        said,
+    ),
+    (
+        "a sort",
+        |s| Message::SortColumn(s.tab, 1),
+        |app, tab| query(app, tab).sort.is_some(),
+    ),
+    (
+        "a sort the other way",
+        |s| Message::SortColumn(s.tab, 1),
+        |app, tab| query(app, tab).sort.is_some_and(|s| s.descending),
+    ),
+    (
+        "no sort",
+        |s| Message::SortColumn(s.tab, 1),
+        |app, tab| query(app, tab).sort.is_none(),
+    ),
+    (
+        "another result",
+        |s| Message::SelectResult(s.tab, 1),
+        |app, tab| query(app, tab).selected == 1,
+    ),
+    ("another font", |_| Message::ToggleMonoGrid, |_, _| true),
+    (
+        "the header scrolled",
+        |s| Message::GridHeaderScrolled(s.tab, 10.0),
+        |_, _| true,
+    ),
+];
+
+const ON_A_TABLE: &[Step] = &[
+    (
+        "a table loaded again",
+        |s| Message::Do(Action::ReloadData(s.tab)),
+        |app, tab| query(app, tab).running,
+    ),
+    (
+        "the same rows",
+        |s| Message::Worker(query_done(s.tab, vec![s.result.clone()], true)),
+        |app, tab| !query(app, tab).running,
+    ),
+    (
+        "other rows",
+        |s| Message::Worker(query_done(s.tab, vec![s.result.clone()], false)),
+        |app, tab| !query(app, tab).running,
+    ),
+    (
+        "a sort of a table",
+        |s| Message::SortColumn(s.tab, 1),
+        |app, tab| query(app, tab).running,
+    ),
+    (
+        "the sorted rows",
+        |s| Message::Worker(query_done(s.tab, vec![s.result.clone()], false)),
+        |app, tab| !query(app, tab).results.is_empty(),
+    ),
+    (
+        "the row that a cell refers to",
+        |s| Message::PeekCell {
+            tab: s.tab,
+            row: s.last,
+            col: 2,
+        },
+        |app, _| app.fk_peek.is_some(),
+    ),
+    ("that closed", |_| Message::PeekClose, nothing_open),
+    (
+        "the editor of a row",
+        |s| Message::Do(Action::EditRow(s.tab, s.last)),
+        |app, _| app.row_editor.is_some(),
+    ),
+    ("the editor closed", |_| Message::Escape, nothing_open),
+    (
+        "a copy of a row to edit",
+        |s| Message::Do(Action::DuplicateRow(s.tab, s.last)),
+        |app, _| app.row_editor.is_some(),
+    ),
+    ("that editor closed", |_| Message::Escape, nothing_open),
+    (
+        "a new row",
+        |s| Message::Do(Action::AddRow(s.tab)),
+        |app, _| app.row_editor.is_some(),
+    ),
+    ("its editor closed", |_| Message::Escape, nothing_open),
+    (
+        "a row to delete",
+        |s| Message::Do(Action::DeleteRow(s.tab, s.last)),
+        |app, _| app.confirm_delete.is_some(),
+    ),
+    ("no delete", |_| Message::CancelDelete, nothing_open),
+    (
+        "the rows related to a row",
+        |s| Message::Do(Action::ShowRelations(s.tab, s.last)),
+        |app, tab| app.active_tab != Some(tab),
+    ),
+];
+
+#[test]
+fn no_message_reads_more_of_a_bigger_result() {
+    // An export needs it.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _inside = runtime.enter();
+    let read = |rows: usize| {
+        let cell = |r: usize, c| Cell::Text(format!("{r:06} {c}"));
+        let mut result = set(0, 4);
+        let cells = (0..rows).map(|r| (0..4).map(|c| cell(r, c)).collect());
+        result.rows = cells.collect::<Vec<Vec<_>>>().into();
+        // As the worker does.
+        result.rows.widest();
+
+        let (mut window, tab) = grid(result.clone());
+        let mut read = cells_read_in(&mut window, tab, &result, ON_RESULTS, true);
+        for part in [0.5, 1.0, 0.0] {
+            let before = cells_read();
+            let y = part * rows as f32 * ROW_HEIGHT;
+            scroll_to(&mut window, grid_body_id(tab), 0.0, y);
+            read.push(("scrolling", cells_read() - before, 0));
+        }
+        let (mut window, tab) = data(result.clone(), "n2");
+        let shown = query(&window.app, tab)
+            .selected_result()
+            .unwrap()
+            .rows
+            .clone();
+        assert_eq!(shown.len(), rows);
+        let result = ResultSet {
+            columns: query(&window.app, tab).results[0].columns.clone(),
+            ..result
+        };
+        read.extend(cells_read_in(&mut window, tab, &result, ON_A_TABLE, false));
+        read
+    };
+    let (few, many) = (read(1_000), read(100_000));
+    let more = few.iter().zip(&many).filter(|(few, many)| few != many);
+    let more: Vec<_> = more.collect();
+    assert!(more.is_empty(), "with 1,000 and 100,000 rows: {more:#?}");
+    assert!(few.iter().any(|(_, _, drawn)| *drawn > 0), "{few:?}");
 }

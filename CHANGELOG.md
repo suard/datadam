@@ -4,6 +4,35 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## Unreleased
+
+Datadam goes on working while it handles a lot of data, long scripts and large values.
+
+- Sorting, copying and exporting a big result no longer stop the window. You can go on meanwhile. A newer copy wins from an older one that is still being made.
+- A table or a result with hundreds of columns scrolls as smoothly as a small one. So do a server with thousands of tables, the Structure tab, the row editor and the window with the row behind a foreign key.
+- An SQL script of a few MB opens, runs and undoes without a pause. A large text goes into the editor in parts: until all of it is there you can scroll, but not type or run it.
+- Typing in a long script is faster.
+- A row with a value of several MB opens at once. The value comes in while you look at the row, and Save waits for it.
+- Datadam reads your SQL before it runs it, without stopping the window. When the settings of the connection change meanwhile, it runs nothing and says so.
+- An error about a long script is there at once.
+- A long text that you paste in WHERE or ORDER BY is first put on one line. Enter waits for that, and then loads the rows.
+
+Some things work in another way now:
+
+- SQL of more than 64 kB has no colours.
+- A script that gives more than 20 results shows the buttons around the one you look at.
+- A line in the log is cut after 2,000 characters. All of an error is still above the results.
+- In the editor for a new row, or a copy of one, a long INSERT is cut on the screen. All of it is saved.
+- An export to a file that is write-protected is refused. It used to replace that file.
+- When you quit, Datadam first finishes the exports to a file, and says so. Choose Quit anyway to stop them.
+
+Also better:
+
+- After you disconnect, Datadam no longer connects again by itself because a table was still loading.
+- A late answer to a save no longer closes the editor of another row.
+
+Still slow: one line of 60 kB or more in the SQL editor, in a value or in WHERE and ORDER BY, and typing in 5 MB of SQL.
+
 ## 0.7.0
 
 Tables open, sort and filter without a flash, and you filter them in fields that know SQL.

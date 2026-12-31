@@ -835,7 +835,9 @@ mod tests {
 
     /// Whether "\r" alone or "\n\r" is next to another ending, with only empty lines
     /// between them and "\n" and "\r" taking turns. The text does not say then where
-    /// one ending stops. With "\n" and "\r\n" only this never happens.
+    /// one ending stops. With "\n" and "\r\n" only, that takes a "\n" before more than
+    /// about 2,048 empty lines with "\r\n": `taking_turns` looks no further. The texts
+    /// here have no such row.
     fn has_unclear_endings(e: &Editor) -> bool {
         let lines = lines(e);
         let taking_turns = lines.chunk_by(|(_, a), (text, b)| {
