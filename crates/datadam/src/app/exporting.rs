@@ -144,21 +144,10 @@ impl App {
         let Some(export) = export.filter(|_| !self.refuses_export()) else {
             return Task::none();
         };
-        let LoadedExport {
-            result,
-            block,
-            format,
-            options,
-            path,
-        } = *export;
-        self.log(format!("Exporting to {}", path.display()));
+        self.log(format!("Exporting to {}", export.path.display()));
         let stop = self.exports.started();
         let answer = self.worker.run(Request::ExportLoaded {
-            result,
-            block,
-            format,
-            options,
-            path,
+            export: *export,
             stop: stop.clone(),
         });
         Task::perform(answer, move |response| Message::ExportAnswered {

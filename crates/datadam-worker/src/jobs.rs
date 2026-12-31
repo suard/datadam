@@ -169,8 +169,10 @@ pub(crate) async fn make_text(what: TextOf) -> Result<(String, usize), String> {
     .await
 }
 
-/// Rows that are loaded, to write to a file.
-pub(crate) struct Loaded {
+/// Loaded rows to write to a file. Shares them, so they stay as they were when the
+/// user asked for it, whatever the tab shows by the time they are written.
+#[derive(Debug, Clone)]
+pub struct LoadedExport {
     pub result: Arc<ResultSet>,
     pub block: Block,
     pub format: Format,
@@ -182,11 +184,11 @@ pub(crate) struct Loaded {
 /// after `stop` is set, and then leaves no file either.
 pub(crate) async fn export_loaded(
     files: Arc<dyn ExportFiles>,
-    export: Loaded,
+    export: LoadedExport,
     stop: Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
     let write = move |off: &OffUi| {
-        let Loaded {
+        let LoadedExport {
             result,
             block,
             format,
@@ -373,12 +375,15 @@ mod tests {
             rows: rows.collect::<Vec<_>>().into(),
             ..ResultSet::default()
         });
-        let request = Request::ExportLoaded {
+        let export = LoadedExport {
             result: result.clone(),
             block: Block::all(&result),
             format: Format::Csv,
             options: csv(),
             path: "t.csv".into(),
+        };
+        let request = Request::ExportLoaded {
+            export,
             stop: Arc::default(),
         };
         (result, request)

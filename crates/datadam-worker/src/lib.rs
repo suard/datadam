@@ -15,7 +15,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use datadam_core::domain::export::{Block, Format, Options};
 use datadam_core::domain::failure::Failure;
 use datadam_core::domain::{
     AppConfig, Bin, Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Rows, Schema,
@@ -36,7 +35,6 @@ use futures_util::FutureExt;
 use futures_util::future::join_all;
 
 use conns::{Conns, Open};
-use jobs::Loaded;
 use saving::Saving;
 
 mod connector;
@@ -47,7 +45,7 @@ mod saving;
 mod start;
 
 pub use connector::DriverConnector;
-pub use jobs::{Analysis, Pick, TextOf};
+pub use jobs::{Analysis, LoadedExport, Pick, TextOf};
 pub use results::Results;
 pub use saving::Saved;
 pub use start::{First, Start, before_start};
@@ -108,14 +106,9 @@ pub enum Request {
         database: String,
         table: String,
     },
-    /// Writes loaded rows to a file. They are those of the request, whatever the
-    /// tab shows by then. Setting `stop` ends it with an error.
+    /// Writes loaded rows to a file. Setting `stop` ends it with an error.
     ExportLoaded {
-        result: Arc<ResultSet>,
-        block: Block,
-        format: Format,
-        options: Options,
-        path: PathBuf,
+        export: LoadedExport,
         stop: Arc<AtomicBool>,
     },
     /// Runs one query again and writes all its rows.
@@ -1257,21 +1250,7 @@ async fn handle(req: Request, env: Env) -> Response {
             label,
             text: jobs::make_text(what).await,
         },
-        Request::ExportLoaded {
-            result,
-            block,
-            format,
-            options,
-            path,
-            stop,
-        } => {
-            let export = Loaded {
-                result,
-                block,
-                format,
-                options,
-                path,
-            };
+        Request::ExportLoaded { export, stop } => {
             Response::ExportedLoaded(jobs::export_loaded(exports, export, stop).await)
         }
         Request::ExportAll {
@@ -1471,6 +1450,7 @@ async fn handle(req: Request, env: Env) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datadam_core::domain::export::{Format, Options};
     use datadam_core::domain::{Blocked, DriverKind, ServerError, TableColumn, TableKind};
     use datadam_core::ports::IN_TRANSACTION;
     use datadam_core::testing::{

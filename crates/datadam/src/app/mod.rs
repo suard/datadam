@@ -46,6 +46,7 @@ use crate::ui::highlight::Colours;
 use crate::ui::log::LogView;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
+pub use crate::worker::LoadedExport;
 use crate::worker::{
     Analysis, EditError, Pick, Request, Response, Results, Saved, SessionDatabase, Start, TabId,
     TextOf, Worker,

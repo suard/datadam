@@ -9,7 +9,7 @@ use datadam_core::error::ExportError;
 use datadam_core::ports::{ExportFile, ExportFiles, Ports};
 use datadam_core::testing;
 use datadam_infra::DiskExports;
-use datadam_worker::{Request, Response, TextOf, Worker};
+use datadam_worker::{LoadedExport, Request, Response, TextOf, Worker};
 
 fn result(rows: usize) -> Arc<ResultSet> {
     let rows: Vec<_> = (0..rows)
@@ -45,12 +45,15 @@ async fn save(
         exports: Arc::new(exports),
         ..testing::ports()
     });
-    let request = Request::ExportLoaded {
+    let export = LoadedExport {
         block: Block::all(result),
         result: result.clone(),
         format: Format::Csv,
         options: options(),
         path: path.to_path_buf(),
+    };
+    let request = Request::ExportLoaded {
+        export,
         stop: Arc::default(),
     };
     match worker.run(request).await {

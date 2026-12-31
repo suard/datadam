@@ -1,6 +1,5 @@
 //! Messages: everything the UI and the worker tell the app.
 
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use super::*;
@@ -39,17 +38,6 @@ pub enum Action {
     DeleteRow(TabId, usize),
     ActivateTab(TabId),
     CloseTab(TabId),
-}
-
-/// Loaded rows to save. Shares them, so they stay as they were when the user
-/// asked for it, whatever the tab shows by the time they are written.
-#[derive(Debug, Clone)]
-pub struct LoadedExport {
-    pub result: Arc<ResultSet>,
-    pub block: Block,
-    pub format: export::Format,
-    pub options: export::Options,
-    pub path: PathBuf,
 }
 
 /// The editor that text is going into.
