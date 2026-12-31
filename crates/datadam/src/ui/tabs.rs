@@ -815,13 +815,15 @@ fn query_results<'a>(
     let count = motion.progress(q.finished, 600);
     if q.shows_busy(motion.now) {
         let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
+        let since = |doing: &str| format!("{doing}… {:.1} s", elapsed.as_secs_f32());
         let doing = match &q.doing {
-            Doing::Export(rows) => {
-                let rows = rows.load(std::sync::atomic::Ordering::Relaxed);
-                format!("exporting all, {} so far", format::thousands(rows))
-            }
-            Doing::Reload { .. } => "loading".into(),
-            _ => "loading more".into(),
+            Doing::Export(export) => format!(
+                "exporting all, {} so far… {} s",
+                format::thousands(export.rows),
+                export.seconds
+            ),
+            Doing::Reload { .. } => since("loading"),
+            _ => since("loading more"),
         };
         // A table tab has all that was asked for.
         let part = if matches!(q.doing, Doing::Reload { .. }) {
@@ -830,7 +832,6 @@ fn query_results<'a>(
             "First "
         };
         let count = format!("{part}{} row(s)", format::thousands(rs.rows.len() as u64));
-        let doing = format!("{doing}… {:.1} s", elapsed.as_secs_f32());
         return with_grid(bar_of(Box::new(move || {
             vec![
                 Part {

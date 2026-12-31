@@ -774,6 +774,28 @@ mod tests {
     }
 
     #[test]
+    fn the_progress_of_an_export_changes_once_a_second() {
+        let (mut app, tab) = first_page();
+        let _ = app.update(Message::CopyResult(tab));
+        let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let q = app.tabs[0].kind.query_mut().unwrap();
+        q.start_beside(Doing::Export(Exporting::new(written.clone())));
+        let started = q.started.unwrap();
+        let mut shown_at = |ms, rows| {
+            written.store(rows, std::sync::atomic::Ordering::Relaxed);
+            let _ = app.update(Message::Frame(started + Duration::from_millis(ms)));
+            match &query(&app).doing {
+                Doing::Export(e) => (e.rows, e.seconds),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(shown_at(1000, 60_000), (60_000, 1));
+        assert_eq!(shown_at(1016, 61_000), (60_000, 1), "the next frame");
+        assert_eq!(shown_at(1990, 119_000), (60_000, 1));
+        assert_eq!(shown_at(2005, 120_000), (120_000, 2));
+    }
+
+    #[test]
     fn a_copy_of_all_rows_says_why_it_has_only_those_loaded() {
         let sql = "SELECT id FROM groot";
         let (mut app, tab) = first_rows_of(DriverKind::MariaDb, None, sql);

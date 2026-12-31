@@ -13,6 +13,10 @@ const NAVIGATOR_MAX: f32 = 0.75;
 impl App {
     pub(super) fn on_frame(&mut self) -> Task<Message> {
         self.expire_toasts();
+        let now = self.motion.now;
+        for query in self.tabs.iter_mut().filter_map(|t| t.kind.query_mut()) {
+            query.tick_export(now);
+        }
         self.show_first_rows()
     }
 
