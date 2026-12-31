@@ -1,78 +1,40 @@
-# Nothing that blocks runs on the UI thread: files, the network and whatever
-# waits for them belong to `datadam-worker`. So does what goes through all rows of
-# a result.
+# Nothing that blocks runs on the UI thread, nor what goes through all rows of a result or
+# all of a long text: that is the work of `datadam-worker`. Ask it with a `Request`.
+
+disallowed-types = [
+    # Files.
+    "std::fs::File", "std::fs::OpenOptions",
+    # Other programs, and the network.
+    "std::process::Command",
+    "std::net::TcpStream", "std::net::TcpListener", "std::net::UdpSocket",
+    # Threads, and waiting for them: the answers of the worker come as a message.
+    "std::thread::Builder", "std::sync::Barrier", "std::sync::Condvar",
+    # Windows of the system: `rfd::AsyncFileDialog` does not freeze ours.
+    "rfd::FileDialog", "rfd::MessageDialog",
+]
+
 disallowed-methods = [
-    { path = "std::fs::read", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::read_to_string", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::read_dir", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::write", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::rename", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::remove_file", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::remove_dir_all", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::create_dir", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::create_dir_all", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::copy", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::metadata", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::canonicalize", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::exists", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::symlink_metadata", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::read_link", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::hard_link", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::soft_link", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::remove_dir", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::set_permissions", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::path::Path::exists", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::path::Path::try_exists", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::path::Path::metadata", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::path::Path::symlink_metadata", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::path::Path::is_file", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::path::Path::is_dir", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::path::Path::is_symlink", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::path::Path::read_dir", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::path::Path::read_link", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::path::Path::canonicalize", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::File::open", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::File::create", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::File::create_new", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::File::options", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::thread::sleep", reason = "Sleeping freezes the window: waiting is the worker's job" },
-    { path = "std::thread::spawn", reason = "The app starts no threads: give the work to the worker" },
-    { path = "std::thread::Builder::spawn", reason = "The app starts no threads: give the work to the worker" },
-    { path = "std::thread::scope", reason = "The app starts no threads: give the work to the worker" },
-    { path = "std::thread::JoinHandle::join", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::thread::park", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::thread::park_timeout", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::sync::Barrier::wait", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::sync::Condvar::wait", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::sync::Condvar::wait_while", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::sync::Condvar::wait_timeout", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::sync::Condvar::wait_timeout_while", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::sync::mpsc::Receiver::recv", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::sync::mpsc::Receiver::recv_timeout", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::sync::mpsc::Receiver::iter", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::sync::mpsc::SyncSender::send", reason = "Waiting for a thread freezes the window: the answer of the worker comes as a message" },
-    { path = "std::process::Command::output", reason = "Waiting for a program blocks: that is the worker's job" },
-    { path = "std::process::Command::status", reason = "Waiting for a program blocks: that is the worker's job" },
-    { path = "std::process::Command::spawn", reason = "Waiting for a program blocks: that is the worker's job" },
-    { path = "std::process::Child::wait", reason = "Waiting for a program blocks: that is the worker's job" },
-    { path = "std::process::Child::wait_with_output", reason = "Waiting for a program blocks: that is the worker's job" },
-    { path = "std::net::TcpStream::connect", reason = "Connecting blocks: the worker owns everything that uses the network" },
-    { path = "std::net::TcpStream::connect_timeout", reason = "Connecting blocks: the worker owns everything that uses the network" },
-    { path = "std::net::TcpListener::bind", reason = "Connecting blocks: the worker owns everything that uses the network" },
-    { path = "std::net::TcpListener::accept", reason = "Connecting blocks: the worker owns everything that uses the network" },
-    { path = "std::net::UdpSocket::bind", reason = "Connecting blocks: the worker owns everything that uses the network" },
-    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "Looking up a name blocks: the worker owns everything that uses the network" },
-    { path = "rfd::FileDialog::pick_file", reason = "Waiting for a window of the system freezes ours: use the async one" },
-    { path = "rfd::FileDialog::pick_files", reason = "Waiting for a window of the system freezes ours: use the async one" },
-    { path = "rfd::FileDialog::pick_folder", reason = "Waiting for a window of the system freezes ours: use the async one" },
-    { path = "rfd::FileDialog::pick_folders", reason = "Waiting for a window of the system freezes ours: use the async one" },
-    { path = "rfd::FileDialog::save_file", reason = "Waiting for a window of the system freezes ours: use the async one" },
-    { path = "rfd::MessageDialog::show", reason = "Waiting for a window of the system freezes ours: use the async one" },
+    # Files.
+    "std::fs::canonicalize", "std::fs::copy", "std::fs::create_dir", "std::fs::create_dir_all",
+    "std::fs::exists", "std::fs::hard_link", "std::fs::metadata", "std::fs::read",
+    "std::fs::read_dir", "std::fs::read_link", "std::fs::read_to_string", "std::fs::remove_dir",
+    "std::fs::remove_dir_all", "std::fs::remove_file", "std::fs::rename",
+    "std::fs::set_permissions", "std::fs::soft_link", "std::fs::symlink_metadata",
+    "std::fs::write",
+    "std::path::Path::canonicalize", "std::path::Path::exists", "std::path::Path::is_dir",
+    "std::path::Path::is_file", "std::path::Path::is_symlink", "std::path::Path::metadata",
+    "std::path::Path::read_dir", "std::path::Path::read_link",
+    "std::path::Path::symlink_metadata", "std::path::Path::try_exists",
+    # The network: this looks up a name.
+    "std::net::ToSocketAddrs::to_socket_addrs",
+    # Threads, and waiting for them. `Bin::new` gives a `Receiver` too.
+    "std::thread::park", "std::thread::park_timeout", "std::thread::scope",
+    "std::thread::sleep", "std::thread::spawn",
+    "std::sync::mpsc::channel", "std::sync::mpsc::sync_channel",
+    "std::sync::mpsc::Receiver::iter", "std::sync::mpsc::Receiver::recv",
+    "std::sync::mpsc::Receiver::recv_timeout",
+    # What has another way in the app.
     { path = "datadam_core::domain::off_ui", reason = "Going through all rows freezes the window: make it a job of the worker" },
     { path = "iced::widget::text_editor::Content::with_text", reason = "Laying out a large text freezes the window: use ui::fill" },
     { path = "iced::futures::executor::block_on", reason = "Waiting for a future freezes the window: send the worker a request" },
-]
-disallowed-types = [
-    { path = "std::fs::File", reason = "Reading or writing a file blocks: ask the worker" },
-    { path = "std::fs::OpenOptions", reason = "Reading or writing a file blocks: ask the worker" },
 ]
