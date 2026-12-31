@@ -273,6 +273,7 @@ impl App {
             options,
             path: None,
             written: Arc::default(),
+            stop: Arc::default(),
         };
         let Some(file_name) = file_name else {
             if self.run_export(tab, job) {

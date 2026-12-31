@@ -208,6 +208,8 @@ pub struct FakeDatabase {
     pub current_database: Arc<Mutex<Result<Option<String>, DbError>>>,
     /// How often that was asked.
     pub database_questions: Arc<Mutex<usize>>,
+    /// While set, reading all rows of a query never ends.
+    pub reading_hangs: Arc<AtomicBool>,
     /// When set, closing never ends, as with a server that stopped answering.
     pub close_hangs: Arc<AtomicBool>,
     /// The answers of `table_relations`.
@@ -255,6 +257,7 @@ impl FakeDatabase {
             in_transaction: Arc::default(),
             current_database: Arc::new(Mutex::new(Ok(None))),
             database_questions: Arc::default(),
+            reading_hangs: Arc::default(),
             close_hangs: Arc::default(),
             relations: Arc::default(),
             referenced: Arc::default(),
@@ -420,6 +423,7 @@ impl Database for FakeDatabase {
             in_transaction: self.in_transaction.clone(),
             current_database: self.current_database.clone(),
             database_questions: self.database_questions.clone(),
+            reading_hangs: self.reading_hangs.clone(),
             close_hangs: self.close_hangs.clone(),
         }))
     }
@@ -435,6 +439,7 @@ struct FakeSession {
     in_transaction: Arc<Mutex<bool>>,
     current_database: Arc<Mutex<Result<Option<String>, DbError>>>,
     database_questions: Arc<Mutex<usize>>,
+    reading_hangs: Arc<AtomicBool>,
     close_hangs: Arc<AtomicBool>,
 }
 
@@ -507,6 +512,7 @@ impl Session for FakeSession {
         sink: &mut dyn RowSink,
     ) -> Result<(), DbError> {
         self.log_again(sql)?;
+        hang_if(&self.reading_hangs).await;
         sink.rows(&self.result)
             .map_err(|e| DbError::Other(e.to_string()))
     }
