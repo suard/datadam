@@ -6,12 +6,13 @@ mod window;
 use datadam::app::{
     Action, App, GridSelection, Menu, Message, Node, QueryState, StructureView, grid_body_id,
 };
+use datadam::ui::fk_peek::FkPeek;
 use datadam::ui::style;
 use datadam::ui::text_width::text_width;
 use datadam::worker::Response;
 use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnId, ConnectionConfig, Dialect, DriverKind,
-    ForeignKey, IndexInfo, ResultSet, ServerError, ServerInfo, Sort, TableInfo, TableKind,
+    ForeignKey, IndexInfo, ResultSet, RowKey, ServerError, ServerInfo, Sort, TableInfo, TableKind,
     TableStructure,
 };
 use datadam_core::testing::script;
@@ -946,7 +947,7 @@ fn the_log_is_never_empty_after_a_new_width() {
     }
 }
 
-// --- The Structure tab ------------------------------------------------------
+// --- The Structure tab and the window with a row -----------------------------
 
 /// Column 7 is called "n7". Its comment has two lines, as that of every tenth.
 fn structure(columns: usize) -> TableStructure {
@@ -1067,4 +1068,49 @@ fn the_structure_of_another_table_is_never_empty() {
         names_in_view(&mut window);
         wheel(&mut window, 0.0, 4_000.0);
     }
+}
+
+/// The window with a row of "n7" and "value 7" for column 7.
+fn peek(columns: usize) -> Window {
+    let (mut window, conn, _) = window();
+    let key = RowKey(vec![("id".into(), "7".into())]);
+    let mouse = Point::new(300.0, 100.0);
+    let (peek, id) = FkPeek::open(conn, mouse, "shop".into(), "orders".into(), key);
+    window.app.fk_peek = Some(peek);
+    let cells = (0..columns).map(|i| Cell::Text(format!("value {i}")));
+    let row = (set(0, columns).columns, cells.collect());
+    let _ = window
+        .app
+        .update(Message::Worker(Response::Referenced(id, Ok(Some(row)))));
+    frame(&mut window);
+    window.move_to(Point::new(500.0, 300.0));
+    window
+}
+
+#[test]
+fn the_window_with_a_row_draws_the_same_for_any_number_of_columns() {
+    let drawn = |columns: usize| {
+        let mut window = peek(columns);
+        [0.0, 1_000.0, 1.0e6].map(|y| {
+            wheel(&mut window, 0.0, y);
+            window.texts().len()
+        })
+    };
+    assert_eq!(drawn(200), drawn(1_000));
+}
+
+#[test]
+fn the_window_with_a_row_scrolls_through_all_columns() {
+    let mut window = peek(1_000);
+    for (y, first) in [(0.0, 0), (240.0, 9), (12_000.0, 500)] {
+        wheel(&mut window, 0.0, y);
+        let names = names_in_view(&mut window);
+        assert!(names[0].0.abs_diff(first) < 15, "{y}: {names:?}");
+        for (i, name) in names {
+            let value = at(&mut window, &format!("value {i}"));
+            assert!((name.center_y() - value.center_y()).abs() < 1.0, "{i}");
+        }
+    }
+    wheel(&mut window, 0.0, 1.0e6);
+    assert_eq!(names_in_view(&mut window).last().unwrap().0, 999);
 }

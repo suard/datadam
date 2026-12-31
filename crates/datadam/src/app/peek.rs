@@ -2,6 +2,7 @@
 //! that shows it.
 
 use super::*;
+use crate::ui::fk_peek::PeekLinks;
 use crate::ui::results::Columns;
 
 impl App {
@@ -173,6 +174,31 @@ impl App {
         if let Some(query) = self.active_query_mut() {
             query.shown_columns = shown;
         }
+    }
+
+    /// The same for the row in the window next to the mouse.
+    pub(super) fn keep_peek_links(&mut self) {
+        let Some(peek) = &self.fk_peek else { return };
+        let state = self.conns.get(&peek.conn);
+        let of = state.map(|s| (s.round, s.fks.changes()));
+        let entry = peek.current();
+        let PeekState::Ready { columns, .. } = &entry.state else {
+            return;
+        };
+        if entry.links.of == of && entry.links.links.len() == columns.len() {
+            return;
+        }
+        let links = self.links_for(peek.conn, columns);
+        if let Some(peek) = &mut self.fk_peek {
+            peek.current_mut().links = PeekLinks { of, links };
+        }
+    }
+
+    pub(super) fn peek_scrolled(&mut self, y: f32) -> Task<Message> {
+        if let Some(peek) = &mut self.fk_peek {
+            peek.scrolled = y;
+        }
+        Task::none()
     }
 
     /// Foreign key link of each of `columns` (of a result on `conn`).

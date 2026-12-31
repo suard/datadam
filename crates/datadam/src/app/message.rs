@@ -215,6 +215,8 @@ pub enum Message {
     LogScrolled(f32),
     /// The view of the columns of a table starts at this height now.
     StructureScrolled(TabId, f32),
+    /// The same for the window with a row.
+    PeekScrolled(f32),
     /// The header row of a grid was scrolled (horizontal offset).
     GridHeaderScrolled(TabId, f32),
     Dialog(DialogMessage),

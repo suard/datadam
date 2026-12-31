@@ -443,6 +443,7 @@ impl App {
         }
         self.load_more_rows();
         self.keep_columns();
+        self.keep_peek_links();
         self.release_logout();
         // An export dialog whose rows changed (new result, sort, closed tab)
         // would export the wrong cells: close it.
@@ -568,6 +569,7 @@ impl App {
             Message::NavigatorScrolled(viewport) => self.navigator_scrolled(viewport),
             Message::LogScrolled(from_end) => self.log_scrolled(from_end),
             Message::StructureScrolled(tab, y) => self.structure_scrolled(tab, y),
+            Message::PeekScrolled(y) => self.peek_scrolled(y),
             Message::Dialog(msg) => self.dialog_message(msg),
             Message::Relations(tab, msg) => self.relations_message(tab, msg),
             Message::Update(msg) => self.update_message(msg),
