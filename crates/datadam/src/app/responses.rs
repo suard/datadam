@@ -13,14 +13,14 @@ pub(super) fn edit_failed(was_delete: bool, error: EditError) -> (&'static str, 
         (EditError::Unknown(e), true) => (
             "Maybe not deleted",
             format!(
-                "It is not known whether the row was deleted. Look at the table before you \
+                "It is not known whether the row was deleted. Refresh the table before you \
                  delete it again. ({e})"
             ),
         ),
         (EditError::Unknown(e), false) => (
             "Maybe not saved",
             format!(
-                "It is not known whether the row was saved. Look at the table before you \
+                "It is not known whether the row was saved. Refresh the table before you \
                  save it again. ({e})"
             ),
         ),
