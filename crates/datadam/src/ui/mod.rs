@@ -93,14 +93,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
     if let Some(editor) = &app.row_editor {
         let shown = app.motion.progress(app.row_editor_opened, 260);
+        let tips = app.dialog_tips();
         let on = app.tab(editor.tab).map(|t| app.named(t.conn));
         let view = editor.view(
             app.motion,
             on.unwrap_or_default(),
             app.pointer.bounds().height,
+            &tips,
         );
         layers = layers.push(modal(view.map(Message::RowEditor), shown));
-        if let Some(picker) = editor.picker_view() {
+        if let Some(picker) = editor.picker_view(&tips) {
             let shown = app.motion.progress(editor.picker_opened, 260);
             layers = layers.push(modal(picker.map(Message::RowEditor), shown));
         }

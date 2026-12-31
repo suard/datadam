@@ -7,15 +7,15 @@ use std::time::Instant;
 
 use iced::widget::{
     button, checkbox, column, container, row, rule, scrollable, space, text, text_editor,
-    text_input, tooltip,
+    text_input,
 };
 use iced::{Alignment, Element, Fill, Length};
 
 use crate::ui::anim::{self, Motion};
 use crate::ui::date_picker::{self, DatePicker, PickerMessage};
-use crate::ui::navigator::tip;
 use crate::ui::place::{self, Named};
 use crate::ui::style;
+use crate::ui::tip::{Side, Tip, Tips};
 use crate::worker::TabId;
 use datadam_core::domain::{Cell, ColumnInfo, Dialect, EditValue, RowEdit, RowKey};
 use datadam_core::usecase::rows::{FieldInput, build_edit};
@@ -318,10 +318,13 @@ impl RowEditor {
     }
 
     /// The open popup, for the layer above the dialog.
-    pub fn picker_view(&self) -> Option<Element<'_, RowEditorMessage>> {
+    pub fn picker_view(&self, tips: &Tips) -> Option<Element<'_, RowEditorMessage>> {
         let p = self.picker.as_ref()?;
         let name = &self.specs[p.field].name;
-        Some(p.view(name, now().date()).map(RowEditorMessage::Picker))
+        Some(
+            p.view(name, now().date(), tips)
+                .map(RowEditorMessage::Picker),
+        )
     }
 
     /// The edit to save, or `None` when there is nothing to save.
@@ -449,7 +452,13 @@ impl RowEditor {
 
     /// The dialog, for a row on the connection `on`, in a window of this
     /// height.
-    pub fn view(&self, motion: Motion, on: Named, window: f32) -> Element<'_, RowEditorMessage> {
+    pub fn view(
+        &self,
+        motion: Motion,
+        on: Named,
+        window: f32,
+        tips: &Tips,
+    ) -> Element<'_, RowEditorMessage> {
         let title = match &self.mode {
             Mode::Edit(key) => format!("Edit row {}", key.label()),
             Mode::Insert { from: Some(key) } => format!("Duplicate row {}", key.label()),
@@ -478,7 +487,7 @@ impl RowEditor {
             // When the fields don't fit, the list takes the room the title,
             // preview and buttons leave; otherwise it is as tall as it is.
             _ => scrollable(
-                column((0..self.specs.len()).map(|i| self.field_view(i)))
+                column((0..self.specs.len()).map(|i| self.field_view(i, tips)))
                     .spacing(10)
                     .padding(iced::Padding::ZERO.right(14)),
             )
@@ -598,7 +607,7 @@ impl RowEditor {
         fields + 10.0 * self.fields.len().saturating_sub(1) as f32
     }
 
-    fn field_view(&self, i: usize) -> Element<'_, RowEditorMessage> {
+    fn field_view(&self, i: usize, tips: &Tips) -> Element<'_, RowEditorMessage> {
         let spec = &self.specs[i];
         let f = &self.fields[i];
         let changed = self.changed(i);
@@ -649,7 +658,7 @@ impl RowEditor {
                 .original
                 .clone()
                 .unwrap_or_else(|| if insert { String::new() } else { "NULL".into() });
-            tooltip(
+            tips.hint(
                 container(
                     text(if shown.is_empty() {
                         "(binary, not editable)".to_string()
@@ -660,10 +669,9 @@ impl RowEditor {
                 )
                 .padding([5, 0])
                 .width(Fill),
-                tip("Binary columns can't be edited here".to_string()),
-                tooltip::Position::Top,
+                Tip::new("Binary columns can't be edited here".to_string()),
+                Side::Above,
             )
-            .into()
         } else if let Some(e) = &f.editor {
             text_editor(e)
                 .placeholder(placeholder)
@@ -716,12 +724,12 @@ impl RowEditor {
                     };
                     row![
                         line,
-                        tooltip(
+                        tips.hint(
                             button(text("📅").size(style::size::SMALL))
                                 .style(style::secondary)
                                 .on_press(RowEditorMessage::OpenPicker(i)),
-                            tip(hint.to_string()),
-                            tooltip::Position::Top,
+                            Tip::new(hint.to_string()),
+                            Side::Above,
                         ),
                     ]
                     .spacing(6)
@@ -1163,7 +1171,12 @@ mod tests {
             Ok((0..40).map(|i| Cell::Text(i.to_string())).collect()),
             Instant::now(),
         );
-        let view = iced::widget::center(e.view(Motion::new(false), Named::default(), 800.0));
+        let view = iced::widget::center(e.view(
+            Motion::new(false),
+            Named::default(),
+            800.0,
+            &Tips::default(),
+        ));
         let mut ui =
             iced_test::Simulator::with_size(crate::ui::style::settings(), (1280.0, 800.0), view);
         for label in ["Save", "Cancel"] {

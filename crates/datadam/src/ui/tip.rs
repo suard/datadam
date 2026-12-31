@@ -262,7 +262,8 @@ impl Tip {
             say(body, style::SANS)
         });
         let detail = self.detail.clone().map(|detail| {
-            say(detail, style::SANS).style(move |theme| style::faded(style::weak_text(theme), alpha))
+            say(detail, style::SANS)
+                .style(move |theme| style::faded(style::weak_text(theme), alpha))
         });
         // The detail is on the first line, whatever that is.
         let (first, second) = match title {
@@ -589,7 +590,8 @@ struct Open<'b, Message> {
 
 impl<Message> overlay::Overlay<Message, iced::Theme, iced::Renderer> for Open<'_, Message> {
     fn layout(&mut self, renderer: &iced::Renderer, window: Size) -> layout::Node {
-        let limits = layout::Limits::new(Size::ZERO, window).shrink(Size::new(2.0 * MARGIN, 2.0 * MARGIN));
+        let limits =
+            layout::Limits::new(Size::ZERO, window).shrink(Size::new(2.0 * MARGIN, 2.0 * MARGIN));
         let node = self
             .content
             .as_widget_mut()
@@ -699,7 +701,14 @@ mod tests {
     #[test]
     fn one_that_fits_nowhere_starts_in_view() {
         let size = Size::new(900.0, 600.0);
-        let at = place(button_at(300.0, 200.0), Point::ORIGIN, false, size, WINDOW, Below);
+        let at = place(
+            button_at(300.0, 200.0),
+            Point::ORIGIN,
+            false,
+            size,
+            WINDOW,
+            Below,
+        );
         assert_eq!((at.x, at.y), (MARGIN, MARGIN));
     }
 

@@ -3,13 +3,13 @@
 //! Values use MySQL's text forms: `2026-12-23`, `14:05:00`,
 //! `2026-12-23 14:05:00`, with any fraction of a second kept.
 
-use iced::widget::{button, column, container, row, space, text, text_input, tooltip};
+use iced::widget::{button, column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Fill, Length};
 use jiff::ToSpan;
 use jiff::civil::{Date, DateTime};
 
-use crate::ui::navigator::tip;
 use crate::ui::style;
+use crate::ui::tip::{Side, Tip, Tips};
 
 const DAY_WIDTH: f32 = 36.0;
 const DAY_HEIGHT: f32 = 30.0;
@@ -252,7 +252,7 @@ impl DatePicker {
 
 impl DatePicker {
     /// The popup for the field `name`; `today` is marked in the calendar.
-    pub fn view<'a>(&'a self, name: &str, today: Date) -> Element<'a, PickerMessage> {
+    pub fn view<'a>(&'a self, name: &str, today: Date, tips: &Tips) -> Element<'a, PickerMessage> {
         let what = match self.kind {
             Kind::Date => "Pick a date",
             Kind::Time => "Pick a time",
@@ -300,12 +300,12 @@ impl DatePicker {
         };
         body = body.push(
             row![
-                tooltip(
+                tips.hint(
                     button(now)
                         .style(style::secondary)
                         .on_press(PickerMessage::Now),
-                    tip("From this computer's clock".to_string()),
-                    tooltip::Position::Top,
+                    Tip::new("From this computer's clock".to_string()),
+                    Side::Above,
                 ),
                 space().width(Fill),
                 button("Done").on_press(PickerMessage::Done),

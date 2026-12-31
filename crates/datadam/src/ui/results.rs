@@ -3,15 +3,15 @@
 
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
-use iced::widget::{Column, column, container, mouse_area, row, scrollable, space, text, tooltip};
+use iced::widget::{Column, column, container, mouse_area, row, scrollable, space, text};
 use iced::{Alignment, Element, Fill, Font, Length, Padding, Size, font, mouse};
 
 use crate::app::{Action, GridScroll, Menu, Message, Sort, grid_body_id, grid_header_id};
 use crate::ui::frozen::frozen;
-use crate::ui::navigator::tip;
 use crate::ui::sort_icon::sort_button;
 use crate::ui::style;
 use crate::ui::text_width::{text_width, width_within};
+use crate::ui::tip::{Side, Tip, Tips};
 use crate::worker::TabId;
 use datadam_core::domain::export::Block;
 use datadam_core::domain::fk::ColumnLink;
@@ -52,6 +52,7 @@ pub fn result_grid<'a>(
     links: &[Option<ColumnLink>],
     font: Font,
     available: Size,
+    tips: &Tips,
 ) -> Element<'a, Message> {
     if !rs.has_rows() {
         let mut msg = format!("{} row(s) affected", rs.affected_rows);
@@ -109,17 +110,15 @@ pub fn result_grid<'a>(
                 .height(ROW_HEIGHT)
                 .padding(Padding::ZERO.left(NAME_PADDING))
                 .clip(true);
-            tooltip(
+            tips.hint(
                 mouse_area(cell)
                     .on_press(Message::SortColumn(tab, i))
                     .interaction(mouse::Interaction::Pointer),
-                tip(format!(
-                    "{}\n{}\nClick to sort {next}",
-                    col.name, col.type_name
-                )),
-                tooltip::Position::Bottom,
+                Tip::new(format!("Click to sort {next}"))
+                    .title(&col.name)
+                    .detail(&col.type_name),
+                Side::Below,
             )
-            .into()
         }));
     let header = container(header)
         .style(style::grid_header)
@@ -169,7 +168,7 @@ pub fn result_grid<'a>(
                 let selected = selection.as_ref().is_some_and(|b| b.contains(idx, col));
                 let linked = links.get(col).is_some_and(Option::is_some);
                 cell_view(
-                    tab, idx, col, cell, w, sides[col], font, editable, selected, linked,
+                    tab, idx, col, cell, w, sides[col], font, editable, selected, linked, tips,
                 )
             }));
         let number = container(number);
@@ -265,18 +264,19 @@ pub(crate) fn hover_text(cell: &Cell) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cell_view(
+fn cell_view<'a>(
     tab: TabId,
     row: usize,
     col: usize,
-    cell: &Cell,
+    cell: &'a Cell,
     width: f32,
     side: Alignment,
     font: Font,
     editable: bool,
     selected: bool,
     linked: bool,
-) -> Element<'_, Message> {
+    tips: &Tips,
+) -> Element<'a, Message> {
     let shorten = |line: &str| match line.char_indices().nth(MAX_INLINE_CHARS) {
         Some((end, _)) => (format!("{}…", &line[..end]), true),
         None => (line.to_string(), false),
@@ -301,7 +301,7 @@ fn cell_view(
         content
     };
     let content = grid_cell(content, width, side);
-    let content: Element<'_, Message> = if selected {
+    let content: Element<'a, Message> = if selected {
         container(content).style(style::selected_cell).into()
     } else {
         content
@@ -314,7 +314,7 @@ fn cell_view(
         cell = cell.on_double_click(Message::Do(Action::EditRow(tab, row)));
     }
     match hover {
-        Some(full) => tooltip(cell, tip(full), tooltip::Position::FollowCursor).into(),
+        Some(full) => tips.value(cell, full),
         None => cell.into(),
     }
 }

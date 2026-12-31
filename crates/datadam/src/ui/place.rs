@@ -5,15 +5,15 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{button, container, responsive, row, space, text, tooltip};
+use iced::widget::{button, container, responsive, row, space, text};
 use iced::{Alignment, Element, Fill, Font, Theme};
 
 use crate::app::{Action, App, Message, PendingRun, SqlTab, Tab, TabKind};
 use crate::ui::anim;
 use crate::ui::driver_icon::{self, driver_icon};
-use crate::ui::navigator::explained;
 use crate::ui::style;
 use crate::ui::text_width::{SHAPED, port, shorten, shorten_lines, shorten_middle, text_width};
+use crate::ui::tip::{Side, Tip};
 use crate::worker::SessionDatabase;
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind};
 
@@ -256,7 +256,8 @@ fn bar_content<'a>(app: &App, place: &Place, width: f32) -> Element<'a, Message>
     }
     let content = container(content).center_y(Fill);
     if name_cut || path_cut || server_cut || left_out {
-        explained(app, content, full(place), tooltip::Position::Bottom)
+        app.pane_tips()
+            .hint(content, Tip::titled(&full(place)), Side::Below)
     } else {
         content.into()
     }
@@ -371,7 +372,8 @@ pub fn tab_button<'a>(app: &'a App, tab: &'a Tab) -> Element<'a, Message> {
         .padding(iced::Padding::from([4, 6]).left(10))
         .on_press(Message::Do(Action::ActivateTab(tab.id)));
     // Always there: a tab has no room for the server.
-    explained(app, label, tab_tip(app, tab), tooltip::Position::Bottom)
+    app.pane_tips()
+        .hint(label, Tip::titled(&tab_tip(app, tab)), Side::Below)
 }
 
 fn tab_tip(app: &App, tab: &Tab) -> String {
