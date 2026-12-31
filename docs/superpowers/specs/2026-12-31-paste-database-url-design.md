@@ -97,7 +97,8 @@ There is never a silent guess about the server, the password or TLS:
   off for `verify-ca`, `verify-full` and the like.
 - **Mode**: a new connection to another computer becomes Cautious, unless the user
   chose a mode. An existing one that is Normal becomes Cautious too, and the dialog
-  says so. What the user chooses after that stays.
+  says so. What the user chooses after that stays for that host. A URL with another
+  host makes it Cautious again.
 - **Name** stays.
 
 What is emptied, turned off or chosen is in the status line, below "Filled in from

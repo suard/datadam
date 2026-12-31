@@ -53,9 +53,9 @@ pub struct ConnectionDialog {
     /// The URL says that the account has no password. Without one in the field
     /// that is something else: see [`Self::password_text`].
     no_password: bool,
-    /// Whether the user chose a mode after a URL made it Cautious.
-    keeps_mode: bool,
-    was_filled: bool,
+    /// The host for which a URL made the mode Cautious. When it is Normal after
+    /// that, the user chose so for this host.
+    made_cautious_for: Option<String>,
     /// The number of the last test: the answer to an earlier one is about what the
     /// fields were then.
     pub test_number: u64,
@@ -175,8 +175,7 @@ impl ConnectionDialog {
             opened: cfg.clone(),
             other_server: false,
             no_password: false,
-            keeps_mode: false,
-            was_filled: false,
+            made_cautious_for: None,
             test_number: 0,
             cfg,
             is_new,
@@ -294,12 +293,14 @@ impl ConnectionDialog {
         }
         notes.extend(self.follow_tls(parts.tls).map(str::to_string));
         let elsewhere = !is_this_computer(&self.cfg.host);
-        if elsewhere && !self.is_new && !self.keeps_mode && self.cfg.mode == ConnectionMode::Normal
-        {
+        let made_for = self.made_cautious_for.as_deref();
+        let is_choice =
+            !other_host && made_for.is_some_and(|h| h.eq_ignore_ascii_case(&self.cfg.host));
+        if elsewhere && !self.is_new && !is_choice && self.cfg.mode == ConnectionMode::Normal {
             self.cfg.mode = ConnectionMode::Cautious;
+            self.made_cautious_for = Some(self.cfg.host.clone());
             notes.push("The mode is now Cautious: this server is not on your computer.".into());
         }
-        self.was_filled = true;
         notes
     }
 
@@ -364,7 +365,6 @@ impl ConnectionDialog {
             DialogMessage::Mode(m) => {
                 self.cfg.mode = m;
                 self.suggests_mode = false;
-                self.keeps_mode = self.was_filled;
             }
             DialogMessage::Paste(paste) => return DialogAction::ReadClipboard(paste),
             DialogMessage::ClipboardRead(found) => return self.clipboard_read(found),
@@ -1079,6 +1079,7 @@ mod tests {
         }
     }
 
+    const CAUTIOUS: &str = "The mode is now Cautious: this server is not on your computer.";
     const EMPTIED: &str = "Not in the URL, so empty now: ";
 
     #[test]
@@ -1251,7 +1252,6 @@ mod tests {
     #[test]
     fn an_existing_connection_to_elsewhere_becomes_cautious() {
         use ConnectionMode::{Cautious, Normal, ReadOnly};
-        const NOTE: &str = "The mode is now Cautious: this server is not on your computer.";
         for (host, before, after) in [
             ("prod.example.com", Normal, Cautious),
             ("prod.example.com", Cautious, Cautious),
@@ -1263,13 +1263,96 @@ mod tests {
             let mut h = Harness::existing(|cfg| cfg.mode = before);
             h.dialog.paste_url(&format!("postgres://app:x@{host}/shop"));
             assert_eq!(h.dialog.cfg.mode, after, "{host}, {before:?}");
-            assert_eq!(h.notes().contains(&NOTE), before != after, "{host}");
-            assert_eq!(h.shows(NOTE), before != after, "{host}");
-            // What the user chooses then stays, also after another URL.
-            h.dialog.update(DialogMessage::Mode(Normal));
-            h.dialog
-                .paste_url("postgres://app:x@other.example.com/shop");
-            assert_eq!(h.dialog.cfg.mode, Normal, "{host}, {before:?}");
+            assert_eq!(h.notes().contains(&CAUTIOUS), before != after, "{host}");
+            assert_eq!(h.shows(CAUTIOUS), before != after, "{host}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_mode_stays_only_for_the_host_that_it_was_chosen_for() {
+        use ConnectionMode::{Cautious, Normal, ReadOnly};
+        /// What the user does: paste a URL of this host, type it, or choose.
+        enum Do {
+            Paste(&'static str),
+            Type(&'static str),
+            Choose(ConnectionMode),
+        }
+        use Do::{Choose, Paste as Url, Type};
+        const PROD: &str = "prod.example.com";
+        const TEST: &str = "test.example.com";
+        for (steps, mode, says) in [
+            (vec![Url(PROD), Choose(Normal), Url(PROD)], Normal, false),
+            (
+                vec![Url(PROD), Choose(Normal), Url("PROD.example.com")],
+                Normal,
+                false,
+            ),
+            (vec![Url(PROD), Choose(Normal), Url(TEST)], Cautious, true),
+            (
+                vec![Url(PROD), Choose(ReadOnly), Url(TEST)],
+                ReadOnly,
+                false,
+            ),
+            // No URL made it Cautious before the choice.
+            (
+                vec![Url("localhost"), Choose(Normal), Url(PROD)],
+                Cautious,
+                true,
+            ),
+            (
+                vec![Url("[::1]"), Choose(Normal), Url(PROD)],
+                Cautious,
+                true,
+            ),
+            (
+                vec![
+                    Url("localhost"),
+                    Choose(ReadOnly),
+                    Choose(Normal),
+                    Url(PROD),
+                ],
+                Cautious,
+                true,
+            ),
+            (vec![Choose(Normal), Url(PROD)], Cautious, true),
+            // Another host in between.
+            (
+                vec![Url(PROD), Choose(Normal), Url("localhost"), Url(PROD)],
+                Cautious,
+                true,
+            ),
+            (
+                vec![Url(PROD), Choose(Normal), Type(TEST), Url(TEST)],
+                Cautious,
+                true,
+            ),
+            (
+                vec![Url(PROD), Choose(Normal), Type(TEST), Url(PROD)],
+                Cautious,
+                true,
+            ),
+        ] {
+            let mut h = Harness::existing(|cfg| cfg.mode = Normal);
+            let mut done = String::new();
+            for step in steps {
+                match step {
+                    Url(host) => {
+                        done += &format!("paste {host}, ");
+                        let url = format!("postgres://app:x@{host}/shop");
+                        h.dialog.paste_url(&url);
+                    }
+                    Type(host) => {
+                        done += &format!("type {host}, ");
+                        h.host(host);
+                    }
+                    Choose(mode) => {
+                        done += &format!("choose {mode:?}, ");
+                        h.dialog.update(DialogMessage::Mode(mode));
+                    }
+                }
+            }
+            assert_eq!(h.dialog.cfg.mode, mode, "{done}");
+            assert_eq!(h.notes().contains(&CAUTIOUS), says, "{done}");
         }
     }
 
