@@ -1470,7 +1470,7 @@ mod tests {
         }
     }
 
-    const SLOW: Duration = Duration::from_secs(1);
+    const SLOW: Duration = Duration::from_millis(300);
 
     /// Takes `SLOW` for everything, and tells when it has begun and ended.
     #[derive(Default)]
@@ -1652,6 +1652,14 @@ mod tests {
         assert!(matches!(resp, Response::Connected(_, Ok(_))), "{resp:?}");
     }
 
+    async fn connected() -> (Arc<FakeDatabase>, Worker, ConnectionConfig) {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        (db, worker, cfg)
+    }
+
     #[tokio::test]
     async fn connect_takes_the_password_from_the_keychain() {
         let db = Arc::new(FakeDatabase::default());
@@ -1667,24 +1675,9 @@ mod tests {
 
     #[tokio::test]
     async fn disconnecting_from_a_dead_server_takes_one_time_limit() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         for tab in 1..=3 {
-            let run = Request::Execute {
-                conn: cfg.id,
-                tab,
-                database: None,
-                sql: script(Dialect::MySql, "SELECT 1"),
-                max_rows: 10,
-                begin: false,
-                again: false,
-                not_on_new: None,
-                first: Arc::default(),
-                after: None,
-            };
-            worker.run(run).await;
+            worker.run(execute(cfg.id, tab, "SELECT 1", false)).await;
         }
         assert_eq!(*db.sessions.lock().unwrap(), 3);
         db.close_hangs.store(true, Ordering::SeqCst);
@@ -1755,20 +1748,8 @@ mod tests {
 
     #[tokio::test]
     async fn table_filter_that_starts_a_statement_is_not_sent() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
-        let select = |filter: &str| Request::SelectTable {
-            conn: cfg.id,
-            tab: 1,
-            database: "shop".into(),
-            table: "orders".into(),
-            filter: filter.into(),
-            order_by: String::new(),
-            limit: 10,
-            mode: ConnectionMode::Normal,
-        };
+        let (db, worker, cfg) = connected().await;
+        let select = |filter| select_table(cfg.id, filter, ConnectionMode::Normal);
         let resp = worker.run(select("1; DROP TABLE orders")).await;
         assert!(matches!(resp, Response::QueryDone { result: Err(_), .. }));
         assert!(db.executed.lock().unwrap().is_empty());
@@ -1787,16 +1768,7 @@ mod tests {
         let (worker, _, _) = worker(&db);
         let cfg = ConnectionConfig::new(DriverKind::Postgres);
         connect(&worker, &cfg).await;
-        let select = |filter: &str| Request::SelectTable {
-            conn: cfg.id,
-            tab: 1,
-            database: "shop".into(),
-            table: "orders".into(),
-            filter: filter.into(),
-            order_by: String::new(),
-            limit: 10,
-            mode: ConnectionMode::ReadOnly,
-        };
+        let select = |filter| select_table(cfg.id, filter, ConnectionMode::ReadOnly);
         // MySQL reads one long string here, PostgreSQL a DROP TABLE.
         let resp = worker.run(select(r"a = 'x\'; DROP TABLE t; --'")).await;
         assert!(matches!(resp, Response::QueryDone { result: Err(_), .. }));
@@ -1870,10 +1842,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tab_keeps_its_session_between_runs() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
         worker.run(execute(cfg.id, 1, "SELECT 2", false)).await;
         assert_eq!(*db.sessions.lock().unwrap(), 1);
@@ -1884,10 +1853,7 @@ mod tests {
 
     #[tokio::test]
     async fn begin_starts_a_transaction_before_the_sql() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         let resp = worker
             .run(execute(cfg.id, 1, "DELETE FROM t WHERE id = 1", true))
             .await;
@@ -1907,10 +1873,7 @@ mod tests {
 
     #[tokio::test]
     async fn commit_and_rollback_end_the_tab_transaction() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         worker
             .run(execute(cfg.id, 1, "DELETE FROM t WHERE id = 1", true))
             .await;
@@ -1960,10 +1923,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_a_session_rolls_back_and_frees_it() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
         worker.run(Request::CloseSession(1)).await;
         assert_eq!(executed(&db).last().unwrap(), "CLOSE");
@@ -1975,10 +1935,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_for_a_tab_closed_before_it_ran_opens_no_session() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         worker.run(Request::CloseSession(5)).await;
         let resp = worker
             .run(execute(cfg.id, 5, "UPDATE t SET a = 1 WHERE id = 1", true))
@@ -1997,10 +1954,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_and_endings_report_the_servers_transaction_state() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (_, worker, cfg) = connected().await;
         let resp = worker
             .run(execute(cfg.id, 1, "DELETE FROM t WHERE id = 1", true))
             .await;
@@ -2029,10 +1983,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_that_fails_to_open_leaves_no_transaction() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         *db.open_error.lock().unwrap() = Some(DbError::Query("Too many connections".into()));
         let resp = worker
             .run(execute(cfg.id, 1, "DELETE FROM t WHERE id = 1", true))
@@ -2050,10 +2001,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_idle_session_that_went_stale_is_reopened_quietly() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
         // The server dropped the idle connection (wait_timeout).
         *db.probe_error.lock().unwrap() = Some(DbError::Unreachable("gone".into()));
@@ -2122,10 +2070,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_query_runs_again_as_a_second_time_and_not_in_a_transaction() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
         for request in again(cfg.id, Some("closed")) {
             assert_eq!(outcome(worker.run(request).await), (None, false));
@@ -2174,10 +2119,7 @@ mod tests {
 
     #[tokio::test]
     async fn disconnecting_closes_the_sessions_of_that_connection() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
         worker.run(disconnect(cfg.id)).await;
         assert_eq!(executed(&db).last().unwrap(), "CLOSE");
@@ -2185,10 +2127,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lost_session_is_reported_and_replaced() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
         *db.session_error.lock().unwrap() = Some(DbError::Unreachable("gone".into()));
         let resp = worker.run(execute(cfg.id, 1, "SELECT 2", false)).await;
@@ -2385,23 +2324,24 @@ mod tests {
         }
     }
 
-    fn select_table(conn: ConnId) -> Request {
+    fn select_table(conn: ConnId, filter: &str, mode: ConnectionMode) -> Request {
         Request::SelectTable {
             conn,
             tab: 1,
             database: "shop".into(),
             table: "orders".into(),
-            filter: String::new(),
+            filter: filter.into(),
             order_by: String::new(),
             limit: 10,
-            mode: ConnectionMode::Normal,
+            mode,
         }
     }
 
     #[tokio::test]
     async fn rows_come_with_their_widest_values() {
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        for request in [execute(cfg.id, 1, "SELECT 1", false), select_table(cfg.id)] {
+        let table = select_table(cfg.id, "", ConnectionMode::Normal);
+        for request in [execute(cfg.id, 1, "SELECT 1", false), table] {
             let what = format!("{request:?}");
             // New rows for each: they would remember it.
             let mut db = FakeDatabase::default();
@@ -2421,7 +2361,7 @@ mod tests {
     #[tokio::test]
     async fn what_the_app_gets_is_freed_on_the_other_thread() {
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        let table = select_table(cfg.id);
+        let table = select_table(cfg.id, "", ConnectionMode::Normal);
         let names = Request::LoadSchema {
             conn: cfg.id,
             round: 1,
@@ -2444,10 +2384,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_run_comes_back_explained() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         let message = "You have an error in your SQL syntax near 'FORM t' at line 1";
         *db.session_error.lock().unwrap() = Some(DbError::Query(ServerError {
             code: Some("1064".into()),
@@ -2477,10 +2414,7 @@ mod tests {
     #[tokio::test]
     async fn a_disconnect_during_the_explaining_leaves_no_session_to_tell_of() {
         for reconnect in [false, true] {
-            let db = Arc::new(FakeDatabase::default());
-            let (worker, _, _) = worker(&db);
-            let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-            connect(&worker, &cfg).await;
+            let (db, worker, cfg) = connected().await;
             worker.run(execute(cfg.id, 1, "BEGIN", false)).await;
             *db.session_error.lock().unwrap() = Some(DbError::Query("no".into()));
             let long = "SELECT 1; ".repeat(100_000);
@@ -2965,10 +2899,7 @@ mod tests {
     #[tokio::test]
     async fn a_run_that_panics_gives_an_answer_and_loses_its_session() {
         for (in_run, probe) in [(true, false), (false, true), (true, true)] {
-            let db = Arc::new(FakeDatabase::default());
-            let (worker, _, _) = worker(&db);
-            let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-            connect(&worker, &cfg).await;
+            let (db, worker, cfg) = connected().await;
             worker.run(execute(cfg.id, 1, "BEGIN", false)).await;
             db.panics.store(in_run, Ordering::SeqCst);
             db.probe_panics.store(probe, Ordering::SeqCst);
@@ -3000,10 +2931,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_end_of_a_transaction_that_panics_gives_an_answer() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         worker.run(execute(cfg.id, 1, "BEGIN", false)).await;
         db.panics.store(true, Ordering::SeqCst);
         let end = Request::EndTransaction {
@@ -3031,27 +2959,14 @@ mod tests {
     /// Everything else that a window waits for.
     #[tokio::test]
     async fn a_question_that_panics_gives_an_answer() {
-        let db = Arc::new(FakeDatabase::default());
-        let (worker, _, _) = worker(&db);
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        connect(&worker, &cfg).await;
+        let (db, worker, cfg) = connected().await;
         db.panics.store(true, Ordering::SeqCst);
         let conn = cfg.id;
         let (tab, number, round) = (1, 1, 1);
         let names = || ("shop".to_string(), "orders".to_string());
         let key = RowKey(vec![("id".into(), "1".into())]);
 
-        let (database, table) = names();
-        let select = Request::SelectTable {
-            conn,
-            tab,
-            database,
-            table,
-            filter: String::new(),
-            order_by: String::new(),
-            limit: 10,
-            mode: ConnectionMode::Normal,
-        };
+        let select = select_table(conn, "", ConnectionMode::Normal);
         let answer = worker.run(select).await;
         assert!(
             matches!(&answer, Response::QueryDone { result: Err(e), .. } if e.said.message == WRONG),
