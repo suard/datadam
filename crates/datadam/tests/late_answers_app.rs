@@ -13,6 +13,7 @@ use datadam::worker::{EditError, Response, TabId};
 use datadam_core::domain::{
     ColumnInfo, ConnId, ConnectionConfig, DriverKind, IndexInfo, TableStructure,
 };
+use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase};
 use iced::Task;
@@ -584,6 +585,44 @@ async fn a_late_save_without_an_answer_of_the_server_is_not_certain() {
             assert_eq!(!said[0].contains("not known"), certain, "{said:?}");
             assert!(l.told(title(!certain)).is_empty(), "{:?}", l.told);
         }
+    }
+}
+
+/// The answer comes late, and is only that the connection is gone.
+#[tokio::test]
+async fn a_late_end_without_an_answer_of_the_server_is_not_a_failure() {
+    let update = "UPDATE a SET b = 1 WHERE c = 1";
+    for (auto, commits, title) in [
+        (true, false, "Maybe not done"),
+        // That one was in a transaction.
+        (false, false, "An earlier run failed"),
+        (false, true, "Maybe not committed"),
+    ] {
+        let (mut l, tab) = sql_tab(auto).await;
+        l.run(tab, update).await;
+        if commits {
+            l.answer_all().await;
+            l.send(Message::EndTransaction { tab, commit: true }).await;
+        }
+        let mut late = l.keep();
+        let Some(Message::Answered { response, .. }) = late.first_mut() else {
+            panic!("another answer");
+        };
+        match response {
+            Response::QueryDone { result, .. } => {
+                *result = Err(DbError::Unreachable("gone".into()));
+            }
+            Response::TransactionEnded { result, .. } => {
+                *result = Err(EditError::Unknown("gone".into()));
+            }
+            other => panic!("another answer: {other:?}"),
+        }
+        l.disconnect().await;
+        l.told.clear();
+        l.deliver(late).await;
+        assert_eq!(l.told.len(), 1, "{:?}", l.told);
+        assert!(l.told[0].starts_with(title), "{:?}", l.told);
+        assert_eq!(l.told[0].contains("was not committed"), !auto && !commits);
     }
 }
 
