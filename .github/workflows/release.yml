@@ -1,4 +1,4 @@
-# Makes a draft release from a tag. See "Releasing" in the README.
+# Makes a draft release from a tag. See "Releasing" in CONTRIBUTING.md.
 #
 # Two jobs, so that the build scripts of the app's dependencies never run where
 # the signing key or a token that can write is.

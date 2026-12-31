@@ -1,7 +1,7 @@
 #!/bin/sh
 # Adds Datadam to the application menu of the current user, or removes it again.
 # It does not build or install the program itself. See "Building and running" in
-# the README.
+# CONTRIBUTING.md.
 #
 #   ./install-linux.sh [path to datadam]
 #   ./install-linux.sh --uninstall

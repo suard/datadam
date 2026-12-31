@@ -1,6 +1,6 @@
 //! A SQL tab whose session the server ended while nobody used it: the whole
 //! app on a real MySQL or MariaDB server. Skipped without `DATADAM_TEST_PORT`;
-//! see the README.
+//! see CONTRIBUTING.md.
 
 mod window;
 
