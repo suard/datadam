@@ -53,6 +53,16 @@ pub async fn run(task: Task<Message>) -> Done {
     done
 }
 
+/// Has the app handle a message and all that follows from it, without a window.
+pub async fn settle(app: &mut App, message: Message) {
+    let mut tasks = vec![app.update(message)];
+    while let Some(task) = tasks.pop() {
+        for message in run(task).await.messages {
+            tasks.push(app.update(message));
+        }
+    }
+}
+
 /// Has the app run the SQL of a tab, until the worker has read it. The task is
 /// what follows: nothing goes to a server before that is run.
 pub fn run_sql(app: &mut App, tab: u64, script: bool) -> Task<Message> {
@@ -62,9 +72,13 @@ pub fn run_sql(app: &mut App, tab: u64, script: bool) -> Task<Message> {
 }
 
 /// The answers to what the app asked the worker, which it did not get yet.
-#[allow(clippy::disallowed_methods, reason = "a test waits for the worker")]
 pub fn answers(task: Task<Message>) -> Vec<Message> {
-    block_on(run(task)).messages
+    wait_for(run(task)).messages
+}
+
+#[allow(clippy::disallowed_methods, reason = "a test waits for the worker")]
+pub fn wait_for<T>(future: impl Future<Output = T>) -> T {
+    block_on(future)
 }
 
 /// A window that keeps the widget state (hover, focus) between events, as the
@@ -195,7 +209,7 @@ impl Window {
         self.tasks.push(self.app.update(message));
     }
 
-    fn operate(&mut self, operation: Box<dyn Operation>) {
+    pub fn operate(&mut self, operation: Box<dyn Operation>) {
         let mut ui = UserInterface::build(
             self.app.view(),
             self.size,
@@ -284,7 +298,7 @@ impl Window {
     }
 
     /// Unlike a [`iced_test::Simulator`], this keeps what was scrolled.
-    fn select(
+    pub fn select(
         &mut self,
         pick: impl FnMut(Candidate<'_>) -> Option<Rectangle> + Send,
     ) -> Vec<Rectangle> {
@@ -337,8 +351,57 @@ impl Window {
         self.send(iced_test::simulator::tap_key(key, None).collect());
     }
 
-    /// The window as it looks now, with `scale` pixels to a point.
+    /// The next frame. Widgets also see the mouse then, without it moving.
+    pub fn redraw(&mut self) {
+        let now = std::time::Instant::now();
+        self.send(vec![Event::Window(window::Event::RedrawRequested(now))]);
+    }
+
+    /// Writes what is in the window to the folder `DATADAM_PICTURES`, if any.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "writes pictures for a person to look at"
+    )]
+    pub fn picture(&mut self, name: &str) {
+        let Ok(dir) = std::env::var("DATADAM_PICTURES") else {
+            return;
+        };
+        // One frame for where the caret is.
+        self.pixels(&iced::Theme::Dark, 1.0);
+        for (theme, mode) in [(iced::Theme::Dark, "dark"), (iced::Theme::Light, "light")] {
+            let pixels = self.pixels(&theme, 2.0);
+            std::fs::write(format!("{dir}/{name}-{mode}.rgba"), pixels.raw()).unwrap();
+        }
+    }
+
+    /// The window as it looks now, with `scale` pixels to a point. What only
+    /// looks at the mouse while it is drawn does not see it.
     pub fn pixels(&mut self, theme: &iced::Theme, scale: f32) -> Pixels {
+        self.pixels_at(theme, scale, std::time::Instant::now())
+    }
+
+    /// The window as it looks in the frame at `now`.
+    pub fn pixels_at(
+        &mut self,
+        theme: &iced::Theme,
+        scale: f32,
+        now: std::time::Instant,
+    ) -> Pixels {
+        self.draw(theme, scale, now, mouse::Cursor::Unavailable)
+    }
+
+    /// The same as `pixels`, with the mouse where it is.
+    pub fn pixels_with_mouse(&mut self, theme: &iced::Theme) -> Pixels {
+        self.draw(theme, 1.0, std::time::Instant::now(), self.cursor)
+    }
+
+    fn draw(
+        &mut self,
+        theme: &iced::Theme,
+        scale: f32,
+        now: std::time::Instant,
+        cursor: mouse::Cursor,
+    ) -> Pixels {
         let mut ui = UserInterface::build(
             self.app.view(),
             self.size,
@@ -346,7 +409,7 @@ impl Window {
             &mut self.renderer,
         );
         // Lays out what floats on top, such as a tooltip.
-        let redraw = window::Event::RedrawRequested(std::time::Instant::now());
+        let redraw = window::Event::RedrawRequested(now);
         let _ = ui.update(
             &[Event::Window(redraw)],
             self.cursor,
@@ -356,12 +419,7 @@ impl Window {
         );
         let text_color = theme.palette().text;
         let style = iced::advanced::renderer::Style { text_color };
-        ui.draw(
-            &mut self.renderer,
-            theme,
-            &style,
-            mouse::Cursor::Unavailable,
-        );
+        ui.draw(&mut self.renderer, theme, &style, cursor);
         self.cache = ui.into_cache();
         let size = self.size * scale;
         let size = Size::new(size.width as u32, size.height as u32);

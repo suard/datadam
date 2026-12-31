@@ -4,7 +4,7 @@
 //! also keeps it in view when it is in a scrollable.
 
 use iced::advanced::widget::operation::scrollable::AbsoluteOffset;
-use iced::advanced::widget::operation::{Focusable, Scrollable, TextInput};
+use iced::advanced::widget::operation::{Focusable, Outcome, Scrollable, TextInput};
 use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget};
 use iced::advanced::{layout, mouse, overlay, renderer};
@@ -55,6 +55,10 @@ struct Keys<'a, Message> {
     starts_focused: bool,
     /// The focus went on somewhere else and comes back here: no ring now.
     ring_hidden: bool,
+    /// A menu entry: what a release of the mouse on it sends, wherever the
+    /// press was. The content sees neither: a pressed button would keep the
+    /// release from the entry the mouse was dragged to.
+    on_release: Option<Message>,
     /// Which question this is; for another one the focus starts again.
     question: u64,
 }
@@ -79,25 +83,34 @@ pub fn default_button<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
     message: Message,
 ) -> Element<'a, Message> {
-    entry(content, message, true, false)
+    Element::new(Keys {
+        starts_focused: true,
+        ..keys(content, button_role(message))
+    })
 }
 
-/// A menu entry: a [`button`] that can have the focus from the start. While a
-/// submenu is open (`in_submenu`) that one shows where the focus is.
+/// A menu entry: a [`button`] that can have the focus from the start, and that
+/// is chosen by releasing the mouse on it. While a submenu is open
+/// (`in_submenu`) that one shows where the focus is.
 pub fn entry<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
     message: Message,
     starts_focused: bool,
     in_submenu: bool,
 ) -> Element<'a, Message> {
-    let on_key = move |key| match key {
-        Named::Space | Named::Enter => Reaction::Send(message.clone()),
-        _ => Reaction::Pass,
-    };
     Element::new(Keys {
         starts_focused,
         ring_hidden: in_submenu,
-        ..keys(content, stop_role(true, on_key))
+        on_release: Some(message.clone()),
+        ..keys(content, button_role(message))
+    })
+}
+
+/// Space or Enter sends `message`.
+fn button_role<'a, Message: Clone + 'a>(message: Message) -> Role<'a, Message> {
+    stop_role(true, move |key| match key {
+        Named::Space | Named::Enter => Reaction::Send(message.clone()),
+        _ => Reaction::Pass,
     })
 }
 
@@ -182,6 +195,7 @@ fn keys<'a, Message>(
         role,
         starts_focused: false,
         ring_hidden: false,
+        on_release: None,
         question: 0,
     }
 }
@@ -276,6 +290,32 @@ impl Operation for Find {
 
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
         operate(self);
+    }
+}
+
+/// Finds which of the widgets with these ids has the focus.
+pub fn which_focused(ids: Vec<Id>) -> impl Operation<Option<usize>> {
+    WhichFocused { ids, found: None }
+}
+
+struct WhichFocused {
+    ids: Vec<Id>,
+    found: Option<usize>,
+}
+
+impl Operation<Option<usize>> for WhichFocused {
+    fn focusable(&mut self, id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+        if state.is_focused() {
+            self.found = self.ids.iter().position(|i| Some(i) == id);
+        }
+    }
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Option<usize>>)) {
+        operate(self);
+    }
+
+    fn finish(&self) -> Outcome<Option<usize>> {
+        Outcome::Some(self.found)
     }
 }
 
@@ -573,6 +613,28 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if let Some(message) = &self.on_release
+            && cursor.is_over(layout.bounds())
+        {
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                | Event::Touch(touch::Event::FingerPressed { .. }) => {
+                    let state = tree.state.downcast_mut::<State>();
+                    state.focused = true;
+                    state.ring = false;
+                    shell.capture_event();
+                    shell.request_redraw();
+                    return;
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | Event::Touch(touch::Event::FingerLifted { .. }) => {
+                    shell.publish(message.clone());
+                    shell.capture_event();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let was_captured = shell.is_event_captured();
         self.content.as_widget_mut().update(
             &mut tree.children[0],

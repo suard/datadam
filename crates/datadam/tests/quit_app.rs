@@ -13,6 +13,7 @@ use datadam_core::domain::export::{Block, Format, Options};
 use datadam_core::domain::{
     Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet, ServerInfo,
 };
+use datadam_core::error::DbError;
 use datadam_core::error::ExportError;
 use datadam_core::ports::Ports;
 use datadam_core::testing::{
@@ -61,7 +62,7 @@ fn setup() -> Setup {
     let mut db = FakeDatabase::default();
     db.result = two_rows();
     let settings = Arc::new(MemorySettings::default());
-    settings.saved.lock().unwrap().auto_update = true;
+    settings.saved.lock().unwrap().updates.auto_update = true;
     let mut app = app_with(Ports {
         releases: Arc::new(FakeReleases::default()),
         installer: installer.clone(),
@@ -442,6 +443,7 @@ impl Setup {
                 format: Format::Csv,
                 options: csv(),
                 path: path.map(Into::into),
+                line_break: true,
                 written: Arc::default(),
             })),
         }
@@ -677,7 +679,7 @@ async fn a_failed_copy_does_not_stop_quitting() {
         tab: s.tab,
         sql: script(Dialect::MySql, SELECT),
         copy: Some(1),
-        result: Err("gone".into()),
+        result: Err(DbError::Other("gone".into())),
         lost_session: false,
         in_transaction: None,
     };

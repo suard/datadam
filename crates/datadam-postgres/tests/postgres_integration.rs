@@ -16,14 +16,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use datadam_core::domain::Script;
+use datadam_core::domain::calls::known_functions;
 use datadam_core::domain::failure::Failure;
 use datadam_core::domain::sql;
 use datadam_core::domain::{
     Cell, ColumnOrigin, ConnectionConfig, ConnectionMode, Dialect, DriverKind, EditValue,
-    FirstRows, ForeignKey, ResultSet, RowEdit, RowKey, TableKind, off_ui,
+    FirstRows, ForeignKey, ResultSet, RowEdit, RowKey, ServerError, TableKind, off_ui,
 };
 use datadam_core::error::{DbError, ExportError};
-use datadam_core::ports::{Connector, Database, RowSink, Session};
+use datadam_core::ports::{
+    CHANGES_SOMETHING, Connector, Database, IN_TRANSACTION, RowSink, Session,
+};
 use datadam_postgres::PgConnector;
 
 fn config() -> Option<ConnectionConfig> {
@@ -193,6 +196,36 @@ async fn end_to_end() {
     assert_eq!(rs.affected_rows, 0, "a read affects nothing");
     assert!(matches!(&rs.rows.row(0).unwrap()[1], Cell::Text(s) if s == "Émile"));
     assert!(matches!(&rs.rows.row(1).unwrap()[2], Cell::Null));
+
+    // A comment ends with its own field.
+    for (filter, order_by) in [
+        ("id > 0 -- one", "id DESC"),
+        ("id > 0 --one", "id DESC -- two"),
+        ("id > 0 /* one */", "id DESC /* two */"),
+    ] {
+        let sql = conn.select_table_sql(S, "customer", filter, order_by, 2);
+        let rs = run(&conn, &sql, None).await.remove(0);
+        let name = |row| rs.rows.cell(row, 1).unwrap().to_clipboard();
+        assert_eq!(rs.rows.len(), 2, "{sql}");
+        assert_eq!([name(0), name(1)], ["Émile", "Grace"], "{sql}");
+    }
+    // A key with line breaks, as one line.
+    let broken = "one\r\ntwo\\n's";
+    let filter = Dialect::Postgres.key_filter(&key("v", broken));
+    assert!(!filter.contains(['\r', '\n']), "{filter}");
+    let quoted = Dialect::Postgres.literal(&EditValue::Text(broken.into()));
+    for conforming in ["off", "on"] {
+        let sql = format!(
+            "SET standard_conforming_strings = {conforming}; \
+             SELECT count(*) FROM (SELECT {quoted}::text AS v) x WHERE {filter}"
+        );
+        let rs = run(&conn, &sql, None).await.pop().unwrap();
+        assert_eq!(
+            rs.rows.cell(0, 0).unwrap().to_clipboard(),
+            "1",
+            "{conforming}: {filter}"
+        );
+    }
 
     // Binary column, chosen schema, truncation and multiple result sets.
     let sets = conn
@@ -2109,5 +2142,202 @@ async fn the_server_limits_the_rows() {
 
     let set = run("DELETE FROM t RETURNING id").await;
     assert_eq!((set.rows.len(), set.affected_rows), (3, 8));
+    session.close().await.unwrap();
+}
+
+struct All(usize);
+
+impl RowSink for All {
+    fn rows(&mut self, part: &ResultSet) -> Result<(), ExportError> {
+        self.0 += part.rows.len();
+        Ok(())
+    }
+}
+
+/// What core takes for built in has to be so on this server, and the server
+/// has to say that it changes nothing.
+#[tokio::test]
+async fn the_known_functions_are_built_in() {
+    let Some(cfg) = config() else {
+        return;
+    };
+    let conn = connect(&cfg).await;
+    // Part of the language, or volatile while they only read.
+    const LANGUAGE: &[&str] = &[
+        "cast",
+        "coalesce",
+        "current_schema",
+        "current_time",
+        "current_timestamp",
+        "greatest",
+        "grouping",
+        "json_array",
+        "json_arrayagg",
+        "json_exists",
+        "json_object",
+        "json_objectagg",
+        "json_query",
+        "json_table",
+        "json_value",
+        "least",
+        "localtime",
+        "localtimestamp",
+        "nullif",
+        "trim",
+        "xmlconcat",
+        "xmlelement",
+        "xmlforest",
+    ];
+    const READS: &[&str] = &[
+        "clock_timestamp",
+        "gen_random_uuid",
+        "pg_blocking_pids",
+        "pg_database_size",
+        "pg_indexes_size",
+        "pg_is_in_recovery",
+        "pg_partition_tree",
+        "pg_relation_size",
+        "pg_table_size",
+        "pg_tablespace_size",
+        "pg_total_relation_size",
+        "random",
+        "timeofday",
+    ];
+    let sql = "SELECT proname, bool_or(provolatile = 'v') FROM pg_catalog.pg_proc \
+               WHERE pronamespace = 'pg_catalog'::regnamespace GROUP BY 1";
+    let sets = conn.execute(sql, None, 100_000).await.unwrap();
+    let volatile: std::collections::HashMap<String, bool> = off_ui(|off| {
+        let rows = sets[0].rows.iter(off);
+        rows.map(|r| (r[0].to_clipboard(), r[1].to_clipboard() == "true"))
+            .collect()
+    });
+    let wrong: Vec<&str> = known_functions(DriverKind::Postgres)
+        .filter(|f| match volatile.get(*f) {
+            Some(volatile) => *volatile && !READS.contains(f),
+            None => !LANGUAGE.contains(f),
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A schema with 30 rows in `groot`, a function that writes, and a view and an
+/// operator that hide it.
+async fn with_functions(name: &str) -> Option<(Conn, Arc<dyn Session>)> {
+    let conn = schema(name).await?;
+    let session = conn.open_session().await.unwrap();
+    let sql = format!(
+        "SET search_path TO {name}; \
+         CREATE TABLE groot AS SELECT g AS id FROM generate_series(1, 30) g; \
+         CREATE TABLE log (id int); CREATE SEQUENCE s; \
+         CREATE FUNCTION schrijf(x int) RETURNS int LANGUAGE plpgsql AS \
+           $$ BEGIN INSERT INTO log VALUES (x); RETURN x; END $$; \
+         CREATE FUNCTION plus(x int, y text) RETURNS int LANGUAGE sql AS \
+           $$ SELECT schrijf(x) $$; \
+         CREATE OPERATOR +! (leftarg = int, rightarg = text, function = plus); \
+         CREATE VIEW schrijft AS SELECT schrijf(id) AS id FROM groot; \
+         CREATE VIEW telt AS SELECT nextval('s') AS id FROM groot"
+    );
+    session.execute(&sql, None, 1).await.expect("setup");
+    Some((conn, session))
+}
+
+async fn count_log(session: &Arc<dyn Session>) -> String {
+    let sets = session.execute("SELECT count(*) FROM log", None, 1).await;
+    shown(sets.unwrap()[0].rows.row(0).unwrap()).remove(0)
+}
+
+#[tokio::test]
+async fn an_unknown_function_runs_for_all_rows_once() {
+    let name = "dd_unknown";
+    let Some((conn, session)) = with_functions(name).await else {
+        return;
+    };
+    let sql = "SELECT schrijf(id) FROM groot ORDER BY id";
+    let sets = session.execute(sql, None, 3).await.unwrap();
+    assert_eq!((sets[0].rows.len(), sets[0].truncated), (3, true));
+    assert_eq!(count_log(&session).await, "30");
+    session.close().await.unwrap();
+    drop_schema(&conn, name).await;
+}
+
+/// A view and an operator hide the function, so only the server can refuse it.
+#[tokio::test]
+async fn a_second_run_can_not_change_anything() {
+    let name = "dd_again";
+    let Some((conn, session)) = with_functions(name).await else {
+        return;
+    };
+    let refused = async |sql: &str| {
+        let more = session.run_again(sql, None, 3).await.unwrap_err();
+        let all = session.read_all(sql, None, &mut All(0)).await.unwrap_err();
+        assert_eq!(more, all, "{sql}");
+        more.to_string()
+    };
+    for sql in [
+        "SELECT id FROM schrijft",
+        "SELECT id FROM telt",
+        "SELECT id +! 'x' FROM groot",
+    ] {
+        assert_eq!(refused(sql).await, CHANGES_SOMETHING, "{sql}");
+        assert!(!session.in_transaction().await.unwrap());
+    }
+    assert_eq!(count_log(&session).await, "0");
+    // The path of the user is still there, and the session can write.
+    let sql = "SELECT id FROM groot ORDER BY id";
+    let set = session.run_again(sql, None, 5).await.unwrap().remove(0);
+    assert_eq!((set.rows.len(), set.truncated), (5, true));
+    session.run_again("SELECT x", None, 5).await.unwrap_err();
+    let mut all = All(0);
+    session.read_all(sql, None, &mut all).await.unwrap();
+    assert_eq!(all.0, 30);
+    let write = "INSERT INTO log VALUES (1)";
+    session.execute(write, None, 1).await.unwrap();
+    assert_eq!(count_log(&session).await, "1");
+
+    // In a transaction it does not run, and that stays as it is.
+    session.begin().await.unwrap();
+    session.execute(write, None, 1).await.unwrap();
+    assert_eq!(refused(sql).await, IN_TRANSACTION);
+    session.commit().await.unwrap();
+    assert_eq!(count_log(&session).await, "2");
+    session.close().await.unwrap();
+    drop_schema(&conn, name).await;
+}
+
+/// A mistake that the server only finds while it runs is where the user wrote
+/// it, not where it is in what we sent.
+#[tokio::test]
+async fn an_error_does_not_show_the_limit() {
+    let Some(cfg) = config() else {
+        return;
+    };
+    let conn = connect(&cfg).await;
+    let session = conn.open_session().await.unwrap();
+    // The place only comes with a function that is written out in the query.
+    let setup = "CREATE FUNCTION pg_temp.deel(x int) RETURNS int LANGUAGE sql IMMUTABLE AS \
+                 $$ SELECT 1 / x $$";
+    session.execute(setup, None, 1).await.unwrap();
+    for sql in [
+        "SELECT 1; SELECT 'abc'::int",
+        "SELECT g / 0 FROM generate_series(1, 9) g",
+        "SELECT 1 + + == 2",
+        "SELECT 'x'::text::int",
+        "SELECT to_date('x', 'YYYY')",
+        "SELECT json_extract_path('{', 'a')",
+    ] {
+        let Err(DbError::Query(found)) = session.execute(sql, None, 3).await else {
+            panic!("no error: {sql}");
+        };
+        let last = sql.strip_prefix("SELECT 1; ").unwrap_or(sql);
+        let Err(DbError::Query(raw)) = session.read_all(last, None, &mut All(0)).await else {
+            panic!("no error: {last}");
+        };
+        let before = sql.len() - last.len();
+        let expect = ServerError {
+            at: raw.at.map(|at| at + before),
+            ..raw
+        };
+        assert_eq!(found, expect, "{sql}");
+    }
     session.close().await.unwrap();
 }

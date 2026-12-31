@@ -177,15 +177,7 @@ impl Database for PgDatabase {
         order_by: &str,
         limit: usize,
     ) -> String {
-        let mut sql = format!("SELECT * FROM {}", SQL.table_ref(database, table));
-        if !filter.trim().is_empty() {
-            sql.push_str(&format!(" WHERE {}", filter.trim()));
-        }
-        if !order_by.trim().is_empty() {
-            sql.push_str(&format!(" ORDER BY {}", order_by.trim()));
-        }
-        sql.push_str(&format!(" LIMIT {limit}"));
-        sql
+        SQL.select_table(database, table, filter, order_by, limit)
     }
 
     async fn fetch_row(
@@ -439,6 +431,16 @@ impl Session for PgSession {
         first: &FirstRows,
     ) -> Result<Vec<ResultSet>, DbError> {
         self.with_client(async |c| run_sql(c, sql, database, max_rows, first).await)
+            .await
+    }
+
+    async fn run_again(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        max_rows: usize,
+    ) -> Result<Vec<ResultSet>, DbError> {
+        self.with_client(async |c| run::run_again(c, sql, database, max_rows).await)
             .await
     }
 

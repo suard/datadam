@@ -4,17 +4,19 @@
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, column, container, mouse_area, row, scrollable, space, text, tooltip};
-use iced::{Element, Fill, Font, Length, font, mouse};
+use iced::{Alignment, Element, Fill, Font, Length, Padding, Size, font, mouse};
 
 use crate::app::{Action, GridScroll, Menu, Message, grid_body_id, grid_header_id};
 use crate::ui::anim::Motion;
+use crate::ui::frozen::frozen;
 use crate::ui::navigator::tip;
-use crate::ui::sort_icon::{self, busy_icon, sort_icon};
+use crate::ui::sort_icon::{busy_icon, sort_button};
 use crate::ui::style;
+use crate::ui::text_width::{text_width, width_within};
 use crate::worker::TabId;
 use datadam_core::domain::export::Block;
 use datadam_core::domain::fk::ColumnLink;
-use datadam_core::domain::{Cell, ResultSet, Sort};
+use datadam_core::domain::{Cell, ColumnMeta, ResultSet, Sort};
 
 pub(crate) const ROW_HEIGHT: f32 = 24.0;
 /// Room kept free for the vertical scrollbar.
@@ -25,12 +27,20 @@ const CHAR_WIDTH: f32 = 8.0;
 /// Every character of [`style::MONO`] is 0.6 of its size wide.
 const MONO_CHAR_WIDTH: f32 = 0.6 * TEXT_SIZE;
 const MIN_COL_WIDTH: f32 = 60.0;
-/// Between a column name and its sort icon.
-const SORT_ICON_GAP: f32 = 4.0;
+/// Left of a column name.
+const NAME_PADDING: f32 = 6.0;
+/// Between a column name and its sort button, which is a square.
+const SORT_BUTTON_GAP: f32 = 4.0;
 const MAX_COL_WIDTH: f32 = 360.0;
 /// Rows drawn above and below the visible area, so fast scrolling looks smooth.
 const OVERSCAN: usize = 10;
 const MAX_INLINE_CHARS: usize = 200;
+/// Left and right of what is in a cell.
+const CELL_PADDING: f32 = 6.0;
+/// Shows the row that a foreign key value refers to.
+const LINK: &str = "↗";
+/// Between a value and its [`LINK`].
+const LINK_GAP: f32 = 4.0;
 
 #[allow(clippy::too_many_arguments)]
 pub fn result_grid<'a>(
@@ -44,7 +54,7 @@ pub fn result_grid<'a>(
     selection: Option<Block>,
     links: &[Option<ColumnLink>],
     font: Font,
-    available: f32,
+    available: Size,
 ) -> Element<'a, Message> {
     if !rs.has_rows() {
         let mut msg = format!("{} row(s) affected", rs.affected_rows);
@@ -56,78 +66,94 @@ pub fn result_grid<'a>(
 
     let widths = column_widths(rs, font);
     // Header and stripes reach the right edge, even when the columns don't.
-    let total_width = (NUMBER_WIDTH + widths.iter().sum::<f32>()).max(available - SCROLLBAR_ROOM);
+    // The last column can be scrolled clear of the vertical scrollbar.
+    let cells_width = (widths.iter().sum::<f32>() + SCROLLBAR_ROOM)
+        .max(available.width - SCROLLBAR_ROOM - NUMBER_WIDTH);
+    let sides: Vec<Alignment> = rs.columns.iter().map(side).collect();
 
-    let header = row(std::iter::once(grid_cell(
-        text("#").size(TEXT_SIZE).style(style::weak_text).into(),
-        NUMBER_WIDTH,
-    ))
-    .chain(
-        rs.columns
-            .iter()
-            .zip(&widths)
-            .enumerate()
-            .map(|(i, (col, &w))| {
-                let dir = sort.filter(|s| s.column == i).map(|s| s.descending);
-                let next = match dir {
-                    None => "ascending",
-                    Some(false) => "descending",
-                    Some(true) => "off",
-                };
-                let label = row![
-                    // A long name ends before the icon.
-                    container(
-                        text(&col.name)
-                            .size(TEXT_SIZE)
-                            .font(style::BOLD)
-                            .wrapping(Wrapping::None),
-                    )
-                    .width(Fill)
-                    .clip(true),
-                    match sorting.filter(|_| dir.is_some()) {
-                        Some(motion) => busy_icon(motion),
-                        None => sort_icon(dir),
-                    },
-                ]
-                .spacing(SORT_ICON_GAP);
-                tooltip(
-                    mouse_area(grid_cell(label.into(), w))
-                        .on_press(Message::SortColumn(tab, i))
-                        .interaction(mouse::Interaction::Pointer),
-                    tip(format!(
-                        "{}\n{}\nClick to sort {next}",
-                        col.name, col.type_name
-                    )),
-                    tooltip::Position::Bottom,
+    // The monospaced font comes without a bold one.
+    let name_font = if font == style::MONO {
+        font
+    } else {
+        style::BOLD
+    };
+    let sign = text("#").size(TEXT_SIZE).font(font).style(style::weak_text);
+    let sign = container(grid_cell(sign.into(), NUMBER_WIDTH, Alignment::Center))
+        .style(style::grid_header);
+    let header = row(rs
+        .columns
+        .iter()
+        .zip(&widths)
+        .enumerate()
+        .map(|(i, (col, &w))| {
+            let dir = sort.filter(|s| s.column == i).map(|s| s.descending);
+            let next = match dir {
+                None => "ascending",
+                Some(false) => "descending",
+                Some(true) => "off",
+            };
+            let label = row![
+                // A long name ends before the button.
+                container(
+                    text(&col.name)
+                        .size(TEXT_SIZE)
+                        .font(name_font)
+                        .wrapping(Wrapping::None),
                 )
-                .into()
-            }),
-    ));
-    let header = scrollable(
-        container(header)
-            .style(style::grid_header)
-            .width(total_width),
-    )
-    .id(grid_header_id(tab))
-    .direction(Direction::Horizontal(Scrollbar::hidden()))
-    .on_scroll(move |viewport| Message::GridHeaderScrolled(tab, viewport.absolute_offset().x))
-    .width(Fill);
+                .width(Fill)
+                .align_x(sides[i])
+                .clip(true),
+                match sorting.filter(|_| dir.is_some()) {
+                    Some(motion) => busy_icon(ROW_HEIGHT, motion),
+                    None => sort_button(dir, ROW_HEIGHT, Message::SortColumn(tab, i)),
+                },
+            ]
+            .spacing(SORT_BUTTON_GAP)
+            .align_y(Alignment::Center);
+            let cell = container(label)
+                .width(w)
+                .height(ROW_HEIGHT)
+                .padding(Padding::ZERO.left(NAME_PADDING))
+                .clip(true);
+            tooltip(
+                mouse_area(cell)
+                    .on_press(Message::SortColumn(tab, i))
+                    .interaction(mouse::Interaction::Pointer),
+                tip(format!(
+                    "{}\n{}\nClick to sort {next}",
+                    col.name, col.type_name
+                )),
+                tooltip::Position::Bottom,
+            )
+            .into()
+        }));
+    let header = container(header)
+        .style(style::grid_header)
+        .width(cells_width);
+    let header = scrollable(frozen(sign, header))
+        .id(grid_header_id(tab))
+        .direction(Direction::Horizontal(Scrollbar::hidden()))
+        .on_scroll(move |viewport| Message::GridHeaderScrolled(tab, viewport.absolute_offset().x))
+        .width(Fill);
 
     // Virtual scrolling: spacers stand in for the rows outside the viewport.
     let total = rs.rows.len();
-    let viewport = if scroll.height > 0.0 {
-        scroll.height
-    } else {
-        1000.0
-    };
-    let first = ((scroll.y / ROW_HEIGHT) as usize)
+    let viewport = (available.height - ROW_HEIGHT).max(0.0);
+    // As the scrollable does: it does not tell a new place when all rows fit,
+    // after the window got larger or rows were deleted.
+    let y = scroll
+        .y
+        .min((total as f32 * ROW_HEIGHT - viewport).max(0.0));
+    let first = ((y / ROW_HEIGHT) as usize)
         .saturating_sub(OVERSCAN)
         .min(total);
     let last = (first + (viewport / ROW_HEIGHT) as usize + 2 * OVERSCAN).min(total);
 
-    let mut body = Column::new()
-        .width(total_width)
-        .push(space().height(first as f32 * ROW_HEIGHT));
+    let above = first as f32 * ROW_HEIGHT;
+    let mut numbers = Column::new()
+        .width(NUMBER_WIDTH)
+        .push(space().height(above));
+    let mut body = Column::new().width(cells_width).push(space().height(above));
     let shown = (first..last).filter_map(|idx| Some((idx, rs.rows.row(idx)?)));
     for (idx, cells) in shown {
         let number = mouse_area(grid_cell(
@@ -137,27 +163,34 @@ pub fn result_grid<'a>(
                 .style(style::weak_text)
                 .into(),
             NUMBER_WIDTH,
+            Alignment::Center,
         ))
         .on_press(Message::RowPress { tab, row: idx })
         .interaction(mouse::Interaction::Pointer);
-        let line =
-            row(
-                std::iter::once(number.into()).chain(cells.iter().zip(&widths).enumerate().map(
-                    |(col, (cell, &w))| {
-                        let selected = selection.as_ref().is_some_and(|b| b.contains(idx, col));
-                        let linked = links.get(col).is_some_and(Option::is_some);
-                        cell_view(tab, idx, col, cell, w, font, editable, selected, linked)
-                    },
-                )),
-            );
-        let line = container(line).width(total_width);
-        body = body.push(if idx % 2 == 1 {
-            line.style(style::stripe)
+        let line = row(cells
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(col, (cell, &w))| {
+                let selected = selection.as_ref().is_some_and(|b| b.contains(idx, col));
+                let linked = links.get(col).is_some_and(Option::is_some);
+                cell_view(
+                    tab, idx, col, cell, w, sides[col], font, editable, selected, linked,
+                )
+            }));
+        let number = container(number);
+        let line = container(line).width(cells_width);
+        let (number, line) = if idx % 2 == 1 {
+            (number.style(style::stripe), line.style(style::stripe))
         } else {
-            line
-        });
+            (number, line)
+        };
+        numbers = numbers.push(number);
+        body = body.push(line);
     }
-    body = body.push(space().height((total - last) as f32 * ROW_HEIGHT));
+    let below = (total - last) as f32 * ROW_HEIGHT;
+    let numbers = container(numbers.push(space().height(below))).style(style::grid_numbers);
+    let body = frozen(numbers, body.push(space().height(below)));
 
     let body = scrollable(body)
         .id(grid_body_id(tab))
@@ -172,11 +205,22 @@ pub fn result_grid<'a>(
     column![header, body].into()
 }
 
-fn grid_cell(content: Element<'_, Message>, width: f32) -> Element<'_, Message> {
+/// Numbers at the right, so that their digits line up; the rest at the left.
+fn side(column: &ColumnMeta) -> Alignment {
+    if column.is_numeric() {
+        Alignment::End
+    } else {
+        Alignment::Start
+    }
+}
+
+/// Content that does not fit starts at the left on every `side`.
+fn grid_cell(content: Element<'_, Message>, width: f32, side: Alignment) -> Element<'_, Message> {
     container(content)
+        .align_x(side)
         .width(Length::Fixed(width))
         .height(ROW_HEIGHT)
-        .padding([3, 6])
+        .padding([3.0, CELL_PADDING])
         .clip(true)
         .into()
 }
@@ -233,6 +277,7 @@ fn cell_view(
     col: usize,
     cell: &Cell,
     width: f32,
+    side: Alignment,
     font: Font,
     editable: bool,
     selected: bool,
@@ -243,25 +288,25 @@ fn cell_view(
         None => (line.to_string(), false),
     };
     let (content, cut) = cell_text(cell, TEXT_SIZE, font, shorten);
-    let long = match cell {
-        Cell::Text(s) => cut || s.chars().count() > 40,
+    let linked = linked && matches!(cell, Cell::Text(_));
+    let hidden = match cell {
+        Cell::Text(s) => cut || !fits(s, width, font, linked),
         Cell::Null | Cell::Binary { .. } => cut,
     };
-    let hover = long.then(|| hover_text(cell));
-    // A foreign key value gets a ↗ that shows the row it refers to.
-    let content = if linked && matches!(cell, Cell::Text(_)) {
+    let hover = hidden.then(|| hover_text(cell));
+    let content = if linked {
         row![
-            container(content).width(Fill).clip(true),
-            mouse_area(text("↗").size(TEXT_SIZE).style(style::accent_text))
+            container(content).width(Fill).align_x(side).clip(true),
+            mouse_area(text(LINK).size(TEXT_SIZE).style(style::accent_text))
                 .on_press(Message::PeekCell { tab, row, col })
                 .interaction(mouse::Interaction::Pointer),
         ]
-        .spacing(4)
+        .spacing(LINK_GAP)
         .into()
     } else {
         content
     };
-    let content = grid_cell(content, width);
+    let content = grid_cell(content, width, side);
     let content: Element<'_, Message> = if selected {
         container(content).style(style::selected_cell).into()
     } else {
@@ -280,7 +325,16 @@ fn cell_view(
     }
 }
 
-/// Column widths estimated from the header and the first rows, which are in
+/// Whether all of a value on one line can be seen in a cell of this width.
+fn fits(value: &str, width: f32, font: Font, linked: bool) -> bool {
+    let mut room = width - 2.0 * CELL_PADDING;
+    if linked {
+        room -= LINK_GAP + text_width(LINK, TEXT_SIZE, style::SANS);
+    }
+    width_within(value, room, TEXT_SIZE, font) <= room
+}
+
+/// Column widths estimated from the header and the first rows, for a grid in
 /// `font`.
 pub(crate) fn column_widths(rs: &ResultSet, font: Font) -> Vec<f32> {
     let char_width = if font == style::MONO {
@@ -293,9 +347,9 @@ pub(crate) fn column_widths(rs: &ResultSet, font: Font) -> Vec<f32> {
         .enumerate()
         .map(|(i, col)| {
             let widest = rs.rows.widest().get(i).copied().unwrap_or(0);
-            let name = col.name.chars().count() as f32 * CHAR_WIDTH;
-            let widest = (widest as f32 * char_width).max(name);
-            (widest + 14.0 + SORT_ICON_GAP + sort_icon::WIDTH).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
+            let widest = widest.max(col.name.chars().count()) as f32 * char_width;
+            (widest + 2.0 + NAME_PADDING + SORT_BUTTON_GAP + ROW_HEIGHT)
+                .clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
         })
         .collect()
 }

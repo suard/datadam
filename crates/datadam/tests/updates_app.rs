@@ -12,7 +12,7 @@ use datadam::worker::{Response, before_start};
 use datadam_core::domain::export::{Block, Format, Options};
 use datadam_core::domain::{
     Blocked, ColumnMeta, ConnectionConfig, Dialect, DriverKind, Progress, Release, ResultSet,
-    ServerInfo, Settings, Version,
+    ServerInfo, UpdateSettings, Version,
 };
 use datadam_core::error::{ExportError, UpdateError};
 use datadam_core::ports::{Installer, Ports, ReleaseSource};
@@ -58,12 +58,12 @@ struct Setup {
 
 /// An app that can update, with `release()` published. Without animations: a
 /// menu that is still moving in would miss a click.
-fn setup_with(settings: Settings, blocked: Option<Blocked>) -> Setup {
+fn setup_with(settings: UpdateSettings, blocked: Option<Blocked>) -> Setup {
     let releases = Arc::new(FakeReleases::offering(release()));
     let installer = Arc::new(FakeInstaller::default());
     *installer.blocked.lock().unwrap() = blocked;
     let store = Arc::new(MemorySettings::default());
-    *store.saved.lock().unwrap() = settings;
+    store.saved.lock().unwrap().updates = settings;
     let exports = Arc::new(MemoryExports::default());
     let ports = Ports {
         exports: exports.clone(),
@@ -85,13 +85,13 @@ fn setup_with(settings: Settings, blocked: Option<Blocked>) -> Setup {
 }
 
 fn setup() -> Setup {
-    setup_with(Settings::default(), None)
+    setup_with(UpdateSettings::default(), None)
 }
 
-fn auto() -> Settings {
-    Settings {
+fn auto() -> UpdateSettings {
+    UpdateSettings {
         auto_update: true,
-        ..Settings::default()
+        ..UpdateSettings::default()
     }
 }
 
@@ -177,7 +177,7 @@ fn assert_strip(app: &App, text: &str, buttons: &[&str]) {
 }
 
 /// The user asked for a check, and 99.0.0 was found.
-fn available_with(settings: Settings, blocked: Option<Blocked>) -> Setup {
+fn available_with(settings: UpdateSettings, blocked: Option<Blocked>) -> Setup {
     let mut s = setup_with(settings, blocked);
     let _ = update(&mut s.app, UpdateMessage::CheckNow);
     let _ = answer(&mut s.app, Response::UpdateChecked(Ok(release())));
@@ -185,7 +185,7 @@ fn available_with(settings: Settings, blocked: Option<Blocked>) -> Setup {
 }
 
 fn available() -> Setup {
-    available_with(Settings::default(), None)
+    available_with(UpdateSettings::default(), None)
 }
 
 fn preparing() -> Setup {
@@ -314,7 +314,7 @@ fn an_available_version_is_offered() {
 
 #[test]
 fn a_translocated_copy_says_where_to_move_it() {
-    let s = available_with(Settings::default(), Some(Blocked::Translocated));
+    let s = available_with(UpdateSettings::default(), Some(Blocked::Translocated));
     assert_strip(
         &s.app,
         "Datadam 99.0.0 is available. Move Datadam to your Applications folder with Finder and \
@@ -326,7 +326,7 @@ fn a_translocated_copy_says_where_to_move_it() {
 #[test]
 fn a_copy_that_may_not_be_changed_gives_the_link() {
     let blocked = Blocked::NotWritable("/Applications".into());
-    let s = available_with(Settings::default(), Some(blocked));
+    let s = available_with(UpdateSettings::default(), Some(blocked));
     assert_strip(
         &s.app,
         "Datadam 99.0.0 is available, but you may not change /Applications. Download it from the \
@@ -436,7 +436,10 @@ fn every_failure_has_its_reason_and_its_details_are_in_the_log() {
 #[test]
 fn a_long_text_leaves_room_for_its_buttons() {
     let folder = "/Users/someone/Applications/Database tools".into();
-    let s = available_with(Settings::default(), Some(Blocked::NotWritable(folder)));
+    let s = available_with(
+        UpdateSettings::default(),
+        Some(Blocked::NotWritable(folder)),
+    );
     let settings = datadam::ui::style::settings();
     let mut ui = iced_test::Simulator::with_size(settings, (800.0, 500.0), s.app.view());
     for label in ["What's new", "Copy link", "Later"] {
@@ -568,6 +571,8 @@ fn help(app: &mut App) {
         opened: std::time::Instant::now(),
         focus: false,
         submenu: None,
+        over: None,
+        resting: None,
     });
 }
 
@@ -644,11 +649,11 @@ async fn the_help_menu_changes_the_settings() {
     help(&mut s.app);
     press(&mut s.app, "Update automatically").await;
     assert!(s.app.menu.is_none());
-    assert_eq!(*s.settings.saved.lock().unwrap(), auto());
+    assert_eq!(s.settings.saved.lock().unwrap().updates, auto());
     help(&mut s.app);
     assert!(is_checked(&s.app, "Update automatically"));
     press(&mut s.app, "Check automatically").await;
-    let saved = s.settings.saved.lock().unwrap().clone();
+    let saved = s.settings.saved.lock().unwrap().updates.clone();
     assert!(!saved.check_updates && saved.auto_update);
     help(&mut s.app);
     assert!(!is_checked(&s.app, "Check automatically"));
@@ -661,7 +666,7 @@ fn a_blocked_copy_says_why_in_the_help_menu() {
         (Blocked::Platform, "Updates: not on this system"),
         (Blocked::NotBundled, "Updates: only in Datadam.app"),
     ] {
-        let mut s = setup_with(Settings::default(), Some(blocked));
+        let mut s = setup_with(UpdateSettings::default(), Some(blocked));
         help(&mut s.app);
         for label in [CHECK, "Check automatically", "Update automatically", reason] {
             assert!(greyed_out(&s.app, label), "{label} works");
@@ -671,7 +676,7 @@ fn a_blocked_copy_says_why_in_the_help_menu() {
         assert_eq!(height(reason), height(CHECK), "{reason} fits on a line");
     }
     for blocked in [Blocked::Translocated, Blocked::NotWritable("/x".into())] {
-        let mut s = setup_with(Settings::default(), Some(blocked));
+        let mut s = setup_with(UpdateSettings::default(), Some(blocked));
         help(&mut s.app);
         assert!(!greyed_out(&s.app, CHECK));
     }
@@ -770,7 +775,7 @@ async fn an_open_datadam_checks_again_after_a_day() {
 #[tokio::test]
 async fn with_checking_off_nothing_is_sent_until_it_is_turned_on() {
     let mut s = setup_with(
-        Settings {
+        UpdateSettings {
             check_updates: false,
             ..auto()
         },
@@ -781,7 +786,7 @@ async fn with_checking_off_nothing_is_sent_until_it_is_turned_on() {
     assert_eq!(checks(&s), 0);
     send(&mut s, UpdateMessage::SetCheck(true)).await;
     assert_eq!(checks(&s), 1, "at once");
-    assert!(s.settings.saved.lock().unwrap().check_updates);
+    assert!(s.settings.saved.lock().unwrap().updates.check_updates);
     send(&mut s, UpdateMessage::SetCheck(false)).await;
     send(&mut s, UpdateMessage::SetCheck(true)).await;
     assert_eq!(checks(&s), 1, "there was an answer today");
@@ -802,7 +807,7 @@ async fn no_check_overtakes_the_clean_up_at_the_start() {
 #[test]
 fn a_timer_runs_only_while_datadam_checks_by_itself() {
     let timers = |app: &App| iced::advanced::subscription::into_recipes(app.subscription()).len();
-    let off = Settings {
+    let off = UpdateSettings {
         check_updates: false,
         ..auto()
     };
@@ -1195,7 +1200,7 @@ async fn a_restart_waits_for_a_save() {
     assert!(click(&s.app, "Restart now").is_empty());
     assert!(settle(&mut s.app, save).await);
     assert_eq!(calls(&s), [InstallerCall::Relaunch]);
-    assert!(!s.settings.saved.lock().unwrap().check_updates);
+    assert!(!s.settings.saved.lock().unwrap().updates.check_updates);
 }
 
 /// The user chose a file for a result.
@@ -1339,6 +1344,7 @@ async fn an_export_of_all_rows_that_was_stopped_stays_stopped() {
                 dialect: Dialect::MySql,
             },
             path: Some("t.csv".into()),
+            line_break: true,
             written: Default::default(),
         })),
     });

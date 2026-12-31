@@ -773,3 +773,76 @@ fn names_without_a_database_are_in_the_chosen_or_the_current_one() {
         assert_eq!(public.as_deref(), Some("public"));
     }
 }
+
+fn in_clause(dialect: Dialect, clause: TableClause, marked: &str) -> Completion {
+    ask_in_clause(dialect, clause, marked, Asked::Now).unwrap_or_default()
+}
+
+fn ask_in_clause(
+    dialect: Dialect,
+    clause: TableClause,
+    marked: &str,
+    asked: Asked,
+) -> Option<Completion> {
+    let caret = marked.find('|').expect("a | for the caret");
+    let text = marked.replacen('|', "", 1);
+    let schemas = shop();
+    let schemas = &schemas;
+    let names = Names {
+        databases: &[],
+        default: Some("shop"),
+        schema: &|name| schemas.get(name),
+        used: &|_| 0,
+    };
+    let table = ("shop", "orders");
+    complete_clause(dialect, table, clause, &text, caret, &names, asked)
+}
+
+#[test]
+fn a_clause_on_its_own_knows_its_table() {
+    for dialect in [Dialect::MySql, Dialect::Postgres] {
+        let found = in_clause(dialect, TableClause::Where, "é = 1 AND sta| = 2");
+        assert_eq!(found.items[0].insert, "status", "{dialect:?}");
+        assert_eq!((found.word, found.typed.as_str()), (11..14, "sta"));
+        let found = in_clause(dialect, TableClause::OrderBy, "|");
+        let has = |name| found.items.iter().any(|s| s.insert == name);
+        assert!(has("total") && has("customer_id"));
+        assert!(!has("email"), "of another table");
+        // Quoted where the dialect needs it.
+        assert!(has(&dialect.quote_ident("order")));
+    }
+}
+
+#[test]
+fn asking_in_a_clause_counts_for_the_word_in_that_clause() {
+    let of = |asked| ask_in_clause(Dialect::MySql, TableClause::Where, "id = 1 |", asked);
+    let opens = |asked| of(asked).is_some_and(|found| found.opens);
+    assert!(opens(Asked::Now) && opens(Asked::ForWordAt(7)));
+    assert!(!opens(Asked::No) && !opens(Asked::ForWordAt(0)));
+}
+
+#[test]
+fn a_clause_on_its_own_gets_no_other_clauses() {
+    for dialect in [Dialect::MySql, Dialect::Postgres] {
+        let words = |clause, marked| -> Vec<String> {
+            let items = in_clause(dialect, clause, marked).items;
+            items.into_iter().map(|s| s.insert).collect()
+        };
+        let has = |found: &[String], word: &str| found.iter().any(|f| f == word);
+        let after = words(TableClause::Where, "id = 1 |");
+        assert!(has(&after, "AND") && has(&after, "OR"));
+        let order = words(TableClause::OrderBy, "id |");
+        assert!(has(&order, "DESC") && has(&order, "ASC"));
+        for word in super::words::OTHER_CLAUSES {
+            assert!(!has(&after, word) && !has(&order, word), "{word}");
+        }
+        // A query in it can have them.
+        let inner = words(
+            TableClause::Where,
+            "id IN (SELECT id FROM log WHERE at = 1 |)",
+        );
+        assert!(has(&inner, "LIMIT"), "{inner:?}");
+        let tables = words(TableClause::Where, "id IN (SELECT id FROM |)");
+        assert!(has(&tables, "customers"));
+    }
+}

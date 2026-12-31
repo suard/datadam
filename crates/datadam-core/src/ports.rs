@@ -9,9 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::domain::{
-    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, FirstRows, ForeignKey, PeekRow, Progress,
-    ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings, TableColumn,
-    TableInfo, TableProps, TableRelations, TableStructure, Version,
+    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, FirstRows, ForeignKey, FoundSettings,
+    PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings,
+    TableColumn, TableInfo, TableProps, TableRelations, TableStructure, Version,
 };
 use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
 
@@ -121,6 +121,13 @@ pub trait RowSink: Send {
 /// Rows in one part for a [`RowSink`].
 pub const PART: usize = 1_000;
 
+/// Why [`Session::run_again`] did not give rows.
+pub const CHANGES_SOMETHING: &str = "This query changes something, perhaps in a view or a function, \
+                                     so it does not run a second time.";
+/// Why [`Session::run_again`] did not start.
+pub const IN_TRANSACTION: &str =
+    "A transaction is open, so the query did not run again. Commit or roll back first.";
+
 /// One connection of its own that stays open between runs, so session
 /// settings and a transaction carry over from one run to the next. The other
 /// [`Database`] calls borrow any connection and keep nothing.
@@ -148,8 +155,21 @@ pub trait Session: Send + Sync {
             .await
     }
 
-    /// Runs one query and gives all its rows to `sink`, with whole values. An
-    /// error of the sink ends it.
+    /// Runs one query again, for more of its rows than [`Self::run`] gave. It
+    /// must not do anything a second time, also when that does not show in its
+    /// text (a view can call a function that writes). So it has a read-only
+    /// transaction of its own, in which the server refuses that: the error is
+    /// then [`crate::error::OnlyOnce`]. It leaves the session as it was. In a
+    /// transaction that is open already it does not run: [`IN_TRANSACTION`].
+    async fn run_again(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        max_rows: usize,
+    ) -> Result<Vec<ResultSet>, DbError>;
+
+    /// As [`Self::run_again`], but gives all rows to `sink`, with whole values.
+    /// An error of the sink ends it.
     async fn read_all(
         &self,
         sql: &str,
@@ -260,10 +280,12 @@ pub trait ExportFile: Send {
 /// Where the user's settings live. Calls may block, so the app saves off the UI
 /// thread and loads before the window opens.
 pub trait SettingsStore: Send + Sync {
-    /// The saved settings; the defaults when there are none or they can't be
+    /// The saved settings, with the default for what is not there or can't be
     /// read.
-    fn load(&self) -> Settings;
-    fn save(&self, settings: &Settings) -> Result<(), ConfigError>;
+    fn load(&self) -> FoundSettings;
+    /// Settings that could not be read are not lost: the answer is where they
+    /// are now.
+    fn save(&self, settings: &Settings) -> Result<Option<String>, ConfigError>;
 }
 
 /// The adapters the app runs with.

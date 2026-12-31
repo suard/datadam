@@ -212,7 +212,7 @@ async fn sorting_clears_the_selection_when_it_is_done() {
     let done = desk.answer(done).await;
     assert!(desk.query().selection.is_none());
     assert!(desk.app.menu.is_none(), "it was for a row that moved");
-    assert_eq!(done.operations, 2, "the header and the rows");
+    assert_eq!(done.operations, 1, "the rows; the columns stay in view");
 }
 
 #[tokio::test]

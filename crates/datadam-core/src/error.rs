@@ -6,6 +6,7 @@ use thiserror::Error;
 
 use crate::domain::failure::ServerError;
 use crate::domain::update::Version;
+use crate::ports::CHANGES_SOMETHING;
 
 /// A failure of the [`crate::ports::Database`] or
 /// [`crate::ports::Connector`] port.
@@ -23,11 +24,34 @@ pub enum DbError {
     /// The server stopped a statement at its time limit.
     #[error("{0}")]
     TimedOut(String),
+    /// A query that has to run again never may.
+    #[error("{0}")]
+    OnlyOnce(OnlyOnce),
     /// What a statement expected is not there (e.g. a row that was deleted).
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
     Other(String),
+}
+
+impl From<DbError> for ServerError {
+    /// With all that the server said, when it was the server.
+    fn from(e: DbError) -> Self {
+        match e {
+            DbError::Query(e) => e,
+            e => e.to_string().into(),
+        }
+    }
+}
+
+/// Why a query can't run again for more of its rows, however often it is tried.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum OnlyOnce {
+    #[error("{}", CHANGES_SOMETHING)]
+    ChangesSomething,
+    /// The session that it ran on is gone. The text says what that means.
+    #[error("{0}")]
+    SessionClosed(String),
 }
 
 /// A failure of the [`crate::ports::SecretStore`] port.

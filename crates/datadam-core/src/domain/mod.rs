@@ -2,6 +2,7 @@
 //! world (no UI, no database driver, no keychain, no file system).
 
 mod bin;
+pub mod calls;
 pub mod connection;
 pub mod dialect;
 pub mod edit;
@@ -9,12 +10,14 @@ mod escape;
 pub mod export;
 pub mod failure;
 pub mod fk;
+pub mod limit;
 pub mod model;
 pub mod relations;
 mod reserved;
 mod rows;
 pub mod schema;
 mod script;
+pub mod settings;
 pub mod sql;
 pub mod update;
 
@@ -29,4 +32,5 @@ pub use rows::{OffUi, Rows, Sort, off_ui};
 pub use schema::{Schema, SchemaTable, TableColumn};
 pub use script::Script;
 pub(crate) use script::StatementFacts;
-pub use update::{Blocked, InvalidVersion, Progress, Release, Settings, Version};
+pub use settings::{FoundSettings, Settings, SettingsProblem, ThemeChoice, ViewSettings};
+pub use update::{Blocked, InvalidVersion, Progress, Release, UpdateSettings, Version};

@@ -515,7 +515,7 @@ fn keys_wait_for_a_large_paste() {
         ] {
             act(&mut window, tab, action);
         }
-        window.tell(Message::Completion(tab, CompletionMessage::Ask));
+        window.tell(Message::Completion(tab.into(), CompletionMessage::Ask));
         assert!(window.app.completion.is_none());
         window.tell(Message::UndoEdit { tab, redo: false });
         window.tell(Message::UndoEdit { tab, redo: true });

@@ -1,7 +1,9 @@
 //! The view: layout, menu bar, popup menus and the connection dialog.
 
 pub mod anim;
+pub mod below;
 pub mod caret_popup;
+pub mod clause_input;
 pub mod completion;
 pub mod connection_dialog;
 pub mod date_picker;
@@ -12,6 +14,7 @@ pub mod fk_peek;
 pub mod focus;
 pub mod footer;
 pub mod format;
+pub mod frozen;
 pub mod highlight;
 pub mod navigator;
 pub mod pane_click;
@@ -24,6 +27,7 @@ pub mod row_graph;
 pub mod scroll_at;
 pub mod sort_icon;
 pub mod style;
+pub mod tab_strip;
 pub mod tabs;
 pub mod text_width;
 pub mod updates;
@@ -60,7 +64,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
             MainPane::Log => log_pane(app),
         };
         let active = kind == &MainPane::Navigator && app.active_pane() == ActivePane::Navigator;
-        pane_grid::Content::new(container(body).padding(6).width(Fill).height(Fill)).style(
+        let mut padding = iced::Padding::new(6.0);
+        if kind == &MainPane::Center && !app.tabs.is_empty() {
+            // The scrollbar of the tabs is right below the border.
+            padding.top = 1.0;
+        }
+        pane_grid::Content::new(container(body).padding(padding).width(Fill).height(Fill)).style(
             if active {
                 style::pane_active
             } else {
@@ -175,14 +184,20 @@ fn menu_bar(app: &App) -> Element<'_, Message> {
                 .style(style::menu_title(lit))
         };
         let at = below_title(i);
-        let title = mouse_area(hover(title(open == Some(i)), title(true)))
+        // While a menu is open only its own title is lit: a key can open
+        // another one than that under the mouse.
+        let is_open = open == Some(i);
+        let title = mouse_area(hover(title(is_open), title(is_open || open.is_none())))
             .on_press(Message::ShowMenuAt(menu.clone(), at));
         match open {
-            Some(open) if open != i => title.on_enter(Message::MoveToMenu {
-                menu,
-                at,
-                focus: false,
-            }),
+            Some(open) if open != i => {
+                let go = Message::MoveToMenu {
+                    menu,
+                    at,
+                    focus: false,
+                };
+                title.on_enter(go.clone()).on_move(move |_| go.clone())
+            }
             _ => title,
         }
         .into()
@@ -208,19 +223,23 @@ fn center_pane(app: &App) -> Element<'_, Message> {
     if app.tabs.is_empty() {
         return tabs::welcome(app.config.connections.is_empty());
     }
-    let tab_bar = scrollable(
-        row(app.tabs.iter().map(|tab| {
-            // New tabs grow into place.
-            let grow = app.motion.progress(Some(tab.opened), 250);
-            let label = float(place::tab_button(app, tab)).scale(anim::lerp(0.7, 1.0, grow));
-            mouse_area(label)
-                .on_middle_press(Message::Do(Action::CloseTab(tab.id)))
-                .into()
-        }))
-        .spacing(8)
-        .padding(iced::Padding::ZERO.bottom(8)),
-    )
-    .horizontal();
+    let tabs = app.tabs.iter().map(|tab| {
+        // New tabs grow into place.
+        let grow = app.motion.progress(Some(tab.opened), 250);
+        let label = float(place::tab_button(app, tab)).scale(anim::lerp(0.7, 1.0, grow));
+        mouse_area(label)
+            .on_middle_press(Message::Do(Action::CloseTab(tab.id)))
+            .into()
+    });
+    let active = app.active_tab.and_then(|id| {
+        let at = app.tabs.iter().position(|t| t.id == id)?;
+        Some(tab_strip::Active {
+            at,
+            id,
+            shown: app.tab_shown,
+        })
+    });
+    let tab_bar = tab_strip::tab_strip(tabs.collect(), active, app.motion.enabled);
 
     let (bar, content) = match app.active_tab.and_then(|id| app.tab(id)) {
         Some(tab) => (
@@ -901,7 +920,7 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                 let show = Message::Do(Action::ShowRelations(*tab, *row));
                 items.extend([Item::Separator, entry("Show relations", show)]);
             }
-            if app.rows_editable(*tab).is_ok() {
+            if app.can_change_rows(*tab) {
                 items.extend([
                     Item::Separator,
                     entry("Edit row…", Message::Do(Action::EditRow(*tab, *row))),
@@ -978,6 +997,7 @@ fn popup_menu<'a>(app: &'a App, open: &'a OpenMenu) -> Element<'a, Message> {
     }
     let list = MenuList {
         opened: open.submenu.as_ref().map(|s| &s.menu),
+        over_other: open.over.is_some(),
         focus: open.focus,
         is_submenu: false,
         beside,
@@ -1007,6 +1027,9 @@ fn menu_box<'a>(
         .padding(4)
         .width(MENU_WIDTH)
         .style(style::popup);
+    // `opaque`: a click on a separator or on an entry that can't be chosen
+    // does nothing, instead of closing the menu.
+    let menu = opaque(menu);
     let shown = app.motion.progress(Some(opened), 160);
     let menu = float(menu)
         .scale(anim::lerp(0.96, 1.0, shown))
@@ -1032,6 +1055,8 @@ fn menu_layer<'a>(
 struct MenuList<'a> {
     /// The submenu that is open next to it.
     opened: Option<&'a Menu>,
+    /// The mouse is on an entry that does not lead to a submenu.
+    over_other: bool,
     /// Opened with the keyboard.
     focus: bool,
     is_submenu: bool,
@@ -1047,21 +1072,26 @@ fn menu_list<'a>(items: Vec<Item>, this: MenuList<'_>) -> Element<'a, Message> {
     // the labels line up.
     let marks = items.iter().any(|i| matches!(i, Item::Check(..)));
     let in_submenu = opened.is_some();
+    let has_submenu = items.iter().any(|i| matches!(i, Item::Submenu(..)));
+    // Next to a submenu's entry, the others tell when the mouse is on them.
+    let tell = |index| has_submenu.then_some(index);
     // Only the first entry that can be chosen starts with the focus.
     let mut focus = this.focus;
-    let list = column(items.into_iter().map(|item| match item {
+    let list = column((0..).zip(items).map(|(index, item)| match item {
         Item::Entry(label, message) => {
             let first = message.is_some() && std::mem::take(&mut focus);
-            menu_entry(
-                mark(marks.then_some(false), label),
-                message,
-                first,
-                in_submenu,
-            )
+            let label = mark(marks.then_some(false), label);
+            menu_entry(label, message, first, in_submenu, tell(index))
         }
         Item::Check(label, on, message) => {
             let first = message.is_some() && std::mem::take(&mut focus);
-            menu_entry(mark(Some(on), label), message, first, in_submenu)
+            menu_entry(
+                mark(Some(on), label),
+                message,
+                first,
+                in_submenu,
+                tell(index),
+            )
         }
         Item::Connection(kind) => {
             let label = row![driver_icon(kind), text(kind.label())]
@@ -1069,15 +1099,15 @@ fn menu_list<'a>(items: Vec<Item>, this: MenuList<'_>) -> Element<'a, Message> {
                 .align_y(Alignment::Center);
             let message = Message::Do(Action::NewConnection(kind));
             let first = std::mem::take(&mut focus);
-            menu_entry(label.into(), Some(message), first, in_submenu)
+            menu_entry(label.into(), Some(message), first, in_submenu, tell(index))
         }
         Item::Submenu(label, menu) => {
-            let is_open = opened == Some(&menu);
+            let lit = opened == Some(&menu) && !this.over_other;
             let first = std::mem::take(&mut focus);
             submenu_entry(
                 mark(marks.then_some(false), label),
                 menu,
-                is_open,
+                lit,
                 first,
                 in_submenu,
             )
@@ -1103,30 +1133,38 @@ fn menu_button<'a>(label: Element<'a, Message>) -> button::Button<'a, Message> {
         .style(style::flat)
 }
 
+/// An entry that sends `message`. With `tell_over` it also tells, as the entry
+/// with that index, when the mouse is on it.
 fn menu_entry<'a>(
     label: Element<'a, Message>,
     message: Option<Message>,
     starts_focused: bool,
     in_submenu: bool,
+    tell_over: Option<usize>,
 ) -> Element<'a, Message> {
     let entry = menu_button(label).on_press_maybe(message.clone());
     match message {
-        // The button keeps a click for itself. What is left is a press on the
-        // menu bar that was dragged to here.
         Some(m) => {
-            let entry = mouse_area(entry).on_release(m.clone());
+            let entry = match tell_over {
+                Some(index) => mouse_area(entry)
+                    .on_enter(Message::OverMenuEntry { index, on: true })
+                    .on_exit(Message::OverMenuEntry { index, on: false })
+                    .into(),
+                None => Element::from(entry),
+            };
             focus::entry(entry, m, starts_focused, in_submenu)
         }
         None => entry.into(),
     }
 }
 
-/// An entry that opens `menu`, also when the mouse comes over it. It stays
-/// lit while that menu is open.
+/// An entry that opens `menu`, also when the mouse comes over it. With `lit` it
+/// is lit without the mouse on it: that menu is open, and the mouse is not on
+/// another entry next to this one.
 fn submenu_entry<'a>(
     label: Element<'a, Message>,
     menu: Menu,
-    is_open: bool,
+    lit: bool,
     starts_focused: bool,
     in_submenu: bool,
 ) -> Element<'a, Message> {
@@ -1138,15 +1176,16 @@ fn submenu_entry<'a>(
     let label = row![label, space().width(Fill), arrow].align_y(Alignment::Center);
     let entry = menu_button(label.into())
         .style(move |theme, status| {
-            let lit = if is_open {
-                button::Status::Hovered
-            } else {
-                status
-            };
-            style::flat(theme, lit)
+            let status = if lit { button::Status::Hovered } else { status };
+            style::flat(theme, status)
         })
         .on_press(open(false));
-    let entry = mouse_area(entry).on_enter(open(false));
+    // Moving counts too: the mouse can be on it already when a key closes the
+    // submenu, or opens this menu.
+    let over = Message::HoverSubmenu(menu.clone());
+    let entry = mouse_area(entry)
+        .on_enter(over.clone())
+        .on_move(move |_| over.clone());
     focus::submenu_entry(entry, open(true), starts_focused, in_submenu)
 }
 

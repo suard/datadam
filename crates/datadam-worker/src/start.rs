@@ -3,7 +3,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use datadam_core::domain::{AppConfig, Blocked, Settings, Version};
+use datadam_core::domain::{AppConfig, Blocked, FoundSettings, Version};
 use datadam_core::error::UpdateError;
 use datadam_core::ports::Ports;
 use datadam_core::usecase::update::{StartStep, at_start};
@@ -16,7 +16,7 @@ pub struct Start {
     pub config: AppConfig,
     /// Where the saved connections are kept, for the log.
     pub config_location: Option<String>,
-    pub settings: Settings,
+    pub settings: FoundSettings,
     /// Why Datadam can't update itself.
     pub blocked: Option<Blocked>,
 }
@@ -55,7 +55,7 @@ pub enum First {
 /// window from opening. May block.
 pub fn before_start(ports: &Ports) -> Option<First> {
     let installer = &*ports.installer;
-    let settings = ports.settings.load();
+    let settings = ports.settings.load().settings.updates;
     let step = caught(|| at_start(installer, &settings, version())).unwrap_or_else(|| {
         // As after any other failure: not again at every start.
         let _ = caught(|| installer.clean_up());

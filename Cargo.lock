@@ -834,7 +834,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "datadam"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "datadam-core",
  "datadam-infra",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "datadam-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "datadam-infra"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "datadam-mysql"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "datadam-postgres"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "datadam-release"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -921,10 +921,11 @@ dependencies = [
 
 [[package]]
 name = "datadam-worker"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "datadam-core",
+ "datadam-infra",
  "futures-util",
  "tokio",
 ]

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use super::sql::{TokenKind, split_statements, tokenize};
 use super::{Dialect, OffUi, Script};
+use crate::error::{DbError, OnlyOnce};
 
 /// Lines around the mistake, and characters around it on a long line.
 const LINES_BEFORE: usize = 2;
@@ -75,9 +76,23 @@ pub struct Failure {
     pub explained: Explained,
     /// The lines to show of the SQL, when the mistake has a place in it.
     pub lines: Vec<Vec<Piece>>,
+    /// Why it can never run again for more of its rows, when it was asked to.
+    pub only_once: Option<OnlyOnce>,
 }
 
 impl Failure {
+    /// [`Self::new`] for what a port says.
+    pub fn of(sql: Arc<Script>, error: DbError, off: &OffUi) -> Self {
+        let only_once = match &error {
+            DbError::OnlyOnce(why) => Some(why.clone()),
+            _ => None,
+        };
+        Self {
+            only_once,
+            ..Self::new(sql, error.into(), off)
+        }
+    }
+
     /// Reads all of the SQL, to find the mistake in it.
     pub fn new(sql: Arc<Script>, said: ServerError, _: &OffUi) -> Self {
         let dialect = sql.dialect();
@@ -86,6 +101,7 @@ impl Failure {
         let lines = lines.map(|place| snippet(dialect, sql.text(), place));
         Self {
             lines: lines.unwrap_or_default(),
+            only_once: None,
             sql,
             said,
             explained,
@@ -103,6 +119,7 @@ impl Failure {
                 tip: said.hint.clone(),
             },
             lines: Vec::new(),
+            only_once: None,
             sql,
             said,
         }
@@ -137,7 +154,7 @@ fn said_text(error: &ServerError) -> String {
 }
 
 /// Explains why the server refused `sql`.
-fn explain(dialect: Dialect, sql: &str, error: &ServerError) -> Explained {
+pub(super) fn explain(dialect: Dialect, sql: &str, error: &ServerError) -> Explained {
     let code = error.code.as_deref().unwrap_or_default();
     let title = match dialect {
         Dialect::MySql => mysql_title(code),

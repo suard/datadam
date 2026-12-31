@@ -2,15 +2,17 @@
 //! of the rows and the moment the user chose.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use datadam::app::{Action, App, Menu, Message, TabKind};
 use datadam::ui::export_dialog::{ExportMessage, Scope};
 use datadam::worker::Response;
 use datadam_core::domain::export::{Format, Options};
 use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet};
+use datadam_core::error::DbError;
 use datadam_core::ports::{Database, Ports};
 use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryExports, script};
-use datadam_core::usecase::export_all::ExportJob;
+use datadam_core::usecase::export_all::{ExportJob, Exported};
 use iced::Task;
 
 mod window;
@@ -117,7 +119,18 @@ async fn a_late_copy_does_not_replace_a_newer_one() {
     assert_eq!(copied(&mut app, newer).await, ["newer"]);
     app.toasts.clear();
     assert!(copied(&mut app, late).await.is_empty());
-    assert!(app.toasts.is_empty(), "and does not say that it did");
+    dropped(&app, "2 row(s) as TSV, with header");
+}
+
+/// It is told that a copy is not on the clipboard.
+fn dropped(app: &App, what: &str) {
+    assert_eq!(app.toasts.len(), 1);
+    let toast = &app.toasts[0];
+    assert_eq!(toast.title, "Not on the clipboard");
+    let said = format!("{what}. Something else was copied later.");
+    assert_eq!(toast.body, said);
+    let line = format!("Not on the clipboard: {said}");
+    assert!(app.log.iter().any(|l| l.contains(&line)), "{:?}", app.log);
 }
 
 #[tokio::test]
@@ -154,8 +167,9 @@ async fn a_newer_copy_wins() {
         copied.extend(run(app.update(message)).await.copied);
     }
     assert_eq!(copied, ["2\t\n1\ta b\n"]);
-    assert_eq!(app.toasts.len(), 1);
     assert!(app.copied.is_none(), "the button of the first says nothing");
+    assert_eq!(app.toasts.remove(0).title, "Copied to clipboard");
+    dropped(&app, "2 row(s) as TSV, with header");
 }
 
 #[tokio::test]
@@ -228,23 +242,30 @@ async fn a_copy_of_rows_that_are_not_loaded_runs_the_query_again() {
     let (mut app, tab, _) = partly_loaded(MemoryExports::default()).await;
     let all = app.update(Message::CopyResult(tab));
     assert!(is_busy(&app, tab));
-    assert_eq!(copied(&mut app, all).await, ["id\n1\n2\n"]);
+    assert_eq!(copied(&mut app, all).await, ["id\n1\n2"]);
     assert!(!is_busy(&app, tab));
     assert_eq!(app.toasts.last().unwrap().title, "Copied to clipboard");
 }
 
 #[tokio::test]
-async fn a_late_copy_of_all_rows_does_not_replace_a_newer_one() {
+async fn a_copy_of_all_rows_that_comes_too_late_still_ends_its_run() {
     let (mut app, tab, in_transaction) = partly_loaded(MemoryExports::default()).await;
     let all = app.update(Message::CopyResult(tab));
     let newer = app.update(Message::Copy("newer".into(), "Cell".into()));
     assert_eq!(copied(&mut app, newer).await, ["newer"]);
     app.toasts.clear();
     assert!(is_busy(&app, tab));
+    assert!(copied(&mut app, all).await.is_empty());
+    dropped(&app, "2 row(s)");
+    assert!(!is_busy(&app, tab), "the query is done all the same");
+
+    let all = app.update(Message::CopyResult(tab));
+    drop(app.update(Message::Copy("newer".into(), "Cell".into())));
+    // Nothing runs again in a transaction.
     *in_transaction.lock().unwrap() = true;
     assert!(copied(&mut app, all).await.is_empty());
-    assert!(app.toasts.is_empty(), "and does not say that it did");
-    assert!(!is_busy(&app, tab), "the query is done all the same");
+    assert_eq!(app.toasts.last().unwrap().title, "Copy failed");
+    assert!(!is_busy(&app, tab));
     assert!(transaction_is_open(&app, tab), "what it left is known");
 }
 
@@ -254,11 +275,11 @@ async fn a_copy_of_all_rows_does_not_cancel_a_newer_one() {
     let all = app.update(Message::CopyResult(tab));
     let _ = app.update(Message::SelectAll);
     let newer = app.update(Message::CopySelection);
-    // All rows are there first.
-    assert!(copied(&mut app, all).await.is_empty());
+    // All rows are there first: they are the newest until the other one is.
+    assert_eq!(copied(&mut app, all).await, ["id\n1\n2"]);
     assert!(!is_busy(&app, tab));
     assert_eq!(copied(&mut app, newer).await, ["1\n2\n"]);
-    assert_eq!(app.toasts.len(), 1);
+    assert_eq!(app.toasts.len(), 2);
 }
 
 #[tokio::test]
@@ -267,8 +288,10 @@ async fn a_copy_of_all_rows_wins_from_an_older_one() {
     let _ = app.update(Message::SelectAll);
     let older = app.update(Message::CopySelection);
     let all = app.update(Message::CopyResult(tab));
+    assert_eq!(copied(&mut app, all).await, ["id\n1\n2"]);
+    app.toasts.clear();
     assert!(copied(&mut app, older).await.is_empty());
-    assert_eq!(copied(&mut app, all).await, ["id\n1\n2\n"]);
+    dropped(&app, "2 rows × 1 column as TSV");
 }
 
 #[tokio::test]
@@ -290,6 +313,7 @@ async fn an_export_to_a_file_cancels_no_copy() {
             dialect: Dialect::MySql,
         },
         path: Some(path.clone()),
+        line_break: true,
         written: Arc::default(),
     };
     let export = app.update(Message::ExportTo {
@@ -299,4 +323,216 @@ async fn an_export_to_a_file_cancels_no_copy() {
     assert!(copied(&mut app, export).await.is_empty());
     assert_eq!(saved.lock().unwrap()[&path], "id\n1\n2\n");
     assert_eq!(copied(&mut app, copy).await, ["1\n2\n"]);
+}
+
+const ALL: &str = "SELECT * FROM t";
+
+/// An app of which the first 1,000 rows of each statement in `sql` are loaded.
+fn first_rows(sql: &str) -> (App, u64) {
+    let (mut app, _) = app();
+    let conn = app.tabs[0].conn;
+    let _ = app.update(Message::Do(Action::OpenSql {
+        conn,
+        database: None,
+        sql: sql.into(),
+    }));
+    let tab = app.active_tab.unwrap();
+    drop(window::run_sql(&mut app, tab, true));
+    let set = ResultSet {
+        columns: vec![ColumnMeta {
+            name: "id".into(),
+            type_name: "INT".into(),
+            origin: None,
+        }],
+        rows: (0..1000)
+            .map(|n| vec![Cell::Text(n.to_string())])
+            .collect::<Vec<_>>()
+            .into(),
+        truncated: true,
+        ..ResultSet::default()
+    };
+    let _ = app.update(Message::Worker(Response::QueryDone {
+        tab,
+        sql: script(Dialect::MySql, sql),
+        result: Ok(vec![set; sql.split(';').count()].into()),
+        lost_session: false,
+        in_transaction: None,
+        session_database: None,
+    }));
+    app.toasts.clear();
+    (app, tab)
+}
+
+/// The query ran again and gave all its rows, for the copy with this number.
+fn all_rows(tab: u64, copy: u64) -> Message {
+    Message::Worker(Response::Exported {
+        tab,
+        sql: script(Dialect::MySql, ALL),
+        copy: Some(copy),
+        result: Ok(Exported {
+            rows: 3000,
+            path: None,
+            text: "id\n1\n2".into(),
+            chars: 6,
+        }),
+        lost_session: false,
+        in_transaction: None,
+    })
+}
+
+#[tokio::test]
+async fn a_late_copy_of_all_rows_does_not_replace_a_newer_one() {
+    for newer in [
+        Message::Copy("newer".into(), "Cell".into()),
+        Message::CopiedInField,
+    ] {
+        let (mut app, tab) = first_rows(ALL);
+        drop(app.update(Message::CopyResult(tab)));
+        assert!(app.tab(tab).unwrap().kind.is_busy(), "it runs again");
+        drop(app.update(newer));
+        app.toasts.clear();
+        let late = app.update(all_rows(tab, 1));
+        assert!(copied(&mut app, late).await.is_empty());
+        dropped(&app, "3,000 row(s)");
+        assert!(!app.tab(tab).unwrap().kind.is_busy());
+        // The next one is the newest again.
+        drop(app.update(Message::CopyResult(tab)));
+        let task = app.update(all_rows(tab, 3));
+        assert_eq!(copied(&mut app, task).await.len(), 1);
+    }
+}
+
+/// The query did not give all its rows.
+fn no_rows(tab: u64, copy: u64) -> Message {
+    Message::Worker(Response::Exported {
+        tab,
+        sql: script(Dialect::MySql, ALL),
+        copy: Some(copy),
+        result: Err(DbError::Query("deadlock".into())),
+        lost_session: false,
+        in_transaction: None,
+    })
+}
+
+#[tokio::test]
+async fn a_newer_copy_that_fails_leaves_the_older_one() {
+    let (mut app, tab) = first_rows(ALL);
+    let older = app.update(Message::Copy("oldest".into(), "Cell".into()));
+    assert_eq!(copied(&mut app, older).await, ["oldest"]);
+    let _ = app.update(Message::SelectAll);
+    let older = app.update(Message::CopySelection);
+    drop(app.update(Message::CopyResult(tab)));
+    drop(app.update(no_rows(tab, 3)));
+    assert_eq!(app.toasts.last().unwrap().title, "Copy failed");
+    assert_eq!(copied(&mut app, older).await.len(), 1, "it is the newest");
+}
+
+#[tokio::test]
+async fn a_busy_tab_goes_on_with_what_it_does() {
+    let (mut app, tab) = first_rows(ALL);
+    drop(app.update(Message::CopyResult(tab)));
+    for again in [Message::CopyResult(tab), Message::OpenExport(tab)] {
+        app.toasts.clear();
+        let task = app.update(again);
+        assert!(copied(&mut app, task).await.is_empty());
+        assert!(app.export_dialog.is_none());
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].title, "The tab is busy");
+        assert!(app.toasts[0].body.contains("export of its rows"));
+    }
+    // The first one is still the newest.
+    let task = app.update(all_rows(tab, 1));
+    assert_eq!(copied(&mut app, task).await, ["id\n1\n2"]);
+
+    // It is loading more rows.
+    let q = app.tabs.iter_mut().find(|t| t.id == tab).unwrap();
+    let TabKind::Sql(sql) = &mut q.kind else {
+        panic!("no SQL tab");
+    };
+    (sql.query.scroll.y, sql.query.scroll.height) = (900.0 * 24.0, 200.0);
+    let _ = app.update(Message::Frame(Instant::now()));
+    assert!(app.tab(tab).unwrap().kind.is_busy());
+    app.toasts.clear();
+    let task = app.update(Message::CopyResult(tab));
+    assert!(copied(&mut app, task).await.is_empty());
+    assert_eq!(app.toasts[0].title, "The tab is busy");
+    assert!(app.toasts[0].body.contains("loading more rows"));
+}
+
+#[tokio::test]
+async fn a_copy_of_all_rows_ends_the_same_however_many_are_loaded() {
+    let (mut app, tab) = first_rows(ALL);
+    drop(app.update(Message::CopyResult(tab)));
+    let task = app.update(all_rows(tab, 1));
+    assert_eq!(copied(&mut app, task).await, ["id\n1\n2"]);
+    let said = &app.toasts.last().unwrap().body;
+    assert!(said.starts_with("3,000 row(s)") && said.contains("· 6 characters"));
+
+    // The worker leaves the line break out.
+    let (mut app, tab, _) = partly_loaded(MemoryExports::default()).await;
+    let task = app.update(Message::CopyResult(tab));
+    assert_eq!(copied(&mut app, task).await, ["id\n1\n2"]);
+    let said = &app.toasts.last().unwrap().body;
+    assert!(said.starts_with("2 row(s)") && said.contains("· 6 characters"));
+
+    // From the window it is the text of a file, as for loaded rows.
+    let _ = app.update(Message::OpenExport(tab));
+    let task = app.update(Message::Export(ExportMessage::Copy));
+    assert_eq!(copied(&mut app, task).await, ["id\n1\n2\n"]);
+}
+
+/// Without a connection, and for a script, which runs only once.
+#[tokio::test]
+async fn what_can_not_run_again_is_copied_as_far_as_it_is_loaded() {
+    for sql in [ALL, "SELECT * FROM t; SELECT * FROM u"] {
+        let (mut app, tab) = first_rows(sql);
+        if sql == ALL {
+            let conn = app.tab(tab).unwrap().conn;
+            let _ = app.update(Message::Worker(Response::Disconnected(conn)));
+            app.toasts.clear();
+        }
+        let task = app.update(Message::CopyResult(tab));
+        let text = copied(&mut app, task).await.pop().expect("a copy");
+        assert_eq!(text.lines().count(), 1001);
+        assert!(text.ends_with("\n999"));
+        assert_eq!(app.toasts.len(), 1);
+        let said = &app.toasts[0].body;
+        assert!(said.starts_with("Only the 1,000 loaded row(s)"), "{said}");
+        let why = match sql {
+            ALL => "There are more, but connect first.",
+            _ => "There are more, but run this statement alone to get them.",
+        };
+        assert!(said.contains(why), "{said}");
+
+        let _ = app.update(Message::OpenExport(tab));
+        assert!(!app.export_dialog.as_ref().unwrap().whole);
+        let window = window::Window::new(app, (800.0, 500.0));
+        let texts = window.texts();
+        assert!(
+            texts.iter().any(|t| t == "Loaded rows (1,000)"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.starts_with("All (")), "{texts:?}");
+        let why = texts.iter().filter(|t| t.starts_with("There are more"));
+        assert_eq!(why.count(), 1, "{texts:?}");
+        let mut app = window.app;
+        let preview = app.export_dialog.as_ref().unwrap().preview.text();
+        assert!(preview.contains("… 990 more loaded rows"), "{preview}");
+        let task = app.update(Message::Export(ExportMessage::Copy));
+        let text = copied(&mut app, task).await.pop().expect("a copy");
+        assert_eq!(text.lines().count(), 1001);
+        let said = &app.toasts.last().unwrap().body;
+        assert!(said.contains("There are more"), "{said}");
+    }
+}
+
+#[tokio::test]
+async fn all_that_is_loaded_is_not_said_to_be_a_part() {
+    let (mut app, tab) = app();
+    let task = app.update(Message::CopyResult(tab));
+    copied(&mut app, task).await;
+    assert!(app.toasts[0].body.starts_with("2 row(s) as TSV"));
+    let _ = app.update(Message::OpenExport(tab));
+    let window = window::Window::new(app, (800.0, 500.0));
+    assert!(window.shows("All (2 rows)"));
 }

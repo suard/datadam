@@ -1,6 +1,7 @@
 //! The result grid: selecting cells, copying, sorting and scrolling.
 
 use super::*;
+use crate::ui::format::thousands;
 
 pub fn grid_header_id(tab: TabId) -> Id {
     Id::from(format!("grid-header-{tab}"))
@@ -15,6 +16,15 @@ pub(super) fn reset_grid_scroll(tab: TabId) -> Task<Message> {
         operation::snap_to(grid_body_id(tab), RelativeOffset::START),
         operation::snap_to(grid_header_id(tab), RelativeOffset::START),
     ])
+}
+
+/// Goes to the first row, at the same columns.
+pub(super) fn scroll_grid_to_top(tab: TabId) -> Task<Message> {
+    let top = AbsoluteOffset {
+        x: None,
+        y: Some(0.0),
+    };
+    operation::scroll_to(grid_body_id(tab), top)
 }
 
 /// Takes element `i` out of a vector of options.
@@ -33,6 +43,21 @@ impl<T> TakeAt<T> for Vec<Option<T>> {
 }
 
 impl App {
+    /// Puts the grid where it was in the tab in view. A tab takes over the
+    /// widgets of the one before it, and those are where that one was.
+    pub(super) fn restore_grid_scroll(&self) -> Task<Message> {
+        let tab = self.active_tab.and_then(|id| self.tab(id));
+        let Some((id, query)) = tab.and_then(|t| Some((t.id, t.kind.query()?))) else {
+            return Task::none();
+        };
+        let x = Some(query.scroll.x);
+        let y = Some(query.scroll.y);
+        Task::batch([
+            operation::scroll_to(grid_body_id(id), AbsoluteOffset { x, y }),
+            operation::scroll_to(grid_header_id(id), AbsoluteOffset { x, y: None }),
+        ])
+    }
+
     pub(super) fn cell_press(&mut self, tab: TabId, row: usize, col: usize) -> Task<Message> {
         if self.modifiers.command() && self.cell_key(tab, row, col).is_some() {
             return self.update(Message::PeekCell { tab, row, col });
@@ -167,27 +192,37 @@ impl App {
         else {
             return Task::none();
         };
+        if self.busy_with_rows(tab) {
+            self.say_busy(tab);
+            return Task::none();
+        }
         let options = export::Options {
             header: true,
             null: "NULL",
             table: String::new(),
             dialect: self.dialect(conn),
         };
-        // Not all rows are loaded: the query runs again for them.
-        if self
-            .tab(tab)
-            .and_then(|t| t.kind.query()?.unread())
-            .is_some()
-        {
-            return self.start_whole_export(tab, None, export::Format::Tsv, options);
+        let part = self.only_loaded(tab);
+        let query = self.tab(tab).and_then(|t| t.kind.query());
+        if part.is_none() && query.is_some_and(|q| q.unread().is_some()) {
+            // Not all rows are loaded: the query runs again for them.
+            return self.start_whole_export(tab, None, export::Format::Tsv, options, false);
         }
-        let label = format!("{} row(s) as TSV, with header", rs.rows.len());
+        let rows = thousands(rs.rows.len() as u64);
+        let label = match part {
+            Some(why) => format!("Only the {rows} loaded row(s) as TSV, with header. {why}"),
+            None => format!("{rows} row(s) as TSV, with header"),
+        };
         let what = TextOf::Block {
             block: Block::all(rs),
             result: rs.clone(),
             format: export::Format::Tsv,
             options,
             line_break: false,
+        };
+        let label = match self.rows_from_before(tab) {
+            Some(why) => format!("{label}. {why}"),
+            None => label,
         };
         self.copy_text_of(what, label, Some(CopyTarget::Result(tab)))
     }
@@ -212,9 +247,6 @@ impl App {
         };
         match &mut t.kind {
             TabKind::Data(d) => {
-                if d.query.running {
-                    return Task::none();
-                }
                 let Some(name) = d
                     .query
                     .selected_result()
@@ -228,21 +260,21 @@ impl App {
                     column: if *n == name { column } else { usize::MAX },
                     descending: *desc,
                 });
-                match next_sort(current, column) {
+                let sort = next_sort(current, column);
+                self.load_with(tab, |d| match sort {
                     Some(s) => {
-                        d.order_by = format!(
+                        d.order_by.set(&format!(
                             "{} {}",
                             dialect.quote_ident(&name),
                             if s.descending { "DESC" } else { "ASC" }
-                        );
+                        ));
                         d.sort = Some((name, s.descending));
                     }
                     None => {
-                        d.order_by.clear();
+                        d.order_by.set("");
                         d.sort = None;
                     }
-                }
-                self.handle_action(Action::ReloadData(tab));
+                });
             }
             TabKind::Sql(s) => {
                 let q = &mut s.query;
@@ -320,11 +352,11 @@ impl App {
     /// menu for one of them would now be for another.
     fn reordered(&mut self, tab: TabId) {
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
-            q.scroll = GridScroll::default();
+            q.scroll.y = 0.0;
         }
         let of_tab = |menu: &Menu| matches!(menu, Menu::Cell { tab: of, .. } if *of == tab);
         self.menu.take_if(|open| of_tab(&open.menu));
-        self.tasks.push(reset_grid_scroll(tab));
+        self.tasks.push(scroll_grid_to_top(tab));
     }
 
     pub(super) fn grid_header_scrolled(&mut self, tab: TabId, x: f32) -> Task<Message> {

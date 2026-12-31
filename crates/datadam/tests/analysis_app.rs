@@ -232,9 +232,9 @@ async fn the_old_result_stays_during_the_analysis() {
     let query = &desk.sql(desk.tab).query;
     assert!(Arc::ptr_eq(&old, &query.results[0]) && query.shows_rows());
     assert!(!query.running && query.error.is_none());
-    assert_eq!(query.last_sql, "SELECT 1");
+    assert_eq!(desk.executed(), ["SELECT 1"]);
     desk.send(answer).await;
-    assert_eq!(desk.sql(desk.tab).query.last_sql, "SELECT 2");
+    assert_eq!(desk.executed(), ["SELECT 1", "SELECT 2"]);
 }
 
 /// What the user saw at the click is not what it would run on now: also when that

@@ -1,7 +1,7 @@
 //! Work that takes longer the more rows a result has: sorting it, making text
 //! of it, writing it to a file and comparing it. And reading SQL, to run it or
 //! to explain why it was refused, which takes longer the more text there is. The app asks for it and goes on meanwhile. What
-//! goes through all of it needs an [`OffUi`], and only [`run`] and [`read_own`]
+//! goes through all of it needs an [`OffUi`], and only [`run`] and [`no_sql`]
 //! give one.
 
 use std::path::PathBuf;
@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use datadam_core::domain::export::{Block, Format, Options, export, export_to, row_to_tsv};
 use datadam_core::domain::failure::Failure;
 use datadam_core::domain::{
-    Cell, Dialect, OffUi, ResultSet, Rows, Script, ServerError, Sort, off_ui, sql,
+    Cell, ConnectionMode, Dialect, OffUi, ResultSet, Rows, Script, Sort, off_ui, sql,
 };
-use datadam_core::error::ExportError;
+use datadam_core::error::{DbError, ExportError};
 use datadam_core::ports::ExportFiles;
-use datadam_core::usecase::run::Decisions;
+use datadam_core::usecase::run::{Decisions, check_table_select};
 
 use crate::Results;
 
@@ -116,11 +116,11 @@ fn sql_to_run(dialect: Dialect, pick: &Pick) -> Option<&str> {
 }
 
 /// Explains why `sql` gave nothing. That reads all of it.
-pub(crate) async fn explain(sql: Arc<Script>, said: ServerError) -> Box<Failure> {
+pub(crate) async fn explain(sql: Arc<Script>, said: DbError) -> Box<Failure> {
     let plain = (sql.clone(), said.clone());
-    let explained = run("error", move |off| Failure::new(sql, said, off)).await;
+    let explained = run("error", move |off| Failure::of(sql, said, off)).await;
     // What the server said is told also when explaining it panicked.
-    Box::new(explained.unwrap_or_else(|_| Failure::plain(plain.0, plain.1)))
+    Box::new(explained.unwrap_or_else(|_| Failure::plain(plain.0, plain.1.into())))
 }
 
 /// Compares the rows that were there with those of `results`.
@@ -135,10 +135,23 @@ pub(crate) async fn follow(old: Rows, mut results: Results) -> Results {
     followed.await.unwrap_or(unknown)
 }
 
-/// Reads SQL that Datadam wrote itself around a filter that was typed: that is
-/// short, so it needs no thread.
-pub(crate) fn read_own(dialect: Dialect, sql: &str) -> Arc<Script> {
-    Arc::new(off_ui(|off| Script::analyse(dialect, sql, off)))
+/// Reads the query for the rows of a table, which has the filter and order that
+/// were typed, and checks it. An error says why it may not run.
+pub(crate) async fn read_table_select(
+    dialect: Dialect,
+    sql: String,
+    mode: ConnectionMode,
+) -> (Arc<Script>, Result<(), String>) {
+    let read = run("analysis", move |off| {
+        let allowed = check_table_select(dialect, &sql, mode);
+        (Arc::new(Script::analyse(dialect, &sql, off)), allowed)
+    });
+    read.await.unwrap_or_else(|e| (no_sql(dialect), Err(e)))
+}
+
+/// For when there is no SQL.
+pub(crate) fn no_sql(dialect: Dialect) -> Arc<Script> {
+    Arc::new(off_ui(|off| Script::analyse(dialect, "", off)))
 }
 
 /// The text and its number of characters.

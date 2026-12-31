@@ -15,6 +15,10 @@ pub enum Saved {
     Settings,
 }
 
+/// Where what was in the file is kept, when it could not be read, or why the
+/// save failed.
+pub(crate) type Outcome = Result<Option<String>, String>;
+
 /// The number of the last save of a file, locked while it is written.
 type Last = Arc<tokio::sync::Mutex<u64>>;
 
@@ -36,12 +40,15 @@ impl Saving {
         }
     }
 
-    pub(crate) async fn config(self, number: u64, config: AppConfig) -> Result<(), String> {
+    pub(crate) async fn config(self, number: u64, config: AppConfig) -> Outcome {
         let store = self.config;
-        write(self.last_config, number, move || store.save(&config)).await
+        write(self.last_config, number, move || {
+            store.save(&config).map(|()| None)
+        })
+        .await
     }
 
-    pub(crate) async fn settings(self, number: u64, settings: Settings) -> Result<(), String> {
+    pub(crate) async fn settings(self, number: u64, settings: Settings) -> Outcome {
         let store = self.settings;
         write(self.last_settings, number, move || store.save(&settings)).await
     }
@@ -52,11 +59,11 @@ impl Saving {
 async fn write(
     last: Last,
     number: u64,
-    save: impl FnOnce() -> Result<(), ConfigError> + Send + 'static,
-) -> Result<(), String> {
+    save: impl FnOnce() -> Result<Option<String>, ConfigError> + Send + 'static,
+) -> Outcome {
     let mut last = last.lock_owned().await;
     if number <= *last {
-        return Ok(());
+        return Ok(None);
     }
     // The lock goes along: it is held until the file is written, also when
     // nobody waits for the answer any more.
@@ -76,7 +83,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use datadam_core::domain::{AppConfig, ConnectionConfig, DriverKind, Settings};
+    use datadam_core::domain::{AppConfig, ConnectionConfig, DriverKind, Settings, UpdateSettings};
     use datadam_core::error::ConfigError;
     use datadam_core::ports::{ConfigStore, Ports};
     use datadam_core::testing::{MemoryConfig, MemorySettings, ports};
@@ -103,7 +110,7 @@ mod tests {
         }
     }
 
-    fn saved(response: Response) -> (Saved, Result<(), String>) {
+    fn saved(response: Response) -> (Saved, Result<Option<String>, String>) {
         match response {
             Response::Saved { what, result } => (what, result),
             other => panic!("{other:?}"),
@@ -121,13 +128,16 @@ mod tests {
         });
         for (number, name) in [(2, "newer"), (1, "older")] {
             let response = worker.run(save(number, name)).await;
-            assert_eq!(saved(response), (Saved::Config, Ok(())), "{name}");
+            assert_eq!(saved(response), (Saved::Config, Ok(None)), "{name}");
         }
         assert_eq!(names(&config.saved.lock().unwrap()), ["newer"]);
 
         // The other file has numbers of its own.
         let off = Settings {
-            check_updates: false,
+            updates: UpdateSettings {
+                check_updates: false,
+                ..UpdateSettings::default()
+            },
             ..Settings::default()
         };
         let request = Request::SaveSettings {
@@ -135,7 +145,7 @@ mod tests {
             settings: off.clone(),
         };
         let response = worker.run(request).await;
-        assert_eq!(saved(response), (Saved::Settings, Ok(())));
+        assert_eq!(saved(response), (Saved::Settings, Ok(None)));
         assert_eq!(*settings.saved.lock().unwrap(), off);
     }
 
@@ -198,9 +208,9 @@ mod tests {
         assert_eq!(saved(failed), (Saved::Config, Err("disk full".into())));
         // An older one is not written after the failure of a newer one.
         let older = worker.run(save(1, "old")).await;
-        assert_eq!(saved(older), (Saved::Config, Ok(())));
+        assert_eq!(saved(older), (Saved::Config, Ok(None)));
         let next = worker.run(save(3, "b")).await;
-        assert_eq!(saved(next), (Saved::Config, Ok(())));
+        assert_eq!(saved(next), (Saved::Config, Ok(None)));
         let events = store.events.lock().unwrap();
         assert_eq!(*events, ["begin a", "end a", "begin b", "end b"]);
     }

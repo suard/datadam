@@ -20,7 +20,15 @@ pub(super) struct Found {
     pub wanted: Vec<String>,
 }
 
-pub(super) fn find(dialect: Dialect, scope: &Scope<'_>, names: &Names<'_>, forced: bool) -> Found {
+/// `one_clause`: the outer query is written elsewhere, except for the clause at
+/// the caret.
+pub(super) fn find(
+    dialect: Dialect,
+    scope: &Scope<'_>,
+    names: &Names<'_>,
+    forced: bool,
+    one_clause: bool,
+) -> Found {
     let resolver = Resolver::new(dialect, scope, names);
     let steps = scope.steps();
     let typed = scope.statement.word.typed.as_str();
@@ -33,6 +41,7 @@ pub(super) fn find(dialect: Dialect, scope: &Scope<'_>, names: &Names<'_>, force
         typed,
         quoted: scope.statement.word.quoted,
         forced,
+        one_clause,
         found: Vec::new(),
         opens: forced || !typed.is_empty(),
         least: 0,
@@ -103,6 +112,7 @@ struct Finder<'r, 's, 'a, 'n> {
     typed: &'s str,
     quoted: bool,
     forced: bool,
+    one_clause: bool,
     found: Vec<Candidate<'n>>,
     opens: bool,
     /// Letters to type before anything shows.
@@ -227,7 +237,11 @@ impl<'s, 'a, 'n> Finder<'_, 's, 'a, 'n> {
                 if clause == Clause::Select && !inside && !self.typed.starts_with(['f', 'F']) {
                     self.least = 2;
                 }
-                self.words(&words::operators(self.dialect, clause, inside));
+                let mut operators = words::operators(self.dialect, clause, inside);
+                if self.one_clause && query.group == 0 {
+                    operators.retain(|w| !words::OTHER_CLAUSES.contains(w));
+                }
+                self.words(&operators);
             }
         }
     }

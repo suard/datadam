@@ -154,6 +154,23 @@ pub(super) fn after_table(dialect: Dialect, verb: &str) -> Vec<&'static str> {
     out
 }
 
+/// Those of [`operators`] that end the clause they come after.
+pub(super) const OTHER_CLAUSES: Words = &[
+    "GROUP BY",
+    "HAVING",
+    "ORDER BY",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "UNION ALL",
+    "EXCEPT",
+    "INTERSECT",
+    "FOR UPDATE",
+    "RETURNING",
+    "RIGHT JOIN",
+    "CROSS JOIN",
+];
+
 /// After a finished value or column.
 pub(super) fn operators(dialect: Dialect, clause: Clause, inside: bool) -> Vec<&'static str> {
     let mut out: Vec<&str> = Vec::new();

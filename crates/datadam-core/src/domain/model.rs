@@ -59,6 +59,23 @@ pub struct ColumnMeta {
     pub origin: Option<ColumnOrigin>,
 }
 
+impl ColumnMeta {
+    /// Whether the values are numbers, by the type name the driver gives: the
+    /// same types that `mysql` and `psql` align to the right. Text that looks
+    /// like a number is not one.
+    pub fn is_numeric(&self) -> bool {
+        matches!(
+            self.type_name.as_str(),
+            // MySQL and MariaDB
+            "TINY" | "SHORT" | "INT24" | "LONG" | "LONGLONG" | "DECIMAL" | "NEWDECIMAL"
+                | "FLOAT" | "DOUBLE" | "YEAR"
+            // PostgreSQL
+                | "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "money"
+                | "oid" | "xid" | "xid8" | "cid"
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ColumnOrigin {
     pub database: String,
@@ -261,7 +278,7 @@ impl SortKey<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::Cell;
+    use super::{Cell, ColumnMeta};
 
     fn text(s: &str) -> Cell {
         Cell::Text(s.into())
@@ -281,6 +298,24 @@ mod tests {
         cells.sort_by(Cell::sort_cmp);
         let shown: Vec<String> = cells.iter().map(Cell::to_clipboard).collect();
         assert_eq!(shown, ["NULL", "-2.5", "9", "10", "1a", "A", "b"]);
+    }
+
+    #[test]
+    fn only_number_types_are_numeric() {
+        let numeric = |type_name: &str| {
+            ColumnMeta {
+                name: "n".into(),
+                type_name: type_name.into(),
+                origin: None,
+            }
+            .is_numeric()
+        };
+        for name in ["TINY", "LONGLONG", "NEWDECIMAL", "int4", "numeric"] {
+            assert!(numeric(name), "{name}");
+        }
+        for name in ["VAR_STRING", "DATETIME", "BIT", "text", "int4[]", "bool"] {
+            assert!(!numeric(name), "{name}");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::sql::{self, TxEffect};
-use super::{Dialect, OffUi};
+use super::{Dialect, DriverKind, OffUi};
 
 /// SQL to run, and what each of its statements does. Reading it takes longer the
 /// more text there is, so that is a job of the worker. What it found goes along
@@ -17,7 +17,9 @@ pub struct Script {
     statements: Vec<StatementFacts>,
     transaction: TxSummary,
     changes_tables: bool,
-    can_read_again: bool,
+    /// For each server: they know other functions, and which one it is can turn
+    /// out later.
+    can_read_again: [bool; DriverKind::ALL.len()],
     may_change_database: bool,
 }
 
@@ -165,7 +167,7 @@ impl Script {
             transaction: TxSummary::of(dialect, &statements),
             changes_tables: statements.iter().any(|s| s.changes_tables),
             statements,
-            can_read_again: sql::can_read_again(dialect, sql),
+            can_read_again: DriverKind::ALL.map(|server| sql::can_read_again(server, sql)),
             may_change_database: sql::may_change_database(sql),
         }
     }
@@ -178,7 +180,7 @@ impl Script {
             statements: Vec::new(),
             transaction: TxSummary::of(dialect, &[]),
             changes_tables: false,
-            can_read_again: false,
+            can_read_again: [false; DriverKind::ALL.len()],
             may_change_database: false,
         })
     }
@@ -211,8 +213,9 @@ impl Script {
     }
 
     /// Whether it is one query that can simply be asked again.
-    pub(crate) fn can_read_again(&self) -> bool {
-        self.can_read_again
+    pub(crate) fn can_read_again(&self, server: DriverKind) -> bool {
+        let mut all = DriverKind::ALL.iter().zip(self.can_read_again);
+        all.any(|(s, again)| *s == server && again)
     }
 
     pub(crate) fn transaction(&self) -> &TxSummary {
@@ -305,8 +308,10 @@ mod tests {
         }
         let tables = sql::changes_tables(dialect, sql);
         assert_eq!(script.changes_tables(), tables, "{sql:?}");
-        let again = sql::can_read_again(dialect, sql);
-        assert_eq!(script.can_read_again(), again, "{sql:?}");
+        for server in DriverKind::ALL {
+            let again = sql::can_read_again(server, sql);
+            assert_eq!(script.can_read_again(server), again, "{sql:?}");
+        }
         let database = sql::may_change_database(sql);
         assert_eq!(script.may_change_database(), database, "{sql:?}");
     }

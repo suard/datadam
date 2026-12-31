@@ -184,20 +184,8 @@ impl Desk {
         &list.found.items[list.chosen].label
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "writes pictures for a person to look at"
-    )]
     fn picture(&mut self, name: &str) {
-        let Ok(dir) = std::env::var("DATADAM_PICTURES") else {
-            return;
-        };
-        // One frame for where the caret is.
-        self.window.pixels(&Theme::Dark, 1.0);
-        for (theme, mode) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
-            let pixels = self.window.pixels(&theme, 2.0);
-            std::fs::write(format!("{dir}/{name}-{mode}.rgba"), pixels.raw()).unwrap();
-        }
+        self.window.picture(name);
     }
 }
 
@@ -279,22 +267,103 @@ fn the_chosen_line_stays_in_view() {
 }
 
 #[test]
-fn enter_inserts_whenever_the_list_is_there() {
-    // Also when nothing of the word is typed yet.
-    let mut desk = Desk::new("SELECT * FROM orders o JOIN");
-    desk.types(" ");
-    assert_eq!(desk.chosen(), "customers");
-    desk.press(key::Named::Enter);
-    assert_eq!(desk.text(), "SELECT * FROM orders o JOIN customers");
-    // A finished word stays as it is, and the next Enter is a new line.
+fn enter_is_a_new_line_until_something_is_chosen() {
+    // The list has one line, several of which the first is the finished word,
+    // or a word that is not finished.
+    for (before, typed, next) in [
+        ("", "select id", "from klant"),
+        ("", "SELECT * FROM klant ORDER BY id", "LIMIT 2"),
+        ("SELECT * FROM orders ", "ORDER BY id", "LIMIT 2"),
+        ("SELECT * FROM ", "cust", "WHERE"),
+        ("SELECT * FROM orders o ", "JOIN ", "customers"),
+    ] {
+        let mut desk = Desk::new(before);
+        desk.types(typed);
+        assert!(desk.is_open(), "{typed}");
+        desk.press(key::Named::Enter);
+        assert!(!desk.is_open());
+        assert_eq!(desk.text(), format!("{before}{typed}\n"));
+        desk.types(next);
+        assert_eq!(desk.text(), format!("{before}{typed}\n{next}"));
+    }
+}
+
+#[test]
+fn enter_inserts_what_was_chosen() {
     let mut desk = Desk::new("SELECT * FROM orders ORDER BY ");
     desk.types("id");
-    assert!(desk.is_open(), "customer_id fits too");
+    assert!(desk.labels().len() > 1, "customer_id fits too");
+    desk.press(key::Named::ArrowDown);
+    let chosen = desk.chosen().to_string();
     desk.press(key::Named::Enter);
-    assert_eq!(desk.text(), "SELECT * FROM orders ORDER BY id");
-    assert!(!desk.is_open());
+    let text = format!("SELECT * FROM orders ORDER BY {chosen}");
+    assert_eq!(desk.text(), text);
+    // And the next one is a new line.
     desk.press(key::Named::Enter);
-    assert_eq!(desk.text(), "SELECT * FROM orders ORDER BY id\n");
+    assert_eq!(desk.text(), text + "\n");
+
+    // It stays chosen while the word goes on.
+    let mut desk = Desk::new("SELECT * FROM ");
+    desk.types("cu");
+    desk.press(key::Named::ArrowDown);
+    desk.types("rr");
+    desk.press(key::Named::Enter);
+    assert_eq!(desk.text(), "SELECT * FROM current_orders");
+}
+
+#[test]
+fn enter_inserts_from_a_list_that_was_asked_for() {
+    let mut desk = Desk::new("SELECT * FROM cust");
+    desk.press_with(key::Named::Space, Modifiers::CTRL);
+    desk.press(key::Named::Enter);
+    assert_eq!(desk.text(), "SELECT * FROM customers");
+    // That was for this word, and not for the next one.
+    let mut desk = Desk::new("SELECT * FROM cust");
+    desk.press_with(key::Named::Space, Modifiers::CTRL);
+    desk.types(" wh");
+    assert!(desk.is_open());
+    desk.press(key::Named::Enter);
+    assert_eq!(desk.text(), "SELECT * FROM cust wh\n");
+    // Also when the list for the next one is there at once.
+    let sql = "SELECT * FROM customers WHERE customers";
+    let mut desk = Desk::new(sql);
+    desk.press_with(key::Named::Space, Modifiers::CTRL);
+    assert!(desk.is_open());
+    desk.types(".");
+    assert_eq!(desk.labels().first(), Some(&"id"));
+    desk.press(key::Named::Enter);
+    assert_eq!(desk.text(), format!("{sql}.\n"));
+}
+
+#[test]
+fn the_list_shows_what_enter_does() {
+    let mut desk = Desk::new("SELECT * FROM ");
+    desk.types("cu");
+    // From left to right, all in view.
+    let has = |desk: &mut Desk, keys: &[&str]| {
+        // One frame for where the caret is.
+        desk.window.pixels(&Theme::Dark, 1.0);
+        let places = keys.iter().map(|key| desk.window.visible(key).map(|p| p.x));
+        let places: Option<Vec<f32>> = places.collect();
+        places.is_some_and(|places| places.is_sorted())
+    };
+    let not_yet = ["Tab", "insert", "Arrows", "choose", "Enter", "new line"];
+    let chosen = ["Enter or Tab", "insert"];
+    assert!(has(&mut desk, &not_yet) && !has(&mut desk, &chosen));
+    // The first line only looks chosen when it is.
+    let filled = |desk: &mut Desk| {
+        let tile = |desk: &mut Desk, letter| desk.window.visible(letter).expect("a line").center();
+        let (first, second) = (tile(desk, "T"), tile(desk, "V"));
+        let pixels = desk.window.pixels(&Theme::Dark, 1.0);
+        let beside = |at: Point| pixels.at(at.x as usize + 220, at.y as usize + 7);
+        beside(first) != beside(second)
+    };
+    assert!(!filled(&mut desk));
+    desk.press(key::Named::ArrowDown);
+    desk.press(key::Named::ArrowUp);
+    assert_eq!(desk.chosen(), "customers");
+    assert!(has(&mut desk, &chosen) && !has(&mut desk, &not_yet));
+    assert!(filled(&mut desk));
 }
 
 #[test]
@@ -442,7 +511,7 @@ fn asking_in_one_tab_does_not_count_in_another() {
     }));
     desk.tab = desk.window.app.active_tab.unwrap();
     desk.editor(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-    let ask = Message::Completion(desk.tab, CompletionMessage::Ask);
+    let ask = Message::Completion(desk.tab.into(), CompletionMessage::Ask);
     let _ = desk.window.app.update(ask);
     assert!(desk.labels().contains(&"currency"));
     // The first tab has a word at the same place.
@@ -450,7 +519,7 @@ fn asking_in_one_tab_does_not_count_in_another() {
     desk.tab = first;
     desk.editor(text_editor::Action::Edit(text_editor::Edit::Insert('c')));
     let list = desk.window.app.completion.as_ref().expect("a list");
-    assert_eq!(list.tab, first);
+    assert_eq!(list.at.tab, first);
     assert!(!desk.labels().contains(&"currency"), "nobody asked here");
 }
 
@@ -526,7 +595,10 @@ fn the_wheel_scrolls_the_list_and_not_the_editor() {
     let list = desk.window.app.completion.as_ref().expect("still open");
     assert_eq!((list.top, list.chosen), (2.0, 0));
     let up = CompletionMessage::Scroll(mouse::ScrollDelta::Pixels { x: 0.0, y: 900.0 });
-    let _ = desk.window.app.update(Message::Completion(desk.tab, up));
+    let _ = desk
+        .window
+        .app
+        .update(Message::Completion(desk.tab.into(), up));
     assert_eq!(desk.window.app.completion.as_ref().unwrap().top, 0.0);
 }
 

@@ -18,6 +18,8 @@ pub struct ExportJob {
     pub options: Options,
     /// `None` for the clipboard.
     pub path: Option<PathBuf>,
+    /// Whether the line break at the end of a text for the clipboard stays.
+    pub line_break: bool,
     /// Counts the rows, to show how far it is.
     pub written: Arc<AtomicU64>,
 }
@@ -94,7 +96,12 @@ pub async fn export_all(
             file.finish().map_err(failed)?;
             String::new()
         }
-        Target::Clipboard(text) => text,
+        Target::Clipboard(mut text) => {
+            if !job.line_break && text.ends_with('\n') {
+                text.pop();
+            }
+            text
+        }
     };
     Ok(Exported {
         rows: job.written.load(Ordering::Relaxed),
@@ -134,6 +141,7 @@ mod tests {
                 dialect: Dialect::MySql,
             },
             path: path.map(PathBuf::from),
+            line_break: true,
             written: Arc::default(),
         }
     }
@@ -162,6 +170,13 @@ mod tests {
         assert_eq!(copied.text, "id\né\n2\n");
         assert_eq!(copied.chars, 7);
         assert!(files.saved.lock().unwrap().is_empty());
+        let without = ExportJob {
+            line_break: false,
+            ..job(None)
+        };
+        let copied_without = now(export_all(&*session, &files, &without)).unwrap();
+        assert_eq!(copied_without.text, "id\né\n2");
+        assert_eq!(copied_without.chars, 6);
 
         let saved = now(export_all(&*session, &files, &job(Some("t.csv")))).unwrap();
         assert_eq!((saved.rows, saved.text.as_str()), (2, ""));

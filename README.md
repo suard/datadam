@@ -50,7 +50,10 @@ version of Datadam, and nothing about your databases.
   `Applications` in your home folder.
 - Updating works only in `Datadam.app`, not in a program you built with `cargo`.
 - Settings are in `settings.json`, beside `connections.json` in
-  `~/Library/Application Support/dev.datadam.datadam/`. An update keeps both files.
+  `~/Library/Application Support/dev.datadam.datadam/`. An update keeps both files. A value in
+  `settings.json` that means nothing gets its default, and Datadam names it when it starts. When the
+  whole file can't be read, Datadam says so and starts with the defaults; the file is kept as
+  `settings-unreadable-<time>.json` once you change a setting.
 - **An older Datadam that you built yourself can lose your connections.** Builds of the source
   from before 28 December 2026 that cannot read `connections.json` start with an empty list and
   overwrite the file at the next save. Copy the file first. Every released version keeps a file it
@@ -117,16 +120,22 @@ page, put it in Applications, and do step 3 as well.
   - **Results show at once, and grow as you scroll**: the first rows are there while the rest comes
     in. Datadam asks for 1,000 rows, and for more when you scroll towards the end, so a query on a
     big table is quick; your own `LIMIT` is the only one to think of. For more rows it runs the query
-    again, so without an `ORDER BY` they can change place, and a function that changes something runs
-    again too. It only does this for a single query that reads. Others run once: a script shows the
-    first 1,000 rows of each result, another statement up to 100,000.
+    again, so without an `ORDER BY` they can change place. It only does this for a single query that
+    reads and calls no other functions than the usual built-in ones. All else runs once, and in
+    full on the server: a script shows the first 1,000 rows of each result, another statement up to
+    100,000. That goes for a query with a function of your own too, or with one that does something,
+    such as `NEXTVAL`: Datadam can't see what it changes.
+    The second time is in a read-only transaction of its own, so a view that changes something is
+    refused and your rows stay. Nothing runs again while your transaction is open (commit or roll
+    back to load more), nor, without a chosen database, after the server closed the tab's session.
   - `Ctrl+Enter`: the selection, or else the statement under the cursor (like DBeaver)
   - `Ctrl+Shift+Enter`: the whole script; each statement gets its own result tab
   - **Suggestions while you type**: tables, columns, functions and keywords that fit the place in
     the query, from the real schema. After `JOIN` the tables with a foreign key to yours come
     first, and after `ON` the whole condition. It also knows aliases, subqueries and `WITH`.
-    `Tab` or `Enter` inserts, the arrow keys choose, `Escape` closes the list, and `Ctrl+Space`
-    or `Alt+Escape` opens it anywhere.
+    `Tab` or a click inserts, the arrow keys choose, and `Escape` closes the list. `Enter` inserts
+    once you chose with the arrow keys, or opened the list yourself with `Ctrl+Space` or
+    `Alt+Escape`, which works anywhere; otherwise it is a new line.
   - `Cmd/Ctrl+Z` undoes, word by word; `Cmd/Ctrl+Shift+Z` or `Cmd/Ctrl+Y` does it again
   - **Transactions per tab**: every SQL tab has its own database session. In *Manual commit*
     (the default, toggle in the toolbar) the first run that changes data opens a
@@ -141,7 +150,12 @@ page, put it in Applications, and do step 3 as well.
 - **Errors that point at the mistake**: when the server refuses your SQL, Datadam shows what kind of
   mistake it is and marks it in the SQL, with a tip for common ones such as `==`, a comma too many, a
   misspelled keyword or a quote that is not closed. Copy gives all that the server said.
-- **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`.
+- **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`. Type behind the keyword in the field;
+  it has the colours of the SQL editor and the same keys for undo. `Enter` loads the rows, and `Tab`
+  goes to the next field. Suggestions work as in the SQL editor, with the columns of the table:
+  `Tab` inserts one, and `Enter` does once you chose it with the arrow keys.
+  What you typed but did not run yet says so below its field and at the rows, which are still those
+  from before.
 - **Edit, add, duplicate and delete rows** in the data viewer: double-click a row (or
   right-click → Edit row…) to open it in a form, with a NULL checkbox per nullable column and
   the SQL shown before you save. The row is fetched again in full, so long values are never
@@ -154,18 +168,26 @@ page, put it in Applications, and do step 3 as well.
   this sets `ORDER BY` and reloads, so it holds beyond the row limit; in SQL results it sorts
   the fetched rows (numbers by value, `NULL` first). The icon at the right of each header shows
   the order: two triangles when the column is not sorted.
+- **Tables load without a flash**: when you sort, filter or refresh, the rows stay in view until
+  the new ones are there. A refresh stays at the same row, and every tab keeps its place.
+- **Tabs** that do not fit scroll with the mouse wheel, or with the thin scrollbar above them. The
+  active one comes into view when you go to it.
 - **Structure** per table: columns, indexes, DDL (`SHOW CREATE TABLE`; for PostgreSQL
   rebuilt from the catalog) and **Info**: the estimated row count (with a button to count
   exactly), data and index size, next auto increment, engine, collation and dates, as far as
   the server keeps them. The data viewer shows the estimate next to the number of loaded rows.
 - **Result grid** with virtual scrolling, NULL display, BLOB preview and copying
-  (cell, row or everything as TSV).
+  (cell, row or everything as TSV). Numbers are at the right and other values at the left; the
+  row numbers stay in view when you scroll to the right. A value that is cut off in its cell shows in
+  full in a popup under the mouse.
 - **Select cells like a spreadsheet**: click, drag or Shift+click a block; click a row number
   for the whole row; Cmd/Ctrl+A selects everything, Esc clears it. Cmd/Ctrl+C copies the
   selection as TSV (pastes into Excel or Numbers).
 - **Export** the selection or all rows as CSV, TSV, Markdown, JSON, SQL `INSERT` statements or an
   HTML table, with a preview: copy it, or save it via the system save dialog. When not all rows of a
-  query are loaded, the export runs it again and writes every row, up to your own `LIMIT`. A table
+  query are loaded, the export runs it again and writes every row, up to your own `LIMIT`. *Copy all*
+  in the menu of a result does the same. When the query can't run again, both take the loaded rows
+  and say that there are more. A file you replace stays as it was until the export is complete. A table
   tab, a selection and a result that is loaded whole are exported as loaded, with long values cut at
   10,000 characters.
 - **Follow foreign keys**: values of a foreign key column get a `↗`. Click it (or
@@ -182,13 +204,15 @@ page, put it in Applications, and do step 3 as well.
   a big table without an index does not hold up the rest.
 - A MySQL or MariaDB server is recognized on connect (`VERSION()`), so you get a notice
   when a "MySQL" connection is actually a MariaDB server (or the other way round).
-- Light and dark theme, or follow the system (View menu).
-- **Monospaced table font** (View menu): the rows of a result in the font of the SQL editor.
+- Light and dark theme, or follow the system (View menu). Datadam remembers what you choose in this
+  menu.
+- **Monospaced table font** (View menu): a result, with its column names, in the font of the SQL
+  editor.
 - **Updates itself** on macOS, when you ask it to or automatically (Help menu); see
   [Updating](#updating).
 - **Visible progress everywhere**: connection status dots, spinners and progress lines while
   connecting, loading or running a query (with elapsed time), toasts when work finishes or
-  fails, flashes and shakes on new results and errors, and a pulsing dot on background tabs
+  fails, flashes and shakes on new results of SQL and errors, and a pulsing dot on background tabs
   with new results. Turn the animations off under View → Animations.
 
 ## Fonts
@@ -260,6 +284,8 @@ DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql 
 DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
 # The app itself, when the server closes the session of a tab: also on both ports.
 DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test idle_session_app
+# What a second run must not do, in the app: also with the two PostgreSQL variables below.
+DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test run_again_app
 # One test needs a second server, and a first one with a socket path that is free on your computer
 # (`docker run … mysql:8.4 --socket=/tmp/dd-test-a.sock`): set DATADAM_TEST_OTHER_PORT for it too.
 

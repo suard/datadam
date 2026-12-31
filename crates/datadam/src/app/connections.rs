@@ -98,6 +98,16 @@ impl App {
             .map_or(Dialect::MySql, |c| c.driver.dialect())
     }
 
+    /// Which server a connection is to: what it says itself, or until then what
+    /// the saved config says.
+    pub(super) fn server(&self, id: ConnId) -> DriverKind {
+        if let Some(ConnStatus::Connected(info)) = self.conns.get(&id).map(|c| &c.status) {
+            return info.flavor;
+        }
+        let saved = self.config.get(id);
+        saved.map_or(DriverKind::MySql, |c| c.driver)
+    }
+
     pub(super) fn save_config(&mut self) {
         let config = self.config.clone();
         self.save(|number| Request::SaveConfig { number, config });
@@ -111,10 +121,17 @@ impl App {
         self.send(request);
     }
 
-    pub(super) fn saved(&mut self, what: Saved, result: Result<(), String>) {
+    pub(super) fn saved(&mut self, what: Saved, result: Result<Option<String>, String>) {
         self.saves_out = self.saves_out.saturating_sub(1);
-        let Err(e) = result else {
-            return;
+        let e = match result {
+            Ok(None) => return,
+            Ok(Some(kept)) => {
+                self.log(format!(
+                    "The settings that could not be read are kept as {kept}"
+                ));
+                return;
+            }
+            Err(e) => e,
         };
         let (line, title) = match what {
             Saved::Config => ("Saving failed", "Connections not saved"),
@@ -356,7 +373,9 @@ impl App {
                     if query.running =>
                 {
                     query.running = false;
-                    if !matches!(std::mem::take(&mut query.doing), Doing::Run) {
+                    // Those of an earlier run stay, a part of this one does not.
+                    let doing = std::mem::take(&mut query.doing);
+                    if !matches!(doing, Doing::Run | Doing::Load | Doing::Reload { .. }) {
                         query.set_results(Results::default());
                     }
                     query.error = Some(Failure::plain(sql.clone(), err.into()));

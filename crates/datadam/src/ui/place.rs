@@ -1,6 +1,9 @@
 //! Which connection, database and server something is on: the bar above every
 //! tab, the text of a tab, and the line in the windows that change data.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use iced::widget::text::Wrapping;
 use iced::widget::{button, container, responsive, row, space, text, tooltip};
 use iced::{Alignment, Element, Fill, Font, Theme};
@@ -326,7 +329,7 @@ pub fn tab_button<'a>(app: &'a App, tab: &'a Tab) -> Element<'a, Message> {
     // that arrived while the tab was in the background.
     let now = app.motion.now;
     let reads = matches!(&tab.kind, TabKind::Sql(s) if s.analysis_takes_long(now));
-    if tab.kind.is_loading() || reads {
+    if tab.kind.shows_busy(now) || reads {
         label = label.push(anim::spinner(12.0, app.motion));
     } else if tab.unseen {
         let pulse = app.motion.pulse(1200);
@@ -354,12 +357,19 @@ pub fn tab_button<'a>(app: &'a App, tab: &'a Tab) -> Element<'a, Message> {
         ConnectionMode::Normal => label,
     };
     // The close button sits inside the tab.
+    // The style of the tab, which is drawn first, tells whether the mouse is
+    // over it.
+    let lit = Rc::new(Cell::new(active));
+    let tab_lit = lit.clone();
     let close = button(text("✕").size(style::size::SMALL))
-        .style(style::flat)
+        .style(move |theme, status| style::tab_close(active, lit.get())(theme, status))
         .padding([1, 4])
         .on_press(Message::Do(Action::CloseTab(tab.id)));
     let label = button(label.push(close))
-        .style(style::tab(active))
+        .style(move |theme, status| {
+            tab_lit.set(active || status != button::Status::Active);
+            style::tab(active)(theme, status)
+        })
         .padding(iced::Padding::from([4, 6]).left(10))
         .on_press(Message::Do(Action::ActivateTab(tab.id)));
     // Always there: a tab has no room for the server.

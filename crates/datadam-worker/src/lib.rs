@@ -19,17 +19,16 @@ use datadam_core::domain::export::{Block, Format, Options};
 use datadam_core::domain::failure::Failure;
 use datadam_core::domain::{
     AppConfig, Bin, Cell, FirstRows, ForeignKey, PeekRow, ResultSet, RowEdit, RowKey, Rows, Schema,
-    Script, ServerError, ServerInfo, Settings, Sort, TableInfo, TableProps, TableStructure,
+    Script, ServerInfo, Settings, Sort, TableInfo, TableProps, TableStructure,
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect};
 use datadam_core::domain::{Progress, Release, Version};
-use datadam_core::error::{DbError, SecretError, UpdateError};
+use datadam_core::error::{DbError, OnlyOnce, SecretError, UpdateError};
 use datadam_core::ports::{
     Connector, Database, ExportFiles, Installer, Ports, ReleaseSource, SecretStore, Session,
 };
 use datadam_core::usecase::export_all::{ExportJob, Exported, export_all};
 use datadam_core::usecase::row_graph::{Answer, Lookup, LookupError, Wanted};
-use datadam_core::usecase::run::check_table_select;
 use datadam_core::usecase::update;
 
 use futures_util::FutureExt;
@@ -134,6 +133,9 @@ pub enum Request {
         sql: Arc<Script>,
         max_rows: usize,
         begin: bool,
+        /// It ran before, and now more of its rows are wanted: see
+        /// [`Session::run_again`].
+        again: bool,
         /// Why this may not run on a new session: that starts in another
         /// database than the user was shown.
         not_on_new: Option<String>,
@@ -329,7 +331,7 @@ pub enum Response {
         sql: Arc<Script>,
         /// As in the request.
         copy: Option<u64>,
-        result: Result<Exported, String>,
+        result: Result<Exported, DbError>,
         /// These two are as in `QueryDone`.
         lost_session: bool,
         in_transaction: Option<bool>,
@@ -381,7 +383,8 @@ pub enum Response {
     UpdateCleanedUp,
     Saved {
         what: Saved,
-        result: Result<(), String>,
+        /// With where the settings are kept that could not be read.
+        result: Result<Option<String>, String>,
     },
 }
 
@@ -583,14 +586,6 @@ fn err(e: DbError) -> String {
     e.to_string()
 }
 
-/// An error of the user's own SQL, with all that the server said.
-fn refused(e: DbError) -> ServerError {
-    match e {
-        DbError::Query(e) => e,
-        e => e.to_string().into(),
-    }
-}
-
 fn get(conns: &ConnMap, id: ConnId) -> Result<Arc<dyn Database>, String> {
     conns
         .lock()
@@ -631,7 +626,7 @@ async fn session(
     }
     let db = get(conns, conn).map_err(DbError::Unreachable)?;
     if let Some(reason) = not_on_new {
-        return Err(DbError::Other(reason));
+        return Err(DbError::OnlyOnce(OnlyOnce::SessionClosed(reason)));
     }
     let s = db.open_session().await?;
     // The tab may have closed, or the connection gone, while it opened.
@@ -806,6 +801,17 @@ async fn after_run(sessions: &SessionMap, tab: TabId, unreachable: bool) -> (boo
         state => state,
     };
     (false, in_transaction)
+}
+
+/// A session that is lost while its query runs again gives the same reason as
+/// one that was gone before.
+fn say_closed(e: DbError, reason: Option<String>) -> DbError {
+    match (e, reason) {
+        (DbError::Unreachable(_), Some(reason)) => {
+            DbError::OnlyOnce(OnlyOnce::SessionClosed(reason))
+        }
+        (e, _) => e,
+    }
 }
 
 async fn handle(req: Request, env: Env) -> Response {
@@ -997,19 +1003,23 @@ async fn handle(req: Request, env: Env) -> Response {
             sql,
             max_rows,
             begin,
+            again,
             not_on_new,
             first,
             after,
         } => {
             first.free_on(&bin);
             let result = async {
-                let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
-                if begin {
-                    s.begin().await?;
-                }
-                let sets = s
-                    .run(sql.text(), database.as_deref(), max_rows, &first)
-                    .await?;
+                let s = session(&conns, &sessions, conn, tab, not_on_new.clone()).await?;
+                let (text, database) = (sql.text(), database.as_deref());
+                let sets = if again {
+                    s.run_again(text, database, max_rows).await?
+                } else {
+                    if begin {
+                        s.begin().await?;
+                    }
+                    s.run(text, database, max_rows, &first).await?
+                };
                 Ok(Results::from(for_app(sets, &bin)))
             }
             .await;
@@ -1019,7 +1029,10 @@ async fn handle(req: Request, env: Env) -> Response {
                     Some(old) => jobs::follow(old, results).await,
                     None => results,
                 }),
-                Err(e) => Err(jobs::explain(sql.clone(), refused(e)).await),
+                Err(e) => {
+                    let e = say_closed(e, not_on_new.filter(|_| again));
+                    Err(jobs::explain(sql.clone(), e).await)
+                }
             };
             // Asked last: explaining takes a while, and the connection can
             // close meanwhile.
@@ -1087,7 +1100,7 @@ async fn handle(req: Request, env: Env) -> Response {
             not_on_new,
         } => {
             let export = async {
-                let s = session(&conns, &sessions, conn, tab, not_on_new).await?;
+                let s = session(&conns, &sessions, conn, tab, not_on_new.clone()).await?;
                 export_all(&*s, &*exports, &job).await
             };
             // The app counts the exports that are out, also for quitting: there
@@ -1118,7 +1131,7 @@ async fn handle(req: Request, env: Env) -> Response {
                 tab,
                 sql: job.sql,
                 copy,
-                result: result.map_err(err),
+                result: result.map_err(|e| say_closed(e, not_on_new)),
                 lost_session,
                 in_transaction,
             }
@@ -1172,18 +1185,18 @@ async fn handle(req: Request, env: Env) -> Response {
                 Ok(c) => {
                     let dialect = c.server_info().flavor.dialect();
                     let sql = c.select_table_sql(&database, &table, &filter, &order_by, limit);
-                    let result = match check_table_select(dialect, &sql, mode) {
+                    let (sql, allowed) = jobs::read_table_select(dialect, sql, mode).await;
+                    let result = match allowed {
                         Ok(()) => {
-                            let sets = c.execute(&sql, None, limit).await;
+                            let sets = c.execute(sql.text(), None, limit).await;
                             sets.map(|sets| Results::from(for_app(sets, &bin)))
-                                .map_err(refused)
                         }
-                        Err(e) => Err(e.into()),
+                        Err(e) => Err(DbError::Other(e)),
                     };
-                    (jobs::read_own(dialect, &sql), result)
+                    (sql, result)
                 }
                 // There is no SQL, so it does not matter whose it is.
-                Err(e) => (jobs::read_own(Dialect::MySql, ""), Err(e.into())),
+                Err(e) => (jobs::no_sql(Dialect::MySql), Err(DbError::Other(e))),
             };
             let result = match result {
                 Ok(results) => Ok(results),
@@ -1292,7 +1305,8 @@ async fn handle(req: Request, env: Env) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datadam_core::domain::{Blocked, DriverKind, TableColumn, TableKind};
+    use datadam_core::domain::{Blocked, DriverKind, ServerError, TableColumn, TableKind};
+    use datadam_core::ports::IN_TRANSACTION;
     use datadam_core::testing::{
         FakeConnector, FakeDatabase, FakeInstaller, MemoryExports, MemorySecrets, script,
     };
@@ -1534,6 +1548,7 @@ mod tests {
                 sql: script(Dialect::MySql, "SELECT 1"),
                 max_rows: 10,
                 begin: false,
+                again: false,
                 not_on_new: None,
                 first: Arc::default(),
                 after: None,
@@ -1714,6 +1729,7 @@ mod tests {
             sql: script(Dialect::MySql, sql),
             max_rows: 10,
             begin,
+            again: false,
             not_on_new: None,
             first: Arc::default(),
             after: None,
@@ -1928,6 +1944,106 @@ mod tests {
         assert_eq!(*db.sessions.lock().unwrap(), 2);
     }
 
+    /// Asks for more rows of a query and for all of them, on the session that
+    /// it ran on or not at all.
+    fn again(conn: ConnId, not_on_new: Option<&str>) -> [Request; 2] {
+        let mut more = execute(conn, 1, "SELECT 1", false);
+        if let Request::Execute {
+            again,
+            not_on_new: reason,
+            ..
+        } = &mut more
+        {
+            *again = true;
+            *reason = not_on_new.map(Into::into);
+        }
+        let all = Request::ExportAll {
+            conn,
+            tab: 1,
+            job: json("t.json"),
+            copy: None,
+            not_on_new: not_on_new.map(Into::into),
+        };
+        [more, all]
+    }
+
+    /// What the worker made this of.
+    fn error_of(failure: &Failure) -> DbError {
+        match &failure.only_once {
+            Some(why) => DbError::OnlyOnce(why.clone()),
+            None => DbError::Other(failure.said.to_string()),
+        }
+    }
+
+    /// The error of a run, and whether the session was lost.
+    fn outcome(response: Response) -> (Option<DbError>, bool) {
+        match response {
+            Response::QueryDone {
+                result,
+                lost_session,
+                ..
+            } => (result.err().map(|f| error_of(&f)), lost_session),
+            Response::Exported {
+                result,
+                lost_session,
+                ..
+            } => (result.err(), lost_session),
+            other => panic!("another answer: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_runs_again_as_a_second_time_and_not_in_a_transaction() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
+        for request in again(cfg.id, Some("closed")) {
+            assert_eq!(outcome(worker.run(request).await), (None, false));
+        }
+        let ran = ["SELECT 1", "again: SELECT 1", "again: SELECT 1"];
+        assert_eq!(*db.executed.lock().unwrap(), ran);
+
+        // The app does not know of it, but the server does.
+        *db.in_transaction.lock().unwrap() = true;
+        for request in again(cfg.id, Some("closed")) {
+            let (error, _) = outcome(worker.run(request).await);
+            assert_eq!(error, Some(DbError::Other(IN_TRANSACTION.into())));
+        }
+        assert_eq!(*db.executed.lock().unwrap(), ran);
+    }
+
+    #[tokio::test]
+    async fn a_query_does_not_run_again_on_another_session() {
+        let gone = || Some(DbError::Unreachable("broken pipe".into()));
+        for i in 0..2 {
+            for lost_while_running in [false, true] {
+                let db = Arc::new(FakeDatabase::default());
+                let (worker, _, _) = worker(&db);
+                let cfg = ConnectionConfig::new(DriverKind::Postgres);
+                connect(&worker, &cfg).await;
+                worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
+                if lost_while_running {
+                    *db.session_error.lock().unwrap() = gone();
+                } else {
+                    *db.probe_error.lock().unwrap() = gone();
+                }
+                // The second time there is no session at all.
+                for lost in [lost_while_running, false] {
+                    let request = again(cfg.id, Some("closed")).into_iter().nth(i).unwrap();
+                    let (error, lost_session) = outcome(worker.run(request).await);
+                    let closed = OnlyOnce::SessionClosed("closed".into());
+                    assert_eq!(error, Some(DbError::OnlyOnce(closed)));
+                    assert_eq!(lost_session, lost);
+                }
+                assert_eq!(*db.sessions.lock().unwrap(), 1);
+                let ran = db.executed.lock().unwrap();
+                assert!(!ran.iter().any(|sql| sql.starts_with("again")), "{ran:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn disconnecting_closes_the_sessions_of_that_connection() {
         let db = Arc::new(FakeDatabase::default());
@@ -1958,6 +2074,23 @@ mod tests {
         ));
         worker.run(execute(cfg.id, 1, "SELECT 3", false)).await;
         assert_eq!(*db.sessions.lock().unwrap(), 2);
+    }
+
+    fn json(path: &str) -> ExportJob {
+        ExportJob {
+            sql: script(Dialect::MySql, "SELECT 1"),
+            database: None,
+            format: Format::Json,
+            options: Options {
+                header: true,
+                null: "",
+                table: String::new(),
+                dialect: Dialect::MySql,
+            },
+            path: Some(path.into()),
+            line_break: true,
+            written: Arc::default(),
+        }
     }
 
     #[tokio::test]
@@ -2145,6 +2278,7 @@ mod tests {
                 dialect: Dialect::MySql,
             },
             path: Some("t.csv".into()),
+            line_break: true,
             written: Arc::default(),
         };
         Request::ExportAll {
@@ -2189,7 +2323,8 @@ mod tests {
         else {
             panic!("another answer");
         };
-        assert_eq!(result.unwrap_err(), "Something went wrong in Datadam");
+        let wrong = DbError::Other("Something went wrong in Datadam".into());
+        assert_eq!(result.unwrap_err(), wrong);
         // The session may be halfway through reading, so it is closed.
         assert!(lost_session);
         assert_eq!(in_transaction, Some(false));
@@ -2208,19 +2343,7 @@ mod tests {
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
         connect(&worker, &cfg).await;
         let path = std::path::PathBuf::from("t.json");
-        let job = ExportJob {
-            sql: script(Dialect::MySql, "SELECT 1"),
-            database: None,
-            format: Format::Json,
-            options: Options {
-                header: true,
-                null: "",
-                table: String::new(),
-                dialect: Dialect::MySql,
-            },
-            path: Some(path.clone()),
-            written: Arc::default(),
-        };
+        let job = json("t.json");
         let request = Request::ExportAll {
             conn: cfg.id,
             tab: 1,

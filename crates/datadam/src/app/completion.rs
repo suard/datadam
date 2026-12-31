@@ -1,17 +1,32 @@
-//! Suggestions while typing in the SQL editor: when the list opens and closes,
+//! Suggestions while typing in the SQL editor and the fields of the data
+//! viewer: when the list opens and closes,
 //! choosing in it, and the names of tables and columns behind it. What is
 //! suggested is up to [`datadam_core::usecase::complete`].
 
 use datadam_core::domain::Schema;
-use datadam_core::usecase::complete::{self, Asked, Completion, Names, Suggestion};
+use datadam_core::usecase::complete::{self, Completion, Names, Suggestion};
 use iced::widget::text_editor::{Action as EditorAction, Edit};
 
 use super::*;
 use crate::ui::completion::{ROW_HEIGHT, VISIBLE_ROWS};
 
+/// Where SQL is typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypedIn {
+    pub tab: TabId,
+    /// The field of a data tab, or `None` for the editor of a SQL tab.
+    pub clause: Option<Clause>,
+}
+
+impl From<TabId> for TypedIn {
+    fn from(tab: TabId) -> Self {
+        Self { tab, clause: None }
+    }
+}
+
 /// The list with suggestions.
 pub struct OpenCompletion {
-    pub tab: TabId,
+    pub at: TypedIn,
     pub found: Completion,
     pub chosen: usize,
     /// How far the list is scrolled, in lines.
@@ -30,6 +45,13 @@ pub struct OpenCompletion {
 impl OpenCompletion {
     pub fn has_items(&self) -> bool {
         !self.found.items.is_empty()
+    }
+
+    /// Whether Enter inserts the chosen line. Not while that is just the first
+    /// one, of a list that came by itself: then Enter ends the line, as it does
+    /// without a list.
+    pub fn takes_enter(&self) -> bool {
+        self.picked || self.forced
     }
 
     fn choose(&mut self, at: usize) {
@@ -106,15 +128,15 @@ impl Typed {
 impl App {
     pub(super) fn completion_message(
         &mut self,
-        tab: TabId,
+        at: TypedIn,
         message: CompletionMessage,
     ) -> Task<Message> {
         if let CompletionMessage::Ask = message {
             self.dismissed = None;
-            self.suggest(tab, true);
+            self.suggest(at, true);
             return Task::none();
         }
-        let Some(list) = self.completion.as_mut().filter(|c| c.tab == tab) else {
+        let Some(list) = self.completion.as_mut().filter(|c| c.at == at) else {
             return Task::none();
         };
         let len = list.found.items.len();
@@ -138,7 +160,7 @@ impl App {
                 let chosen = list.chosen;
                 self.insert_suggestion(chosen);
             }
-            CompletionMessage::Click(at) => self.insert_suggestion(at),
+            CompletionMessage::Click(line) => self.insert_suggestion(line),
             CompletionMessage::Scroll(delta) => list.scroll(match delta {
                 iced::mouse::ScrollDelta::Lines { y, .. } => -y * 2.0,
                 iced::mouse::ScrollDelta::Pixels { y, .. } => -y / ROW_HEIGHT,
@@ -156,37 +178,43 @@ impl App {
         }
         let item = list.found.items.swap_remove(at);
         let word = list.found.word;
-        if let Some(TabKind::Sql(s)) = self.tab_mut(list.tab).map(|t| &mut t.kind)
-            && !s.is_filling()
-        {
-            // `caret_back` is about `()`, so characters are bytes.
-            let caret = word.start + item.insert.len() - item.caret_back;
-            let fill = s.history.insert(&mut s.editor, word, &item.insert, caret);
-            self.edited(list.tab, fill);
-            *self.inserted.entry(item.label).or_default() += 1;
+        // `caret_back` is about `()`, so characters are bytes.
+        let caret = word.start + item.insert.len() - item.caret_back;
+        let kind = self.tab_mut(list.at.tab).map(|t| &mut t.kind);
+        match (kind, list.at.clause) {
+            (Some(TabKind::Sql(s)), None) if !s.is_filling() => {
+                let fill = s.history.insert(&mut s.editor, word, &item.insert, caret);
+                self.edited(list.at.tab, fill);
+            }
+            (Some(TabKind::Data(d)), Some(clause)) => {
+                d.change(clause, |text| text.insert(word, &item.insert, caret));
+                self.free_old_clauses(list.at.tab);
+            }
+            _ => return,
         }
+        *self.inserted.entry(item.label).or_default() += 1;
     }
 
-    pub(super) fn follow_typing(&mut self, tab: TabId, typed: Typed) {
+    pub(super) fn follow_typing(&mut self, at: TypedIn, typed: Typed) {
         match typed {
             Typed::Nothing => {}
             Typed::Other => self.completion = None,
-            Typed::Letter => self.suggest(tab, false),
-            Typed::Erased if self.completion.is_some() => self.suggest(tab, false),
+            Typed::Letter => self.suggest(at, false),
+            Typed::Erased if self.completion.is_some() => self.suggest(at, false),
             Typed::Erased => {}
         }
     }
 
     pub(super) fn dismiss_completion(&mut self) {
         if let Some(list) = self.completion.take() {
-            self.dismissed = Some((list.tab, list.found.word.start));
+            self.dismissed = Some((list.at, list.found.word.start));
         }
     }
 
     /// Closes the list when something else came on top or another tab in view.
     pub(super) fn close_stale_completion(&mut self) {
         let Some(list) = &self.completion else { return };
-        let gone = self.active_tab != Some(list.tab)
+        let gone = self.active_tab != Some(list.at.tab)
             || self.modal_open()
             || self.menu.is_some()
             || self.fk_peek.is_some();
@@ -196,30 +224,30 @@ impl App {
     }
 
     /// Opens, refreshes or closes the list for the word at the caret.
-    fn suggest(&mut self, tab: TabId, asked: bool) {
-        let old = self.completion.take().filter(|c| c.tab == tab);
-        if matches!(self.tab(tab).map(|t| &t.kind), Some(TabKind::Sql(s)) if s.is_filling()) {
+    fn suggest(&mut self, at: TypedIn, asked: bool) {
+        let old = self.completion.take().filter(|c| c.at == at);
+        if matches!(self.tab(at.tab).map(|t| &t.kind), Some(TabKind::Sql(s)) if s.is_filling()) {
             // The caret is not where the user left it.
             return;
         }
         let was_forced = old.as_ref().is_some_and(|c| c.forced);
         let asked_for = match &old {
-            _ if asked => Asked::Now,
-            Some(old) if old.forced => Asked::ForWordAt(old.found.word.start),
-            _ => Asked::No,
+            _ if asked => complete::Asked::Now,
+            Some(old) if old.forced => complete::Asked::ForWordAt(old.found.word.start),
+            _ => complete::Asked::No,
         };
-        let Some(found) = self.find_suggestions(tab, asked_for) else {
-            self.dismissed = self.dismissed.filter(|(t, _)| *t != tab);
+        let Some(found) = self.find_suggestions(at, asked_for) else {
+            self.dismissed = self.dismissed.filter(|(other, _)| *other != at);
             return;
         };
         let same_word = old.as_ref().map(|c| c.found.word.start) == Some(found.word.start);
         let forced = asked || was_forced && same_word;
-        let word = (tab, found.word.start);
+        let word = (at, found.word.start);
         if self.dismissed != Some(word) {
             self.dismissed = None;
         }
         // Also when nothing is shown, so that it is there for the next letter.
-        let conn = self.tab(tab).map(|t| t.conn);
+        let conn = self.tab(at.tab).map(|t| t.conn);
         for database in &found.wanted {
             if let Some(conn) = conn {
                 self.load_schema(conn, database);
@@ -233,7 +261,7 @@ impl App {
         let loading = |d: &String| schemas.is_some_and(|s| s.is_loading(d));
         let error = |d: &String| schemas.and_then(|s| s.error(d)).map(String::from);
         let mut list = OpenCompletion {
-            tab,
+            at,
             chosen: 0,
             top: 0.0,
             picked: false,
@@ -253,40 +281,51 @@ impl App {
         self.completion = Some(list);
     }
 
-    fn find_suggestions(&self, tab: TabId, asked: Asked) -> Option<Completion> {
-        let t = self.tab(tab)?;
-        let TabKind::Sql(s) = &t.kind else {
-            return None;
-        };
+    fn find_suggestions(&self, at: TypedIn, asked: complete::Asked) -> Option<Completion> {
+        let t = self.tab(at.tab)?;
+        let dialect = self.dialect(t.conn);
         let state = self.conns.get(&t.conn);
-        let default = self.names_database(tab);
+        let default = self.names_database(at.tab);
         let schema = |name: &str| state.and_then(|s| s.schemas.get(name));
         let used = |name: &str| self.inserted.get(name).copied().unwrap_or(0);
-        complete::complete(
-            self.dialect(t.conn),
-            s.history.text(),
-            edit_history::offset_of(
-                &s.editor,
-                s.editor.cursor().position,
-                s.history.text().len(),
-            ),
-            &Names {
-                databases: state.map_or(&[], ConnState::database_names),
-                default: default.as_deref(),
-                schema: &schema,
-                used: &used,
-            },
-            asked,
-        )
+        let names = Names {
+            databases: state.map_or(&[], ConnState::database_names),
+            default: default.as_deref(),
+            schema: &schema,
+            used: &used,
+        };
+        match (&t.kind, at.clause) {
+            (TabKind::Sql(s), None) => {
+                let text = s.history.text();
+                let caret = s.editor.cursor().position;
+                let caret = edit_history::offset_of(&s.editor, caret, text.len());
+                complete::complete(dialect, text, caret, &names, asked)
+            }
+            (TabKind::Data(d), Some(clause)) => {
+                let text = d.clause(clause);
+                complete::complete_clause(
+                    dialect,
+                    (&d.database, &d.table),
+                    clause,
+                    text.text(),
+                    text.caret(),
+                    &names,
+                    asked,
+                )
+            }
+            _ => None,
+        }
     }
 
     // ---- Names ----
 
-    /// The database of names without one in front, in a SQL tab.
+    /// The database of names without one in front.
     fn names_database(&self, tab: TabId) -> Option<String> {
         let t = self.tab(tab)?;
-        let TabKind::Sql(s) = &t.kind else {
-            return None;
+        let s = match &t.kind {
+            TabKind::Sql(s) => s,
+            TabKind::Data(d) => return Some(d.database.clone()),
+            _ => return None,
         };
         let current = match &s.session_database {
             SessionDatabase::FromSettings => self.config.get(t.conn)?.default_schema(),
@@ -296,7 +335,7 @@ impl App {
         complete::default_database(self.dialect(t.conn), s.database.clone(), current)
     }
 
-    /// Loads the names for a SQL tab, unless they are there. Never connects for
+    /// Loads the names for a tab where SQL is typed, unless they are there. Never connects for
     /// it.
     pub(super) fn load_names(&mut self, tab: TabId) {
         let database = self.names_database(tab);
@@ -306,7 +345,9 @@ impl App {
     }
 
     pub(super) fn load_names_for_tabs(&mut self, conn: ConnId) {
+        // A data tab does it once someone uses its fields.
         let tabs = self.tabs.iter().filter(|t| t.conn == conn);
+        let tabs = tabs.filter(|t| matches!(t.kind, TabKind::Sql(_)));
         let tabs: Vec<TabId> = tabs.map(|t| t.id).collect();
         for tab in tabs {
             self.load_names(tab);
@@ -376,10 +417,10 @@ impl App {
 
     /// New names came in: they belong in the list that is open.
     pub(super) fn refresh_completion(&mut self, conn: ConnId) {
-        if let Some(tab) = self.completion.as_ref().map(|c| c.tab)
-            && self.tab(tab).is_some_and(|t| t.conn == conn)
+        if let Some(at) = self.completion.as_ref().map(|c| c.at)
+            && self.tab(at.tab).is_some_and(|t| t.conn == conn)
         {
-            self.suggest(tab, false);
+            self.suggest(at, false);
         }
     }
 }

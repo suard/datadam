@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use datadam_core::domain::sql::{self, TokenKind, TxEffect};
 use datadam_core::domain::{
-    Cell, ColumnMeta, ColumnOrigin, Dialect, FirstRows, ResultSet, ServerError,
+    Cell, ColumnMeta, ColumnOrigin, Dialect, DriverKind, FirstRows, ResultSet, ServerError,
 };
-use datadam_core::error::DbError;
-use datadam_core::ports::{PART, RowSink};
+use datadam_core::error::{DbError, OnlyOnce};
+use datadam_core::ports::{IN_TRANSACTION, PART, RowSink};
 use futures_util::StreamExt;
 use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::{Column, SimpleQueryMessage, SimpleQueryRow};
@@ -234,10 +234,14 @@ pub async fn read_statement(
     let mut rows = Vec::new();
     let limited = limited(statement, max_rows).filter(|_| set.has_rows());
     let sent = limited.as_deref().unwrap_or(statement);
+    let failed = |e| match limited {
+        Some(_) => in_limited(db_error(e)),
+        None => db_error(e),
+    };
     let messages = client.driver().simple_query_raw(sent).await;
-    let mut messages = pin!(messages.map_err(db_error)?);
+    let mut messages = pin!(messages.map_err(failed)?);
     while let Some(message) = messages.next().await {
-        match message.map_err(db_error)? {
+        match message.map_err(failed)? {
             SimpleQueryMessage::Row(row) if rows.len() < max_rows => {
                 rows.push(cells(&row, &shapes, text));
                 if let Some(first) = first {
@@ -257,20 +261,75 @@ pub async fn read_statement(
     Ok((set, rows))
 }
 
-/// All rows of one query, in parts.
+/// Something changes in a read-only transaction.
+const READ_ONLY_TRANSACTION: &str = "25006";
+
+/// Runs a query for the second time, in a read-only transaction of its own.
+/// That is rolled back, so what it did to the session is gone too.
+pub async fn again<T>(
+    client: &PgClient,
+    schema: Option<&str>,
+    read: impl AsyncFnOnce() -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    if client.status().await? != TxStatus::Idle {
+        return Err(DbError::Other(IN_TRANSACTION.into()));
+    }
+    // The first run left the path like this too.
+    client
+        .choose_schema(schema.filter(|s| !s.is_empty()))
+        .await?;
+    client.batch("START TRANSACTION READ ONLY").await?;
+    let result = read().await;
+    let ended = client.batch("ROLLBACK").await;
+    match result {
+        Err(DbError::Query(e)) if e.code.as_deref() == Some(READ_ONLY_TRANSACTION) => {
+            Err(DbError::OnlyOnce(OnlyOnce::ChangesSomething))
+        }
+        result => {
+            ended?;
+            result
+        }
+    }
+}
+
+/// [`run_sql`] for a query that ran before, for more of its rows.
+pub async fn run_again(
+    client: &PgClient,
+    script: &str,
+    schema: Option<&str>,
+    max_rows: usize,
+) -> Result<Vec<ResultSet>, DbError> {
+    let statement = only_statement(script);
+    let set = again(client, schema, async || {
+        run_statement(client, statement, max_rows, Text::Cut, None).await
+    });
+    Ok(vec![set.await?])
+}
+
+fn only_statement(script: &str) -> &str {
+    let ranges = sql::split_statements(SQL, script);
+    ranges.first().map_or(script, |r| &script[r.clone()])
+}
+
+/// All rows of one query that ran before, in parts.
 pub async fn read_all(
     client: &PgClient,
     script: &str,
     schema: Option<&str>,
     sink: &mut dyn RowSink,
 ) -> Result<(), DbError> {
-    client.status().await?;
-    client
-        .choose_schema(schema.filter(|s| !s.is_empty()))
-        .await?;
-    let ranges = sql::split_statements(SQL, script);
-    let statement = ranges.first().map_or(script, |r| &script[r.clone()]);
-    client.restore_read_only().await?;
+    let statement = only_statement(script);
+    again(client, schema, async || {
+        read_parts(client, statement, sink).await
+    })
+    .await
+}
+
+async fn read_parts(
+    client: &PgClient,
+    statement: &str,
+    sink: &mut dyn RowSink,
+) -> Result<(), DbError> {
     let prepared = client.driver().prepare(statement).await.map_err(db_error)?;
     let columns = prepared.columns();
     let shapes: Vec<Shape> = columns.iter().map(|c| Shape::of(c.type_())).collect();
@@ -314,17 +373,29 @@ fn cells(row: &SimpleQueryRow, shapes: &[Shape], text: Text) -> Vec<Cell> {
         .collect()
 }
 
+/// What comes before the statement when its rows are limited.
+const LIMITED: &str = "SELECT * FROM (";
+
 /// The statement with a limit on its rows, one more than are kept to know that
 /// there are more. Otherwise the server sends all of them, and they have to be
 /// read before the connection can do anything else. As a subquery it keeps
 /// its order and a `LIMIT` of its own.
 fn limited(statement: &str, max_rows: usize) -> Option<String> {
-    sql::can_limit_rows(SQL, statement).then(|| {
+    sql::can_limit_rows(DriverKind::Postgres, statement).then(|| {
         let statement = statement.trim_end().trim_end_matches(';');
         let limit = max_rows.saturating_add(1);
         // The statement can end in a comment.
-        format!("SELECT * FROM ({statement}\n) AS limited LIMIT {limit}")
+        format!("{LIMITED}{statement}\n) AS limited LIMIT {limit}")
     })
+}
+
+/// An error about [`limited`], as if the statement itself was sent. Nearly all
+/// mistakes with a place come up before that, but a table can go in between.
+fn in_limited(mut e: DbError) -> DbError {
+    if let DbError::Query(ServerError { at: Some(at), .. }) = &mut e {
+        *at = at.saturating_sub(LIMITED.len());
+    }
+    e
 }
 
 fn origin_key(c: &Column) -> Option<(u32, i16)> {
@@ -469,6 +540,19 @@ fn copies_with_client(words: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mistake_in_a_limited_statement_is_where_the_user_wrote_it() {
+        let statement = "SELECT id FROM gone";
+        let sent = limited(statement, 10).unwrap();
+        let error = |sql: &str| {
+            DbError::Query(ServerError {
+                at: sql.find("gone"),
+                ..ServerError::default()
+            })
+        };
+        assert_eq!(in_limited(error(&sent)), error(statement));
+    }
 
     #[test]
     fn only_copies_with_the_client_are_found() {

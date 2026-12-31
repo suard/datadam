@@ -1,6 +1,7 @@
 //! The data viewer: filter, order and limit, and editing, adding and deleting
 //! rows.
 
+use super::completion::Typed;
 use super::*;
 
 /// Says that what is shown can be from another server than the connection
@@ -15,27 +16,50 @@ pub fn outdated_reason(name: &str) -> String {
 }
 
 impl App {
-    pub(super) fn set_filter(&mut self, tab: TabId, v: String) -> Task<Message> {
-        if let Some(Tab {
+    pub(super) fn edit_clause(
+        &mut self,
+        tab: TabId,
+        clause: Clause,
+        edit: ClauseEdit,
+    ) -> Task<Message> {
+        let Some(dialect) = self.tab(tab).map(|t| self.dialect(t.conn)) else {
+            return Task::none();
+        };
+        let Some(Tab {
             kind: TabKind::Data(d),
             ..
         }) = self.tab_mut(tab)
-        {
-            d.filter = v;
+        else {
+            return Task::none();
+        };
+        let typed = match &edit {
+            ClauseEdit::Do(action) => Typed::by(action),
+            ClauseEdit::Undo | ClauseEdit::Redo => Typed::Other,
+        };
+        let done = d.change(clause, |text| text.edit(dialect, edit));
+        self.free_old_clauses(tab);
+        // Before the first letter, so that the names are there by then.
+        self.load_names(tab);
+        let clause = Some(clause);
+        self.follow_typing(TypedIn { tab, clause }, typed);
+        if !done {
+            self.toast(
+                ToastKind::Error,
+                "Nothing was pasted",
+                "This field has one line, and there a comment or a text of more lines would mean \
+                 something else.",
+            );
         }
         Task::none()
     }
 
-    pub(super) fn set_order_by(&mut self, tab: TabId, v: String) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
-        {
-            d.order_by = v;
-            d.sort = None;
+    pub(super) fn free_old_clauses(&mut self, tab: TabId) {
+        if let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+            let old = [d.filter.take_old(), d.order_by.take_old()];
+            for old in old.into_iter().flatten() {
+                self.worker.free(old);
+            }
         }
-        Task::none()
     }
 
     pub(super) fn set_limit(&mut self, tab: TabId, v: String) -> Task<Message> {
@@ -137,6 +161,17 @@ impl App {
         })
     }
 
+    /// What a copy or an export of the rows of a data tab has to say: that they
+    /// are not those of the server or of the fields that are in view.
+    pub(super) fn rows_from_before(&self, tab: TabId) -> Option<String> {
+        let d = self.data_tab(tab)?;
+        if self.rows_outdated(tab) {
+            let name = self.conn_name(self.tab(tab)?.conn);
+            return Some(format!("{}.", loaded_before(&name)));
+        }
+        d.from_before().map(|f| f.sentence().to_string())
+    }
+
     /// Whether rows of a data tab can be edited, or why not.
     pub fn rows_editable(&self, tab: TabId) -> Result<(), String> {
         let t = self.tab(tab).ok_or_else(String::new)?;
@@ -148,6 +183,12 @@ impl App {
             return Err(outdated_reason(&self.conn_name(t.conn)));
         }
         d.key_columns().map(|_| ())
+    }
+
+    /// Whether rows of a data tab can be changed now. Not while other rows are
+    /// on their way: they are pointed out by their place in the grid.
+    pub fn can_change_rows(&self, tab: TabId) -> bool {
+        self.rows_editable(tab).is_ok() && self.data_tab(tab).is_some_and(|d| !d.query.running)
     }
 
     /// Opens (or shows) a table's data tab; `filter` replaces its WHERE.
@@ -164,12 +205,9 @@ impl App {
         });
         if let Some(t) = existing {
             let id = t.id;
-            if let (Some(filter), TabKind::Data(d)) = (filter, &mut t.kind) {
-                d.filter = filter;
-                self.active_tab = Some(id);
-                self.handle_action(Action::ReloadData(id));
-            } else {
-                self.active_tab = Some(id);
+            self.show_tab(id);
+            if let Some(filter) = filter {
+                self.load_with(id, |d| d.filter.set(&filter));
             }
             return;
         }
@@ -179,9 +217,9 @@ impl App {
             TabKind::Data(DataTab {
                 database,
                 table,
-                filter: filter.unwrap_or_default(),
-                loaded_filter: String::new(),
-                order_by: String::new(),
+                filter: ClauseText::new(&filter.unwrap_or_default()),
+                loads: Box::default(),
+                order_by: ClauseText::new(""),
                 sort: None,
                 limit: DEFAULT_DATA_LIMIT.to_string(),
                 query: QueryState::default(),
@@ -191,10 +229,55 @@ impl App {
         self.handle_action(Action::ReloadData(id));
     }
 
-    /// Asks for the rows of a data tab again, and for the structure when that
-    /// is not there or can be from another server: rows are changed by the key
-    /// that it gives.
+    /// Asks for the rows of a data tab with what is in its fields now. While a
+    /// load is running, it waits for that one.
     pub(super) fn reload_data(&mut self, tab: TabId) {
+        self.load_with(tab, |_| {});
+    }
+
+    /// The same, after the app itself put something else in the fields.
+    pub(super) fn load_with(&mut self, tab: TabId, change: impl FnOnce(&mut DataTab)) {
+        if self.completion.as_ref().is_some_and(|c| c.at.tab == tab) {
+            self.completion = None;
+        }
+        let Some(Tab {
+            kind: TabKind::Data(d),
+            ..
+        }) = self.tab_mut(tab)
+        else {
+            return;
+        };
+        let said_before = d.from_before().is_some();
+        change(d);
+        let asked = d.typed();
+        self.free_old_clauses(tab);
+        self.load_rows(tab, asked, said_before);
+    }
+
+    /// Asks for the same rows again, whatever the user is typing.
+    pub(super) fn refresh_rows(&mut self, tab: TabId) {
+        if let Some(asked) = self.data_tab(tab).map(|d| d.wanted().clone()) {
+            self.load_rows(tab, asked, false);
+        }
+    }
+
+    /// Does the load that waited for another one.
+    pub(super) fn load_again(&mut self, tab: TabId) {
+        if let Some(Tab {
+            kind: TabKind::Data(d),
+            ..
+        }) = self.tab_mut(tab)
+            && let Some(asked) = d.loads.again.take()
+        {
+            // While it waited the tab said so.
+            self.load_rows(tab, asked, true);
+        }
+    }
+
+    /// Asks for the structure too when that is not there or can be from another
+    /// server: rows are changed by the key that it gives. For `said_before` see
+    /// [`Loads`].
+    fn load_rows(&mut self, tab: TabId, asked: Asked, said_before: bool) {
         let Some(conn) = self.tab(tab).map(|t| t.conn) else {
             return;
         };
@@ -208,8 +291,10 @@ impl App {
             return;
         };
         if d.query.running {
+            d.loads.again = Some(asked);
             return;
         }
+        d.loads.again = None;
         let (database, table) = (d.database.clone(), d.table.clone());
         let structure = (d.is_outdated(settings)
             || matches!(d.structure, Load::Idle | Load::Failed(_)))
@@ -223,16 +308,19 @@ impl App {
             }
         });
         d.query.asked_with = settings;
+        d.loads.said_before = said_before;
+        d.loads.asked = asked.clone();
+        let doing = d.next_load();
         d.query.start();
-        d.loaded_filter = d.filter.clone();
+        d.query.doing = doing;
         let rows = Request::SelectTable {
             conn,
             tab,
             database,
             table,
-            filter: d.filter.clone(),
-            order_by: d.order_by.clone(),
-            limit: parse_limit(&d.limit, DEFAULT_DATA_LIMIT),
+            filter: asked.filter,
+            order_by: asked.order_by,
+            limit: asked.limit,
             mode,
         };
         for request in structure.into_iter().chain([rows]) {
@@ -268,7 +356,7 @@ impl App {
         let Some(t) = self.tab(tab) else { return };
         let conn = t.conn;
         let TabKind::Data(d) = &t.kind else { return };
-        if self.rows_editable(tab).is_err() {
+        if !self.can_change_rows(tab) {
             return;
         }
         let Some(columns) = d.columns() else {

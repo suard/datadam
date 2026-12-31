@@ -68,7 +68,11 @@ fn unix_now() -> u64 {
 impl Updates {
     pub(super) fn new(start: &Start) -> Self {
         Self {
-            updater: Updater::new(version(), start.blocked.clone(), start.settings.clone()),
+            updater: Updater::new(
+                version(),
+                start.blocked.clone(),
+                start.settings.settings.updates.clone(),
+            ),
             notes: false,
             relaunching: false,
             relaunched: false,
@@ -287,8 +291,7 @@ impl App {
 
     fn follow_update(&mut self, next: Next) {
         if next.save {
-            let settings = self.updates.updater.settings().clone();
-            self.save(|number| Request::SaveSettings { number, settings });
+            self.save_settings();
         }
         match next.say {
             Some(Say::UpToDate) => self.toast(
