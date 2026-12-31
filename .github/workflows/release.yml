@@ -1,7 +1,9 @@
 # Makes a draft release from a tag. See "Releasing" in the README.
 #
-# Two jobs, so that the build scripts of the app's dependencies never run where
-# the signing key or a token that can write is.
+# Only "build" needs a Mac. If there is none, no-mac.yml starts it again.
+#
+# Building and signing are two jobs, so that the build scripts of the app's
+# dependencies never run where the signing key or a token that can write is.
 name: Release
 
 on:
@@ -15,7 +17,104 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # No release without the tests on a Mac. macos.yml runs them for a commit on
+  # main, before the tag is there. This waits until they have succeeded for
+  # exactly this commit, and stops the release in every other case.
+  tested:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 340
+    permissions:
+      actions: read
+    steps:
+      - name: The tests on a Mac have succeeded for this commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          # One each 30 seconds: 5 hours.
+          TRIES: "600"
+        run: |
+          stop() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          # The tag can come seconds after the push, so the run gets 10 minutes
+          # to appear. To end it gets 5 hours: waiting for a Mac can take more
+          # than an hour, and no-mac.yml tries up to 4 times.
+          missing=0
+          for ((try = 1; try <= TRIES; try++)); do
+            if [ "$try" -gt 1 ]; then sleep 30; fi
+            if ! runs=$(gh api "repos/$REPO/actions/workflows/macos.yml/runs?head_sha=$SHA&per_page=100"); then
+              echo "No answer from GitHub, trying again"
+              continue
+            fi
+            # A skipped run tested nothing. Of the others the newest counts.
+            run=$(jq -c --arg repo "$REPO" --arg sha "$SHA" '
+              [.workflow_runs[] | select(
+                .path == ".github/workflows/macos.yml"
+                and .head_sha == $sha
+                and .head_branch == "main"
+                and .head_repository.full_name == $repo
+                and (.event == "push" or .event == "workflow_dispatch")
+                and .conclusion != "skipped"
+              )] | max_by(.id) // empty
+            ' <<<"$runs")
+            if [ -z "$run" ]; then
+              missing=$((missing + 1))
+              if [ "$missing" -gt 20 ]; then
+                stop "The tests on a Mac were never started for $SHA. If it is still the last commit on main, run the workflow macOS there by hand, and then this job again"
+              fi
+              echo "There is no run of the tests on a Mac yet"
+              continue
+            fi
+
+            id=$(jq -r '.id' <<<"$run")
+            attempt=$(jq -r '.run_attempt' <<<"$run")
+            state=$(jq -r '"\(.status)/\(.conclusion)"' <<<"$run")
+            where="https://github.com/$REPO/actions/runs/$id"
+            case "$state" in
+              completed/success | completed/failure) ;;
+              completed/*) stop "The tests on a Mac did not succeed ($state): $where" ;;
+              *)
+                echo "Waiting for the tests on a Mac ($state): $where"
+                continue
+                ;;
+            esac
+            if ! jobs=$(gh api "repos/$REPO/actions/runs/$id/attempts/$attempt/jobs?per_page=100"); then
+              echo "No answer from GitHub, trying again"
+              continue
+            fi
+
+            if [ "$state" = completed/success ]; then
+              # Not only the run: a skipped job or step does not make it fail.
+              if jq -e --arg sha "$SHA" '
+                any(.jobs[];
+                  .name == "test" and .conclusion == "success" and .head_sha == $sha
+                  and any(.labels[]; . == "macos-26")
+                  and (["Test", "Clippy"] - [.steps[] | select(.conclusion == "success") | .name] == []))
+              ' <<<"$jobs" >/dev/null; then
+                echo "The tests on a Mac have succeeded: $where"
+                exit 0
+              fi
+              stop "The run succeeded without testing on a Mac: $where"
+            fi
+
+            # Without a Mac nothing was tested yet, and no-mac.yml tries again.
+            if [ "$attempt" -lt 4 ] && jq -e '
+              [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
+              | length > 0 and all(.[]; .conclusion == "cancelled" and .runner_id == 0 and .steps == [])
+            ' <<<"$jobs" >/dev/null; then
+              echo "There was no Mac for the tests. They start again by themselves: $where"
+              continue
+            fi
+            stop "The tests on a Mac failed: $where"
+          done
+          stop "The tests on a Mac did not end in time"
+
   build:
+    needs: tested
     runs-on: macos-26
     timeout-minutes: 60
     permissions:
@@ -37,10 +136,6 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: cargo run --locked -p datadam-release -- check --tag "$TAG"
-      - name: Test
-        run: cargo test --workspace --locked
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build
         run: cargo build --release --locked -p datadam
       - name: Make the app and the zip
@@ -54,7 +149,8 @@ jobs:
 
   release:
     needs: build
-    runs-on: macos-26
+    # Signing is the same everywhere, and here it never waits for a Mac.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     environment: release
     permissions:
