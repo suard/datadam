@@ -143,9 +143,9 @@ const STARTS_STATEMENT: &[&str] = &[
 ///
 /// This runs on every key, also in a script of megabytes. Whether the caret is
 /// in a string shows only from the start of the text, so all of it up to the
-/// caret is read, once. Tokens are kept of the statement at the caret alone, but of
-/// all statements also where their words are: the last reserved word says whether
-/// keywords are in lower case, and can be far back.
+/// caret is read, and then the statement at the caret again for its tokens. Of the
+/// other statements only the places of their words are kept: the last reserved word
+/// says whether keywords are in lower case, and can be far back.
 pub(super) fn read(dialect: Dialect, text: &str, caret: usize) -> Option<Statement<'_>> {
     #[cfg(any(test, feature = "test-support"))]
     crate::testing::count_reading();

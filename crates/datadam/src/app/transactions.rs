@@ -175,14 +175,15 @@ impl App {
             })
         };
         self.reload_changed_names(tab);
+        // The connection broke, or something went wrong in Datadam.
         if lost && was_open {
             self.log(format!(
-                "[{label}] The connection was lost: the open transaction was rolled back"
+                "[{label}] The session was closed: the open transaction was rolled back"
             ));
             self.toast(
                 ToastKind::Error,
                 "Transaction rolled back",
-                format!("{label}: The connection was lost; nothing of it was kept."),
+                format!("{label}: Its session was closed; nothing of it was kept."),
             );
         }
         match notice {

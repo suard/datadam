@@ -1817,9 +1817,11 @@ in_the_lists! { action(Action), ACTIONS:
     Action::CloseTab(_),
     Action::Disconnect(_),
     ;
+    // It also closes the tabs of the connection, with their results, as `CloseTab` does:
+    // the worker frees them.
+    Action::DeleteConnection(_),
     // Connections, and what the navigator and the Structure tab show.
-    Action::NewConnection(_) | Action::EditConnection(_) | Action::DeleteConnection(_)
-        | Action::Connect(_) | Action::RefreshDatabases(_) | Action::LoadTables(..)
+    Action::NewConnection(_) | Action::EditConnection(_) | Action::Connect(_) | Action::RefreshDatabases(_) | Action::LoadTables(..)
         | Action::OpenStructure { .. },
 }
 
