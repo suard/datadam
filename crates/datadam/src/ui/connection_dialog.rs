@@ -12,13 +12,14 @@ use crate::ui::anim::{self, Motion};
 use crate::ui::driver_icon::driver_icon;
 use crate::ui::footer::with_footer;
 use crate::ui::{focus, style};
-use datadam_core::domain::database_url::{self, ConnectionParts, NotFound};
+use datadam_core::domain::database_url::{self, ConnectionParts, NotFound, Tls};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind, is_this_computer};
 
 pub enum TestState {
     Idle,
     /// Not tested since the fields were filled in from the clipboard.
-    Filled,
+    /// With what the user has to know about them.
+    Filled(Vec<String>),
     Running,
     Ok(String),
     Failed(String),
@@ -43,12 +44,27 @@ pub struct ConnectionDialog {
     /// Whether the mode follows the host: only for a new connection, and only
     /// until the user chooses a mode.
     suggests_mode: bool,
+    /// The connection as it was when the dialog opened: its password is for that
+    /// server and that user.
+    opened: ConnectionConfig,
+    /// A URL gave another server or user than the password of this connection is
+    /// for, so that one is not used.
+    other_server: bool,
+    /// The URL says that the account has no password. Without one in the field
+    /// that is something else: see [`Self::password_text`].
+    no_password: bool,
+    /// Whether the user chose a mode after a URL made it Cautious.
+    keeps_mode: bool,
+    was_filled: bool,
+    /// The number of the last test: the answer to an earlier one is about what the
+    /// fields were then.
+    pub test_number: u64,
     /// Whether there is something to paste, as far as we know.
     clipboard_has_text: bool,
 }
 
 /// What asked for the text on the clipboard.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Paste {
     /// The button, or the key while no field has the focus.
     Form,
@@ -56,16 +72,34 @@ pub enum Paste {
     Field(Box<DialogMessage>),
 }
 
+/// Leaves out the text for a field, which can be a URL with a password.
+impl std::fmt::Debug for Paste {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Form => "Form",
+            Self::Field(_) => "Field",
+        })
+    }
+}
+
 impl Paste {
     /// The answer for the dialog. It only has what was found: the text itself
-    /// can be anything.
+    /// can be anything. A normal text for a field goes there.
     pub fn answer(self, clipboard: Option<String>) -> DialogMessage {
         let text = clipboard.unwrap_or_default();
-        let found = match self {
-            Paste::Form => database_url::find_any(&text),
-            Paste::Field(_) => database_url::find_url(&text),
-        };
-        DialogMessage::ClipboardRead(self, found)
+        DialogMessage::ClipboardRead(match self {
+            Self::Form => database_url::find_any(&text),
+            Self::Field(message) => match database_url::find_url(&text) {
+                Err(NotFound::NoUrl) if database_url::shows_password(&text) => {
+                    Err(NotFound::HasPassword)
+                }
+                Err(NotFound::NoUrl) => return *message,
+                Err(NotFound::Unsupported(_)) if !database_url::shows_password(&text) => {
+                    return *message;
+                }
+                found => found,
+            },
+        })
     }
 }
 
@@ -83,7 +117,7 @@ pub enum DialogMessage {
     AcceptInvalidCerts(bool),
     Mode(ConnectionMode),
     Paste(Paste),
-    ClipboardRead(Paste, Result<ConnectionParts, NotFound>),
+    ClipboardRead(Result<ConnectionParts, NotFound>),
     ClipboardHasText(bool),
     Test,
     Save,
@@ -109,8 +143,11 @@ pub enum DialogAction {
 /// What to save.
 pub struct SavedDialog {
     pub cfg: ConnectionConfig,
-    /// The new password, if there is one in the field.
+    /// The new password, if there is one in the field. An empty one says that the
+    /// account has none.
     pub typed: Option<String>,
+    /// Whether the password from before is for another server or user.
+    pub other_server: bool,
     /// Whether there was a saved password when the dialog opened. One that is
     /// lost does not count.
     pub was_saving: bool,
@@ -135,6 +172,12 @@ impl ConnectionDialog {
             password_lost,
             suggests_mode: is_new,
             clipboard_has_text: false,
+            opened: cfg.clone(),
+            other_server: false,
+            no_password: false,
+            keeps_mode: false,
+            was_filled: false,
+            test_number: 0,
             cfg,
             is_new,
             test: TestState::Idle,
@@ -143,7 +186,8 @@ impl ConnectionDialog {
     }
 
     fn typed_password(&self) -> Option<String> {
-        (!self.password_text.is_empty()).then(|| self.password_text.clone())
+        let known = self.no_password || !self.password_text.is_empty();
+        known.then(|| self.password_text.clone())
     }
 
     fn has_saved_password(&self) -> bool {
@@ -182,41 +226,107 @@ impl ConnectionDialog {
         }
     }
 
-    /// Takes over what a database URL says. What it leaves out stays, but for
-    /// the port: without one it means the default.
-    fn fill(&mut self, parts: ConnectionParts) {
+    /// Whether the fields are for the same server and user as `other`.
+    fn is_for(&self, other: &ConnectionConfig, port: &str) -> bool {
+        let same_host = self.cfg.host.trim().eq_ignore_ascii_case(other.host.trim());
+        let same_port = self.port_text.trim() == port.trim();
+        let same_kind = self.cfg.driver.dialect() == other.driver.dialect();
+        same_host && same_port && same_kind && self.cfg.user == other.user
+    }
+
+    /// Takes over what a database URL says, and gives what the user has to know
+    /// about that. What it leaves out stays, but for the port, which is then the
+    /// default, and for what belongs to another server.
+    fn fill(&mut self, parts: ConnectionParts) -> Vec<String> {
+        let (before, port_before) = (self.cfg.clone(), self.port_text.clone());
+        let mut emptied = Vec::new();
         self.set_driver(parts.driver_after(self.cfg.driver));
         let port = parts.port.unwrap_or(self.cfg.driver.default_port());
         self.port_text = port.to_string();
-        if let Some(host) = parts.host {
-            self.set_host(host);
+        let host = parts.host.unwrap_or_default();
+        let other_host = !host.eq_ignore_ascii_case(before.host.trim());
+        self.set_host(host);
+        match parts.user {
+            Some(user) => self.cfg.user = user,
+            None if other_host => {
+                self.cfg.user.clear();
+                emptied.push("user");
+            }
+            None => {}
         }
-        if let Some(user) = parts.user {
-            self.cfg.user = user;
+
+        // What was typed before is for the fields from before.
+        let same = self.is_for(&before, &port_before);
+        let was_other = self.other_server;
+        let opened_port = self.opened.port.to_string();
+        self.other_server = !self.is_new && !self.is_for(&self.opened, &opened_port);
+        match parts.password {
+            Some(password) => {
+                self.no_password = password.is_empty();
+                self.password_text = password;
+            }
+            None => {
+                let typed = !self.password_text.is_empty();
+                if !same {
+                    self.no_password = false;
+                    self.password_text.clear();
+                }
+                let loses_saved = self.other_server && !was_other;
+                if self.typed_password().is_none() && (typed || loses_saved) {
+                    emptied.push("password");
+                }
+            }
         }
-        if let Some(password) = parts.password {
-            self.password_text = password;
+
+        match parts.database {
+            Some(database) => self.database_text = database,
+            None if other_host && !self.database_text.is_empty() => {
+                self.database_text.clear();
+                emptied.push("database");
+            }
+            None => {}
         }
-        if let Some(database) = parts.database {
-            self.database_text = database;
+
+        let mut notes = Vec::new();
+        if !emptied.is_empty() {
+            let emptied = emptied.join(", ");
+            notes.push(format!("Not in the URL, so empty now: {emptied}."));
         }
-        if let Some(use_tls) = parts.use_tls {
-            self.cfg.use_tls = use_tls;
+        notes.extend(self.follow_tls(parts.tls).map(str::to_string));
+        let elsewhere = !is_this_computer(&self.cfg.host);
+        if elsewhere && !self.is_new && !self.keeps_mode && self.cfg.mode == ConnectionMode::Normal
+        {
+            self.cfg.mode = ConnectionMode::Cautious;
+            notes.push("The mode is now Cautious: this server is not on your computer.".into());
+        }
+        self.was_filled = true;
+        notes
+    }
+
+    /// Never less safe than before without a word.
+    fn follow_tls(&mut self, tls: Option<Tls>) -> Option<&'static str> {
+        let was_on = self.cfg.use_tls;
+        let accepted = self.cfg.tls_accept_invalid_certs;
+        let tls = tls?;
+        self.cfg.use_tls = tls != Tls::Off;
+        self.cfg.tls_accept_invalid_certs = accepted && tls != Tls::Checked;
+        match tls {
+            Tls::Off if was_on => Some("TLS is off now, because the URL says so."),
+            Tls::Checked if accepted => {
+                Some("Accept invalid certificates is off: the URL asks for a right one.")
+            }
+            Tls::Open => Some("The URL does not say if TLS has to be on. It is on."),
+            Tls::NotUnderstood => {
+                Some("Datadam does not understand what the URL says about TLS. It is on.")
+            }
+            Tls::Off | Tls::On | Tls::Checked => None,
         }
     }
 
-    fn clipboard_read(
-        &mut self,
-        paste: Paste,
-        found: Result<ConnectionParts, NotFound>,
-    ) -> DialogAction {
-        self.test = match (found, paste) {
-            (Ok(parts), _) => {
-                self.fill(parts);
-                TestState::Filled
-            }
-            (Err(_), Paste::Field(message)) => return self.update(*message),
-            (Err(reason), Paste::Form) => TestState::Failed(reason.to_string()),
+    fn clipboard_read(&mut self, found: Result<ConnectionParts, NotFound>) -> DialogAction {
+        self.test = match found {
+            Ok(parts) => TestState::Filled(self.fill(parts)),
+            Err(reason) => TestState::Failed(reason.to_string()),
         };
         DialogAction::Tell
     }
@@ -243,7 +353,10 @@ impl ConnectionDialog {
             DialogMessage::Host(v) => self.set_host(v),
             DialogMessage::Port(v) => self.port_text = v,
             DialogMessage::User(v) => self.cfg.user = v,
-            DialogMessage::Password(v) => self.password_text = v,
+            DialogMessage::Password(v) => {
+                self.password_text = v;
+                self.no_password = false;
+            }
             DialogMessage::SavePassword(v) => self.cfg.save_password = v,
             DialogMessage::Database(v) => self.database_text = v,
             DialogMessage::UseTls(v) => self.cfg.use_tls = v,
@@ -251,16 +364,20 @@ impl ConnectionDialog {
             DialogMessage::Mode(m) => {
                 self.cfg.mode = m;
                 self.suggests_mode = false;
+                self.keeps_mode = self.was_filled;
             }
             DialogMessage::Paste(paste) => return DialogAction::ReadClipboard(paste),
-            DialogMessage::ClipboardRead(paste, found) => {
-                return self.clipboard_read(paste, found);
-            }
+            DialogMessage::ClipboardRead(found) => return self.clipboard_read(found),
             DialogMessage::ClipboardHasText(v) => self.clipboard_has_text = v,
             DialogMessage::Test => match self.build() {
                 Ok(mut cfg) => {
-                    self.test = TestState::Running;
                     let typed = self.typed_password();
+                    if self.other_server && typed.is_none() {
+                        let ask = "Type the password for this server and user to test it";
+                        self.test = TestState::Failed(ask.into());
+                        return DialogAction::Tell;
+                    }
+                    self.test = TestState::Running;
                     let from_keychain = typed.is_none()
                         && !self.is_new
                         && (self.was_saving || cfg.save_password)
@@ -277,6 +394,7 @@ impl ConnectionDialog {
                     return DialogAction::Save(Box::new(SavedDialog {
                         cfg,
                         typed: self.typed_password(),
+                        other_server: self.other_server,
                         was_saving: self.has_saved_password(),
                     }));
                 }
@@ -347,7 +465,11 @@ impl ConnectionDialog {
             tls
         };
 
-        let password_hint = if !self.cfg.save_password {
+        let password_hint = if self.no_password {
+            "Empty: this account has no password"
+        } else if self.other_server {
+            "Asked when connecting, unless you type it"
+        } else if !self.cfg.save_password {
             "Not saved: asked when connecting"
         } else if self.is_new || !self.has_saved_password() {
             ""
@@ -413,7 +535,19 @@ impl ConnectionDialog {
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into(),
-            TestState::Filled => offset(slide, success("Filled in from the clipboard", shown)),
+            TestState::Filled(notes) => {
+                let filled = success("Filled in from the clipboard", shown);
+                let notes = notes.iter().map(|note| {
+                    let note = text(note).size(style::size::SMALL).width(Fill);
+                    note.style(move |t| style::faded(style::caution_text(t), shown))
+                        .into()
+                });
+                let said = column![filled].extend(notes).spacing(2);
+                offset(
+                    slide,
+                    container(scrollable(said)).max_height(STATUS_MAX_HEIGHT),
+                )
+            }
             TestState::Ok(v) => offset(slide, success(&format!("Connected: {v}"), shown)),
             TestState::Failed(e) => offset(
                 slide + shake,
@@ -852,7 +986,7 @@ mod tests {
 
     #[test]
     fn other_text_is_a_normal_paste_in_a_field() {
-        for text in ["shop", "app:x@db:5432/shop", "mongodb://db"] {
+        for text in ["shop", "db:5432/shop", "mongodb://db"] {
             let mut h = Harness::new();
             h.focus_initial();
             h.type_text("my ");
@@ -879,19 +1013,284 @@ mod tests {
     }
 
     #[test]
-    fn what_the_url_leaves_out_stays() {
+    fn a_password_never_ends_up_in_another_field() {
+        let secret = "✖ This looks like a URL with a password. It is not put in this field, \
+                      which is saved in a file";
+        for (text, reason) in [
+            ("app:hunter2@db:5432/shop", secret),
+            ("https://me:hunter2@example.com", secret),
+            ("host=db;port=5432;password=hunter2", secret),
+            (
+                "mongodb://app:hunter2@db",
+                "✖ Datadam can't connect to MongoDB",
+            ),
+            (
+                "postgres://app:hunter2@/shop",
+                "✖ This URL has no host. Datadam does not use sockets",
+            ),
+        ] {
+            // Name, host, port, user and database.
+            for stop in [2, 3, 4, 5, 8] {
+                let mut h = Harness::new();
+                h.tab(stop);
+                h.paste(text);
+                assert_eq!(h.fields(), UNTOUCHED, "{text}, stop {stop}");
+                assert_eq!(h.dialog.cfg.name, "", "{text}, stop {stop}");
+                assert!(h.shows(reason), "{text}, stop {stop}");
+            }
+        }
+        let typed = DialogMessage::Name("app:hunter2@db".into());
+        let paste = DialogMessage::Paste(Paste::Field(Box::new(typed)));
+        assert!(!format!("{paste:?}").contains("hunter2"));
+        let read = Paste::Form.answer(Some("app:hunter2@db/shop".into()));
+        assert!(!format!("{read:?}").contains("hunter2"));
+    }
+
+    impl Harness {
+        /// The settings of `app@db.example.com:5433/shop` on PostgreSQL, with a
+        /// saved password.
+        fn existing(change: impl Fn(&mut ConnectionConfig)) -> Self {
+            let mut cfg = ConnectionConfig::new(DriverKind::Postgres);
+            cfg.host = "db.example.com".into();
+            cfg.port = 5433;
+            cfg.user = "app".into();
+            cfg.database = Some("shop".into());
+            change(&mut cfg);
+            let mut h = Self::new();
+            h.dialog = ConnectionDialog::new(cfg, false, false);
+            h
+        }
+
+        fn notes(&self) -> Vec<&str> {
+            match &self.dialog.test {
+                TestState::Filled(notes) => notes.iter().map(String::as_str).collect(),
+                TestState::Failed(reason) => panic!("{reason}"),
+                _ => panic!("nothing was filled in"),
+            }
+        }
+
+        /// The password a test uses, and whether it is the saved one. `None` when
+        /// it is asked for first.
+        fn tested_with(&mut self) -> Option<(String, bool)> {
+            match self.dialog.update(DialogMessage::Test) {
+                DialogAction::Test { cfg, from_keychain } => Some((cfg.password, from_keychain)),
+                _ => None,
+            }
+        }
+    }
+
+    const EMPTIED: &str = "Not in the URL, so empty now: ";
+
+    #[test]
+    fn a_new_connection_keeps_nothing_of_another_server() {
         let mut h = Harness::new();
         h.paste(URL);
         h.dialog.update(DialogMessage::Name("Shop".into()));
         h.dialog
             .update(DialogMessage::Mode(ConnectionMode::ReadOnly));
         h.paste("mariadb://localhost");
-        let kept = ["localhost", "3306", "app", "secret", "shop"];
-        assert_eq!(h.fields(), (DriverKind::MariaDb, kept));
+        let localhost = ["localhost", "3306", "", "", ""];
+        assert_eq!(h.fields(), (DriverKind::MariaDb, localhost));
+        assert_eq!(h.notes(), [format!("{EMPTIED}user, password, database.")]);
         assert_eq!(h.dialog.cfg.name, "Shop");
         assert_eq!(h.dialog.cfg.mode, ConnectionMode::ReadOnly);
         assert!(h.dialog.cfg.use_tls);
         assert!(!h.dialog.cfg.tls_accept_invalid_certs);
+    }
+
+    #[test]
+    fn the_password_stays_only_for_the_same_server_and_user() {
+        let saved = Some((String::new(), true));
+        for (url, stays) in [
+            ("postgres://app@db.example.com:5433/stock", true),
+            ("postgres://DB.example.com:5433/shop", true),
+            ("postgres://app@prod.example.com:5433/shop", false),
+            ("postgres://app@db.example.com/shop", false),
+            ("postgres://bob@db.example.com:5433/shop", false),
+            ("mysql://app@db.example.com:5433/shop", false),
+        ] {
+            // The one that is saved.
+            let mut h = Harness::existing(|_| {});
+            h.paste(url);
+            let says = h.notes().contains(&&*format!("{EMPTIED}password."));
+            assert_eq!(says, !stays, "{url}");
+            assert_eq!(h.tested_with() == saved, stays, "{url}");
+            assert_eq!(h.dialog.other_server, !stays);
+            assert_eq!(h.shows("Asked when connecting, unless you type it"), !stays);
+
+            // The one of this session.
+            let mut h = Harness::existing(|cfg| cfg.password = "session".into());
+            h.paste(url);
+            let session = Some(("session".into(), false));
+            assert_eq!(h.tested_with(), session.filter(|_| stays), "{url}");
+
+            // The one that was typed.
+            let mut h = Harness::existing(|_| {});
+            h.dialog.update(DialogMessage::Password("typed".into()));
+            h.paste(url);
+            let typed = Some(("typed".into(), false));
+            assert_eq!(h.tested_with(), typed.filter(|_| stays), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_password_that_is_typed_after_the_url_counts() {
+        let mut h = Harness::existing(|_| {});
+        h.paste("postgres://app@prod.example.com/shop");
+        assert_eq!(h.tested_with(), None);
+        assert!(h.shows("✖ Type the password for this server and user to test it"));
+        h.dialog.update(DialogMessage::Password("new".into()));
+        assert_eq!(h.tested_with(), Some(("new".into(), false)));
+        // Not that of before, when it is taken out again.
+        h.dialog.update(DialogMessage::Password(String::new()));
+        assert_eq!(h.tested_with(), None);
+        // Back to the server that the saved one is for.
+        h.paste("postgres://app@db.example.com:5433/shop");
+        assert_eq!(h.tested_with(), Some((String::new(), true)));
+    }
+
+    #[test]
+    fn an_empty_password_in_the_url_says_that_there_is_none() {
+        for host in ["db.example.com:5433", "prod.example.com"] {
+            let mut h = Harness::existing(|_| {});
+            h.dialog.paste_url(&format!("postgres://app:@{host}/shop"));
+            assert!(h.shows("Empty: this account has no password"), "{host}");
+            assert_eq!(h.tested_with(), Some((String::new(), false)), "{host}");
+            let DialogAction::Save(saved) = h.dialog.update(DialogMessage::Save) else {
+                panic!("not saved");
+            };
+            assert_eq!(saved.typed.as_deref(), Some(""), "{host}");
+        }
+    }
+
+    impl ConnectionDialog {
+        fn paste_url(&mut self, url: &str) {
+            self.update(Paste::Form.answer(Some(url.into())));
+        }
+    }
+
+    #[test]
+    fn what_another_server_has_not_is_emptied() {
+        let fields = |url: &str| {
+            let mut h = Harness::existing(|_| {});
+            h.dialog.paste_url(url);
+            let (_, [_, _, user, _, database]) = h.fields();
+            let emptied = h.notes().into_iter().find(|n| n.starts_with(EMPTIED));
+            (
+                user.to_string(),
+                database.to_string(),
+                emptied.map(str::to_string),
+            )
+        };
+        let all = |user: &str, database: &str, emptied: Option<&str>| {
+            let emptied = emptied.map(|parts| format!("{EMPTIED}{parts}."));
+            (user.to_string(), database.to_string(), emptied)
+        };
+        assert_eq!(
+            fields("postgres://prod.example.com"),
+            all("", "", Some("user, password, database"))
+        );
+        assert_eq!(
+            fields("postgres://bob:x@prod.example.com"),
+            all("bob", "", Some("database"))
+        );
+        assert_eq!(
+            fields("postgres://bob:x@prod.example.com/stock"),
+            all("bob", "stock", None)
+        );
+        // The same server.
+        assert_eq!(
+            fields("postgres://db.example.com:5433"),
+            all("app", "shop", None)
+        );
+    }
+
+    #[test]
+    fn tls_is_never_less_safe_without_a_word() {
+        const ANY: &str = "Accept invalid certificates is off: the URL asks for a right one.";
+        const OPEN: &str = "The URL does not say if TLS has to be on. It is on.";
+        const ODD: &str = "Datadam does not understand what the URL says about TLS. It is on.";
+        const OFF: &str = "TLS is off now, because the URL says so.";
+        // TLS and "Accept invalid certificates", before and after.
+        for (query, before, after, note) in [
+            ("", (true, true), (true, true), None),
+            ("", (false, false), (false, false), None),
+            ("sslmode=require", (false, false), (true, false), None),
+            ("sslmode=verify-ca", (true, true), (true, false), Some(ANY)),
+            (
+                "sslmode=verify-full",
+                (false, true),
+                (true, false),
+                Some(ANY),
+            ),
+            (
+                "sslMode=VERIFY_IDENTITY",
+                (true, false),
+                (true, false),
+                None,
+            ),
+            ("sslmode=prefer", (false, false), (true, false), Some(OPEN)),
+            ("sslmode=allow", (true, false), (true, false), Some(OPEN)),
+            ("tls=custom", (false, false), (true, false), Some(ODD)),
+            ("sslmode=disable", (true, false), (false, false), Some(OFF)),
+            ("sslmode=disable", (false, false), (false, false), None),
+        ] {
+            let mut h = Harness::existing(|cfg| {
+                cfg.mode = ConnectionMode::Cautious;
+                (cfg.use_tls, cfg.tls_accept_invalid_certs) = before;
+            });
+            let url = format!("postgres://app@db.example.com:5433/shop?{query}");
+            h.dialog.paste_url(&url);
+            let cfg = &h.dialog.cfg;
+            let now = (cfg.use_tls, cfg.tls_accept_invalid_certs);
+            assert_eq!(now, after, "{query}, {before:?}");
+            assert_eq!(h.notes(), Vec::from_iter(note), "{query}, {before:?}");
+        }
+    }
+
+    #[test]
+    fn an_existing_connection_to_elsewhere_becomes_cautious() {
+        use ConnectionMode::{Cautious, Normal, ReadOnly};
+        const NOTE: &str = "The mode is now Cautious: this server is not on your computer.";
+        for (host, before, after) in [
+            ("prod.example.com", Normal, Cautious),
+            ("prod.example.com", Cautious, Cautious),
+            ("prod.example.com", ReadOnly, ReadOnly),
+            ("localhost", Normal, Normal),
+            ("[::1]", Normal, Normal),
+            ("localhost", Cautious, Cautious),
+        ] {
+            let mut h = Harness::existing(|cfg| cfg.mode = before);
+            h.dialog.paste_url(&format!("postgres://app:x@{host}/shop"));
+            assert_eq!(h.dialog.cfg.mode, after, "{host}, {before:?}");
+            assert_eq!(h.notes().contains(&NOTE), before != after, "{host}");
+            assert_eq!(h.shows(NOTE), before != after, "{host}");
+            // What the user chooses then stays, also after another URL.
+            h.dialog.update(DialogMessage::Mode(Normal));
+            h.dialog
+                .paste_url("postgres://app:x@other.example.com/shop");
+            assert_eq!(h.dialog.cfg.mode, Normal, "{host}, {before:?}");
+        }
+    }
+
+    #[test]
+    fn the_notes_fit_in_the_smallest_window() {
+        let mut h = Harness::existing(|cfg| cfg.tls_accept_invalid_certs = true);
+        h.size = SMALLEST;
+        h.dialog
+            .paste_url("postgres://prod.example.com?sslmode=verify-full");
+        assert_eq!(h.notes().len(), 3);
+        for text in [
+            "Test connection",
+            "Save",
+            "Cancel",
+            "Edit connection",
+            FILLED,
+        ] {
+            assert!(whole(h.part_in_view(text)), "{text}");
+        }
+        let first = format!("{EMPTIED}user, password, database.");
+        assert!(whole(h.part_in_view(&first)));
     }
 
     #[test]

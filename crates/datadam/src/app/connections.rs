@@ -494,10 +494,29 @@ impl App {
             DialogAction::Cancel => self.dialog = None,
             DialogAction::ReadClipboard(paste) => self.read_clipboard(paste),
             DialogAction::Tell => self.show_dialog_result(),
-            DialogAction::Test { cfg, from_keychain } => {
-                self.send(Request::TestConnection { cfg, from_keychain })
-            }
+            DialogAction::Test { cfg, from_keychain } => self.test_connection(cfg, from_keychain),
             DialogAction::Save(saved) => self.save_connection(*saved, false),
+        }
+    }
+
+    fn test_connection(&mut self, cfg: ConnectionConfig, from_keychain: bool) {
+        let number = self.next_number();
+        if let Some(dialog) = &mut self.dialog {
+            dialog.test_number = number;
+        }
+        let test = Request::TestConnection { cfg, from_keychain };
+        let answer = self.worker.run(test);
+        self.tasks.push(Task::perform(answer, move |response| {
+            Message::TestAnswered { number, response }
+        }));
+    }
+
+    /// The answer to a test counts for the dialog that asked for it, until a newer
+    /// one is asked for.
+    pub(super) fn test_answered(&mut self, number: u64, response: Response) -> Task<Message> {
+        match &self.dialog {
+            Some(dialog) if dialog.test_number == number => self.on_response(response),
+            _ => Task::none(),
         }
     }
 
@@ -515,11 +534,17 @@ impl App {
         let SavedDialog {
             mut cfg,
             typed,
+            other_server,
             was_saving,
         } = saved;
         let id = cfg.id;
         let old = self.config.get(id);
-        let session = old.map(|c| c.password.clone());
+        let session = old.map(|c| c.password.clone()).filter(|_| !other_server);
+        if other_server && typed.is_none() {
+            // Then it is asked when connecting, also when the old one can't be
+            // removed from the keychain, or is still there for a moment.
+            cfg.save_password = false;
+        }
         let keychain = passwords::on_dialog_saved(&mut cfg, typed, was_saving, session);
         // New settings only apply after reconnecting.
         let new_session = old.is_none_or(|old| cfg.needs_new_session(old));

@@ -140,6 +140,11 @@ pub enum Message {
     /// A text field or the editor put something on the clipboard itself.
     CopiedInField,
     WindowFocused,
+    /// The answer to the test of a connection with this number.
+    TestAnswered {
+        number: u64,
+        response: Response,
+    },
     PaneResized(pane_grid::ResizeEvent),
     Toggle(Node),
     Select(Node),

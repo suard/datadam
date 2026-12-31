@@ -10,7 +10,7 @@ use std::sync::Arc;
 use datadam::app::{
     Action, App, Clause, ClauseEdit, ConnStatus, Load, Menu, Message, PendingDiscard, TabKind,
 };
-use datadam::ui::connection_dialog::{DialogMessage, TestState};
+use datadam::ui::connection_dialog::{DialogMessage, Paste, TestState};
 use datadam::ui::row_editor::Status;
 use datadam::worker::{NoPassword, Response};
 use datadam_core::domain::AppConfig;
@@ -2074,4 +2074,96 @@ async fn a_save_that_fails_while_quitting_waits_does_not_stop_it() {
         actions.next().await,
         Some(RuntimeAction::Output(Message::Exit))
     ));
+}
+
+fn pasted(url: &str) -> DialogMessage {
+    Paste::Form.answer(Some(url.into()))
+}
+
+/// The saved password of Shop is for `root@localhost`.
+#[tokio::test]
+async fn the_password_of_a_connection_does_not_go_to_the_server_of_a_url() {
+    // Also when it can't be taken out of the keychain, and when the one of this
+    // session is known too.
+    for (damaged, session) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("damaged: {damaged}, session: {session}");
+        let mut s = setup();
+        if damaged {
+            s.damage_the_file();
+        }
+        if session {
+            let mut cfg = s.app.config.get(s.shop).unwrap().clone();
+            cfg.password = "secret".into();
+            s.app.config.upsert(cfg);
+        }
+        let url = pasted("mariadb://root@prod.example.com/shop");
+        s.edit(&[url, DialogMessage::Test]).await;
+        assert_eq!(s.sent_passwords(), [""; 0], "{case}");
+        s.save().await;
+        assert!(s.app.dialog.is_none(), "{case}");
+        assert_eq!(s.saved().host, "prod.example.com", "{case}");
+        assert_eq!(s.saved().mode, ConnectionMode::Cautious, "{case}");
+        assert_eq!(s.has_password(), damaged, "{case}");
+
+        s.connect(s.shop).await;
+        assert_eq!(s.asked().map(|(conn, _)| conn), Some(s.shop), "{case}");
+        assert_eq!(s.sent_passwords(), [""; 0], "{case}");
+        s.answer("new").await;
+        assert_eq!(s.sent_passwords(), ["new"], "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_url_for_the_same_server_and_user_keeps_the_saved_password() {
+    let mut s = setup();
+    s.edit(&[pasted("mysql://root@localhost/stock")]).await;
+    s.save().await;
+    assert_eq!(s.saved().database.as_deref(), Some("stock"));
+    assert!(s.saved().save_password);
+    s.connect(s.shop).await;
+    assert_eq!(s.sent_passwords(), ["secret"]);
+}
+
+#[tokio::test]
+async fn the_password_in_a_url_replaces_the_saved_one() {
+    for (written, password) in [("n%40w", "n@w"), ("", "")] {
+        let mut s = setup();
+        let url = format!("mariadb://root:{written}@prod.example.com/shop");
+        s.edit(&[pasted(&url)]).await;
+        s.save().await;
+        assert_eq!(s.password(), password);
+        s.connect(s.shop).await;
+        assert_eq!(s.asked(), None);
+        assert_eq!(s.sent_passwords(), [password]);
+        let told = s.app.log.iter().any(|line| line.contains("n@w"));
+        assert!(!told, "a password in the log");
+    }
+}
+
+/// The answer to a test from before a URL is not that to the one after it.
+#[tokio::test]
+async fn an_older_test_does_not_answer_for_the_newer_one() {
+    let mut s = setup();
+    s.edit(&[]).await;
+    let test = |s: &mut Setup| {
+        let _ = s.app.update(Message::Dialog(DialogMessage::Test));
+        s.app.dialog.as_ref().unwrap().test_number
+    };
+    let answer = |number, error: &str| Message::TestAnswered {
+        number,
+        response: Response::TestResult(Err(error.into())),
+    };
+    let first = test(&mut s);
+    let url = pasted("mariadb://root:x@prod.example.com/shop");
+    s.send(Message::Dialog(url)).await;
+    let second = test(&mut s);
+    s.send(answer(first, "the first")).await;
+    let state = |s: &Setup| match &s.app.dialog.as_ref().unwrap().test {
+        TestState::Running => "running".to_string(),
+        TestState::Failed(error) => error.clone(),
+        _ => panic!("another state"),
+    };
+    assert_eq!(state(&s), "running");
+    s.send(answer(second, "the second")).await;
+    assert_eq!(state(&s), "the second");
 }

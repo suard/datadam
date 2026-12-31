@@ -534,6 +534,7 @@ impl App {
             Message::CopyCell { tab, row, col } => self.copy_cell(tab, row, col),
             Message::CopyRow { tab, row } => self.copy_row(tab, row),
             Message::WindowFocused => self.window_focused(),
+            Message::TestAnswered { number, response } => self.test_answered(number, response),
             Message::PeekCell { tab, row, col } => self.peek_cell(tab, row, col),
             Message::PeekFollow(col) => self.peek_follow(col),
             Message::Navigate { forward } => self.navigate(forward),

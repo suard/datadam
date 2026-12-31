@@ -17,7 +17,20 @@ pub struct ConnectionParts {
     pub user: Option<String>,
     pub password: Option<String>,
     pub database: Option<String>,
-    pub use_tls: Option<bool>,
+    pub tls: Option<Tls>,
+}
+
+/// What a URL says about TLS. Of two settings that differ the last one here
+/// counts, so the safe one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tls {
+    /// `prefer` and the like: other programs try it first, and go on without.
+    Open,
+    NotUnderstood,
+    Off,
+    On,
+    /// On, and the certificate of the server has to be right.
+    Checked,
 }
 
 /// Leaves the password out, so it can't end up in a log.
@@ -30,7 +43,7 @@ impl fmt::Debug for ConnectionParts {
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("database", &self.database)
-            .field("use_tls", &self.use_tls)
+            .field("tls", &self.tls)
             .finish()
     }
 }
@@ -55,6 +68,9 @@ pub enum NotFound {
     Semicolons,
     /// Something after the host that can't be only the database.
     UnclearDatabase,
+    /// Not a URL that Datadam can read, but there is a password in it, and it was
+    /// for a field that is saved in a file.
+    HasPassword,
 }
 
 impl fmt::Display for NotFound {
@@ -73,6 +89,10 @@ impl fmt::Display for NotFound {
             Self::BadPort => "The port in this URL is not a number from 1 to 65535",
             Self::Semicolons => "Datadam can't read settings with ; between them",
             Self::UnclearDatabase => "It is not clear what the database is in this URL",
+            Self::HasPassword => {
+                "This looks like a URL with a password. It is not put in this field, which is \
+                 saved in a file"
+            }
         })
     }
 }
@@ -87,13 +107,24 @@ impl ConnectionParts {
         }
     }
 
-    /// Adds what a parameter says. `None` when that has nothing to do with a
-    /// connection.
-    fn add_parameter(&mut self, key: &str, value: String) -> Result<Option<()>, NotFound> {
+    fn add_all(&mut self, parameters: &[(&str, String)]) -> Result<(), NotFound> {
+        for (key, value) in parameters {
+            self.add_parameter(key, value.clone())?;
+        }
+        let checks = parameters
+            .iter()
+            .any(|(key, value)| checks_server(key, value));
+        if checks && self.tls != Some(Tls::Off) {
+            self.tls = Some(Tls::Checked);
+        }
+        Ok(())
+    }
+
+    fn add_parameter(&mut self, key: &str, value: String) -> Result<(), NotFound> {
         let key = simplified(key);
         let is_password = matches!(key.as_str(), "password" | "passwd" | "pwd" | "pass");
-        if value.is_empty() && !is_password {
-            return Ok(is_known(&key).then_some(()));
+        if value.is_empty() && is_known(&key) && !is_password {
+            return Ok(());
         }
         match key.as_str() {
             "user" | "username" => only(&mut self.user, value, "user")?,
@@ -105,13 +136,9 @@ impl ConnectionParts {
             "host" | "hostaddr" => only(&mut self.host, only_a_host(&value)?, "host")?,
             "port" if value.contains(',') => return Err(NotFound::MoreThanOne("port")),
             "port" => only(&mut self.port, port_number(&value)?, "port")?,
-            "sslmode" | "ssl" | "usessl" | "tls" => {
-                // Of two that differ, the safe one counts.
-                self.use_tls = self.use_tls.max(asks_tls(&value));
-            }
-            _ => return Ok(None),
+            _ => self.tls = self.tls.max(tls_setting(&key, &value)),
         }
-        Ok(Some(()))
+        Ok(())
     }
 }
 
@@ -180,14 +207,45 @@ fn is_ipv6(host: &str) -> bool {
     is_name(card) && address.parse::<Ipv6Addr>().is_ok()
 }
 
-/// Whether a TLS setting turns it on or off. `None`: it leaves that open, as
-/// `prefer` does.
-fn asks_tls(value: &str) -> Option<bool> {
-    match simplified(value).as_str() {
-        "require" | "required" | "verifyca" | "verifyfull" | "verifyidentity" | "skipverify"
-        | "true" | "1" => Some(true),
-        "disable" | "disabled" | "false" | "0" => Some(false),
-        _ => None,
+/// What a parameter with this [`simplified`] name says about TLS, if anything.
+fn tls_setting(key: &str, value: &str) -> Option<Tls> {
+    let value = simplified(value);
+    let on = matches!(value.as_str(), "true" | "1" | "on" | "yes");
+    let off = matches!(value.as_str(), "false" | "0" | "off" | "no");
+    Some(match key {
+        // These say nothing about whether it is used.
+        "verifyservercertificate" | "trustservercertificate" => return None,
+        "requiressl" if off => Tls::Open,
+        // As `?ssl`.
+        "ssl" | "usessl" | "requiressl" if value.is_empty() => Tls::On,
+        "sslmode" | "ssl" | "usessl" | "requiressl" | "tls" | "usetls" | "encrypt"
+        | "sslaccept" => match value.as_str() {
+            _ if on => Tls::On,
+            _ if off => Tls::Off,
+            "disable" | "disabled" | "none" => Tls::Off,
+            "require" | "required" | "skipverify" | "acceptinvalidcerts" => Tls::On,
+            "verifyca" | "verifyfull" | "verifyidentity" | "strict" => Tls::Checked,
+            "prefer" | "preferred" | "allow" => Tls::Open,
+            // `{"rejectUnauthorized":true}`, as Node takes it.
+            json if json.starts_with('{') => match json.split_once("rejectunauthorized") {
+                Some((_, rest)) if !rest.contains("false") => Tls::Checked,
+                _ => Tls::On,
+            },
+            _ => Tls::NotUnderstood,
+        },
+        key if key.contains("ssl") || key.starts_with("tls") => Tls::NotUnderstood,
+        _ => return None,
+    })
+}
+
+/// Whether this parameter asks to check the certificate of the server. That is
+/// about how TLS is used, and does not turn it on when something turns it off.
+fn checks_server(key: &str, value: &str) -> bool {
+    match simplified(key).as_str() {
+        "sslrootcert" | "sslca" | "sslcapath" => !value.is_empty(),
+        "verifyservercertificate" => matches!(simplified(value).as_str(), "true" | "1"),
+        "trustservercertificate" => matches!(simplified(value).as_str(), "false" | "0"),
+        _ => false,
     }
 }
 
@@ -399,9 +457,8 @@ fn parse_after_scheme(text: &str) -> Result<ConnectionParts, NotFound> {
         return Err(NotFound::UnclearDatabase);
     }
     parts.database = Some(decoded(database)).filter(|name| !name.is_empty());
-    for (key, value) in parameters(query) {
-        parts.add_parameter(key, decoded(value))?;
-    }
+    let said: Vec<_> = parameters(query).map(|(k, v)| (k, decoded(v))).collect();
+    parts.add_all(&said)?;
     let last = parameters(query).last();
     if !fragment.is_empty() && last.is_some_and(|(key, _)| simplified(key) == "password") {
         // The `#` can be a part of the password.
@@ -554,7 +611,11 @@ fn is_no_login(text: &str, end: usize, at: usize) -> bool {
 }
 
 fn parameters(query: &str) -> impl Iterator<Item = (&str, &str)> {
-    query.split('&').filter_map(|pair| pair.split_once('='))
+    query.split('&').filter_map(|pair| {
+        // `?ssl` is the only one that says something without a value.
+        let flag = matches!(simplified(pair).as_str(), "ssl" | "usessl" | "requiressl");
+        pair.split_once('=').or(flag.then_some((pair, "")))
+    })
 }
 
 fn read_server(text: &str) -> Server {
@@ -645,10 +706,8 @@ fn parse_key_values(text: &str) -> Option<Result<ConnectionParts, NotFound>> {
         return None;
     }
     let mut parts = ConnectionParts::default();
-    for (key, value) in pairs {
-        if let Err(reason) = parts.add_parameter(key, value) {
-            return Some(Err(reason));
-        }
+    if let Err(reason) = parts.add_all(&pairs) {
+        return Some(Err(reason));
     }
     Some(match parts.host {
         Some(_) => Ok(parts),
@@ -1192,24 +1251,58 @@ mod tests {
 
     #[test]
     fn tls_follows_the_parameters() {
+        use Tls::{Checked, NotUnderstood, Off, On, Open};
         for (query, expected) in [
             ("", None),
-            ("sslmode=disable", Some(false)),
-            ("sslmode=prefer", None),
-            ("sslmode=require", Some(true)),
-            ("sslmode=verify-ca", Some(true)),
-            ("sslmode=verify-full", Some(true)),
-            ("ssl-mode=REQUIRED", Some(true)),
-            ("sslMode=VERIFY_IDENTITY", Some(true)),
-            ("ssl=true", Some(true)),
-            ("useSSL=false", Some(false)),
-            ("tls=skip-verify", Some(true)),
-            ("useSSL=false&sslMode=REQUIRED", Some(true)),
-            ("connect_timeout=10&sslmode=require#main", Some(true)),
+            ("connect_timeout=10", None),
+            ("sslmode=disable", Some(Off)),
+            ("useSSL=false", Some(Off)),
+            ("ssl=off", Some(Off)),
+            ("encrypt=no", Some(Off)),
+            ("sslmode=require", Some(On)),
+            ("ssl-mode=REQUIRED", Some(On)),
+            ("ssl=true", Some(On)),
+            ("ssl=on", Some(On)),
+            ("ssl=yes", Some(On)),
+            ("ssl", Some(On)),
+            ("requireSSL=true", Some(On)),
+            ("encrypt=true", Some(On)),
+            ("tls=skip-verify", Some(On)),
+            ("ssl={\"rejectUnauthorized\":false}", Some(On)),
+            ("ssl={}", Some(On)),
+            ("sslaccept=accept_invalid_certs", Some(On)),
+            ("sslmode=verify-ca", Some(Checked)),
+            ("sslmode=verify-full", Some(Checked)),
+            ("sslMode=VERIFY_IDENTITY", Some(Checked)),
+            ("ssl={\"rejectUnauthorized\":true}", Some(Checked)),
+            ("ssl=%7B%22rejectUnauthorized%22%3Atrue%7D", Some(Checked)),
+            ("sslaccept=strict", Some(Checked)),
+            ("sslrootcert=/ca.pem", Some(Checked)),
+            ("ssl-ca=/ca.pem", Some(Checked)),
+            ("useSSL=true&verifyServerCertificate=true", Some(Checked)),
+            ("useSSL=true&trustServerCertificate=true", Some(On)),
+            ("sslmode=prefer", Some(Open)),
+            ("sslmode=allow", Some(Open)),
+            ("ssl-mode=PREFERRED", Some(Open)),
+            ("requireSSL=false", Some(Open)),
+            ("tls=custom", Some(NotUnderstood)),
+            ("sslmode=verify", Some(NotUnderstood)),
+            ("sslmode=", Some(NotUnderstood)),
+            ("sslcert=/me.pem", Some(NotUnderstood)),
+            // The safe one of two, but what is off stays off.
+            ("useSSL=false&sslMode=REQUIRED", Some(On)),
+            ("sslMode=REQUIRED&useSSL=false", Some(On)),
+            ("sslmode=require&sslrootcert=/ca.pem", Some(Checked)),
+            ("sslrootcert=/ca.pem&sslmode=disable", Some(Off)),
+            ("sslmode=disable&sslsni=1", Some(Off)),
+            ("sslmode=prefer&sslsni=1", Some(NotUnderstood)),
+            ("connect_timeout=10&sslmode=require#main", Some(On)),
         ] {
             let found = find_url(&format!("mysql://db/shop?{query}")).unwrap();
-            assert_eq!(found.use_tls, expected, "{query}");
+            assert_eq!(found.tls, expected, "{query}");
         }
+        let found = find_any("host=db sslmode=verify-full").unwrap();
+        assert_eq!(found.tls, Some(Checked));
     }
 
     #[test]
