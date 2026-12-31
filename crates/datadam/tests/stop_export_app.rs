@@ -270,6 +270,10 @@ async fn closing_stops_what_still_runs() {
 /// All rows were read, but the app did not hear it yet.
 /// A compressed file of all rows is whole, or it is not there.
 #[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "looks at the files on the disk that the worker writes"
+)]
 async fn a_compressed_file_is_never_half() {
     let dir = std::env::temp_dir().join(format!("datadam-all-gz-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
