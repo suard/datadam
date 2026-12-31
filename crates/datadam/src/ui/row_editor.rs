@@ -320,13 +320,20 @@ impl RowEditor {
         }
     }
 
-    /// The next large values go in when the ones before them are there.
+    /// The next large values go in when the ones before them are there. Small ones are
+    /// among them (see `Field::large`), which are there at once: it goes on until one
+    /// is not, or none is left. The `room` that they share keeps that short.
     fn start_large_ones(&mut self) {
-        let large = self.fields.iter().enumerate().filter(|(_, f)| f.large);
-        let next: Vec<_> = large.map(|(i, _)| i).take(AT_A_TIME).collect();
         let mut room = Room::at_once();
-        for i in next {
-            self.make_editor(i, &mut room);
+        let mut filling = 0;
+        for i in 0..self.fields.len() {
+            if self.fields[i].large {
+                self.make_editor(i, &mut room);
+                filling += usize::from(self.fields[i].fill.is_some());
+            }
+            if filling == AT_A_TIME {
+                break;
+            }
         }
     }
 

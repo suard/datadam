@@ -36,7 +36,8 @@ pub(super) struct Field {
     /// The value that goes into the editor, which is also what Save writes as long
     /// as nobody edited it.
     pub(super) value: Arc<String>,
-    /// The value is large: it goes in, piece by piece, also out of view.
+    /// The value is large, or came after so many bytes that it was not counted: it goes
+    /// in, piece by piece, also out of view.
     pub(super) large: bool,
     /// The editor was laid out.
     pub(super) laid_out: Cell<bool>,

@@ -715,6 +715,55 @@ fn large_values_out_of_view_do_not_keep_the_dialog_loading() {
     assert!(set(&window.app) == [last]);
 }
 
+/// Once so much was counted that a small value counts as a large one too, whole
+/// groups of them fit in their fields at once.
+#[test]
+fn small_values_behind_many_large_ones_are_all_there_before_save() {
+    let columns: Vec<_> = (0..80).map(|i| column(&format!("c{i}"), "text")).collect();
+    let value = |i: usize| match i {
+        0..16 => format!("{}\n", "x".repeat(127)).repeat(256 * 1024 / 128),
+        _ => format!("small {i}"),
+    };
+    for mode in [
+        Mode::Edit(key("7")),
+        Mode::Insert {
+            from: Some(key("7")),
+        },
+    ] {
+        let edits = matches!(mode, Mode::Edit(_));
+        let mut app = app_with(datadam_core::testing::ports());
+        let (database, table) = ("shop".into(), "orders".into());
+        let dialog = RowEditor::new(1, database, table, Dialect::MySql, &columns, mode);
+        app.row_editor = Some(dialog.with_caution(true));
+        let mut window = Window::new(app, (1280.0, 800.0));
+        window.tell(fetched(0, (0..80).map(|i| text(&value(i))).collect()));
+        while window.go_on_filling() {
+            if !loads(&window) {
+                break;
+            }
+        }
+        assert!(!loads(&window));
+        if edits {
+            // Only a value that is in its field can be edited.
+            for i in 16..80 {
+                let x = text_editor::Action::Edit(text_editor::Edit::Insert('x'));
+                window.tell(Message::RowEditor(RowEditorMessage::Editor(i, x)));
+            }
+        }
+        let saved: Vec<String> = match editor(&window.app).edit() {
+            Some(RowEdit::Insert { values, .. }) => values.into_iter().map(|v| v.0).collect(),
+            Some(RowEdit::Update { set, .. }) => set.into_iter().map(|v| v.0).collect(),
+            other => panic!("{other:?}"),
+        };
+        let sql = editor(&window.app).preview().expect("the SQL");
+        let shown = (0..80).map(|i| format!("c{i}"));
+        let shown: Vec<_> = shown.filter(|c| sql.contains(&format!("`{c}`"))).collect();
+        let count = if edits { 64 } else { 80 };
+        assert_eq!((shown.len(), saved.len()), (count, count), "edits: {edits}");
+        assert_eq!(shown, saved);
+    }
+}
+
 /// iced lays out all of a text, also what has to be scrolled to.
 #[test]
 fn the_sql_of_a_copy_of_a_wide_row_is_cut_on_the_screen_only() {
