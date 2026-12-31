@@ -1,7 +1,7 @@
 //! The result grid: selecting cells, copying, sorting and scrolling.
 
 use super::*;
-use crate::ui::format::thousands;
+use crate::ui::format::{count, plural, thousands};
 
 pub fn grid_header_id(tab: TabId) -> Id {
     Id::from(format!("grid-header-{tab}"))
@@ -219,10 +219,14 @@ impl App {
             // Not all rows are loaded: the query runs again for them.
             return self.start_whole_export(tab, None, export::Format::Tsv, options, false);
         }
-        let rows = thousands(rs.rows.len() as u64);
+        let rows = rs.rows.len() as u64;
         let label = match part {
-            Some(why) => format!("Only the {rows} loaded row(s) as TSV, with header. {why}"),
-            None => format!("{rows} row(s) as TSV, with header"),
+            Some(why) => format!(
+                "Only the {} loaded {} as TSV, with header. {why}",
+                thousands(rows),
+                plural(rows, "row")
+            ),
+            None => format!("{} as TSV, with header", count(rows, "row")),
         };
         let what = TextOf::Block {
             block: Block::all(rs),

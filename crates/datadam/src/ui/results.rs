@@ -10,6 +10,7 @@ use iced::{Alignment, Element, Fill, Font, Length, Padding, Size, font, mouse};
 
 use crate::app::{Action, GridScroll, Menu, Message, grid_body_id, grid_header_id};
 use crate::ui::anim::Motion;
+use crate::ui::format::count;
 use crate::ui::frozen::frozen;
 use crate::ui::in_view::{self, Item};
 use crate::ui::navigator::tip;
@@ -144,7 +145,7 @@ pub fn result_grid<'a>(
     available: Size,
 ) -> Element<'a, Message> {
     if !rs.has_rows() {
-        let mut msg = format!("{} row(s) affected", rs.affected_rows);
+        let mut msg = format!("{} affected", count(rs.affected_rows, "row"));
         if let Some(id) = rs.last_insert_id {
             msg.push_str(&format!(" — last insert id: {id}"));
         }

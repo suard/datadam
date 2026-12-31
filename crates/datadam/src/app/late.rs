@@ -3,7 +3,7 @@
 //! was asked is given up: the answer can still come, but nobody waits for it.
 
 use super::*;
-use crate::ui::format::thousands;
+use crate::ui::format::count;
 use datadam_core::domain::RowEdit;
 use datadam_core::domain::failure::MAYBE_NOT_DONE;
 use datadam_core::error::DbError;
@@ -259,10 +259,10 @@ impl App {
                 path: Some(path),
                 ..
             }) => {
-                let rows = thousands(rows);
+                let rows = count(rows, "row");
                 let path = path.display();
-                self.log(format!("Exported {rows} row(s) to {path}"));
-                let body = format!("{label}: {rows} row(s) · {path}. {LATE}");
+                self.log(format!("Exported {rows} to {path}"));
+                let body = format!("{label}: {rows} · {path}. {LATE}");
                 self.toast(ToastKind::Success, "Exported", body);
             }
             Ok(Exported {
@@ -272,7 +272,7 @@ impl App {
                 ..
             }) => {
                 self.worker.free(text);
-                let what = format!("{} row(s).", thousands(rows));
+                let what = format!("{}.", count(rows, "row"));
                 self.tell_late(ToastKind::Info, "Not on the clipboard", label, &what);
             }
         }
@@ -318,8 +318,8 @@ fn what_became(
             format!("{script}. {NOT_COMMITTED}"),
         ),
         Ok(results) => {
-            let affected = thousands(results.affected);
-            let what = format!("{script}. {affected} row(s) affected.");
+            let affected = count(results.affected, "row");
+            let what = format!("{script}. {affected} affected.");
             match on_its_own {
                 true => (ToastKind::Success, "An earlier run was done", what),
                 false => (

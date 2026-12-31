@@ -455,9 +455,29 @@ fn the_buttons_of_results_stay_while_the_rows_count_up() {
         (places, at(window, "Export…"))
     };
     let early = places(&mut window, 10);
-    assert!(!window.shows("1,000 row(s)"), "it counts up");
+    assert!(!window.shows("1,000 rows"), "it counts up");
     assert_eq!(early, places(&mut window, 5_000));
-    assert!(window.shows("1,000 row(s)"));
+    assert!(window.shows("1,000 rows"));
+}
+
+/// A 1 is narrower than another digit, and "1 row" than "0 rows".
+#[test]
+fn the_rows_that_count_up_are_whole_all_the_time() {
+    for rows in [1, 11, 111, 1_111] {
+        let (mut window, _, tab) = window();
+        window.app.motion.enabled = true;
+        finish(&mut window, tab, Ok(vec![set(rows, 1); 3]));
+        let start = window.app.motion.now;
+        let mut export = None;
+        for ms in (0..=700).step_by(20) {
+            window.app.motion.now = start + std::time::Duration::from_millis(ms);
+            let texts = window.texts();
+            let cut = |t: &&String| t.starts_with(|c: char| c.is_ascii_digit()) && t.ends_with('…');
+            assert_eq!(texts.iter().find(cut), None, "{rows} at {ms}");
+            let now = at(&mut window, "Export…");
+            assert_eq!(*export.get_or_insert(now), now, "{rows} at {ms}");
+        }
+    }
 }
 
 /// The list above an SQL editor follows the databases of its connection.

@@ -39,6 +39,20 @@ pub fn lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// `1 row`, `1,234 rows`.
+pub fn count(n: u64, what: &str) -> String {
+    format!("{} {}", thousands(n), plural(n, what))
+}
+
+/// `what`, or more of it when there is not exactly one.
+pub fn plural(n: u64, what: &str) -> String {
+    if n == 1 {
+        what.into()
+    } else {
+        format!("{what}s")
+    }
+}
+
 /// `0 B`, `1023 B`, `1.5 KiB`, `12.4 MiB`: binary units, one decimal above
 /// bytes.
 pub fn human_size(bytes: u64) -> String {
@@ -70,6 +84,13 @@ mod tests {
     fn of_a_very_long_text_the_size_is_said() {
         assert_eq!(cut(&"a".repeat(100_000), 1), "a… (100,000 characters)");
         assert_eq!(cut(&"é".repeat(1024 * 1024), 1), "é… (2.0 MiB)");
+    }
+
+    #[test]
+    fn one_row_is_not_rows() {
+        assert_eq!(count(0, "row"), "0 rows");
+        assert_eq!(count(1, "row"), "1 row");
+        assert_eq!(count(1_234, "row"), "1,234 rows");
     }
 
     #[test]

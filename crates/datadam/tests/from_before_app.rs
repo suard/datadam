@@ -327,7 +327,7 @@ fn the_note_at_the_rows_is_in_view() {
             let whole = widths[usize::from(typed)];
             assert!(note.width >= whole - 0.1, "{size:?} {ratio}: {note:?}");
             assert!(note.x + note.width <= size.0);
-            for other in ["100 row(s)", "Export…"] {
+            for other in ["100 rows", "Export…"] {
                 if let Some(other) = window.visible(other) {
                     assert!(other.x + other.width <= note.x, "{size:?} {ratio}");
                 }
@@ -392,7 +392,7 @@ async fn copy(window: &mut Window, message: Message) -> String {
 async fn copies_and_exports_say_it_too() {
     let (mut window, tab) = window(SIZE);
     let plain = copy(&mut window, Message::CopyResult(tab)).await;
-    assert!(plain.contains("100 row(s) as TSV") && !plain.contains("before"));
+    assert!(plain.contains("100 rows as TSV") && !plain.contains("before"));
 
     update(&mut window, write(tab, Clause::Where, "id = 4"));
     let all = copy(&mut window, Message::CopyResult(tab)).await;

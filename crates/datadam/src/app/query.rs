@@ -1135,9 +1135,9 @@ mod tests {
         assert!(q.running && matches!(q.doing, Doing::Reload { .. }));
     }
 
-    /// What the screen says of an export at some times, in milliseconds, with
-    /// the rows that are written by then.
-    fn progress_of_export(animations: bool, at: &[(u64, u64)]) -> Vec<(f32, u64)> {
+    /// The rows that the screen says an export has at some times, in
+    /// milliseconds, with the rows that are written by then.
+    fn progress_of_export(animations: bool, at: &[(u64, u64)]) -> Vec<u64> {
         let (mut app, _) = first_page();
         app.motion.enabled = animations;
         let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1148,7 +1148,7 @@ mod tests {
             written.store(rows, std::sync::atomic::Ordering::Relaxed);
             let _ = app.update(Message::Frame(started + Duration::from_millis(ms)));
             match &query(&app).doing {
-                Doing::Export(e) => (e.seconds(), e.rows),
+                Doing::Export(e) => e.rows,
                 other => panic!("{other:?}"),
             }
         });
@@ -1166,22 +1166,14 @@ mod tests {
             (1250, 100_000),
             (1500, 100_000),
         ];
-        let shown = [
-            (0.0, 0),
-            (0.5, 0),
-            (0.5, 10_000),
-            (0.5, 20_000),
-            (1.0, 40_000),
-            (1.0, 70_000),
-            (1.5, 100_000),
-        ];
+        let shown = [0, 0, 10_000, 20_000, 40_000, 70_000, 100_000];
         assert_eq!(progress_of_export(true, &at), shown);
     }
 
     #[test]
     fn the_rows_of_an_export_change_twice_a_second_without_animations() {
         let at = [(500, 40_000), (750, 90_000), (1000, 100_000)];
-        let shown = [(0.5, 40_000), (0.5, 40_000), (1.0, 100_000)];
+        let shown = [40_000, 40_000, 100_000];
         assert_eq!(progress_of_export(false, &at), shown);
     }
 

@@ -4,6 +4,12 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.9.0
+
+- The progress of an export is easier to read: "exporting… 1,234,567 rows · 12.5 s". The text no longer moves while the numbers count. (by Tim Fennis)
+- Datadam says "1 row" or "2 rows", and no longer "row(s)". (by Tim Fennis)
+- The note at the right above the rows of a table is no longer squeezed in a window that is just too narrow. (by Tim Fennis)
+
 ## 0.8.1
 
 - A tab shows only the name of its table. The database is in front again when a table that looks the same there is open from another database. The bar above the tab always shows both. (by Tim Fennis)

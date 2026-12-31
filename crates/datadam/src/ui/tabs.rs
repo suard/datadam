@@ -8,7 +8,7 @@ use iced::widget::{
     button, center, column, container, pane_grid, responsive, row, rule, scrollable, space, table,
     text, text_editor, text_input, tooltip,
 };
-use iced::{Alignment, Element, Fill};
+use iced::{Alignment, Element, Fill, Font};
 
 use crate::app::{
     Action, ActivePane, App, Clause, CompletionMessage, ConnState, ConnStatus, CopyTarget,
@@ -680,6 +680,63 @@ impl<'a> Part<'a> {
             },
         }
     }
+
+    /// Weak text with numbers that change all the time. Every digit has a box
+    /// that fits any digit, so nothing moves until a number gets longer.
+    fn counting(words: &str) -> Self {
+        let boxes = digit_boxes(words);
+        Self {
+            width: boxes.iter().map(|(_, width)| width).sum(),
+            needed: false,
+            view: row(boxes.into_iter().map(|(words, width)| {
+                text(words.to_owned())
+                    .style(style::weak_text)
+                    .wrapping(text::Wrapping::None)
+                    .width(width)
+                    .align_x(Alignment::Center)
+                    .into()
+            }))
+            .into(),
+        }
+    }
+}
+
+/// That of the widest digit.
+fn digit_width(font: Font) -> f32 {
+    ('0'..='9')
+        .map(|d| text_width(d.encode_utf8(&mut [0; 4]), style::size::BODY, font))
+        .fold(0.0, f32::max)
+}
+
+/// The room for a text whose numbers count up to these: also for wider digits.
+fn counted_width(words: &str, font: Font) -> f32 {
+    let digits = words.chars().filter(char::is_ascii_digit).count();
+    let others: String = words.chars().filter(|c| !c.is_ascii_digit()).collect();
+    digits as f32 * digit_width(font) + text_width(&others, style::size::BODY, font)
+}
+
+/// Every digit of `words`, and what is between them, with the width of its box.
+/// What comes after the last digit is in the box of that digit, close to it.
+fn digit_boxes(words: &str) -> Vec<(&str, f32)> {
+    let width = |s: &str| text_width(s, style::size::BODY, style::SANS);
+    let digit = digit_width(style::SANS);
+    let last = words.rfind(|c: char| c.is_ascii_digit());
+    let (words, end) = words.split_at(last.unwrap_or(words.len()));
+    let mut boxes = Vec::new();
+    for piece in words.split_inclusive(|c: char| c.is_ascii_digit()) {
+        let at = piece.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let (between, number) = piece.split_at(at);
+        if !between.is_empty() {
+            boxes.push((between, width(between)));
+        }
+        if !number.is_empty() {
+            boxes.push((number, digit));
+        }
+    }
+    if !end.is_empty() {
+        boxes.push((end, digit + width(&end[1..])));
+    }
+    boxes
 }
 
 impl TableBar {
@@ -691,7 +748,8 @@ impl TableBar {
             .max(note(FromBefore::NotApplied))
             .max(note(FromBefore::Changed));
         let needed = parts.iter().filter(|p| p.needed);
-        let mut left = width - note - needed.map(|p| p.width + BAR_GAP).sum::<f32>();
+        // The space before the note has a gap at both sides.
+        let mut left = width - note - BAR_GAP - needed.map(|p| p.width + BAR_GAP).sum::<f32>();
         let mut bar = row![].spacing(BAR_GAP).align_y(Alignment::Center);
         if left >= 0.0 || self.from_before.is_none() {
             for part in parts {
@@ -770,7 +828,7 @@ impl ResultChoice {
     /// `last` is what `about` says when its numbers have counted up: room is kept
     /// for that, so no button moves meanwhile.
     fn view<'a>(self, width: f32, about: AboutResult, last: &AboutResult) -> Element<'a, Message> {
-        let wide = |s: &str, font| text_width(s, style::size::BODY, font) + BAR_GAP;
+        let wide = |s: &str, font| counted_width(s, font) + BAR_GAP;
         let rows_width = last.rows.as_deref().map_or(0.0, |s| wide(s, style::BOLD));
         let took_width = wide(&last.took, style::SANS);
         let export = match about.rows {
@@ -972,18 +1030,16 @@ fn query_results<'a>(
     // The numbers count up from zero, which makes a fresh result stand out.
     let count = motion.progress(q.finished, 600);
     if q.shows_busy(motion.now) {
-        let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
+        let elapsed = q.started.map(|s| motion.now.saturating_duration_since(s));
+        let elapsed = elapsed.unwrap_or_default();
         let since = |doing: &str| format!("{doing}… {:.1} s", elapsed.as_secs_f32());
         let doing = match &q.doing {
-            // "0 so far" tells nothing.
-            Doing::Export(export) if export.rows == 0 => {
-                format!("exporting all… {:.1} s", export.seconds())
-            }
-            // The time is first, so the rows do not move it when they count up.
+            // "0 rows" tells nothing.
+            Doing::Export(export) if export.rows == 0 => since("exporting"),
             Doing::Export(export) => format!(
-                "exporting all… {:.1} s, {} so far",
-                export.seconds(),
-                format::thousands(export.rows)
+                "exporting… {} · {:.1} s",
+                format::count(export.rows, "row"),
+                elapsed.as_secs_f32()
             ),
             Doing::Reload { .. } => since("loading"),
             _ => since("loading more"),
@@ -994,7 +1050,8 @@ fn query_results<'a>(
         } else {
             "First "
         };
-        let count = format!("{part}{} row(s)", format::thousands(rs.rows.len() as u64));
+        let count = format!("{part}{}", format::count(rs.rows.len() as u64, "row"));
+        let counts = matches!(&q.doing, Doing::Export(e) if e.rows > 0);
         return with_grid(bar_of(Box::new(move || {
             vec![
                 Part {
@@ -1003,17 +1060,23 @@ fn query_results<'a>(
                     view: anim::spinner(14.0, motion),
                 },
                 Part::text(count.clone(), true, true),
-                Part::text(doing.clone(), false, false),
+                if counts {
+                    Part::counting(&doing)
+                } else {
+                    Part::text(doing.clone(), false, false)
+                },
             ]
         })));
     }
     let about_more = app.about_more(id);
     let about = move |count: f32| {
         let rows = rs.has_rows().then(|| {
-            // A part does not count up: more of it comes while scrolling.
-            let count = if rs.truncated { 1.0 } else { count };
+            // A part does not count up: more of it comes while scrolling. And
+            // "0 rows" is wider than "1 row".
+            let still = rs.truncated || rs.rows.len() == 1;
+            let count = if still { 1.0 } else { count };
             let shown = (rs.rows.len() as f32 * count).round() as u64;
-            let rows = format!("{} row(s)", format::thousands(shown));
+            let rows = format::count(shown, "row");
             if rs.truncated {
                 format!("First {rows}{about_more}")
             } else {
@@ -1306,7 +1369,7 @@ mod tests {
     use iced::keyboard::{Key, Modifiers, key};
     use iced::widget::text_editor::{Binding, KeyPress, Status};
 
-    use super::editor_binding;
+    use super::{digit_boxes, editor_binding};
 
     fn press(named: key::Named, modifiers: Modifiers) -> KeyPress {
         KeyPress {
@@ -1324,6 +1387,31 @@ mod tests {
             text: Some("\t".into()),
             status: Status::Active,
         }
+    }
+
+    #[test]
+    fn numbers_that_count_do_not_move_what_is_beside_them() {
+        let boxes = digit_boxes("exporting… 1,111 rows · 12.5 s");
+        let words: Vec<_> = boxes.iter().map(|(words, _)| *words).collect();
+        let expected = [
+            "exporting… ",
+            "1",
+            ",",
+            "1",
+            "1",
+            "1",
+            " rows · ",
+            "1",
+            "2",
+            ".",
+            "5 s",
+        ];
+        assert_eq!(words, expected);
+        let widths = |s| -> Vec<f32> { digit_boxes(s).iter().map(|(_, w)| *w).collect() };
+        assert_eq!(
+            widths("exporting… 1,111 rows · 12.5 s"),
+            widths("exporting… 8,406 rows · 48.1 s")
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use datadam_core::error::DbError;
 use datadam_core::usecase::stop::STOPPED;
 
 use super::*;
-use crate::ui::format::thousands;
+use crate::ui::format::count;
 
 /// Asks where to save an export. `None`: cancelled.
 fn ask_file(
@@ -558,7 +558,7 @@ impl App {
                 text,
                 chars,
             }) => {
-                let mut what = format!("{} row(s)", thousands(rows));
+                let mut what = count(rows, "row");
                 if let Some(why) = export.and_then(|e| e.from_before) {
                     what = format!("{what}. {why}");
                 }
@@ -569,9 +569,9 @@ impl App {
                 path: Some(path),
                 ..
             }) => {
-                let rows = thousands(rows);
-                self.log(format!("Exported {rows} row(s) to {}", path.display()));
-                let body = format!("{rows} row(s) · {}", path.display());
+                let rows = count(rows, "row");
+                self.log(format!("Exported {rows} to {}", path.display()));
+                let body = format!("{rows} · {}", path.display());
                 self.toast(ToastKind::Success, "Exported", body);
             }
             Err(e) => {

@@ -635,6 +635,6 @@ fn the_query_is_in_the_log_and_not_above_the_rows() {
     let window = window();
     assert!(!window.shows(QUERY));
     let line = window.app.log.last().unwrap();
-    assert!(line.contains(&format!("{QUERY} · 3 row(s) in ")), "{line}");
+    assert!(line.contains(&format!("{QUERY} · 3 rows in ")), "{line}");
     assert!(window.shows(line));
 }

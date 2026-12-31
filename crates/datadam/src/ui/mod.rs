@@ -264,7 +264,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
 fn log_pane(app: &App) -> Element<'_, Message> {
     let header = row![
         text("Log").font(style::BOLD).size(style::size::HEADING),
-        text(format!("{} tab(s)", app.tabs.len()))
+        text(format::count(app.tabs.len() as u64, "tab"))
             .size(style::size::SMALL)
             .style(style::weak_text),
     ]

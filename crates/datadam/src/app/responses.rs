@@ -3,7 +3,7 @@
 use super::late::maybe_edited;
 use super::shell::log_line;
 use super::*;
-use crate::ui::format::thousands;
+use crate::ui::format::count;
 use datadam_core::domain::RowEdit;
 use datadam_core::domain::failure::MAYBE_NOT_DONE;
 
@@ -605,11 +605,11 @@ impl App {
                 query.selected = results.shown;
                 let summary = if results.has_rows {
                     let first = if results.truncated { "first " } else { "" };
-                    format!("{first}{} row(s)", thousands(results.rows as u64))
+                    format!("{first}{}", count(results.rows as u64, "row"))
                 } else {
-                    format!("{} row(s) affected", results.affected)
+                    format!("{} affected", count(results.affected, "row"))
                 };
-                let n = results.sets.len();
+                let n = count(results.sets.len() as u64, "statement");
                 query.set_results(results);
                 query.selection = selection;
                 query.error = None;
@@ -618,14 +618,14 @@ impl App {
                     let after = format!(" · {summary} in {ms} ms");
                     log_line(&format!("[{label}] "), sql.text(), &after)
                 } else {
-                    format!("[{label}] {n} statement(s) executed in {ms} ms")
+                    format!("[{label}] {n} executed in {ms} ms")
                 };
                 (
                     line,
                     (
                         ToastKind::Success,
                         format!("Done: {label}"),
-                        format!("{n} statement(s) · {summary} · {ms} ms"),
+                        format!("{n} · {summary} · {ms} ms"),
                     ),
                 )
             }
