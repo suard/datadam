@@ -454,6 +454,7 @@ impl App {
             | Message::NavigatorSettled(_) => self.motion.now,
             _ => Instant::now(),
         };
+        crate::ui::shaped_words::forget_old();
 
         // Choosing a menu entry closes the menu.
         if matches!(

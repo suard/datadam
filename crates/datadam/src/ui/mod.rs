@@ -32,6 +32,7 @@ pub mod row_graph;
 pub mod row_light;
 pub mod rows_at;
 pub mod scroll_at;
+pub mod shaped_words;
 pub mod sort_icon;
 pub mod stays;
 pub mod style;

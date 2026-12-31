@@ -239,6 +239,8 @@ pub(crate) mod tests {
             size,
             "",
         ));
+        // Another test may have shaped words before the fonts were there.
+        crate::ui::shaped_words::forget_old();
     }
 
     const TEXTS: [&str; 10] = [
