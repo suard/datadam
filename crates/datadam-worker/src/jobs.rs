@@ -2,7 +2,7 @@
 //! of it, writing it to a file and comparing it. And reading SQL, to run it or
 //! to explain why it was refused, which takes longer the more text there is. The
 //! app asks for it and goes on meanwhile. What goes through all of it needs an
-//! [`OffUi`], and only [`run`] and [`no_sql`] give one.
+//! [`OffUi`], and only [`run`] gives one.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use datadam_core::error::{DbError, ExportError};
 use datadam_core::ports::ExportFiles;
 use datadam_core::usecase::run::{Decisions, check_table_select};
 
-use crate::Results;
+use crate::{PANICKED, Results};
 
 /// What to make text of. Shares the rows, so it is of what the user chose,
 /// whatever the tab shows by the time the text is there.
@@ -77,7 +77,7 @@ pub(crate) async fn run<T: Send + 'static>(
     job: impl FnOnce(&OffUi) -> T + Send + 'static,
 ) -> Result<T, String> {
     let done = on_own_thread(name, || off_ui(job)).await;
-    done.ok_or_else(|| "Something went wrong in Datadam".into())
+    done.ok_or_else(|| PANICKED.into())
 }
 
 pub(crate) async fn sort(rows: Rows, sort: Sort) -> Result<Rows, String> {
@@ -155,12 +155,8 @@ pub(crate) async fn read_table_select(
         let allowed = check_table_select(dialect, &sql, mode);
         (Arc::new(Script::analyse(dialect, &sql, off)), allowed)
     });
-    read.await.unwrap_or_else(|e| (no_sql(dialect), Err(e)))
-}
-
-/// For when there is no SQL.
-pub(crate) fn no_sql(dialect: Dialect) -> Arc<Script> {
-    Arc::new(off_ui(|off| Script::analyse(dialect, "", off)))
+    read.await
+        .unwrap_or_else(|e| (Script::empty(dialect), Err(e)))
 }
 
 /// The text and its number of characters.

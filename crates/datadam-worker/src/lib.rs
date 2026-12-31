@@ -877,46 +877,45 @@ async fn caught(what: impl Future) {
     let _ = AssertUnwindSafe(what).catch_unwind().await;
 }
 
-async fn row_lookup(db: Result<Arc<dyn Database>, String>, lookup: &Lookup) -> Answer {
+async fn row_lookup(conns: &Conns, conn: ConnId, lookup: &Lookup) -> Answer {
     let failed = |e| match e {
         DbError::TimedOut(_) => LookupError::TimedOut,
         e => LookupError::Failed(err(e)),
     };
-    let db = db.map_err(LookupError::Failed);
-    let limit_of_time = lookup.time_limit;
+    let time = lookup.time_limit;
     match &lookup.wanted {
-        Wanted::Relations { database, table } => Answer::Relations(match db {
-            Ok(db) => {
-                let found = asked(db.table_relations(database, table, limit_of_time)).await;
-                found.map_err(failed)
-            }
-            Err(e) => Err(e),
-        }),
+        Wanted::Relations { database, table } => {
+            let found = async {
+                conns
+                    .get(conn)?
+                    .table_relations(database, table, time)
+                    .await
+            };
+            Answer::Relations(asked(found).await.map_err(failed))
+        }
         Wanted::Row {
             database,
             table,
             key,
-        } => Answer::Row(match db {
-            Ok(db) => {
-                let limit = Some(limit_of_time);
-                let found = asked(db.fetch_referenced(database, table, key, limit)).await;
-                found.map_err(failed)
-            }
-            Err(e) => Err(e),
-        }),
+        } => {
+            let found = async {
+                let db = conns.get(conn)?;
+                db.fetch_referenced(database, table, key, Some(time)).await
+            };
+            Answer::Row(asked(found).await.map_err(failed))
+        }
         Wanted::Referring {
             database,
             table,
             key,
             limit,
-        } => Answer::Referring(match db {
-            Ok(db) => {
-                let found =
-                    asked(db.fetch_referring(database, table, key, *limit, limit_of_time)).await;
-                found.map_err(failed)
-            }
-            Err(e) => Err(e),
-        }),
+        } => {
+            let found = async {
+                let db = conns.get(conn)?;
+                db.fetch_referring(database, table, key, *limit, time).await
+            };
+            Answer::Referring(asked(found).await.map_err(failed))
+        }
     }
 }
 
@@ -1098,17 +1097,15 @@ async fn handle(req: Request, env: Env) -> Response {
             }
         }
         Request::ListDatabases(id) => {
-            let result = match conns.get(id) {
-                Ok(c) => asked(c.list_databases()).await.map_err(err),
-                Err(e) => Err(e),
-            };
+            let result = asked(async { conns.get(id)?.list_databases().await })
+                .await
+                .map_err(err);
             Response::Databases(id, result)
         }
         Request::ListTables { conn, database } => {
-            let result = match conns.get(conn) {
-                Ok(c) => asked(c.list_tables(&database)).await.map_err(err),
-                Err(e) => Err(e),
-            };
+            let result = asked(async { conns.get(conn)?.list_tables(&database).await })
+                .await
+                .map_err(err);
             Response::Tables(conn, database, result)
         }
         Request::LoadStructure {
@@ -1117,12 +1114,9 @@ async fn handle(req: Request, env: Env) -> Response {
             database,
             table,
         } => {
-            let result = match conns.get(conn) {
-                Ok(c) => asked(c.table_structure(&database, &table))
-                    .await
-                    .map_err(err),
-                Err(e) => Err(e),
-            };
+            let result = asked(async { conns.get(conn)?.table_structure(&database, &table).await })
+                .await
+                .map_err(err);
             Response::Structure(tab, result)
         }
         Request::TableProps {
@@ -1131,13 +1125,11 @@ async fn handle(req: Request, env: Env) -> Response {
             database,
             table,
         } => {
-            let result = match conns.get(conn) {
-                Ok(c) => asked(c.table_properties(&database, &table))
+            let result =
+                asked(async { conns.get(conn)?.table_properties(&database, &table).await })
                     .await
                     .map(Box::new)
-                    .map_err(err),
-                Err(e) => Err(e),
-            };
+                    .map_err(err);
             Response::TableProps(tab, result)
         }
         Request::CountRows {
@@ -1146,10 +1138,9 @@ async fn handle(req: Request, env: Env) -> Response {
             database,
             table,
         } => {
-            let result = match conns.get(conn) {
-                Ok(c) => asked(c.count_rows(&database, &table)).await.map_err(err),
-                Err(e) => Err(e),
-            };
+            let result = asked(async { conns.get(conn)?.count_rows(&database, &table).await })
+                .await
+                .map_err(err);
             Response::RowCount(tab, result)
         }
         Request::Analyse {
@@ -1371,7 +1362,7 @@ async fn handle(req: Request, env: Env) -> Response {
                     (sql, result)
                 }
                 // There is no SQL, so it does not matter whose it is.
-                Err(e) => (jobs::no_sql(Dialect::MySql), Err(DbError::Other(e))),
+                Err(e) => (Script::empty(Dialect::MySql), Err(e)),
             };
             let result = match result {
                 Ok(results) => Ok(results),
@@ -1393,12 +1384,9 @@ async fn handle(req: Request, env: Env) -> Response {
             table,
             key,
         } => {
-            let result = match conns.get(conn) {
-                Ok(c) => asked(c.fetch_row(&database, &table, &key))
-                    .await
-                    .map_err(err),
-                Err(e) => Err(e),
-            };
+            let result = asked(async { conns.get(conn)?.fetch_row(&database, &table, &key).await })
+                .await
+                .map_err(err);
             Response::RowFetched { number, result }
         }
         Request::ForeignKeys {
@@ -1406,10 +1394,9 @@ async fn handle(req: Request, env: Env) -> Response {
             round,
             database,
         } => {
-            let result = match conns.get(conn) {
-                Ok(c) => asked(c.foreign_keys(&database)).await.map_err(err),
-                Err(e) => Err(e),
-            };
+            let result = asked(async { conns.get(conn)?.foreign_keys(&database).await })
+                .await
+                .map_err(err);
             Response::ForeignKeys {
                 conn,
                 round,
@@ -1422,10 +1409,8 @@ async fn handle(req: Request, env: Env) -> Response {
             round,
             database,
         } => {
-            let result = match conns.get(conn) {
-                Ok(c) => asked(load_schema(&*c, &database, &bin)).await.map_err(err),
-                Err(e) => Err(e),
-            };
+            let load = async { load_schema(&*conns.get(conn)?, &database, &bin).await };
+            let result = asked(load).await.map_err(err);
             Response::SchemaLoaded {
                 conn,
                 round,
@@ -1440,12 +1425,14 @@ async fn handle(req: Request, env: Env) -> Response {
             table,
             key,
         } => {
-            let result = match conns.get(conn) {
-                Ok(c) => asked(c.fetch_referenced(&database, &table, &key, None))
+            let result = asked(async {
+                conns
+                    .get(conn)?
+                    .fetch_referenced(&database, &table, &key, None)
                     .await
-                    .map_err(err),
-                Err(e) => Err(e),
-            };
+            })
+            .await
+            .map_err(err);
             Response::Referenced(peek, result)
         }
         Request::RowLookup {
@@ -1454,7 +1441,7 @@ async fn handle(req: Request, env: Env) -> Response {
             round,
             lookup,
         } => {
-            let answer = row_lookup(conns.get(conn), &lookup).await;
+            let answer = row_lookup(&conns, conn, &lookup).await;
             Response::RowLookup {
                 conn,
                 tab,

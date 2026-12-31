@@ -74,7 +74,7 @@ async fn write(
     // The app waits for an answer, also when the store panics.
     written
         .await
-        .unwrap_or_else(|_| Err("Something went wrong in Datadam".into()))
+        .unwrap_or_else(|_| Err(crate::PANICKED.into()))
 }
 
 #[cfg(test)]

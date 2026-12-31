@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use datadam_core::domain::ConnId;
+use datadam_core::error::DbError;
 use datadam_core::ports::Database;
 use tokio::sync::watch;
 
@@ -48,9 +49,10 @@ impl Conns {
     }
 
     /// The database of a connection, or why there is none.
-    pub(crate) fn get(&self, id: ConnId) -> Result<Arc<dyn Database>, String> {
+    pub(crate) fn get(&self, id: ConnId) -> Result<Arc<dyn Database>, DbError> {
         let open = self.open(id);
-        open.map(|o| o.db).ok_or_else(|| "Not connected".into())
+        open.map(|o| o.db)
+            .ok_or_else(|| DbError::Other("Not connected".into()))
     }
 
     pub(crate) fn is_over(&self, id: ConnId, attempt: u64) -> bool {
