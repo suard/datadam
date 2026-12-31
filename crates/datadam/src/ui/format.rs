@@ -28,6 +28,21 @@ pub fn cut(s: &str, max: usize) -> Cow<'_, str> {
     }
 }
 
+/// The lines of a text as iced draws them. Two different characters for the end of a
+/// line are one end: "\r\n", and also "\n\r".
+pub fn lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let Some(end) = text.find(['\n', '\r']) else {
+            return rest.take();
+        };
+        let both = text[end..].starts_with("\r\n") || text[end..].starts_with("\n\r");
+        rest = Some(&text[end + 1 + usize::from(both)..]);
+        Some(&text[..end])
+    })
+}
+
 /// `0 B`, `1023 B`, `1.5 KiB`, `12.4 MiB`: binary units, one decimal above
 /// bytes.
 pub fn human_size(bytes: u64) -> String {

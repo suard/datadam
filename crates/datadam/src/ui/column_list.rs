@@ -5,6 +5,7 @@ use iced::widget::{scrollable, table, text};
 use iced::{Element, Fill, Font};
 
 use crate::app::Message;
+use crate::ui::format::lines;
 use crate::ui::text_width::{measure, text_width};
 use crate::ui::{in_view, style};
 use crate::worker::TabId;
@@ -64,8 +65,8 @@ impl ColumnList {
             measure(text, style::size::BODY, font, f32::INFINITY).width
         });
         let height = |column: &ColumnInfo| {
-            let breaks = (0..HEADERS.len()).map(|at| breaks(shown(column, at).0));
-            (1 + breaks.max().unwrap_or(0)) as f32 * LINE_HEIGHT
+            let lines = (0..HEADERS.len()).map(|at| lines(shown(column, at).0).count());
+            lines.max().unwrap_or(1) as f32 * LINE_HEIGHT
         };
         Self {
             widths,
@@ -124,12 +125,4 @@ impl ColumnList {
         .height(Fill)
         .into()
     }
-}
-
-/// How often a new line starts in a text.
-fn breaks(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let alone = |at: usize| bytes[at] == b'\r' && bytes.get(at + 1) != Some(&b'\n');
-    let ends = |&at: &usize| bytes[at] == b'\n' || alone(at);
-    (0..bytes.len()).filter(ends).count()
 }

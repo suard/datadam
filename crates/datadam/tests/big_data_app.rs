@@ -1058,6 +1058,29 @@ fn the_structure_tab_scrolls_through_all_columns() {
     assert_eq!(at(&mut window, "Column").y, top);
 }
 
+/// Each of these is one end of a line, as for iced.
+#[test]
+fn the_structure_tab_reaches_its_end_with_any_line_ending() {
+    for ending in ["\n", "\r", "\r\n", "\n\r"] {
+        let (mut window, conn, _) = window();
+        let mut structure = structure(300);
+        for column in &mut structure.columns {
+            // "one\ntwo" in every tenth.
+            column.comment = column.comment.replace('\n', ending);
+        }
+        let tab = open_structure(&mut window, conn, "orders", 1);
+        let answer = Response::Structure(tab, Ok(structure));
+        window.tell(Message::Worker(answer));
+        frame(&mut window);
+        window.move_to(Point::new(600.0, 300.0));
+        wheel(&mut window, 0.0, 1.0e6);
+        let names = names_in_view(&mut window);
+        let (last, place) = names[names.len() - 1];
+        assert_eq!(last, 299, "{ending:?}");
+        assert!(place.y > 520.0, "{ending:?}: {place:?}");
+    }
+}
+
 /// The list can start in the middle: iced keeps how far the last one was scrolled.
 #[test]
 fn the_structure_of_another_table_is_never_empty() {

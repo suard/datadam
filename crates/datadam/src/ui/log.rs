@@ -9,6 +9,7 @@ use iced::widget::{container, responsive, scrollable, text};
 use iced::{Element, Fill, Size};
 
 use crate::app::{App, Message};
+use crate::ui::format::lines;
 use crate::ui::in_view::{self, Item};
 use crate::ui::style;
 use crate::ui::text_width::char_width;
@@ -123,16 +124,8 @@ fn rows(line: &str, width: f32) -> Vec<&str> {
         if let Some(wide) = same_width(line, widths) {
             return rows_of_same(line, (room / wide) as usize);
         }
-        let mut rows = Vec::new();
-        let mut rest = line;
-        while let Some(end) = rest.find(['\n', '\r']) {
-            rows.extend(rows_of(&rest[..end], room, widths));
-            // As iced: two different ones are one end of a line.
-            let both = rest[end..].starts_with("\r\n") || rest[end..].starts_with("\n\r");
-            rest = &rest[end + 1 + usize::from(both)..];
-        }
-        rows.extend(rows_of(rest, room, widths));
-        rows
+        let rows = lines(line).flat_map(|line| rows_of(line, room, widths));
+        rows.collect()
     })
 }
 
