@@ -2333,7 +2333,12 @@ async fn closing_ends_a_query_that_nobody_waits_for() {
             Ok(())
         }
     }
-    let Some(cfg) = config() else { return };
+    let Some(mut cfg) = config() else { return };
+    // Telling the server to stop takes another connection, encrypted too.
+    if std::env::var("DATADAM_TEST_PG_TLS").is_ok() {
+        cfg.use_tls = true;
+        cfg.tls_accept_invalid_certs = true;
+    }
     let conn = connect(&cfg).await;
     let slow = "SELECT pg_sleep(30) AS gone_before";
     let long = "SELECT i AS gone_between, repeat('x', 1000) FROM generate_series(1, 100000000) i";
