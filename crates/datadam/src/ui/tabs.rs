@@ -817,10 +817,11 @@ fn query_results<'a>(
         let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
         let seconds = format!("{:.1} s", elapsed.as_secs_f32());
         let doing = match &q.doing {
+            // The time is first, so the rows do not move it when they count up.
             Doing::Export(export) => format!(
-                "exporting all, {} so far… {} s",
-                format::thousands(export.rows),
-                export.seconds
+                "exporting all… {:.1} s, {} so far",
+                export.seconds(),
+                format::thousands(export.rows)
             ),
             Doing::Reload { .. } => format!("loading… {seconds}"),
             _ => format!("loading more… {seconds}"),

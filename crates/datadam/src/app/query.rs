@@ -773,26 +773,54 @@ mod tests {
         assert!(!app.export_dialog.as_ref().unwrap().whole);
     }
 
-    #[test]
-    fn the_progress_of_an_export_changes_once_a_second() {
-        let (mut app, tab) = first_page();
-        let _ = app.update(Message::CopyResult(tab));
+    /// What the screen says of an export at some times, in milliseconds, with
+    /// the rows that are written by then.
+    fn progress_of_export(animations: bool, at: &[(u64, u64)]) -> Vec<(f32, u64)> {
+        let (mut app, _) = first_page();
+        app.motion.enabled = animations;
         let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let q = app.tabs[0].kind.query_mut().unwrap();
         q.start_beside(Doing::Export(Exporting::new(written.clone())));
         let started = q.started.unwrap();
-        let mut shown_at = |ms, rows| {
+        let shown = at.iter().map(|&(ms, rows)| {
             written.store(rows, std::sync::atomic::Ordering::Relaxed);
             let _ = app.update(Message::Frame(started + Duration::from_millis(ms)));
             match &query(&app).doing {
-                Doing::Export(e) => (e.rows, e.seconds),
+                Doing::Export(e) => (e.seconds(), e.rows),
                 other => panic!("{other:?}"),
             }
-        };
-        assert_eq!(shown_at(1000, 60_000), (60_000, 1));
-        assert_eq!(shown_at(1016, 61_000), (60_000, 1), "the next frame");
-        assert_eq!(shown_at(1990, 119_000), (60_000, 1));
-        assert_eq!(shown_at(2005, 120_000), (120_000, 2));
+        });
+        shown.collect()
+    }
+
+    #[test]
+    fn the_rows_of_an_export_count_evenly_to_what_is_written() {
+        let at = [
+            (250, 20_000),
+            (500, 40_000),
+            (625, 90_000),
+            (750, 90_000),
+            (1000, 100_000),
+            (1250, 100_000),
+            (1500, 100_000),
+        ];
+        let shown = [
+            (0.0, 0),
+            (0.5, 0),
+            (0.5, 10_000),
+            (0.5, 20_000),
+            (1.0, 40_000),
+            (1.0, 70_000),
+            (1.5, 100_000),
+        ];
+        assert_eq!(progress_of_export(true, &at), shown);
+    }
+
+    #[test]
+    fn the_rows_of_an_export_change_twice_a_second_without_animations() {
+        let at = [(500, 40_000), (750, 90_000), (1000, 100_000)];
+        let shown = [(0.5, 40_000), (0.5, 40_000), (1.0, 100_000)];
+        assert_eq!(progress_of_export(false, &at), shown);
     }
 
     #[test]
