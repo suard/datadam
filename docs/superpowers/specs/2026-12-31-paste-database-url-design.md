@@ -32,10 +32,12 @@ Nothing is tested or saved by itself: the user checks the fields first.
 
 When the text is not recognized:
 
-- The button and the key say so in the status line at the bottom, and change no
-  field: "No database URL on the clipboard". For a known database that Datadam
-  does not support, it names that type.
-- A paste in a field is a normal paste, without a message.
+- The button and the key say why in the status line at the bottom, and change no
+  field, such as "No database URL on the clipboard". For a known database that
+  Datadam does not support, it names that type.
+- A paste in a field is a normal paste, without a message. But a text with a
+  password in it does not go in a field, because those are saved in a file: the
+  status line says so.
 
 The dialog for an existing connection has all of this too.
 
@@ -58,10 +60,20 @@ Two levels, because a paste in a field must never surprise:
 | No scheme | `app:x@db:5432/shop` |
 
 - Percent-encoding is decoded. A `%` that is not valid encoding stays as it is.
-- A password can have a raw `@`, `:`, `/`, `#` or `?` where the host can still be
-  told apart.
-- IPv6 addresses between brackets work. Of several hosts, the first is used.
-- Parameters we do not know are ignored.
+- IPv6 addresses between brackets work.
+- Parameters we do not know are ignored, but not those about TLS.
+
+**A URL gives exactly what it says, or Datadam says what it did not understand.**
+There is never a silent guess about the server, the password or TLS:
+
+- The address ends at the first `/`, `?` or `#`, and only what is in it decides
+  about the host. White space ends the URL, so a comment is not read.
+- A password can have a raw `@`, `:`, `/`, `#` or `?` when the text can be read in one
+  way only. `app:p/ss@db` is fine. `app:12/x@db` is refused, because the host can
+  also be `app` with port 12.
+- Refused, each with its own text: no host or a socket, more than one host, a port
+  inside `host=`, the same part twice with two values, settings with `;` between
+  them, more than one URL on the clipboard, and a template such as `${HOST}`.
 
 ## What it does to the fields
 
@@ -69,13 +81,27 @@ Two levels, because a paste in a field must never surprise:
   uses that scheme too. Without a scheme, port 5432 or 3306 decides; otherwise
   the type stays.
 - **Port**: the default of the type when the URL has none.
-- **Host, user, password, database**: a missing part leaves its field alone.
-- **TLS**: on for `sslmode=require`, `verify-ca` and `verify-full`, and for the same
-  settings of MySQL and JDBC. Off for `disable`. Otherwise it stays.
-- **Accept invalid certificates** is never turned on, whatever the URL asks.
-- **Mode** works as when you type the host: a new connection to another computer
-  becomes Cautious, unless the user chose a mode.
-- **Name** and **Save password** stay.
+- **User and database**: when the URL has none, they stay for the same host and are
+  emptied for another one.
+- **Password**: it belongs to a host, a port, a type of server and a user. When one of
+  those changes and the URL has no password, the one from before is not used: not the
+  one in the field, not that of this session and not the saved one. A test asks for
+  it. Save takes the old one out of the keychain and turns off "Save password", so
+  Datadam asks when it connects, also when the keychain can't be changed.
+  `user:@host` says that the account has no password.
+- **TLS**: on for every way to ask for it, and off for `disable` and the like. Also on
+  for a setting that leaves it open (`prefer`, `allow`) or that Datadam does not
+  understand, and the dialog says so. Of two settings the safe one counts. Without
+  any setting it stays.
+- **Accept invalid certificates** is never turned on, whatever the URL asks. It goes
+  off for `verify-ca`, `verify-full` and the like.
+- **Mode**: a new connection to another computer becomes Cautious, unless the user
+  chose a mode. An existing one that is Normal becomes Cautious too, and the dialog
+  says so. What the user chooses after that stays.
+- **Name** stays.
+
+What is emptied, turned off or chosen is in the status line, below "Filled in from
+the clipboard".
 
 ## When the button is grey
 

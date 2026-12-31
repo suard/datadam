@@ -31,7 +31,7 @@ in `datadam-infra` could not implement a port for it.
 
 ## Review focus
 
-- A second URL without a password, after one with: the password field keeps the first (spec).
+- A second URL without a password, after one with: the password stays only for the same server and user (spec).
 - An email address or a web link on the clipboard is no database URL.
 - A test that still runs while a URL is filled in must not report on the old fields as if on the new.
 - A dialog that closed before the clipboard answered.

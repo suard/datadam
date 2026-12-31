@@ -102,7 +102,12 @@ page, put it in Applications, and do step 3 as well.
   `mariadb://`, also as `jdbc:`, with a library (`postgresql+psycopg2://`) or as a line of an `.env`
   file, and `host=… user=…` or `user:password@host/database` without a scheme. In a field `Ctrl+V`
   only does this for text with such a scheme, and in the password field never. Nothing is saved
-  until you do. A URL never turns on "Accept invalid certificates".
+  until you do. When it is not clear what the host is, or there is more than one, nothing is
+  filled in and Datadam says why; in a password, write `@`, `/`, `#` and `?` as `%40`, `%2F`, `%23`
+  and `%3F` to be sure. For another server or user the password from before is not used. TLS
+  goes on unless the URL turns it off or says nothing about it, and a URL never turns on "Accept
+  invalid certificates". An existing connection in *Normal* becomes *Cautious* when the server is not
+  on your computer.
 - **Connection modes**: *Read only* refuses writing SQL (before anything is sent) and row
   edits, and makes every session read-only on the server too (`SET SESSION TRANSACTION READ
   ONLY`, or `default_transaction_read_only` in PostgreSQL) so it refuses what slips through.

@@ -6,7 +6,10 @@ shows it as plain text, so Markdown such as `**bold**` or a link appears as you 
 
 ## 0.10.0
 
-- Paste URL in the connection dialog fills in all fields from a database URL on the clipboard. Ctrl+V (Cmd+V on macOS) does too. (by Tim Fennis)
+- Paste URL in the connection dialog fills in the fields from a database URL on the clipboard. Ctrl+V (Cmd+V on macOS) does too. (by Tim Fennis)
+- When it is not clear what the host in a URL is, or when there is more than one, Datadam fills in nothing and says why. (by Tim Fennis)
+- A URL for another server or user never uses the password you had: Datadam asks for the new one. (by Tim Fennis)
+- After a URL for a server that is not on your computer, a connection in the mode Normal becomes Cautious. You can change it back. (by Tim Fennis)
 
 ## 0.9.0
 
