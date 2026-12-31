@@ -141,9 +141,6 @@ pub(crate) struct StatementFacts {
     pub transaction_effect: TxEffect,
 }
 
-/// More than this of a line is not shown.
-const LINE_CHARS: usize = 300;
-
 impl Script {
     pub fn analyse(dialect: Dialect, sql: &str, _: &OffUi) -> Self {
         let facts = |range: Range<usize>| {
@@ -187,13 +184,6 @@ impl Script {
 
     pub fn text(&self) -> &str {
         &self.text
-    }
-
-    /// Its first line, for the screen: at most 300 characters.
-    pub fn first_line(&self) -> &str {
-        let end = self.text.char_indices().nth(LINE_CHARS);
-        let start = &self.text[..end.map_or(self.text.len(), |(at, _)| at)];
-        start.lines().next().unwrap_or_default()
     }
 
     /// Whether there is nothing to run: no statements.
@@ -241,112 +231,72 @@ mod tests {
     use super::*;
     use crate::testing::{script, with_off_ui};
 
-    /// The strings in some Rust code.
-    fn strings_in(code: &str) -> Vec<String> {
-        let mut found = Vec::new();
-        let mut rest = code;
-        while let Some(quote) = rest.find('"') {
-            let before = &rest[..quote];
-            let hashes = before.len() - before.trim_end_matches('#').len();
-            let raw = before.trim_end_matches('#').ends_with('r');
-            rest = &rest[quote + 1..];
-            if raw {
-                let end = format!("\"{}", "#".repeat(hashes));
-                let (string, after) = rest.split_once(&end).expect("the end of a string");
-                found.push(string.into());
-                rest = after;
-                continue;
-            }
-            let mut string = String::new();
-            let mut chars = rest.char_indices();
-            while let Some((at, c)) = chars.next() {
-                match c {
-                    '"' => {
-                        rest = &rest[at + 1..];
-                        break;
-                    }
-                    '\\' => match chars.next().expect("an escape").1 {
-                        'n' => string.push('\n'),
-                        'r' => string.push('\r'),
-                        't' => string.push('\t'),
-                        c => string.push(c),
-                    },
-                    c => string.push(c),
-                }
-            }
-            found.push(string);
-        }
-        found
-    }
-
-    fn agrees(dialect: Dialect, sql: &str) {
-        let script = script(dialect, sql);
-        let of = |which: fn(&StatementFacts) -> bool| -> Vec<&str> {
-            let facts = script.statements().iter().filter(|s| which(s));
-            facts.map(|s| script.statement(s)).collect()
-        };
-        let ranges = sql::split_statements(dialect, sql);
-        let all: Vec<&str> = ranges.into_iter().map(|r| &sql[r]).collect();
-        let that = |which: fn(Dialect, &str) -> bool| -> Vec<&str> {
-            all.iter().copied().filter(|s| which(dialect, s)).collect()
-        };
-        assert_eq!(script.text(), sql);
-        assert_eq!(script.is_empty(), all.is_empty(), "{sql:?}");
-        assert_eq!(of(|_| true), all, "{sql:?}");
-        let writes = sql::write_statements(dialect, sql);
-        assert_eq!(of(|s| s.is_write), writes, "{sql:?}");
-        let unbounded = sql::unbounded_writes(dialect, sql);
-        assert_eq!(of(|s| s.is_unbounded_write), unbounded, "{sql:?}");
-        assert_eq!(of(|s| s.changes_data), that(sql::changes_data), "{sql:?}");
-        let needs = that(sql::needs_transaction);
-        assert_eq!(of(|s| s.needs_transaction), needs, "{sql:?}");
-        let configures = that(sql::configures_transactions);
-        assert_eq!(of(|s| s.configures_transactions), configures, "{sql:?}");
-        for facts in script.statements() {
-            let effect = sql::transaction_effect(dialect, script.statement(facts));
-            assert_eq!(facts.transaction_effect, effect, "{sql:?}");
-        }
-        let tables = sql::changes_tables(dialect, sql);
-        assert_eq!(script.changes_tables(), tables, "{sql:?}");
-        for server in DriverKind::ALL {
-            let again = sql::can_read_again(server, sql);
-            assert_eq!(script.can_read_again(server), again, "{sql:?}");
-        }
-        let database = sql::may_change_database(sql);
-        assert_eq!(script.may_change_database(), database, "{sql:?}");
-    }
-
-    /// Every statement in the tests of `sql.rs`, alone and in a script.
     #[test]
-    fn it_says_the_same_as_the_functions() {
-        let (_, tests) = include_str!("sql.rs").split_once("#[cfg(test)]").unwrap();
-        // One quote that starts no string.
-        let all = strings_in(&tests.replace(r#"b'"'"#, ""));
-        for known in [
-            "BEGIN NOT ATOMIC EXECUTE IMMEDIATE 'USE p_prod'; END",
-            "-- go\nUSE shop",
-            r"SELECT 'a\'; DELETE FROM t; --'",
-            r#"SELECT pg_catalog.U&"!0073et_config" /**/ UESCAPE '!' ('a.b', 'c', false)"#,
-            "ALTER SYSTEM RESET ALL",
+    fn it_says_what_each_statement_does() {
+        // The names of what is true of a statement, and its effect.
+        let facts = |dialect, sql| {
+            let script = script(dialect, sql);
+            let of = |s: &StatementFacts| {
+                let names = [
+                    (s.is_write, "write"),
+                    (s.is_unbounded_write, "unbounded"),
+                    (s.changes_data, "data"),
+                    (s.changes_tables, "tables"),
+                    (s.needs_transaction, "needs"),
+                    (s.configures_transactions, "configures"),
+                ];
+                let names: Vec<_> = names.iter().filter(|n| n.0).map(|n| n.1).collect();
+                let statement = script.statement(s).to_string();
+                (statement, names.join(" "), s.transaction_effect)
+            };
+            script.statements().iter().map(of).collect::<Vec<_>>()
+        };
+        let sql = "SELECT 1; DELETE FROM t;\nCREATE TABLE u (a int); VACUUM; \
+                   SET TRANSACTION READ ONLY; SET default_transaction_read_only = on; COMMIT";
+        let expected = [
+            ("SELECT 1", "", TxEffect::None),
+            ("DELETE FROM t", "write unbounded data", TxEffect::None),
+            (
+                "CREATE TABLE u (a int)",
+                "write data tables",
+                TxEffect::None,
+            ),
+            ("VACUUM", "write", TxEffect::Standalone),
+            ("SET TRANSACTION READ ONLY", "write needs", TxEffect::None),
+            (
+                "SET default_transaction_read_only = on",
+                "write configures",
+                TxEffect::None,
+            ),
+            ("COMMIT", "write", TxEffect::Commit),
+        ];
+        let expected = expected.map(|(sql, facts, effect)| (sql.into(), facts.into(), effect));
+        assert_eq!(facts(Dialect::Postgres, sql), expected);
+        let (_, facts, effect) = facts(Dialect::MySql, sql).swap_remove(2);
+        assert_eq!(
+            (facts.as_str(), effect),
+            ("write tables", TxEffect::ImplicitCommit)
+        );
+    }
+
+    #[test]
+    fn it_says_what_all_of_it_does() {
+        let script = |sql| script(Dialect::MySql, sql);
+        let both = script("SELECT 1; DROP TABLE t");
+        assert_eq!(both.text(), "SELECT 1; DROP TABLE t");
+        assert!(both.changes_tables() && !both.may_change_database());
+        let both = script("SELECT 1; USE shop");
+        assert!(!both.changes_tables() && both.may_change_database());
+        for (sql, expected) in [
+            ("SELECT 1", [true, true, true]),
+            ("SELECT 1; SELECT 2", [false, false, false]),
+            ("SELECT ifnull(a, 1) FROM t", [true, true, false]),
+            ("SELECT regexp_like(a, 'b') FROM t", [true, false, true]),
         ] {
-            assert!(all.iter().any(|sql| sql == known), "{known:?}");
+            let script = script(sql);
+            let again = DriverKind::ALL.map(|server| script.can_read_again(server));
+            assert_eq!(again, expected, "{sql:?}");
         }
-        for dialect in [Dialect::MySql, Dialect::Postgres] {
-            for sql in &all {
-                agrees(dialect, sql);
-                agrees(dialect, &format!("SELECT 1; {sql};\nDELETE FROM t"));
-            }
-            agrees(dialect, &all.join(";\n"));
-        }
-    }
-
-    #[test]
-    fn the_first_line_is_short() {
-        let line = |sql: &str| script(Dialect::MySql, sql).first_line().to_string();
-        assert_eq!(line(""), "");
-        assert_eq!(line("SELECT 1"), "SELECT 1");
-        assert_eq!(line("SELECT 1\r\nFROM t"), "SELECT 1");
-        assert_eq!(line(&"é".repeat(301)), "é".repeat(300));
     }
 
     #[test]

@@ -987,32 +987,14 @@ fn explained<'p, 'a>(parts: &'p [Part<'a>]) -> Option<Explain<'p, 'a>> {
     })
 }
 
-/// The statements in `sql` that may change something (see `is_write`).
-pub fn write_statements(dialect: Dialect, sql: &str) -> Vec<&str> {
-    split_statements(dialect, sql)
-        .into_iter()
-        .map(|r| &sql[r])
-        .filter(|s| is_write(dialect, s))
-        .collect()
-}
-
-/// The statements in `sql` that are an `UPDATE` or `DELETE` without a `WHERE`
-/// of their own, so they change or remove every row of their table. A `WHERE`
-/// inside parentheses (a subquery), a string, a quoted identifier or a comment
-/// does not count. `LIMIT` alone does not make a statement bounded.
+/// Whether a statement is an `UPDATE` or `DELETE` without a `WHERE` of its own, so
+/// it changes or removes every row of its table. A `WHERE` inside parentheses (a
+/// subquery), a string, a quoted identifier or a comment does not count. `LIMIT`
+/// alone does not make a statement bounded.
 ///
 /// In PostgreSQL a CTE can write as well, so every parenthesised `UPDATE` or
 /// `DELETE` needs a `WHERE` too. `EXPLAIN ANALYZE` runs what it explains; a
-/// plain `EXPLAIN` runs nothing and is never listed.
-pub fn unbounded_writes(dialect: Dialect, sql: &str) -> Vec<&str> {
-    split_statements(dialect, sql)
-        .into_iter()
-        .map(|r| &sql[r])
-        .filter(|s| is_unbounded_write(dialect, s))
-        .collect()
-}
-
-/// Whether a single statement is one of the [`unbounded_writes`].
+/// plain `EXPLAIN` runs nothing and never is one.
 pub fn is_unbounded_write(dialect: Dialect, statement: &str) -> bool {
     match dialect {
         Dialect::MySql => is_unbounded_write_mysql(statement),
@@ -1499,11 +1481,14 @@ mod tests {
     }
 
     fn write_statements(sql: &str) -> Vec<&str> {
-        super::write_statements(Dialect::MySql, sql)
+        let all = split_statements(sql).into_iter().map(|r| &sql[r]);
+        all.filter(|s| is_write(s)).collect()
     }
 
     fn unbounded_writes(sql: &str) -> Vec<&str> {
-        super::unbounded_writes(Dialect::MySql, sql)
+        let all = split_statements(sql).into_iter().map(|r| &sql[r]);
+        all.filter(|s| is_unbounded_write(Dialect::MySql, s))
+            .collect()
     }
 
     fn changes_data(sql: &str) -> bool {
@@ -2171,11 +2156,9 @@ mod postgres_tests {
 
     /// What the guards say about each statement of `sql`: (write, no WHERE).
     fn verdicts(sql: &str) -> Vec<(bool, bool)> {
-        let writes = write_statements(Postgres, sql);
-        let unbounded = unbounded_writes(Postgres, sql);
         statements(sql)
             .iter()
-            .map(|s| (writes.contains(s), unbounded.contains(s)))
+            .map(|s| (is_write(Postgres, s), is_unbounded_write(Postgres, s)))
             .collect()
     }
 
