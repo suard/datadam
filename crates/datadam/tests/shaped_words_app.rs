@@ -37,6 +37,7 @@ fn window() -> Window {
 fn is_kept(word: &str) -> bool {
     let key = cosmic_text::ShapeRunKey {
         text: word.into(),
+        rtl: false,
         default_attrs: cosmic_text::AttrsOwned::new(&to_attributes(style::SANS)),
         attrs_spans: Vec::new(),
     };
