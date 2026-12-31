@@ -399,6 +399,27 @@ async fn an_export_of_a_table_has_more_than_its_limit() {
         assert_eq!(title, "Copied to clipboard");
         assert!(body.starts_with("2,000 row(s)"), "{body}");
         assert_eq!(s.loaded(), 200, "the screen stays as it was");
+
+        // After a comment the limit is on the next line.
+        let mut fields = vec![
+            ("id > 1000 -- laatste deel", "", "2,000"),
+            ("", "id DESC -- nieuwste eerst", "3,000"),
+            ("id > 500 -- deel", "id -- eerst", "2,500"),
+        ];
+        if !s.postgres {
+            fields.push(("id > 1000 # deel", "", "2,000"));
+        }
+        for (filter, order_by, rows) in fields {
+            s.write(Clause::Where, filter).await;
+            s.write(Clause::OrderBy, order_by).await;
+            let load = Message::Do(Action::ReloadData(s.tab));
+            s.window.update(load).await;
+            assert_eq!(s.loaded(), 200, "{filter} {order_by}");
+            s.copy_all().await;
+            let (title, body) = s.told();
+            assert_eq!(title, "Copied to clipboard", "{body}");
+            assert!(body.starts_with(&format!("{rows} row(s)")), "{body}");
+        }
         s.clean_up().await;
     }
 }

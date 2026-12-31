@@ -817,6 +817,8 @@ fn query_results<'a>(
         let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
         let since = |doing: &str| format!("{doing}… {:.1} s", elapsed.as_secs_f32());
         let doing = match &q.doing {
+            // How far it is, is only known after a second.
+            Doing::Export(export) if export.seconds == 0 => "exporting all…".into(),
             Doing::Export(export) => format!(
                 "exporting all, {} so far… {} s",
                 format::thousands(export.rows),
