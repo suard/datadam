@@ -16,6 +16,8 @@ The Database Navigator is calmer, shows more of the tree in less width, and find
 - Lists fold open and closed smoothly, every time, and not only the first time. With animations off everything is there at once. (by Tim Fennis)
 - Lines show which connection and database a row belongs to, and a row lights up under the mouse. (by Tim Fennis)
 - The scrollbar of the navigator is thin, takes no room, and shows when the mouse is over the tree or the tree scrolls. (by Tim Fennis)
+- After Refresh, databases that were open load their tables again, instead of staying at "Loading tables…". (by Tim Fennis)
+- An error in the tree takes three lines at most. The tooltip has all of it. (by Tim Fennis)
 
 Thanks to Tim Fennis for all of this.
 
