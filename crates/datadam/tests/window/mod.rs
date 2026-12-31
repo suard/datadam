@@ -336,7 +336,7 @@ impl Pixels {
 }
 
 fn headless() -> iced::Renderer {
-    // Loads the fonts of the app.
+    // Loads the fonts of the app. In software: see `.cargo/config.toml`.
     let settings = datadam::ui::style::settings();
     let (font, size) = (settings.default_font, settings.default_text_size);
     drop(iced_test::Simulator::<()>::with_size(
@@ -344,5 +344,10 @@ fn headless() -> iced::Renderer {
         Size::new(1.0, 1.0),
         "",
     ));
-    block_on(<iced::Renderer as Headless>::new(font, size, None)).expect("a headless renderer")
+    block_on(<iced::Renderer as Headless>::new(
+        font,
+        size,
+        Some("tiny-skia"),
+    ))
+    .expect("a headless renderer")
 }

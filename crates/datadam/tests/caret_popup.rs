@@ -81,8 +81,12 @@ impl Host {
             Size::new(1.0, 1.0),
             "",
         ));
-        let renderer =
-            block_on(<iced::Renderer as Headless>::new(font, size, None)).expect("a renderer");
+        let renderer = block_on(<iced::Renderer as Headless>::new(
+            font,
+            size,
+            Some("tiny-skia"),
+        ))
+        .expect("a renderer");
         let mut editor = text_editor::Content::with_text(sql);
         editor.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
         let mut host = Self {

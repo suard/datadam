@@ -500,10 +500,13 @@ mod tests {
     impl Harness {
         fn new() -> Self {
             let cfg = ConnectionConfig::new(DriverKind::MySql);
-            let renderer = iced_test::futures::futures::executor::block_on(
-                <iced::Renderer as Headless>::new(style::SANS, iced::Pixels(14.0), None),
-            )
-            .expect("a headless renderer");
+            let renderer =
+                iced_test::futures::futures::executor::block_on(<iced::Renderer as Headless>::new(
+                    style::SANS,
+                    iced::Pixels(14.0),
+                    Some("tiny-skia"),
+                ))
+                .expect("a headless renderer");
             Self {
                 dialog: ConnectionDialog::new(cfg, true, false),
                 cache: Cache::default(),

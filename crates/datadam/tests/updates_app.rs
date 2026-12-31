@@ -474,7 +474,7 @@ fn types_before_and_after_the_strip(
     use iced_test::runtime::{UserInterface, user_interface::Cache};
 
     let mut renderer = iced_test::futures::futures::executor::block_on(
-        <iced::Renderer as Headless>::new(iced::Font::DEFAULT, 14.0.into(), None),
+        <iced::Renderer as Headless>::new(iced::Font::DEFAULT, 14.0.into(), Some("tiny-skia")),
     )
     .unwrap();
     let mut cache = Cache::default();

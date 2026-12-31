@@ -1,0 +1,5 @@
+# The tests draw in software. Otherwise iced_test starts the graphics card, if
+# there is one, again for every look at a window: most of the time of the tests.
+# Only iced_test reads this, not the app.
+[env]
+ICED_TEST_BACKEND = "tiny-skia"
