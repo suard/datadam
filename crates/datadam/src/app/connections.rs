@@ -148,9 +148,8 @@ impl App {
 
     /// Asks the worker to save a file; quitting waits for the answer.
     pub(super) fn save(&mut self, request: impl FnOnce(u64) -> Request) {
-        self.save_number += 1;
         self.saves_out += 1;
-        let request = request(self.save_number);
+        let request = request(self.next_number());
         self.send(request);
     }
 
@@ -233,7 +232,7 @@ impl App {
     /// Asks the worker to end a connection, with every connect to it so far: one that
     /// is still being made can't come after all.
     pub(super) fn end_request(&self, conn: ConnId) -> Request {
-        let up_to = self.connect_attempts;
+        let up_to = self.last_number;
         Request::Disconnect { conn, up_to }
     }
 
@@ -320,8 +319,7 @@ impl App {
     }
 
     fn send_connect(&mut self, cfg: ConnectionConfig, from_keychain: bool, no_password: bool) {
-        self.connect_attempts += 1;
-        let attempt = self.connect_attempts;
+        let attempt = self.next_number();
         self.conns.entry(cfg.id).or_default().attempt = attempt;
         let sent = Box::new(cfg.clone());
         let answer = self.worker.run(Request::Connect {

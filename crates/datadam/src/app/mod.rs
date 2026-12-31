@@ -129,6 +129,8 @@ pub struct App {
     worker: Worker,
     /// Worker tasks queued during the current `update`.
     tasks: Vec<Task<Message>>,
+    /// See [`App::next_number`].
+    last_number: u64,
     pub config: AppConfig,
     pub updates: Updates,
     pub conns: HashMap<ConnId, ConnState>,
@@ -141,8 +143,6 @@ pub struct App {
     pub dialog: Option<ConnectionDialog>,
     pub row_editor: Option<RowEditor>,
     pub row_editor_opened: Option<Instant>,
-    /// How many row editors were opened: the number of the last one.
-    row_editors: u64,
     pub export_dialog: Option<ExportDialog>,
     pub fk_peek: Option<FkPeek>,
     pub peek_opened: Option<Instant>,
@@ -151,8 +151,6 @@ pub struct App {
     pub confirm_delete: Option<(TabId, RowKey, Instant)>,
     /// The number of the change that deletes it, while that is running.
     pub deleting: Option<u64>,
-    /// How many changes of rows there were.
-    edits: u64,
     /// Asks for a connection's password when the keychain can't provide it.
     pub password_prompt: Option<PasswordPrompt>,
     /// Connections that need a password while that of another is being asked
@@ -164,16 +162,12 @@ pub struct App {
     /// How many times a connection's password was saved or removed: only the
     /// answer to the last time counts.
     password_changes: HashMap<ConnId, u64>,
-    /// How many connects there were, for all connections together.
-    connect_attempts: u64,
     /// How many times a connection got settings that need a new session.
     settings_changes: HashMap<ConnId, u64>,
     /// How many times a connection's sessions ended. An answer to what was
     /// asked before says nothing of the sessions there are now.
     sessions_ended: HashMap<ConnId, u64>,
     pub confirm_run: Option<PendingRun>,
-    /// The number of the last analysis of SQL that was asked for.
-    analyses: u64,
     /// Closing a tab, disconnecting or quiting would roll back open
     /// transactions: waiting for the user's go-ahead.
     pub confirm_discard: Option<PendingDiscard>,
@@ -185,8 +179,6 @@ pub struct App {
     quitting: bool,
     /// How this Datadam is about to end, while that waits.
     leaving: Option<Leaving>,
-    /// The number of the last save of the connections or the settings.
-    save_number: u64,
     /// The saves that were asked for and not answered yet.
     saves_out: usize,
     /// The exports that leaving waits for.
@@ -226,8 +218,6 @@ pub struct App {
     inserted: HashMap<String, u32>,
     /// Number of the last copy that was asked for.
     copies: u64,
-    /// Numbers the long pastes in the fields of data tabs.
-    pastes: u64,
     /// The buttons of the copies that are not ready yet, which say so once the
     /// text is there.
     copy_targets: HashMap<u64, CopyTarget>,
@@ -278,6 +268,7 @@ impl App {
             on_clipboard: 0,
             worker,
             tasks: Vec::new(),
+            last_number: 0,
             config: start.config,
             conns: HashMap::new(),
             tabs: Vec::new(),
@@ -287,30 +278,25 @@ impl App {
             dialog: None,
             row_editor: None,
             row_editor_opened: None,
-            row_editors: 0,
             export_dialog: None,
             fk_peek: None,
             peek_opened: None,
             export_opened: None,
             confirm_delete: None,
             deleting: None,
-            edits: 0,
             launched: false,
             password_prompt: None,
             refused_prompts: Vec::new(),
             lost_passwords: HashSet::new(),
             password_changes: HashMap::new(),
-            connect_attempts: 0,
             settings_changes: HashMap::new(),
             sessions_ended: HashMap::new(),
             confirm_run: None,
-            analyses: 0,
             confirm_discard: None,
             discards_asked: 0,
             logout: None,
             quitting: false,
             leaving: None,
-            save_number: 0,
             saves_out: 0,
             exports: ExportsOut::default(),
             modifiers: keyboard::Modifiers::default(),
@@ -336,7 +322,6 @@ impl App {
             dismissed: None,
             inserted: HashMap::new(),
             copies: 0,
-            pastes: 0,
             copy_targets: HashMap::new(),
             making: None,
             log_at: None,
@@ -368,6 +353,14 @@ impl App {
     fn show_tab(&mut self, id: TabId) {
         self.active_tab = Some(id);
         self.tab_shown += 1;
+    }
+
+    /// Tells what is asked for, and its answer, apart from all others: a connect, a
+    /// save, SQL to read, a paste, a row editor or a change of a row. A later one is
+    /// higher.
+    fn next_number(&mut self) -> u64 {
+        self.last_number += 1;
+        self.last_number
     }
 
     fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {

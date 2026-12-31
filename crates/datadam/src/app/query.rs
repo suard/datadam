@@ -195,8 +195,7 @@ impl App {
         if s.query.running || s.is_analysing() || s.is_filling() || self.refuses_run() {
             return Task::none();
         }
-        self.analyses += 1;
-        let (number, since) = (self.analyses, self.motion.now);
+        let (number, since) = (self.next_number(), self.motion.now);
         let Some(s) = self.sql_mut(tab) else {
             return Task::none();
         };

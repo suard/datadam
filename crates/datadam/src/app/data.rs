@@ -54,8 +54,7 @@ impl App {
             Edited::Done => {}
             Edited::Refused => self.say_not_pasted(),
             Edited::Long { before, text } => {
-                self.pastes += 1;
-                let number = self.pastes;
+                let number = self.next_number();
                 if let Some(d) = self.data_mut(tab) {
                     d.change(clause, |text| text.read(number));
                 }
@@ -156,8 +155,8 @@ impl App {
             RowEditorAction::Cancel => self.close_row_editor(),
             RowEditorAction::Save(edit) => {
                 let tab = editor.tab;
-                self.edits += 1;
-                let number = self.edits;
+                self.last_number += 1;
+                let number = self.last_number;
                 editor.save_number = number;
                 if let Some(conn) = self.tab(tab).map(|t| t.conn) {
                     let request = Request::ApplyEdit {
@@ -209,8 +208,7 @@ impl App {
                 key: key.clone(),
             };
             let tab = *tab;
-            self.edits += 1;
-            let number = self.edits;
+            let number = self.next_number();
             self.deleting = Some(number);
             let request = Request::ApplyEdit {
                 conn,
@@ -520,16 +518,16 @@ impl App {
     }
 
     pub(super) fn open_row_editor(&mut self, tab: TabId, mode: Mode) {
-        let Some(t) = self.tab(tab) else { return };
-        let conn = t.conn;
-        let TabKind::Data(d) = &t.kind else { return };
         if !self.can_change_rows(tab) {
             return;
         }
+        let number = self.next_number();
+        let Some(t) = self.tab(tab) else { return };
+        let conn = t.conn;
+        let TabKind::Data(d) = &t.kind else { return };
         let Some(columns) = d.columns() else {
             return;
         };
-        let number = self.row_editors + 1;
         let editor = RowEditor::new(
             tab,
             d.database.clone(),
@@ -551,7 +549,6 @@ impl App {
             self.dispatch(conn, req);
         }
         self.close_row_editor();
-        self.row_editors = number;
         self.row_editor = Some(editor);
         self.row_editor_opened = Some(self.motion.now);
         self.menu = None;
