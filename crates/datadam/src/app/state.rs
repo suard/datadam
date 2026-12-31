@@ -171,11 +171,6 @@ impl Exporting {
         }
     }
 
-    /// The time to show. It changes when this looks at the rows.
-    pub fn seconds(&self) -> f32 {
-        (Self::LOOK * self.looks).as_secs_f32()
-    }
-
     /// Without `glide` the rows go at once to what it saw.
     fn tick(&mut self, elapsed: Duration, glide: bool) {
         let looks = elapsed.as_secs_f64() / Self::LOOK.as_secs_f64();

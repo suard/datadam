@@ -2,7 +2,7 @@
 
 use super::exporting::Export;
 use super::*;
-use crate::ui::format::thousands;
+use crate::ui::format::{count, plural, thousands};
 
 pub fn grid_header_id(tab: TabId) -> Id {
     Id::from(format!("grid-header-{tab}"))
@@ -201,10 +201,14 @@ impl App {
             format: export::Format::Tsv,
             options,
         };
-        let rows = thousands(export.rs.rows.len() as u64);
+        let rows = export.rs.rows.len() as u64;
         let what = match part {
-            Some(why) => format!("Only the {rows} loaded row(s) as TSV, with header. {why}"),
-            None => format!("{rows} row(s) as TSV, with header"),
+            Some(why) => format!(
+                "Only the {} loaded {} as TSV, with header. {why}",
+                thousands(rows),
+                plural(rows, "row")
+            ),
+            None => format!("{} as TSV, with header", count(rows, "row")),
         };
         let what = match self.rows_from_before(tab) {
             Some(why) => format!("{what}. {why}"),

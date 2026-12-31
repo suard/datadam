@@ -132,7 +132,7 @@ fn the_rows_stay_where_they_are_while_they_are_sorted() {
         "old value 0 0",
         "✕",
         "⟳ Refresh",
-        "100 row(s)",
+        "100 rows",
     ];
     let before = labels.map(|l| window.visible(l).unwrap_or_else(|| panic!("no {l}")));
 

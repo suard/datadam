@@ -248,7 +248,7 @@ async fn more_rows_come_while_scrolling() {
         s.run("SELECT id, upper(wie) FROM groot_dd_meer ORDER BY id")
             .await;
         assert_eq!(s.loaded(), 1000);
-        assert!(s.window.shows("First 1,000 row(s) · scroll for more"));
+        assert!(s.window.shows("First 1,000 rows · scroll for more"));
         s.scroll().await;
         assert_eq!(s.loaded(), ROWS);
         s.clean_up().await;
@@ -266,7 +266,7 @@ async fn an_open_transaction_is_left_alone() {
         s.run("SELECT id, 1 / (2500 - id) AS deel FROM groot_dd_open ORDER BY id")
             .await;
         assert_eq!(s.loaded(), 1000);
-        let bar = "First 1,000 row(s) · commit or roll back to load more";
+        let bar = "First 1,000 rows · commit or roll back to load more";
         assert!(s.window.shows(bar));
         s.scroll().await;
         s.copy_all().await;
@@ -369,7 +369,7 @@ async fn a_function_that_writes_does_so_once() {
         s.scroll().await;
         assert_eq!(s.told(), ("Could not load more rows", CHANGES_SOMETHING));
         assert_eq!((s.loaded(), s.number(logged).await), (1000, before));
-        assert!(s.window.shows("First 1,000 row(s)"));
+        assert!(s.window.shows("First 1,000 rows"));
         // The session can write again.
         s.run("SELECT schrijf(1)").await;
         assert_eq!(s.loaded(), 1);
@@ -397,7 +397,7 @@ async fn an_export_of_a_table_has_more_than_its_limit() {
         s.copy_all().await;
         let (title, body) = s.told();
         assert_eq!(title, "Copied to clipboard");
-        assert!(body.starts_with("2,000 row(s)"), "{body}");
+        assert!(body.starts_with("2,000 rows"), "{body}");
         assert_eq!(s.loaded(), 200, "the screen stays as it was");
 
         // After a comment the limit is on the next line.
@@ -418,7 +418,7 @@ async fn an_export_of_a_table_has_more_than_its_limit() {
             s.copy_all().await;
             let (title, body) = s.told();
             assert_eq!(title, "Copied to clipboard", "{body}");
-            assert!(body.starts_with(&format!("{rows} row(s)")), "{body}");
+            assert!(body.starts_with(&format!("{rows} rows")), "{body}");
         }
         s.clean_up().await;
     }

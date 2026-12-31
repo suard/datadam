@@ -682,21 +682,27 @@ impl<'a> Part<'a> {
 }
 
 /// Every digit of `words`, and what is between them, with the width of its box.
+/// What comes after the last digit is in the box of that digit, close to it.
 fn digit_boxes(words: &str) -> Vec<(&str, f32)> {
     let width = |s: &str| text_width(s, style::size::BODY, style::SANS);
     let digit = ('0'..='9')
         .map(|d| width(d.encode_utf8(&mut [0; 4])))
         .fold(0.0, f32::max);
+    let last = words.rfind(|c: char| c.is_ascii_digit());
+    let (words, end) = words.split_at(last.unwrap_or(words.len()));
     let mut boxes = Vec::new();
     for piece in words.split_inclusive(|c: char| c.is_ascii_digit()) {
-        let end = piece.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-        let (between, number) = piece.split_at(end);
+        let at = piece.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let (between, number) = piece.split_at(at);
         if !between.is_empty() {
             boxes.push((between, width(between)));
         }
         if !number.is_empty() {
             boxes.push((number, digit));
         }
+    }
+    if !end.is_empty() {
+        boxes.push((end, digit + width(&end[1..])));
     }
     boxes
 }
@@ -708,7 +714,8 @@ impl TableBar {
         let note = |f: FromBefore| text_width(f.note(), style::size::SMALL, style::SANS);
         let note = note(FromBefore::Loading).max(note(FromBefore::NotApplied));
         let needed = parts.iter().filter(|p| p.needed);
-        let mut left = width - note - needed.map(|p| p.width + BAR_GAP).sum::<f32>();
+        // The space before the note has a gap at both sides.
+        let mut left = width - note - BAR_GAP - needed.map(|p| p.width + BAR_GAP).sum::<f32>();
         let mut bar = row![].spacing(BAR_GAP).align_y(Alignment::Center);
         if left >= 0.0 || self.from_before.is_none() {
             for part in parts {
@@ -853,18 +860,16 @@ fn query_results<'a>(
     // The numbers count up from zero, which makes a fresh result stand out.
     let count = motion.progress(q.finished, 600);
     if q.shows_busy(motion.now) {
-        let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
+        let elapsed = q.started.map(|s| motion.now.saturating_duration_since(s));
+        let elapsed = elapsed.unwrap_or_default();
         let since = |doing: &str| format!("{doing}… {:.1} s", elapsed.as_secs_f32());
         let doing = match &q.doing {
-            // "0 so far" tells nothing.
-            Doing::Export(export) if export.rows == 0 => {
-                format!("exporting all… {:.1} s", export.seconds())
-            }
-            // The time is first, so the rows do not move it when they get longer.
+            // "0 rows" tells nothing.
+            Doing::Export(export) if export.rows == 0 => since("exporting"),
             Doing::Export(export) => format!(
-                "exporting all… {:.1} s, {} so far",
-                export.seconds(),
-                format::thousands(export.rows)
+                "exporting… {} · {:.1} s",
+                format::count(export.rows, "row"),
+                elapsed.as_secs_f32()
             ),
             Doing::Reload { .. } => since("loading"),
             _ => since("loading more"),
@@ -875,8 +880,8 @@ fn query_results<'a>(
         } else {
             "First "
         };
-        let count = format!("{part}{} row(s)", format::thousands(rs.rows.len() as u64));
-        let counts = matches!(q.doing, Doing::Export(_));
+        let count = format!("{part}{}", format::count(rs.rows.len() as u64, "row"));
+        let counts = matches!(&q.doing, Doing::Export(e) if e.rows > 0);
         return with_grid(bar_of(Box::new(move || {
             vec![
                 Part {
@@ -897,7 +902,7 @@ fn query_results<'a>(
         // A part does not count up: more of it comes while scrolling.
         let count = if rs.truncated { 1.0 } else { count };
         let shown = (rs.rows.len() as f32 * count).round() as u64;
-        let status = format!("{} row(s)", format::thousands(shown));
+        let status = format::count(shown, "row");
         if rs.truncated {
             format!("First {status}{}", app.about_more(id))
         } else {
@@ -1224,16 +1229,26 @@ mod tests {
 
     #[test]
     fn numbers_that_count_do_not_move_what_is_beside_them() {
-        let boxes = digit_boxes("all… 12.5 s, 1,111 so far");
+        let boxes = digit_boxes("exporting… 1,111 rows · 12.5 s");
         let words: Vec<_> = boxes.iter().map(|(words, _)| *words).collect();
         let expected = [
-            "all… ", "1", "2", ".", "5", " s, ", "1", ",", "1", "1", "1", " so far",
+            "exporting… ",
+            "1",
+            ",",
+            "1",
+            "1",
+            "1",
+            " rows · ",
+            "1",
+            "2",
+            ".",
+            "5 s",
         ];
         assert_eq!(words, expected);
         let widths = |s| -> Vec<f32> { digit_boxes(s).iter().map(|(_, w)| *w).collect() };
         assert_eq!(
-            widths("all… 12.5 s, 1,111 so far"),
-            widths("all… 48.0 s, 8,406 so far")
+            widths("exporting… 1,111 rows · 12.5 s"),
+            widths("exporting… 8,406 rows · 48.1 s")
         );
     }
 

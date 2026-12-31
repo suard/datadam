@@ -3,14 +3,14 @@
 **Why.** The text beside the spinner was jittery: it had the newest number of rows and tenths of a
 second in every frame. Changing both once a second is calm, but it jumps.
 
-**What.** `exporting all… 12.5 s, 1,234,567 so far`
+**What.** `exporting… 1,234,567 rows · 12.5 s`
 
-- The time changes twice a second, in steps of half a second.
-- At the same moments Datadam looks at how many rows are written. The number then counts evenly to
+- The time is in tenths of a second, as for other work.
+- Twice a second Datadam looks at how many rows are written. The number then counts evenly to
   that, until it looks again. So it is about half a second behind, and never more than what is written.
-- The time is before the rows, so that it stays in its place while the number changes.
 - Every digit has a box that fits any digit, because a 1 is narrower than an 8 in this font. So nothing
-  moves until a number gets longer.
+  moves until a number gets longer. The last digit shares its box with the "s", which may move a little:
+  nothing comes after it.
 - Without animations the number changes twice a second, and does not count.
 
 **Approaches.**

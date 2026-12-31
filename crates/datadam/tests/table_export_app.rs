@@ -295,7 +295,7 @@ async fn a_copy_of_all_rows_says_that_they_are_from_before() {
             t.exported().await;
             let (title, body) = t.told().unwrap();
             assert_eq!(title, "Copied to clipboard");
-            assert!(body.starts_with("5,000 row(s)"), "{body}");
+            assert!(body.starts_with("5,000 rows"), "{body}");
             assert_eq!(body.contains(NOT_APPLIED), typed, "{body}");
         }
     }
@@ -308,10 +308,10 @@ async fn an_export_only_says_how_long_it_takes_until_there_are_rows() {
     let started = Instant::now();
     let says = |t: &Table| {
         let texts = t.window.texts().into_iter();
-        let texts: Vec<_> = texts.filter(|s| s.starts_with("exporting all")).collect();
+        let texts: Vec<_> = texts.filter(|s| s.starts_with("exporting")).collect();
         texts
     };
-    assert_eq!(says(&t), ["exporting all… 0.0 s"]);
+    assert_eq!(says(&t), ["exporting… 0.0 s"]);
     t.update(Message::Frame(started + Duration::from_millis(1500)));
-    assert_eq!(says(&t), ["exporting all… 1.5 s"]);
+    assert_eq!(says(&t), ["exporting… 1.5 s"]);
 }

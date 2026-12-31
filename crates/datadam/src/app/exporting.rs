@@ -9,7 +9,7 @@ use datadam_core::error::{DbError, ExportError};
 use datadam_core::usecase::stop::{STOPPED, Stop};
 
 use super::*;
-use crate::ui::format::thousands;
+use crate::ui::format::count;
 
 /// What to export. Shares the rows, so they stay as they were when the user
 /// asked for it, whatever the tab shows by the time it is written.
@@ -457,7 +457,7 @@ impl App {
                 path: None,
                 text,
             }) => {
-                let mut what = format!("{} row(s)", thousands(rows));
+                let mut what = count(rows, "row");
                 let Some(copy) = copy else {
                     return self.copy(text, &what);
                 };
@@ -472,9 +472,9 @@ impl App {
                 path: Some(path),
                 ..
             }) => {
-                let rows = thousands(rows);
-                self.log(format!("Exported {rows} row(s) to {}", path.display()));
-                let body = format!("{rows} row(s) · {}", path.display());
+                let rows = count(rows, "row");
+                self.log(format!("Exported {rows} to {}", path.display()));
+                let body = format!("{rows} · {}", path.display());
                 self.toast(ToastKind::Success, "Exported", body);
                 Task::none()
             }

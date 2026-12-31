@@ -1,7 +1,7 @@
 //! Worker responses: what the app does when a request comes back.
 
 use super::*;
-use crate::ui::format::thousands;
+use crate::ui::format::count;
 use datadam_core::domain::RowEdit;
 
 impl App {
@@ -578,11 +578,11 @@ impl App {
                         let summary = if sets.iter().any(|s| s.has_rows()) {
                             let part = sets.iter().any(|s| s.truncated);
                             let first = if part { "first " } else { "" };
-                            format!("{first}{} row(s)", thousands(rows as u64))
+                            format!("{first}{}", count(rows as u64, "row"))
                         } else {
-                            format!("{affected} row(s) affected")
+                            format!("{} affected", count(affected, "row"))
                         };
-                        let n = sets.len();
+                        let n = count(sets.len() as u64, "statement");
                         query.sort = None;
                         query.natural = None;
                         query.set_results(sets);
@@ -592,14 +592,14 @@ impl App {
                             // Nobody typed this query, so say what it was.
                             format!("[{label}] {sql} · {summary} in {ms} ms")
                         } else {
-                            format!("[{label}] {n} statement(s) executed in {ms} ms")
+                            format!("[{label}] {n} executed in {ms} ms")
                         };
                         (
                             line,
                             (
                                 ToastKind::Success,
                                 format!("Done: {label}"),
-                                format!("{n} statement(s) · {summary} · {ms} ms"),
+                                format!("{n} · {summary} · {ms} ms"),
                             ),
                         )
                     }

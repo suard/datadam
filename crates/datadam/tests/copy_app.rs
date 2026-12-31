@@ -136,7 +136,7 @@ async fn a_late_copy_does_not_replace_a_newer_one() {
     assert_eq!(copied(&mut app, newer).await, ["newer"]);
     app.toasts.clear();
     assert!(copied(&mut app, late).await.is_empty());
-    dropped(&app, "2 row(s) as TSV, with header");
+    dropped(&app, "2 rows as TSV, with header");
 }
 
 /// It is told that a copy is not on the clipboard.
@@ -225,7 +225,7 @@ async fn a_late_copy_of_all_rows_does_not_replace_a_newer_one() {
         app.toasts.clear();
         let late = app.update(all_rows(tab));
         assert!(copied(&mut app, late).await.is_empty());
-        dropped(&app, "3,000 row(s)");
+        dropped(&app, "3,000 rows");
         assert!(!app.tab(tab).unwrap().kind.is_busy());
         // The next one is the newest again.
         drop(app.update(Message::CopyResult(tab)));
@@ -297,7 +297,7 @@ async fn a_copy_of_all_rows_ends_the_same_however_many_are_loaded() {
     let task = app.update(all_rows(tab));
     assert_eq!(copied(&mut app, task).await, ["id\n1\n2"]);
     let said = &app.toasts.last().unwrap().body;
-    assert!(said.starts_with("3,000 row(s)") && said.contains("· 6 characters"));
+    assert!(said.starts_with("3,000 rows") && said.contains("· 6 characters"));
 
     // From the window it is the text of a file, as for loaded rows.
     let _ = app.update(Message::OpenExport(tab));
@@ -322,7 +322,7 @@ async fn what_can_not_run_again_is_copied_as_far_as_it_is_loaded() {
         assert!(text.ends_with("\n999"));
         assert_eq!(app.toasts.len(), 1);
         let said = &app.toasts[0].body;
-        assert!(said.starts_with("Only the 1,000 loaded row(s)"), "{said}");
+        assert!(said.starts_with("Only the 1,000 loaded rows"), "{said}");
         let why = match sql {
             ALL => "There are more, but connect first.",
             _ => "There are more, but run this statement alone to get them.",
@@ -356,7 +356,7 @@ async fn all_that_is_loaded_is_not_said_to_be_a_part() {
     let (mut app, tab) = app();
     let task = app.update(Message::CopyResult(tab));
     copied(&mut app, task).await;
-    assert!(app.toasts[0].body.starts_with("2 row(s) as TSV"));
+    assert!(app.toasts[0].body.starts_with("2 rows as TSV"));
     let _ = app.update(Message::OpenExport(tab));
     let window = window::Window::new(app, (800.0, 500.0));
     assert!(window.shows("All (2 rows)"));
