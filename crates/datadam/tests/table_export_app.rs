@@ -257,6 +257,23 @@ async fn after_a_load_that_failed_there_is_nothing_to_take() {
     }
 }
 
+/// Also when all of the older rows were loaded, so nothing had to run for them.
+#[tokio::test]
+async fn older_rows_that_are_out_of_view_are_not_copied() {
+    let mut t = Table::plain().await;
+    t.load();
+    let mut few = rows();
+    few.rows.truncate(3);
+    t.answer_to("SELECT * FROM item LIMIT 200", Ok(vec![few]));
+    t.write(Clause::Where, "id > 7");
+    t.load();
+    let gone = Response::Connected(t.conn, Err("gone".into()));
+    t.update(Message::Worker(gone));
+    t.connected();
+    t.load();
+    assert_eq!(t.copy_all().await.expect("why not").0, BUSY);
+}
+
 /// It says what was true when the rows were asked for.
 #[tokio::test]
 async fn a_copy_of_all_rows_says_that_they_are_from_before() {
