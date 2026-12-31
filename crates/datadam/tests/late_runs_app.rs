@@ -1,9 +1,10 @@
 //! Answers about SQL that come late: after the app gave the run up and another one
-//! began.
+//! began, while it is about to close, or after its connection was deleted.
 
 use std::sync::Arc;
 
-use datadam::app::{Action, App, Message};
+use datadam::app::{Action, App, Message, TabKind};
+use datadam::worker::Response;
 use datadam_core::domain::export::{Format, Options};
 use datadam_core::domain::{
     Cell, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, ResultSet,
@@ -37,6 +38,7 @@ struct Desk {
     app: App,
     conn: ConnId,
     tab: u64,
+    old: Arc<FakeDatabase>,
     connector: Arc<FakeConnector>,
     exports: Arc<MemoryExports>,
 }
@@ -45,7 +47,7 @@ impl Desk {
     /// With `connected`, else nothing was sent to the server yet.
     async fn new(connected: bool) -> (Self, Task<Message>) {
         let old = server("old");
-        let connector = Arc::new(FakeConnector::to(old));
+        let connector = Arc::new(FakeConnector::to(old.clone()));
         let exports = Arc::new(MemoryExports::default());
         let mut app = app_with(Ports {
             connector: connector.clone(),
@@ -68,6 +70,7 @@ impl Desk {
             app,
             conn,
             tab,
+            old,
             connector,
             exports,
         };
@@ -232,4 +235,61 @@ async fn a_late_export_does_not_end_a_newer_run() {
         let _ = desk.app.update(Message::CloseRequested);
         assert!(!desk.app.finishing_export());
     }
+}
+
+/// Quitting waits for the settings that are being saved, and meanwhile the connection
+/// comes that the SQL waited for.
+#[tokio::test]
+async fn sql_that_waits_for_a_connection_is_not_sent_while_quitting() {
+    let (mut desk, connecting) = Desk::new(false).await;
+    let running = run_sql(&mut desk.app, desk.tab, true);
+    assert!(desk.is_running());
+    let saving = desk.app.update(Message::ToggleMonoGrid);
+    let _ = desk.app.update(Message::CloseRequested);
+    desk.settle(connecting).await;
+    desk.settle(running).await;
+    assert_eq!(*desk.old.executed.lock().unwrap(), Vec::<String>::new());
+    assert!(!desk.is_running());
+    let error = desk.query().error_text().expect("says why");
+    assert!(error.contains("about to close"), "{error}");
+    drop(saving);
+}
+
+/// The server can be slow to close, and by then nobody knows the connection.
+#[tokio::test]
+async fn a_deleted_connection_does_not_come_back_with_a_late_answer() {
+    let (mut desk, _) = Desk::new(true).await;
+    let gone = answers(
+        desk.app
+            .update(Message::Do(Action::DeleteConnection(desk.conn))),
+    );
+    assert!(
+        gone.iter()
+            .any(|m| matches!(m, Message::Worker(Response::Disconnected(_))))
+    );
+    let said = (desk.app.log.len(), desk.app.toasts.len());
+    desk.tell(gone).await;
+    let conn = desk.conn;
+    for late in [
+        Response::Databases(conn, Ok(vec!["shop".into()])),
+        Response::Databases(conn, Err("gone".into())),
+        Response::Tables(conn, "shop".into(), Ok(Vec::new())),
+        Response::Tables(conn, "shop".into(), Err("gone".into())),
+    ] {
+        desk.send(Message::Worker(late)).await;
+    }
+    assert!(!desk.app.conns.contains_key(&conn));
+    assert_eq!(
+        (desk.app.log.len(), desk.app.toasts.len()),
+        said,
+        "{:?}",
+        desk.app.log
+    );
+    assert!(
+        !desk
+            .app
+            .tabs
+            .iter()
+            .any(|t| matches!(t.kind, TabKind::Sql(_)))
+    );
 }

@@ -358,9 +358,14 @@ impl App {
                 let state = self.conns.entry(id).or_default();
                 state.set_status(ConnStatus::Connected(info), now);
                 state.set_databases(Load::Loading);
-                let pending = std::mem::take(&mut state.pending);
                 self.send(Request::ListDatabases(id));
-                for req in pending {
+                if self.is_leaving() {
+                    // What waits would still change something on the server, and
+                    // nobody would see how it ends.
+                    self.fail_waiting(id, ABOUT_TO_CLOSE);
+                }
+                let state = self.conns.entry(id).or_default();
+                for req in std::mem::take(&mut state.pending) {
                     self.send(req);
                 }
                 self.load_names_for_tabs(id);
@@ -410,6 +415,10 @@ impl App {
                 self.transaction_ended(tab, commit, result, in_transaction, lost_session);
             }
             Response::SessionClosed(_) => {}
+            // Deleted, and with it all that was known of it.
+            Response::Disconnected(id) if self.config.get(id).is_none() => {
+                self.conns.remove(&id);
+            }
             Response::Disconnected(id) => {
                 // What was asked while it closed is still queued: of a refused
                 // connection, or until the user gives a password.
@@ -449,6 +458,8 @@ impl App {
                     };
                 }
             }
+            Response::Databases(id, _) | Response::Tables(id, ..)
+                if self.config.get(id).is_none() => {}
             Response::Databases(id, result) => {
                 if let Err(e) = &result {
                     self.log(format!("Loading databases failed: {e}"));

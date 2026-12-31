@@ -34,6 +34,7 @@ Also better:
 - You can close the question about deleting a row while the server is still busy with it. A notification tells how it ended.
 - When a row was saved but the connection is closed, the table says that its rows are from before the change.
 - When a run failed because the connection broke, its late answer no longer replaces the result of the next run. The log says how it ended.
+- SQL that still waits for a connection does not run any more when you quit.
 - When you disconnect or change the settings while Datadam is connecting, a late answer of the old server no longer breaks the new connection or asks for a password.
 
 Still slow: one line of 60 kB or more in the SQL editor, in a value or in WHERE and ORDER BY, and typing in 5 MB of SQL.
