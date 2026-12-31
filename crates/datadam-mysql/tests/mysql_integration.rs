@@ -1938,3 +1938,49 @@ async fn an_error_does_not_show_the_limit() {
     raw.disconnect().await.unwrap();
     drop_with_functions(name, [session, other]).await;
 }
+
+/// Reading all rows is given up: before the first one, and in between. The
+/// server does not go on with it.
+#[tokio::test]
+async fn closing_ends_a_query_that_nobody_waits_for() {
+    struct Nothing;
+    impl RowSink for Nothing {
+        fn rows(&mut self, _: &ResultSet) -> Result<(), ExportError> {
+            Ok(())
+        }
+    }
+    let Some(cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    let many = "information_schema.COLLATIONS a, information_schema.COLLATIONS b, \
+                information_schema.COLLATIONS c";
+    let slow = "SELECT SLEEP(30) AS gone_before".to_string();
+    let long = format!("SELECT a.ID AS gone_between, SLEEP(0.0001) FROM {many}");
+    for (sql, mark) in [(slow, "gone_before"), (long, "gone_between")] {
+        let busy = format!(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+             WHERE INFO LIKE '%{mark}%' AND ID <> CONNECTION_ID()"
+        );
+        let running = async || {
+            let sets = conn.execute(&busy, None, 1).await.unwrap();
+            sets[0].rows[0][0].to_clipboard() != "0"
+        };
+        let session = conn.open_session().await.expect("session");
+        let mut sink = Nothing;
+        let read = session.read_all(&sql, None, &mut sink);
+        let gave_up = tokio::time::timeout(Duration::from_secs(1), read).await;
+        assert!(gave_up.is_err(), "{mark} was done already");
+        assert!(running().await, "{mark}");
+        let start = Instant::now();
+        // It never waits for the rows, whoever else asks.
+        let e = session.in_transaction().await.unwrap_err();
+        assert!(matches!(e, DbError::Unreachable(_)), "{e:?}");
+        session.close().await.unwrap();
+        while running().await {
+            assert!(start.elapsed() < Duration::from_secs(3), "{mark} goes on");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}

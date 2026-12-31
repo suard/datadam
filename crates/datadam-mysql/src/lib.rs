@@ -6,6 +6,7 @@
 mod relations;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -609,6 +610,8 @@ impl Database for MySqlConnection {
             .map_err(|e| db_error(e.into()))?;
         Ok(Arc::new(MySqlSession {
             conn: tokio::sync::Mutex::new(Some(conn)),
+            in_use: AtomicBool::new(false),
+            opts: self.opts.clone(),
             pool: self.pool.clone(),
             on_server,
             server: self.info.flavor,
@@ -993,6 +996,11 @@ async fn read_all(conn: &mut Conn, sql: &str, sink: &mut dyn RowSink) -> Result<
 /// resets it between runs.
 pub struct MySqlSession {
     conn: tokio::sync::Mutex<Option<Conn>>,
+    /// Set while a call uses `conn`. Still set when that is free: the call was
+    /// dropped halfway, and its answer is still to come.
+    in_use: AtomicBool,
+    /// To end from outside what it runs.
+    opts: Opts,
     /// To ask about this session without using it.
     pool: Pool,
     /// The id of this connection, and the [`SERVER`] it is on.
@@ -1008,8 +1016,12 @@ impl MySqlSession {
         let mut guard = self.conn.lock().await;
         let conn = guard
             .as_mut()
+            .filter(|_| !self.in_use.load(Ordering::Relaxed))
             .ok_or_else(|| DbError::Unreachable("The session is closed".into()))?;
-        f(conn).await
+        self.in_use.store(true, Ordering::Relaxed);
+        let result = f(conn).await;
+        self.in_use.store(false, Ordering::Relaxed);
+        result
     }
 
     /// Runs one statement that gives nothing.
@@ -1017,6 +1029,27 @@ impl MySqlSession {
         self.with_conn(async |c| c.query_drop(sql).await.map_err(|e| db_error(e.into())))
             .await
     }
+}
+
+/// Closes a connection whose query is still running. The server only sees that
+/// a connection is gone when it has a row to send, and the driver reads all
+/// rows first, so another connection ends it.
+async fn give_up(conn: Conn, opts: Opts, on_server: Option<(u64, String)>) {
+    let end = async {
+        let Some((id, server)) = on_server else {
+            return Ok(());
+        };
+        let mut other = Conn::new(opts).await?;
+        let here: Option<String> = other.query_first(format!("SELECT {SERVER}")).await?;
+        // On another server that number is of someone else.
+        if here == Some(server) {
+            other.query_drop(format!("KILL {id}")).await?;
+        }
+        other.disconnect().await
+    };
+    // When it fails there is no other way: the query goes on to its end.
+    let _ = tokio::time::timeout(CONNECT_TIMEOUT, end).await;
+    drop(conn);
 }
 
 #[async_trait]
@@ -1120,6 +1153,12 @@ impl Session for MySqlSession {
         let Some(mut conn) = self.conn.lock().await.take() else {
             return Ok(());
         };
+        if self.in_use.load(Ordering::Relaxed) {
+            let (opts, on_server) = (self.opts.clone(), self.on_server.clone());
+            // Who closes it may not wait that long, but it does go on.
+            let _ = tokio::spawn(give_up(conn, opts, on_server)).await;
+            return Ok(());
+        }
         // The server rolls back on disconnect too; saying it first is clearer.
         let _ = conn.query_drop("ROLLBACK").await;
         conn.disconnect().await.map_err(|e| db_error(e.into()))
