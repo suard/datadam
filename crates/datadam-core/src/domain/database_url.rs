@@ -110,7 +110,7 @@ impl ConnectionParts {
         }
     }
 
-    fn add_all(&mut self, parameters: &[(&str, String)]) -> Result<(), NotFound> {
+    fn add_all(&mut self, parameters: &[(String, String)]) -> Result<(), NotFound> {
         for (key, value) in parameters {
             self.add_parameter(key, value.clone())?;
         }
@@ -236,7 +236,9 @@ fn tls_setting(key: &str, value: &str) -> Option<Tls> {
             },
             _ => Tls::NotUnderstood,
         },
-        key if key.contains("ssl") || key.starts_with("tls") => Tls::NotUnderstood,
+        // The last one only works with TLS.
+        "secure" | "channelbinding" => Tls::NotUnderstood,
+        key if key.contains("ssl") || key.contains("tls") => Tls::NotUnderstood,
         _ => return None,
     })
 }
@@ -463,7 +465,7 @@ fn parse_after_scheme(text: &str) -> Result<ConnectionParts, NotFound> {
     let said: Vec<_> = parameters(query).map(|(k, v)| (k, decoded(v))).collect();
     parts.add_all(&said)?;
     let last = parameters(query).last();
-    if !fragment.is_empty() && last.is_some_and(|(key, _)| simplified(key) == "password") {
+    if !fragment.is_empty() && last.is_some_and(|(key, _)| simplified(&key) == "password") {
         // The `#` can be a part of the password.
         return Err(NotFound::UnclearHost);
     }
@@ -579,7 +581,7 @@ fn after_raw_password(text: &str, head: &str) -> Result<(usize, Server), NotFoun
     // An `@` in a parameter never ends a password.
     let has_parameter = text[..start].match_indices(['?', '&']).any(|(at, _)| {
         let name = text[at + 1..start].split_once('=').unwrap_or_default().0;
-        !name.is_empty() && is_name(name)
+        is_name(&decoded(name))
     });
     if has_parameter {
         return Err(unclear);
@@ -610,14 +612,19 @@ fn is_no_login(text: &str, end: usize, at: usize) -> bool {
     let Some((key, _)) = pair.split_once('=') else {
         return false;
     };
-    is_known(&simplified(key)) || (has_path && bare)
+    is_known(&simplified(&decoded(key))) || (has_path && bare)
 }
 
-fn parameters(query: &str) -> impl Iterator<Item = (&str, &str)> {
+/// The names are decoded, the values are not.
+fn parameters(query: &str) -> impl Iterator<Item = (String, &str)> {
     query.split('&').filter_map(|pair| {
+        if let Some((name, value)) = pair.split_once('=') {
+            return Some((decoded(name), value));
+        }
         // `?ssl` is the only one that says something without a value.
-        let flag = matches!(simplified(pair).as_str(), "ssl" | "usessl" | "requiressl");
-        pair.split_once('=').or(flag.then_some((pair, "")))
+        let name = decoded(pair);
+        let flag = matches!(simplified(&name).as_str(), "ssl" | "usessl" | "requiressl");
+        flag.then_some((name, ""))
     })
 }
 
@@ -698,10 +705,10 @@ fn parse_key_values(text: &str) -> Option<Result<ConnectionParts, NotFound>> {
             return None;
         }
         let (value, after) = key_value(after.trim_start());
-        pairs.push((key, value));
+        pairs.push((key.to_string(), value));
         rest = after.trim_start();
     }
-    let is_known = |(key, _): &(&str, String)| {
+    let is_known = |(key, _): &(String, String)| {
         let key = simplified(key);
         key != "port" && is_known(&key)
     };
@@ -965,6 +972,7 @@ mod tests {
                 "jdbc:postgresql://prod:5432/shop?password=p@ss",
                 "-:p@ss@prod:5432/shop",
             ),
+            ("postgres://prod?%70assword=p@ss", "-:p@ss@prod:-/-"),
             (
                 "postgres://prod/shop?password=p@ss&user=app",
                 "app:p@ss@prod:-/shop",
@@ -1008,6 +1016,9 @@ mod tests {
             "postgres://db/shop?host=a!b",
             // The rest of the password can be after the `#`.
             "postgres://db/shop?password=p#ss",
+            "postgres://db/shop?%70assword=p#ss",
+            "postgres://db!x:y/shop?%70assword=p@ss",
+            "postgres://db:port/shop?%70assword=p@ss",
         ] {
             assert_eq!(why_not(text), NotFound::UnclearHost, "{text}");
         }
@@ -1056,6 +1067,7 @@ mod tests {
             ("jdbc:mysql://[one:1,two:2]/shop", "host"),
             ("postgres:///shop?host=one,two", "host"),
             ("postgres://one/shop?host=two", "host"),
+            ("postgres://one/shop?%68ost=two", "host"),
             ("host=one hostaddr=10.0.0.1", "host"),
             ("postgres://db:1/shop?port=2", "port"),
             ("host=db port=1,2", "port"),
@@ -1303,6 +1315,15 @@ mod tests {
             ("sslmode=verify", Some(NotUnderstood)),
             ("sslmode=", Some(NotUnderstood)),
             ("sslcert=/me.pem", Some(NotUnderstood)),
+            ("enableTLS=true", Some(NotUnderstood)),
+            ("secure=true", Some(NotUnderstood)),
+            ("channel_binding=require", Some(NotUnderstood)),
+            ("sslmode=require&channel_binding=require", Some(On)),
+            ("sslmode=disable&secure=true", Some(Off)),
+            // Names can be encoded too.
+            ("%73slmode=verify-full", Some(Checked)),
+            ("%73sl", Some(On)),
+            ("ssl%72ootcert=/ca.pem", Some(Checked)),
             // The safe one of two, but what is off stays off.
             ("useSSL=false&sslMode=REQUIRED", Some(On)),
             ("sslMode=REQUIRED&useSSL=false", Some(On)),
