@@ -5,6 +5,8 @@ members = ["crates/*"]
 # The app, so that a plain `cargo run` starts it and not the release tool. Other
 # commands then cover only the app too: use --workspace for every crate.
 default-members = ["crates/datadam"]
+# The code of others: not checked, formatted or tested here.
+exclude = ["vendor"]
 resolver = "3"
 
 [workspace.package]
@@ -45,6 +47,12 @@ tokio-postgres = "0.7"
 tokio-postgres-rustls = { version = "0.14", default-features = false }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 webpki-roots = "1"
+
+# The published 0.15.0 with one repair: kept shaped words know in which direction
+# they are read. Known there as https://github.com/pop-os/cosmic-text/issues/568.
+# It can go when iced uses a version with the repair. See vendor/README.md.
+[patch.crates-io]
+cosmic-text = { path = "vendor/cosmic-text" }
 
 # The tests lay out and draw whole windows without a graphics card, which is
 # about ten times slower when these are not optimized. Only for tests, so that a
