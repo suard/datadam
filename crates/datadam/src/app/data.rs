@@ -188,8 +188,13 @@ impl App {
         Task::none()
     }
 
+    /// A save that was sent goes on, and a notification tells how it ended. One that
+    /// was not sent yet does not happen.
     pub(super) fn close_row_editor(&mut self) {
         if let Some(editor) = self.row_editor.take() {
+            if matches!(editor.status, Status::Saving) {
+                self.drop_waiting_edit(editor.save_number);
+            }
             self.worker.free(editor);
         }
     }
@@ -226,12 +231,28 @@ impl App {
     pub(super) fn delete_cancelled(&mut self) -> Task<Message> {
         self.confirm_delete = None;
         if std::mem::take(&mut self.deleting) {
-            let ours = |r: &Request| matches!(r, Request::ApplyEdit { number, .. } if *number == self.delete_number);
-            for state in self.conns.values_mut() {
-                state.pending.retain(|r| !ours(r));
-            }
+            self.drop_waiting_edit(self.delete_number);
         }
         Task::none()
+    }
+
+    /// Forgets a change of a row that still waits for a connection.
+    fn drop_waiting_edit(&mut self, change: u64) {
+        let is_it =
+            |r: &Request| matches!(r, Request::ApplyEdit { number, .. } if *number == change);
+        for state in self.conns.values_mut() {
+            state.pending.retain(|r| !is_it(r));
+        }
+    }
+
+    /// Closes the row editor and the question about a delete that belong to a tab.
+    pub(super) fn close_row_dialogs(&mut self, tab: TabId) {
+        if self.row_editor.as_ref().is_some_and(|e| e.tab == tab) {
+            self.close_row_editor();
+        }
+        if matches!(&self.confirm_delete, Some((of, ..)) if *of == tab) {
+            let _ = self.delete_cancelled();
+        }
     }
 
     /// Whether the rows of a tab are from before settings that need a new

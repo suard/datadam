@@ -218,6 +218,7 @@ impl App {
             self.send(Request::CloseSession(id));
         }
         self.fk_peek = None;
+        self.close_row_dialogs(id);
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
             // To free a large text takes long.
             self.worker.free(self.tabs.remove(pos));

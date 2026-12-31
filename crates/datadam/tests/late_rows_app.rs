@@ -172,6 +172,12 @@ impl Desk {
         late
     }
 
+    /// Saves the dialog without a connection. The task makes one.
+    fn waiting_save(&mut self) -> Task<Message> {
+        let save = Message::RowEditor(RowEditorMessage::Save);
+        self.app.update(save)
+    }
+
     /// Whether the dialog still has a new row with this `id`, and what is wrong.
     fn typed(&self) -> (String, Option<&str>) {
         let editor = self.app.row_editor.as_ref().expect("the dialog");
@@ -473,20 +479,74 @@ async fn a_late_answer_to_a_save_is_not_for_the_next_dialog() {
     }
 }
 
-/// It was sent only when there was a connection.
+/// It was never sent, so Cancel stops it, and the next dialog hears nothing of it.
 #[tokio::test]
 async fn a_save_that_waited_for_a_connection_is_not_from_the_next_dialog() {
     let mut desk = Desk::new().await;
     desk.disconnect().await;
     desk.new_row("5").await;
-    let save = Message::RowEditor(RowEditorMessage::Save);
-    let connecting = desk.app.update(save);
+    let connecting = desk.waiting_save();
     desk.send(Message::RowEditor(RowEditorMessage::Cancel))
         .await;
     desk.new_row("6").await;
     desk.settle(connecting).await;
-    assert_eq!(desk.app.toasts.last().unwrap().title, "Saved");
+    assert!(desk.app.conns[&desk.conn].is_connected());
+    assert_eq!(desk.edits(), 0);
+    assert!(!desk.app.toasts.iter().any(|t| t.title == "Saved"));
     assert!(desk.typed().0.contains('6'));
+}
+
+/// Whoever cancels a save and does it again wants one row, also when it takes a
+/// while to connect.
+#[tokio::test]
+async fn a_row_that_is_saved_again_after_cancel_is_added_once() {
+    for connects in [true, false] {
+        let mut desk = Desk::new().await;
+        desk.disconnect().await;
+        if !connects {
+            desk.connector.switch(None);
+        }
+        desk.new_row("5").await;
+        let connecting = desk.waiting_save();
+        desk.send(Message::RowEditor(RowEditorMessage::Cancel))
+            .await;
+        desk.new_row("5").await;
+        let again = desk.waiting_save();
+        desk.settle(connecting).await;
+        desk.settle(again).await;
+        assert_eq!(desk.edits(), usize::from(connects));
+        if connects {
+            assert!(desk.app.row_editor.is_none());
+            assert_eq!(desk.toast().0, "Saved");
+        } else {
+            assert!(desk.typed().1.is_some(), "the dialog says why");
+        }
+    }
+}
+
+/// Its dialog goes with the tab.
+#[tokio::test]
+async fn a_change_that_waits_for_a_connection_ends_with_its_tab() {
+    for deletes in [false, true] {
+        let mut desk = Desk::new().await;
+        if deletes {
+            desk.ask_to_delete();
+        } else {
+            desk.new_row("5").await;
+        }
+        desk.disconnect().await;
+        let connecting = match deletes {
+            true => desk.app.update(Message::ConfirmDelete),
+            false => desk.waiting_save(),
+        };
+        desk.send(Message::Do(Action::CloseTab(desk.tab))).await;
+        assert!(desk.app.tab(desk.tab).is_none());
+        assert!(desk.app.row_editor.is_none(), "deletes: {deletes}");
+        assert_eq!(desk.question(), (false, false), "deletes: {deletes}");
+        desk.settle(connecting).await;
+        assert!(desk.app.conns[&desk.conn].is_connected());
+        assert_eq!(desk.edits(), 0, "deletes: {deletes}");
+    }
 }
 
 /// The rows are only read again where they came from.
