@@ -313,6 +313,89 @@ fn a_paste_of_more_lines_becomes_one_or_is_refused() {
     assert_eq!(window.app.toasts.len(), toasts + 1);
 }
 
+/// Many lines: more than the window reads itself.
+fn long_lines(first: &str) -> String {
+    let mut lines = vec![first];
+    lines.resize(20_000, "OR a = 1");
+    lines.join("\n")
+}
+
+fn pasted(window: &Window, clause: Clause, text: &str) -> Message {
+    Message::Clause {
+        tab: window.app.active_tab.unwrap(),
+        clause,
+        edit: ClauseEdit::Do(Edits::Edit(Edit::Paste(Arc::new(text.into())))),
+    }
+}
+
+#[tokio::test]
+async fn a_long_paste_is_read_by_the_worker() {
+    let mut window = window();
+    let tab = window.app.active_tab.unwrap();
+    paste(&mut window, Clause::Where, "b = 2 ");
+    let long = long_lines("OR c = 3");
+    let read = window.app.update(pasted(&window, Clause::Where, &long));
+    assert_eq!(filter(&window), "b = 2 ", "nobody read it yet");
+    // What it goes behind stays as it is, and is not what the user wants to run.
+    let edit = |edit| Message::Clause {
+        tab,
+        clause: Clause::Where,
+        edit,
+    };
+    for message in [
+        edit(ClauseEdit::Do(Edits::Edit(Edit::Insert('x')))),
+        edit(ClauseEdit::Do(Edits::SelectAll)),
+        edit(ClauseEdit::Undo),
+        Message::Do(Action::ReloadData(tab)),
+    ] {
+        let _ = window.app.update(message);
+        assert_eq!(filter(&window), "b = 2 ");
+        assert!(!data(&window).query.running);
+    }
+
+    window.finish(read).await;
+    let whole = format!("b = 2 {}", long.replace('\n', " "));
+    assert!(filter(&window) == whole);
+    assert_eq!(caret(&window), whole.len());
+    let _ = window.app.update(edit(ClauseEdit::Undo));
+    assert_eq!(filter(&window), "b = 2 ", "one step");
+    let _ = window.app.update(Message::Do(Action::ReloadData(tab)));
+    assert!(data(&window).query.running);
+}
+
+#[tokio::test]
+async fn a_long_paste_that_means_something_else_is_refused() {
+    let mut window = window();
+    let toasts = window.app.toasts.len();
+    let text = long_lines("a = 'two\nlines'");
+    let read = window.app.update(pasted(&window, Clause::Where, &text));
+    assert_eq!(window.app.toasts.len(), toasts);
+    window.finish(read).await;
+    assert_eq!(filter(&window), "");
+    assert_eq!(window.app.toasts.len(), toasts + 1);
+    assert_eq!(window.app.toasts[toasts].title, "Nothing was pasted");
+    paste(&mut window, Clause::Where, "a = 1");
+    assert_eq!(filter(&window), "a = 1", "the field works again");
+}
+
+/// Another text in the field, or another paste, is newer.
+#[tokio::test]
+async fn a_long_paste_does_not_replace_what_the_app_put_there() {
+    let mut window = window();
+    let tab = window.app.active_tab.unwrap();
+    let late = window
+        .app
+        .update(pasted(&window, Clause::OrderBy, &long_lines("a")));
+    let _ = window.app.update(Message::SortColumn(tab, 0));
+    assert_eq!(data(&window).order_by.text(), "`id` ASC");
+    let newer = pasted(&window, Clause::OrderBy, &long_lines(", b"));
+    let newer = window.app.update(newer);
+    window.finish(late).await;
+    assert_eq!(data(&window).order_by.text(), "`id` ASC");
+    window.finish(newer).await;
+    assert!(data(&window).order_by.text().starts_with("`id` ASC, b OR"));
+}
+
 /// `#` is an operator in PostgreSQL and starts a comment in MySQL.
 #[test]
 fn the_dialect_decides_what_a_comment_is() {

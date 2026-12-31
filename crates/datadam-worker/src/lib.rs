@@ -27,6 +27,7 @@ use datadam_core::error::{DbError, OnlyOnce, SecretError, UpdateError};
 use datadam_core::ports::{
     Connector, Database, ExportFiles, Installer, Ports, ReleaseSource, SecretStore, Session,
 };
+use datadam_core::usecase::complete::TableClause;
 use datadam_core::usecase::export_all::{ExportJob, Exported, export_all};
 use datadam_core::usecase::row_graph::{Answer, Lookup, LookupError, Wanted};
 use datadam_core::usecase::update;
@@ -151,6 +152,16 @@ pub enum Request {
         generation: u64,
         rows: Rows,
         sort: Sort,
+    },
+    /// Puts a long pasted `text` on one line, to go behind `before` in a field
+    /// of a data tab. `number` comes back in the answer.
+    OneLine {
+        tab: TabId,
+        clause: TableClause,
+        number: u64,
+        dialect: Dialect,
+        before: String,
+        text: Arc<String>,
     },
     /// Makes a text to copy. `number` and `label` come back in the answer.
     MakeText {
@@ -316,6 +327,13 @@ pub enum Response {
         generation: u64,
         sort: Sort,
         rows: Result<Rows, String>,
+    },
+    OnOneLine {
+        tab: TabId,
+        clause: TableClause,
+        number: u64,
+        /// `None` when it would mean something else on one line.
+        line: Result<Option<String>, String>,
     },
     TextMade {
         number: u64,
@@ -1065,6 +1083,19 @@ async fn handle(req: Request, env: Env) -> Response {
             generation,
             sort,
             rows: jobs::sort(rows, sort).await,
+        },
+        Request::OneLine {
+            tab,
+            clause,
+            number,
+            dialect,
+            before,
+            text,
+        } => Response::OnOneLine {
+            tab,
+            clause,
+            number,
+            line: jobs::one_line(dialect, before, text).await,
         },
         Request::MakeText {
             number,

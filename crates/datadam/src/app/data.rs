@@ -1,6 +1,7 @@
 //! The data viewer: filter, order and limit, and editing, adding and deleting
 //! rows.
 
+use super::clause::Edited;
 use super::completion::Typed;
 use super::*;
 
@@ -36,21 +37,76 @@ impl App {
             ClauseEdit::Do(action) => Typed::by(action),
             ClauseEdit::Undo | ClauseEdit::Redo => Typed::Other,
         };
-        let done = d.change(clause, |text| text.edit(dialect, edit));
+        if d.clause(clause).is_reading() {
+            return Task::none();
+        }
+        let edited = d.change(clause, |text| text.edit(dialect, edit));
         self.free_old_clauses(tab);
         // Before the first letter, so that the names are there by then.
         self.load_names(tab);
-        let clause = Some(clause);
-        self.follow_typing(TypedIn { tab, clause }, typed);
-        if !done {
-            self.toast(
-                ToastKind::Error,
-                "Nothing was pasted",
-                "This field has one line, and there a comment or a text of more lines would mean \
-                 something else.",
-            );
+        let at = TypedIn {
+            tab,
+            clause: Some(clause),
+        };
+        self.follow_typing(at, typed);
+        match edited {
+            Edited::Done => {}
+            Edited::Refused => self.say_not_pasted(),
+            Edited::Long { before, text } => {
+                self.pastes += 1;
+                let number = self.pastes;
+                if let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+                    d.change(clause, |text| text.read(number));
+                }
+                self.send(Request::OneLine {
+                    tab,
+                    clause,
+                    number,
+                    dialect,
+                    before,
+                    text,
+                });
+            }
         }
         Task::none()
+    }
+
+    /// The worker has read a long paste.
+    pub(super) fn on_one_line(
+        &mut self,
+        tab: TabId,
+        clause: Clause,
+        number: u64,
+        line: Result<Option<String>, String>,
+    ) {
+        let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+            return;
+        };
+        let refused = matches!(line, Ok(None));
+        let (line, error) = match line {
+            Ok(line) => (line, None),
+            Err(e) => (None, Some(e)),
+        };
+        let awaited = d.change(clause, |text| text.paste_line(number, line));
+        self.free_old_clauses(tab);
+        if !awaited {
+            return;
+        }
+        if refused {
+            self.say_not_pasted();
+        }
+        if let Some(e) = error {
+            self.toast(ToastKind::Error, "Nothing was pasted", e);
+        }
+    }
+
+    fn say_not_pasted(&mut self) {
+        self.toast(
+            ToastKind::Error,
+            "Nothing was pasted",
+            "This field has one line, and there a comment or a text of more lines would mean \
+             something else.",
+        );
     }
 
     pub(super) fn free_old_clauses(&mut self, tab: TabId) {
@@ -230,9 +286,13 @@ impl App {
     }
 
     /// Asks for the rows of a data tab with what is in its fields now. While a
-    /// load is running, it waits for that one.
+    /// load is running, it waits for that one. Does nothing until a long paste
+    /// is in its field.
     pub(super) fn reload_data(&mut self, tab: TabId) {
-        self.load_with(tab, |_| {});
+        let reading = |d: &DataTab| d.filter.is_reading() || d.order_by.is_reading();
+        if !self.data_tab(tab).is_some_and(reading) {
+            self.load_with(tab, |_| {});
+        }
     }
 
     /// The same, after the app itself put something else in the fields.

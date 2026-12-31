@@ -77,7 +77,9 @@ first, and an update to this file.
    does not run. Whoever needs the whole text then takes it from the state
    (`EditHistory::text`, or the structure for the DDL), not from the editor. An edit
    that would move many lines starts from an empty editor (`EditHistory::takes_long`).
-   SQL above `COLOURED` bytes has no colours.
+   SQL above `COLOURED` bytes has no colours. A paste of more than that in a `WHERE` or
+   `ORDER BY` field goes to the worker to be put on one line (`Request::OneLine`); until it
+   is back the field can't be edited or run.
    The fields of the row editor share those limits (`Room`), and Save waits until all are
    complete. What it writes comes from the whole fields (`RowEditor::edit`). The SQL that it
    shows has long values cut short, so the `RowEdit` for that never leaves `make_preview`.

@@ -214,6 +214,8 @@ pub struct App {
     inserted: HashMap<String, u32>,
     /// Number of the last copy that was asked for.
     copies: u64,
+    /// Numbers the long pastes in the fields of data tabs.
+    pastes: u64,
     /// The buttons of the copies that are not ready yet, which say so once the
     /// text is there.
     copy_targets: HashMap<u64, CopyTarget>,
@@ -316,6 +318,7 @@ impl App {
             dismissed: None,
             inserted: HashMap::new(),
             copies: 0,
+            pastes: 0,
             copy_targets: HashMap::new(),
             log_at: None,
             pane: ActivePane::Navigator,

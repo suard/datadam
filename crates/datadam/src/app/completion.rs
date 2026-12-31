@@ -303,6 +303,9 @@ impl App {
             }
             (TabKind::Data(d), Some(clause)) => {
                 let text = d.clause(clause);
+                if text.is_reading() {
+                    return None;
+                }
                 complete::complete_clause(
                     dialect,
                     (&d.database, &d.table),

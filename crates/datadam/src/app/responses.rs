@@ -526,6 +526,12 @@ impl App {
                 sort,
                 rows,
             } => self.sorted(tab, generation, sort, rows),
+            Response::OnOneLine {
+                tab,
+                clause,
+                number,
+                line,
+            } => self.on_one_line(tab, clause, number, line),
             Response::TextMade {
                 number,
                 label,

@@ -9,7 +9,7 @@ use iced::widget::text_editor::{Action, Content, Edit};
 
 use super::edit_history::{EditHistory, offset_of};
 use crate::ui::fill::{Fill, filled};
-use crate::ui::highlight::Colours;
+use crate::ui::highlight::{COLOURED, Colours};
 use crate::ui::style;
 use crate::ui::text_width::text_width;
 use datadam_core::domain::{Dialect, sql};
@@ -28,6 +28,22 @@ pub struct ClauseText {
     history: EditHistory,
     /// What [`Self::widths`] gives, until something changes.
     widths: Cell<Option<(f32, f32)>>,
+    /// The paste that the worker reads. Until it is there, nothing can be edited
+    /// and the field is not asked for its rows.
+    reading: Option<u64>,
+}
+
+/// What came of an edit.
+pub(super) enum Edited {
+    Done,
+    /// A paste that would mean something else on one line: nothing changed.
+    Refused,
+    /// A paste that takes long to put on one line. [`ClauseText::read`] and
+    /// [`ClauseText::paste_line`] go on with it.
+    Long {
+        before: String,
+        text: Arc<String>,
+    },
 }
 
 impl ClauseText {
@@ -37,6 +53,7 @@ impl ClauseText {
             content,
             history: EditHistory::new(text.into()),
             widths: Cell::default(),
+            reading: None,
         };
         new.complete(fill);
         new
@@ -91,39 +108,69 @@ impl ClauseText {
 
     /// Puts a suggestion in the place of the word it is for.
     pub(super) fn insert(&mut self, word: Range<usize>, with: &str, caret: usize) {
+        self.reading = None;
         let fill = self.history.insert(&mut self.content, word, with, caret);
         self.complete(fill);
     }
 
     /// Puts another text in its place, as one step that can be undone.
     pub(super) fn set(&mut self, text: &str) {
+        self.reading = None;
         if self.text() != text {
             let all = 0..self.text().len();
             self.insert(all, text, text.len());
         }
     }
 
-    /// `false` when it is a paste that would mean something else on one line:
-    /// then nothing changes.
-    pub(super) fn edit(&mut self, dialect: Dialect, edit: ClauseEdit) -> bool {
+    pub(super) fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// The worker reads a paste, with this number.
+    pub(super) fn read(&mut self, number: u64) {
+        self.reading = Some(number);
+    }
+
+    /// The worker has read the paste with this number: `None` when it would mean
+    /// something else on one line. `false` when another text came first.
+    pub(super) fn paste_line(&mut self, number: u64, line: Option<String>) -> bool {
+        if self.reading != Some(number) {
+            return false;
+        }
+        self.reading = None;
+        self.paste(line.unwrap_or_default());
+        true
+    }
+
+    fn paste(&mut self, line: String) {
+        if !line.is_empty() {
+            let paste = Action::Edit(Edit::Paste(Arc::new(line)));
+            let fill = self.history.perform(&mut self.content, paste);
+            self.complete(fill);
+        }
+    }
+
+    pub(super) fn edit(&mut self, dialect: Dialect, edit: ClauseEdit) -> Edited {
         let fill = match edit {
             ClauseEdit::Undo => self.history.undo(&mut self.content),
             ClauseEdit::Redo => self.history.redo(&mut self.content),
             ClauseEdit::Do(Action::Edit(Edit::Enter | Edit::Insert('\n' | '\r'))) => None,
             ClauseEdit::Do(Action::Edit(Edit::Paste(text))) => {
-                let Some(line) = sql::on_one_line(dialect, self.before_paste(), &text) else {
-                    return false;
-                };
-                if line.is_empty() {
-                    return true;
+                let before = self.before_paste();
+                if before.len() + text.len() > COLOURED && text.contains(['\r', '\n']) {
+                    let before = before.to_string();
+                    return Edited::Long { before, text };
                 }
-                let paste = Action::Edit(Edit::Paste(Arc::new(line)));
-                self.history.perform(&mut self.content, paste)
+                let Some(line) = sql::on_one_line(dialect, before, &text) else {
+                    return Edited::Refused;
+                };
+                self.paste(line);
+                None
             }
             ClauseEdit::Do(action) => self.history.perform(&mut self.content, action),
         };
         self.complete(fill);
-        true
+        Edited::Done
     }
 
     /// What stays in front of a pasted text.

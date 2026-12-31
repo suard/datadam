@@ -84,6 +84,15 @@ pub(crate) async fn sort(rows: Rows, sort: Sort) -> Result<Rows, String> {
     run("sort", move |off| rows.sorted(sort, off)).await
 }
 
+/// `text` with its line breaks as spaces, to put it behind `before`.
+pub(crate) async fn one_line(
+    dialect: Dialect,
+    before: String,
+    text: Arc<String>,
+) -> Result<Option<String>, String> {
+    run("paste", move |_| sql::on_one_line(dialect, &before, &text)).await
+}
+
 /// Picks the SQL to run, reads it and decides about it. What is read is exactly
 /// what is run.
 pub(crate) async fn analyse(pick: Pick, dialect: Dialect) -> Result<Analysis, String> {
@@ -237,6 +246,7 @@ mod tests {
     use datadam_core::domain::{Bin, ColumnMeta, ConnectionMode, FirstRows, Schema};
     use datadam_core::ports::Ports;
     use datadam_core::testing::{MemoryExports, ports, with_off_ui};
+    use datadam_core::usecase::complete::TableClause;
     use datadam_core::usecase::run::RunDecision;
 
     use super::*;
@@ -322,6 +332,30 @@ mod tests {
             };
             assert_eq!((label.as_str(), text.as_str()), ("It", expect));
             assert_eq!(chars, expect.chars().count());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paste_becomes_one_line_or_nothing() {
+        for (text, expect) in [("a\n= 1", Some("a = 1")), ("'a\nb'", None)] {
+            let request = Request::OneLine {
+                tab: 3,
+                clause: TableClause::Where,
+                number: 5,
+                dialect: Dialect::MySql,
+                before: "b AND ".into(),
+                text: Arc::new(text.into()),
+            };
+            let Response::OnOneLine {
+                tab: 3,
+                clause: TableClause::Where,
+                number: 5,
+                line: Ok(line),
+            } = answer(request).await
+            else {
+                panic!("another answer");
+            };
+            assert_eq!(line.as_deref(), expect);
         }
     }
 
