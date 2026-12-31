@@ -321,12 +321,13 @@ fn grid_cell(content: Element<'_, Message>, width: f32, side: Alignment) -> Elem
 }
 
 /// A value on one line, and whether there is more to it. `shorten` gives the
-/// part of the first line that is shown.
+/// part of the first line that is shown. It hears whether more follows that line:
+/// if it says that nothing is cut off, a "…" comes after the line for that.
 pub(crate) fn cell_text<'a>(
     cell: &Cell,
     size: f32,
     font: Font,
-    shorten: impl FnOnce(&str) -> (String, bool),
+    shorten: impl FnOnce(&str, bool) -> (String, bool),
 ) -> (Element<'a, Message>, bool) {
     match cell {
         Cell::Null => {
@@ -339,9 +340,10 @@ pub(crate) fn cell_text<'a>(
         }
         Cell::Text(s) => {
             let first = up_to(s, READ).lines().next().unwrap_or("");
-            let (mut shown, mut cut) = shorten(first);
-            if !cut && first.len() < s.len() {
-                // There is more, mostly on other lines.
+            // Mostly on other lines.
+            let follows = first.len() < s.len();
+            let (mut shown, mut cut) = shorten(first, follows);
+            if !cut && follows {
                 shown.push('…');
                 cut = true;
             }
@@ -392,7 +394,9 @@ fn cell_view(
     if linked {
         room -= LINK_GAP + text_width(LINK, TEXT_SIZE, style::SANS);
     }
-    let (content, hidden) = cell_text(cell, TEXT_SIZE, font, |line| in_cell(line, room, font));
+    let (content, hidden) = cell_text(cell, TEXT_SIZE, font, |line, follows| {
+        in_cell(line, follows, room, font)
+    });
     let hover = hidden.then(|| hover_text(cell));
     let content = if linked {
         row![
@@ -427,11 +431,12 @@ fn cell_view(
 
 /// What a cell with this much room shows of a line, and whether there is more to
 /// it than can be seen. A character past the edge takes as long to lay out as one
-/// before it, so of those only a few are there.
-fn in_cell(line: &str, room: f32, font: Font) -> (String, bool) {
+/// before it, so of those only a few are there. When more `follows` the line, or
+/// when it is very long, it ends in a "…", as far as that can be seen.
+fn in_cell(line: &str, follows: bool, room: f32, font: Font) -> (String, bool) {
     let (line, long) = match line.char_indices().nth(MAX_INLINE_CHARS) {
         Some((end, _)) => (&line[..end], true),
-        None => (line, false),
+        None => (line, follows),
     };
     // Up to the edge of the cell, for a text that is as narrow as can be. Without
     // kerning (see `unseen`) it is as wide as its characters.
@@ -536,7 +541,7 @@ mod tests {
 
     fn cell(line: &str) -> (String, bool) {
         let _ = style::settings();
-        in_cell(line, 348.0, style::SANS)
+        in_cell(line, false, 348.0, style::SANS)
     }
 
     #[test]

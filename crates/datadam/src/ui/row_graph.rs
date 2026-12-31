@@ -464,7 +464,7 @@ impl Looks {
         cell: &Cell,
         room: f32,
     ) -> Element<'a, Message> {
-        let (shown, cut) = cell_text(cell, TEXT, style::SANS, |line| {
+        let (shown, cut) = cell_text(cell, TEXT, style::SANS, |line, _| {
             shorten(line, room, TEXT, style::SANS)
         });
         let menu = RelationsMessage::ValueMenu(block, part, n);

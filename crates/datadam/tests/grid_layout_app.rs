@@ -268,3 +268,43 @@ fn columns_that_fit_do_not_scroll() {
     }
     assert_eq!(seen, [true; 2]);
 }
+
+/// Only the "…" tells that there are more lines.
+#[test]
+fn a_first_line_that_just_fits_shows_that_more_lines_follow() {
+    for length in 36..=48 {
+        for (part, end) in [("AVATo ", "\nsecond line"), ("customer ", "\r\n")] {
+            let first: String = part.chars().cycle().take(length).collect();
+            let value = format!("{first}{end}");
+            let (mut window, _) = window(&[("a", "VAR_STRING")], vec![vec![text(&value)]]);
+            window.app.mono_grid = false;
+            let texts = window.texts();
+            // All of it, or as much as is seen and a sign that this is not all.
+            let start: String = first.chars().take(20).collect();
+            let shown = texts
+                .iter()
+                .find(|t| t.starts_with(&start) && t.ends_with('…'));
+            let shown = shown.unwrap_or_else(|| panic!("no … after {first:?}"));
+            assert!(first.starts_with(shown.trim_end_matches('…')), "{shown}");
+            let all = shown.chars().count() == length + 1;
+            assert!(all || length > 45, "{shown}");
+        }
+    }
+}
+
+/// iced lays out a text of only ASCII in another way: without kerning.
+#[test]
+fn a_first_line_wider_than_its_cell_is_laid_out_as_with_its_end() {
+    for mono in [false, true] {
+        for length in [50, 100, 199, 200, 201, 220] {
+            let first: String = "a -> To ".chars().cycle().take(length).collect();
+            let value = format!("{first}\nsecond line");
+            let (mut window, _) = window(&[("a", "VAR_STRING")], vec![vec![text(&value)]]);
+            window.app.mono_grid = mono;
+            let texts = window.texts();
+            let shown = texts.iter().find(|t| t.starts_with("a -> To a"));
+            let shown = shown.expect("the value");
+            assert!(shown.ends_with('…'), "{length} {mono}: {shown}");
+        }
+    }
+}
