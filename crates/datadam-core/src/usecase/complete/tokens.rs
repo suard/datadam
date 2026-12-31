@@ -18,7 +18,7 @@ pub(super) enum Kind {
     Caret,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Tok<'a> {
     pub kind: Kind,
     pub text: &'a str,
@@ -69,7 +69,7 @@ impl<'a> Tok<'a> {
 }
 
 /// The word at the caret.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct Word {
     /// What a suggestion replaces: also the part behind the caret, and quotes.
     pub range: Range<usize>,
@@ -80,14 +80,14 @@ pub(super) struct Word {
 }
 
 /// What is inside a pair of parentheses, or the whole statement (the first).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Group {
     /// The `(`; `None` for the whole statement.
     pub open: Option<usize>,
     pub parent: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct Statement<'a> {
     pub toks: Vec<Tok<'a>>,
     /// In the order of their `(`, so a parent comes before what is in it.
@@ -428,9 +428,6 @@ impl<'a> Statement<'a> {
 }
 
 #[cfg(test)]
-mod whole;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -528,5 +525,140 @@ mod tests {
             "SELECT sum (a) OVER (ORDER BY |) FROM a"
         );
         assert_eq!(statement("SELECT ) | ("), "SELECT | ()");
+    }
+
+    /// The statement at the caret for MySQL and for PostgreSQL.
+    #[test]
+    fn finds_the_statement_in_a_script() {
+        let both = |statement| [Some(statement); 2];
+        for (script, expected) in [
+            // A `;` where it ends nothing.
+            (
+                "select 1; SELECT ';', a| FROM b; UPDATE c SET d = 1",
+                both("SELECT ';' , | FROM b"),
+            ),
+            (
+                "SELECT `a;b`, \"c;d\" FROM `e;` f|; delete from g",
+                [Some("SELECT `a;b` , \"c;d\" FROM `e;` |"), Some("` |")],
+            ),
+            (
+                "SELECT 1; -- a; b\nselect 2 # c; 'd\n, |; e",
+                [Some("select 2 , |"), None],
+            ),
+            (
+                "select a; /* b; /* c; */ d; */ SELECT e|; /*/ f; */ select g",
+                [Some("* / SELECT |"), Some("SELECT |")],
+            ),
+            ("select a; SELECT e; /*/ f; */ select g|", both("select |")),
+            (
+                "SELECT $$ a; ' $$, b|; select c",
+                [None, Some("SELECT $$ a; ' $$ , |")],
+            ),
+            (
+                "select $c$ d; $$ e; $C$ f $c$ g|; SELECT $1",
+                [
+                    Some("$ C$ f $ c$ |"),
+                    Some("select $c$ d; $$ e; $C$ f $c$ |"),
+                ],
+            ),
+            (
+                "CREATE FUNCTION a() AS $x$\n  SELECT 1;\n\nEND;\n$x$ |; select b",
+                [
+                    Some("$ x$ |"),
+                    Some("CREATE FUNCTION a () AS $x$\n  SELECT 1;\n\nEND;\n$x$ |"),
+                ],
+            ),
+            (
+                "CREATE PROCEDURE a() BEGIN SELECT 1; IF b THEN update c| set d = 1; END IF; END",
+                both("IF b THEN update | set d = 1"),
+            ),
+            // Escaped quotes.
+            (
+                "SELECT 'a\\'; b', c|; select d",
+                [Some("SELECT 'a\\'; b' , |"), None],
+            ),
+            (
+                "SELECT a; select 'd''; e' f|; SELECT g",
+                both("select 'd''; e' |"),
+            ),
+            (
+                "SELECT \"g\"\"; h\\\"; i\" j|; k",
+                [Some("SELECT \"g\"\"; h\\\"; i\" |"), Some("i |")],
+            ),
+            (
+                "SELECT k `l``; m` n|; a",
+                [Some("SELECT k `l``; m` |"), Some("m ` |")],
+            ),
+            (
+                "SELECT E'a\\'; b' c|; select d",
+                [Some("SELECT E 'a\\'; b' |"), Some("SELECT E'a\\'; b' |")],
+            ),
+            (
+                "select E'd' -- e\n'\\'; f' g|",
+                [
+                    Some("select E 'd' '\\'; f' |"),
+                    Some("select E'd' '\\'; f' |"),
+                ],
+            ),
+            ("SELECT E'g' '\\'; h; i'; j|", [Some("|"), None]),
+            // Not closed.
+            ("SELECT a|; select 'b; c\n\nSELECT d", both("SELECT |")),
+            ("SELECT a; select 'b; c\n\nSELECT d; e|", [None; 2]),
+            ("SELECT a; select \"b; c\n\nSELECT d; e|", [None; 2]),
+            ("SELECT a; select `b; c\n\nSELECT d; e|", [None, Some("|")]),
+            ("SELECT a; select E'b\\'; c\n\nSELECT d; e|", [None; 2]),
+            ("SELECT a; select $b$ c; $$ d; e|", [Some("|"), None]),
+            ("SELECT a; select /* b; c\n\nSELECT d; e|", [None; 2]),
+            ("SELECT a; select /* b /* c */ ; d; e|", [Some("|"), None]),
+            // Without a `;`.
+            (
+                "SELECT a\n\nselect b FROM c|\n\n -- d\nUPDATE e",
+                both("select b FROM |"),
+            ),
+            (
+                "SELECT a\n\n -- d\nUPDATE e|\n\nUNION\n\nSELECT f (\n\nSELECT g\n\nselect",
+                both("UPDATE | UNION SELECT f (SELECT g)"),
+            ),
+            (
+                "select b\n\n/* c */ insert into d|\n \t\n(select e)\n\nselect\n\nselect",
+                both("insert into | (select e) select"),
+            ),
+            ("(select e)\n\nselect\n\nselect |", both("select |")),
+            // Other white space and signs.
+            (
+                "SELECT a\r\n\r\nSELECT b|\r\r--c\rselect d;\u{b}e",
+                [Some("SELECT | - - c select d"), Some("SELECT | select d")],
+            ),
+            ("a; (e; f); ((g), h|; i)); j", both("((g) , |)")),
+            ("SELECT 0x1F; 'é;' ü|", both("'é;' |")),
+        ] {
+            let found = [Dialect::MySql, Dialect::Postgres].map(|d| read_at(d, script));
+            let found = found.map(|f| f.map(|(_, statement)| statement));
+            assert_eq!(
+                found.each_ref().map(Option::as_deref),
+                expected,
+                "{script:?}"
+            );
+        }
+    }
+
+    /// Whether keywords are in lower case, for MySQL and for PostgreSQL.
+    #[test]
+    fn the_last_reserved_word_can_be_in_an_earlier_statement() {
+        for (script, expected) in [
+            ("SELECT 1; a b; c.select; |", [false; 2]),
+            ("select 1; c.SELECT; ; ;; d|", [true; 2]),
+            ("select 1; d FROM.e; f|", [false; 2]),
+            ("SELECT 1; 'from'; -- from\n e|; from", [false; 2]),
+            ("SELECT 1; `from`; e|", [false, true]),
+            ("SELECT 1; 1.from; g |", [false, true]),
+            ("SELECT 1; @from; x@from; from$; é from; é|", [true; 2]),
+        ] {
+            let caret = script.find('|').unwrap();
+            let text = script.replacen('|', "", 1);
+            let found = [Dialect::MySql, Dialect::Postgres]
+                .map(|dialect| read(dialect, &text, caret).unwrap().lowercase);
+            assert_eq!(found, expected, "{script:?}");
+        }
     }
 }
