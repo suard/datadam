@@ -11,5 +11,6 @@ pub mod row_graph;
 pub mod rows;
 pub mod run;
 pub mod schema_cache;
+pub mod stop;
 pub mod transaction;
 pub mod update;

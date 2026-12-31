@@ -3,8 +3,10 @@
 //! thread of its own while the app goes on.
 
 use std::path::{Path, PathBuf};
+use std::sync::Weak;
 
 use datadam_core::error::{DbError, ExportError};
+use datadam_core::usecase::stop::{STOPPED, Stop};
 
 use super::*;
 use crate::ui::format::thousands;
@@ -35,14 +37,29 @@ impl Export {
     }
 
     /// Writes piece by piece: the whole text never has to be in memory. When it
-    /// fails, a file that was there before is still what it was.
-    fn write(&self, files: &dyn ExportFiles, path: &Path) -> Result<(), ExportError> {
+    /// fails or is stopped, a file that was there before is still what it was.
+    fn write(&self, files: &dyn ExportFiles, path: &Path, stop: &Stop) -> Result<(), ExportError> {
+        let stopped = || ExportError(STOPPED.into());
         let mut file = files.create(path)?;
         export::export_to(&self.rs, &self.block, self.format, &self.options, |piece| {
+            if stop.is_stopped() {
+                return Err(stopped());
+            }
             file.write(piece)
         })?;
+        if !stop.finish() {
+            return Err(stopped());
+        }
         file.finish()
     }
+}
+
+/// An export that can still be stopped, and where its rows come from.
+pub(super) struct Stoppable {
+    tab: TabId,
+    conn: ConnId,
+    /// Gone when the export is done, or the user chose no file.
+    stop: Weak<Stop>,
 }
 
 /// A copy of all rows of a query, for which that runs again.
@@ -70,6 +87,7 @@ async fn save_export(
     export: Export,
     files: Arc<dyn ExportFiles>,
     file_name: String,
+    stop: Arc<Stop>,
 ) -> Result<Option<PathBuf>, String> {
     let format = export.format;
     let Some(file) = rfd::AsyncFileDialog::new()
@@ -82,7 +100,7 @@ async fn save_export(
     };
     let path = file.path().to_path_buf();
     let target = path.clone();
-    tokio::task::spawn_blocking(move || export.write(&*files, &target))
+    tokio::task::spawn_blocking(move || export.write(&*files, &target, &stop))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
@@ -90,12 +108,72 @@ async fn save_export(
 }
 
 impl App {
+    /// The way to stop an export of a tab that begins now.
+    fn new_stop(&mut self, tab: TabId) -> Arc<Stop> {
+        let stop = Arc::default();
+        self.stoppable.retain(|s| s.stop.strong_count() > 0);
+        if let Some(conn) = self.tab(tab).map(|t| t.conn) {
+            let stop = Arc::downgrade(&stop);
+            self.stoppable.push(Stoppable { tab, conn, stop });
+        }
+        stop
+    }
+
+    /// Stops the exports to a file of these tabs, and the copies for which a
+    /// query runs again. One that is finishing already goes on, and is told
+    /// as it is.
+    pub(super) fn stop_exports(&mut self, which: impl Fn(TabId, ConnId) -> bool) {
+        let mut stopped = Vec::new();
+        for (tab, stop) in &self.whole_exports {
+            let conn = self.tab(*tab).map(|t| t.conn);
+            if conn.is_some_and(|conn| which(*tab, conn)) && stop.stop() {
+                stopped.push(*tab);
+            }
+        }
+        // For the others there is only something to say if the user still
+        // chooses a file.
+        for s in self.stoppable.iter().filter(|s| which(s.tab, s.conn)) {
+            if let Some(stop) = s.stop.upgrade() {
+                stop.stop();
+            }
+        }
+        for tab in stopped {
+            let title = match self.whole_copies.contains_key(&tab) {
+                true => "Copy stopped",
+                false => "Export stopped",
+            };
+            let label = self.tab(tab).map_or(String::new(), |t| self.tab_label(t));
+            self.log(format!("[{label}] {title}: {STOPPED}"));
+            self.toast(ToastKind::Info, title, format!("{label}: {STOPPED}"));
+        }
+    }
+
+    /// Closes a connection, and what still reads from it.
+    pub(super) fn disconnect(&mut self, conn: ConnId) {
+        self.stop_exports(|_, c| c == conn);
+        self.send(Request::Disconnect(conn));
+    }
+
     pub(super) fn open_export_dialog(&mut self, tab: TabId) -> Task<Message> {
         self.open_export(tab);
         Task::none()
     }
 
     pub(super) fn export_message(&mut self, msg: ExportMessage) -> Task<Message> {
+        let copies_all = self
+            .export_dialog
+            .as_ref()
+            .filter(|d| matches!(msg, ExportMessage::Copy) && d.runs_again())
+            .map(|d| d.tab);
+        // Until there is an answer the dialog stays: saving is lighter.
+        if copies_all.is_some_and(|tab| self.ask_before_large_copy(tab, true)) {
+            return Task::none();
+        }
+        self.export_chosen(msg)
+    }
+
+    /// [`Self::export_message`], without a question.
+    pub(super) fn export_chosen(&mut self, msg: ExportMessage) -> Task<Message> {
         let Some(dialog) = &mut self.export_dialog else {
             return Task::none();
         };
@@ -136,9 +214,12 @@ impl App {
             }
             ExportAction::Save(file_name) => {
                 let export = Export::chosen(dialog, rs);
+                let tab = dialog.tab;
                 self.export_dialog = None;
+                let stop = self.new_stop(tab);
                 let files = self.exports.clone();
-                Task::perform(save_export(export, files, file_name), Message::ExportSaved)
+                let saved = save_export(export, files, file_name, stop);
+                Task::perform(saved, Message::ExportSaved)
             }
         }
     }
@@ -276,6 +357,7 @@ impl App {
             options,
             path: None,
             written: Arc::default(),
+            stop: self.new_stop(tab),
         };
         let Some(file_name) = file_name else {
             let from_before = self.rows_from_before(tab);
@@ -321,6 +403,7 @@ impl App {
             .and_then(|q| q.ran.as_ref())
             .is_some_and(|ran| ran.sql == job.sql && ran.database == job.database);
         let again = match self.can_ask_again(tab) {
+            _ if job.stop.is_stopped() => Err(STOPPED.into()),
             Err(NotAgain::Busy) => Err("The tab is busy.".to_string()),
             _ if !same => Err("The tab shows another result now.".into()),
             Ok(again) => Ok(again),
@@ -333,6 +416,7 @@ impl App {
                 return false;
             }
         };
+        self.whole_exports.insert(tab, job.stop.clone());
         // An SQL tab goes on in its session, a table needs one for this only.
         let keep_session = matches!(self.tab(tab).map(|t| &t.kind), Some(TabKind::Sql(_)));
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
@@ -357,8 +441,16 @@ impl App {
             q.running = false;
             q.doing = Doing::Run;
         }
-        self.load_again(tab);
         let copy = self.whole_copies.remove(&tab);
+        let stop = self.whole_exports.remove(&tab);
+        if stop.is_some_and(|stop| stop.is_stopped()) {
+            // That was said already. A load that waited would connect again.
+            if let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+                d.loads.again = None;
+            }
+            return Task::none();
+        }
+        self.load_again(tab);
         match result {
             Ok(Exported {
                 rows,
@@ -507,12 +599,14 @@ mod tests {
         // The first replaces a longer file, the last is written by threads.
         for rows in [0, 3, 120_000] {
             let export = export(rows);
-            export.write(&DiskExports, &path).unwrap();
+            export.write(&DiskExports, &path, &Stop::default()).unwrap();
             assert!(std::fs::read_to_string(&path).unwrap() == export.text());
         }
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(
-            export(3).write(&DiskExports, &path).is_err(),
+            export(3)
+                .write(&DiskExports, &path, &Stop::default())
+                .is_err(),
             "the folder is gone"
         );
     }
@@ -547,10 +641,111 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.csv");
         std::fs::write(&path, "old").unwrap();
-        let failed = export(120_000).write(&FullDisk, &path);
+        let failed = export(120_000).write(&FullDisk, &path, &Stop::default());
         assert_eq!(failed, Err(ExportError("the disk is full".into())));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The tab is closed while the piece with this number is written.
+    struct ClosedAt(usize, Arc<Stop>);
+
+    struct ClosedFile(Box<dyn ExportFile>, usize, Arc<Stop>);
+
+    impl ExportFiles for ClosedAt {
+        fn create(&self, path: &Path) -> Result<Box<dyn ExportFile>, ExportError> {
+            let file = DiskExports.create(path)?;
+            Ok(Box::new(ClosedFile(file, self.0, self.1.clone())))
+        }
+    }
+
+    impl ExportFile for ClosedFile {
+        fn write(&mut self, text: &str) -> Result<(), ExportError> {
+            self.1 = self.1.wrapping_sub(1);
+            if self.1 == 0 {
+                self.2.stop();
+            }
+            self.0.write(text)
+        }
+
+        fn finish(self: Box<Self>) -> Result<(), ExportError> {
+            self.0.finish()
+        }
+    }
+
+    #[test]
+    fn loaded_rows_do_not_replace_a_file_after_closing() {
+        let dir = std::env::temp_dir().join(format!("datadam-closed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.csv");
+        std::fs::write(&path, "old").unwrap();
+        let export = export(3_000);
+        // The last piece too: after that there is nothing left to stop.
+        for piece in 1.. {
+            let stop = Arc::<Stop>::default();
+            let saved = export.write(&ClosedAt(piece, stop.clone()), &path, &stop);
+            if !stop.is_stopped() {
+                assert!(piece > 3 && saved.is_ok(), "{piece}");
+                break;
+            }
+            assert_eq!(saved, Err(ExportError(STOPPED.into())), "{piece}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The file is chosen, and the tab or its connection closed meanwhile.
+    #[test]
+    fn a_file_chosen_too_late_is_not_written() {
+        let dir = std::env::temp_dir().join(format!("datadam-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.csv");
+        std::fs::write(&path, "old").unwrap();
+        for disconnect in [true, false] {
+            let mut app = App::new(datadam_core::testing::ports());
+            let cfg = ConnectionConfig::new(DriverKind::MySql);
+            let conn = cfg.id;
+            app.config.upsert(cfg);
+            let _ = app.update(Message::Do(Action::OpenSql {
+                conn,
+                database: None,
+                sql: String::new(),
+            }));
+            let tab = app.active_tab.unwrap();
+            let (loaded, whole) = (app.new_stop(tab), app.new_stop(tab));
+            app.toasts.clear();
+            let close = match disconnect {
+                true => Action::Disconnect(conn),
+                false => Action::CloseTab(tab),
+            };
+            let _ = app.update(Message::Do(close));
+            assert!(app.toasts.is_empty(), "nothing ran yet");
+
+            // Loaded rows, which need no server.
+            let saved = export(3).write(&DiskExports, &path, &loaded);
+            assert_eq!(saved, Err(ExportError(STOPPED.into())));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+            let job = ExportJob {
+                sql: String::new(),
+                database: None,
+                format: export::Format::Csv,
+                options: export(0).options,
+                path: Some(path.clone()),
+                written: Arc::default(),
+                stop: whole,
+            };
+            let _ = app.update(Message::ExportTo {
+                tab,
+                job: Some(Box::new(job)),
+            });
+            let told = app.toasts.last().unwrap();
+            assert_eq!(told.title, "Nothing was exported");
+            assert_eq!(told.body, STOPPED);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -289,6 +289,8 @@ DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql 
 DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test idle_session_app
 # What a second run must not do, in the app: also with the two PostgreSQL variables below.
 DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test run_again_app
+# That the server stops too when an export is stopped: with the same variables.
+DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test stop_export_app
 # One test needs a second server, and a first one with a socket path that is free on your computer
 # (`docker run … mysql:8.4 --socket=/tmp/dd-test-a.sock`): set DATADAM_TEST_OTHER_PORT for it too.
 

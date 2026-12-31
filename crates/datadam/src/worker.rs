@@ -20,6 +20,7 @@ use datadam_core::ports::{
 use datadam_core::usecase::export_all::{ExportJob, Exported, export_all};
 use datadam_core::usecase::row_graph::{Answer, Lookup, LookupError, Wanted};
 use datadam_core::usecase::run::check_table_select;
+use datadam_core::usecase::stop::STOPPED;
 use datadam_core::usecase::update;
 
 use iced::futures::future::join_all;
@@ -66,7 +67,7 @@ pub enum Request {
         database: String,
         table: String,
     },
-    /// Runs one query again and writes all its rows.
+    /// Runs one query again and writes all its rows, until its job is stopped.
     ExportAll {
         conn: ConnId,
         tab: TabId,
@@ -886,11 +887,24 @@ async fn handle(req: Request, env: Env) -> Response {
             not_on_new,
             keep_session,
         } => {
-            let result = async {
+            let export = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new.clone()).await?;
                 export_all(&*s, &*exports, &job).await
-            }
-            .await;
+            };
+            let result = match job.stop.unless_stopped(export).await {
+                Some(result) if !job.stop.is_stopped() => result,
+                // Its session is no use any more: closing it ends the query.
+                _ => {
+                    close_sessions(&sessions, |t, _| t == tab).await;
+                    return Response::Exported {
+                        tab,
+                        sql: job.sql,
+                        result: Err(DbError::Other(STOPPED.into())),
+                        lost_session: false,
+                        in_transaction: Some(false),
+                    };
+                }
+            };
             let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
             if !keep_session {
                 close_sessions(&sessions, |t, _| t == tab).await;
@@ -1837,6 +1851,7 @@ mod tests {
             },
             path: Some(path.into()),
             written: Arc::default(),
+            stop: Arc::default(),
         }
     }
 
@@ -1868,5 +1883,67 @@ mod tests {
         assert_eq!(result.unwrap().path.as_ref(), Some(&path));
         assert!(worker.sessions.lock().unwrap().open.is_empty());
         assert_eq!(exports.saved.lock().unwrap()[&path], "[]\n");
+    }
+
+    /// With the tab still there, as after a Disconnect, and for a table too.
+    #[tokio::test]
+    async fn a_stopped_export_ends_at_once_and_closes_its_session() {
+        for keep_session in [true, false] {
+            let db = Arc::new(FakeDatabase::default());
+            db.reading_hangs.store(true, Ordering::SeqCst);
+            let exports = Arc::new(MemoryExports::default());
+            let worker = Worker::new(
+                Arc::new(FakeConnector::to(db.clone())),
+                Arc::new(MemorySecrets::default()),
+                Arc::new(FakeReleases::default()),
+                Arc::new(FakeInstaller::default()),
+                exports.clone(),
+            );
+            let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+            connect(&worker, &cfg).await;
+            let job = json("t.json");
+            let stop = job.stop.clone();
+            let export = tokio::spawn(worker.run(Request::ExportAll {
+                conn: cfg.id,
+                tab: 1,
+                job,
+                not_on_new: None,
+                keep_session,
+            }));
+            while !executed(&db).iter().any(|sql| sql.starts_with("again")) {
+                tokio::task::yield_now().await;
+            }
+            assert!(stop.stop());
+            let answer = tokio::time::timeout(Duration::from_secs(1), export).await;
+            let (error, lost) = outcome(answer.expect("at once").unwrap());
+            assert_eq!(error, Some(DbError::Other(STOPPED.into())));
+            assert!(!lost, "nobody has to hear that a session was lost");
+            assert_eq!(executed(&db).last().unwrap(), "CLOSE");
+            assert!(worker.sessions.lock().unwrap().open.is_empty());
+            assert!(exports.saved.lock().unwrap().is_empty());
+        }
+    }
+
+    /// The tab was closed while it was on its way here.
+    #[tokio::test]
+    async fn an_export_that_was_stopped_already_does_not_begin() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        let mut job = json("t.json");
+        job.path = None;
+        job.stop.stop();
+        let request = Request::ExportAll {
+            conn: cfg.id,
+            tab: 1,
+            job,
+            not_on_new: None,
+            keep_session: true,
+        };
+        let (error, _) = outcome(worker.run(request).await);
+        assert_eq!(error, Some(DbError::Other(STOPPED.into())));
+        assert!(worker.sessions.lock().unwrap().open.is_empty());
+        assert!(executed(&db).is_empty(), "it did not even begin");
     }
 }

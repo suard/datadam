@@ -410,7 +410,7 @@ impl App {
         self.log(format!("Connection {name} saved"));
         self.toast(ToastKind::Success, "Connection saved", name);
         if disconnects {
-            self.send(Request::Disconnect(id));
+            self.disconnect(id);
         }
     }
 }

@@ -53,6 +53,8 @@ impl App {
             }
         } else if self.confirm_run.is_some() {
             self.confirm_run = None;
+        } else if self.large_copy.is_some() {
+            self.large_copy = None;
         } else if self.password_prompt.is_some() {
             return self.prompt_cancel();
         } else if self.export_dialog.is_some() {

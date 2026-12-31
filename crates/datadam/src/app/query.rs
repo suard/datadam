@@ -943,6 +943,7 @@ mod tests {
                 },
                 path: Some("t.csv".into()),
                 written: Arc::default(),
+                stop: Arc::default(),
             };
             let job = Some(Box::new(job));
             let _ = app.update(Message::ExportTo { tab, job });
@@ -1032,6 +1033,7 @@ mod tests {
             options,
             path: Some("t.csv".into()),
             written: Arc::default(),
+            stop: Arc::default(),
         };
         let to = |job: &ExportJob| Message::ExportTo {
             tab,

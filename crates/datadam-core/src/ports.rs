@@ -191,7 +191,9 @@ pub trait Session: Send + Sync {
     /// user's next statement sees nothing of this question.
     async fn current_database(&self) -> Result<Option<String>, DbError>;
 
-    /// Rolls back what is still open and closes the connection.
+    /// Rolls back what is still open and closes the connection. A query that
+    /// nobody waits for any more, because its call was dropped, ends on the
+    /// server too, and does not go on to its last row.
     async fn close(&self) -> Result<(), DbError>;
 }
 
