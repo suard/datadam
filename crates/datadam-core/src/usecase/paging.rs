@@ -52,14 +52,17 @@ impl Ran {
     }
 
     /// The rows of a table, from a `select` that a driver made: it ends with
-    /// the `limit`. Asking again is for all rows, so without it.
-    pub fn of_table(server: DriverKind, select: &str, limit: usize) -> Option<Self> {
-        let all = select.strip_suffix(&format!("LIMIT {limit}"))?;
-        let all = all.strip_suffix([' ', '\n'])?;
-        Some(Self {
-            limit: Some(limit),
-            ..Self::new(server, all, None)
-        })
+    /// the `limit`. Asking again is for all rows, so without it. When that is
+    /// not how it ends, it can't be asked again.
+    pub fn of_table(server: DriverKind, select: &str, limit: usize) -> Self {
+        let all = select
+            .strip_suffix(&format!("LIMIT {limit}"))
+            // After a comment the limit is on the next line.
+            .and_then(|all| all.strip_suffix([' ', '\n']));
+        let mut ran = Self::new(server, all.unwrap_or(select), None);
+        ran.again &= all.is_some();
+        ran.limit = Some(limit);
+        ran
     }
 
     /// Whether asking it again would do nothing else than give rows.
@@ -192,14 +195,44 @@ mod tests {
     #[test]
     fn a_table_is_asked_again_without_its_limit() {
         let table = |select| Ran::of_table(DriverKind::MySql, select, 2);
-        let ran = table("SELECT * FROM t WHERE a = 1 ORDER BY b LIMIT 2").unwrap();
+        let ran = table("SELECT * FROM t WHERE a = 1 ORDER BY b LIMIT 2");
         assert_eq!(ran.sql, "SELECT * FROM t WHERE a = 1 ORDER BY b");
         assert!(ran.has_unread(&[set(&["1", "2"], false)]));
         assert!(!ran.has_unread(&[set(&["1"], false)]), "that is all");
         assert!(ran.more().is_none(), "scrolling keeps to the limit");
-        let writes = table("SELECT * FROM t WHERE schrijf(a) LIMIT 2").unwrap();
+        let writes = table("SELECT * FROM t WHERE schrijf(a) LIMIT 2");
         assert!(!writes.has_unread(&[set(&["1", "2"], false)]));
-        assert!(table("SELECT * FROM t LIMIT 3").is_none());
+    }
+
+    /// After a comment the limit is on the next line.
+    #[test]
+    fn the_limit_of_a_table_can_be_on_its_own_line() {
+        for server in DriverKind::ALL {
+            let of = |filter: &str, order_by: &str| {
+                let select = server.dialect().select_table("s", "t", filter, order_by, 2);
+                Ran::of_table(server, &select, 2)
+            };
+            let full = [set(&["1", "2"], false)];
+            for (filter, order_by, end) in [
+                ("a = 1", "", "WHERE a = 1"),
+                ("a = 1 -- deel", "", "WHERE a = 1 -- deel"),
+                ("", "b -- LIMIT 2", "ORDER BY b -- LIMIT 2"),
+            ] {
+                let ran = of(filter, order_by);
+                assert!(ran.sql.ends_with(end), "{}", ran.sql);
+                assert!(ran.has_unread(&full), "{}", ran.sql);
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_query_that_is_not_recognised_can_have_more_rows() {
+        for select in ["SELECT * FROM t LIMIT 3", "SELECT * FROM t"] {
+            let ran = Ran::of_table(DriverKind::MySql, select, 2);
+            let full = set(&["1", "2"], false);
+            assert!(ran.lacks_rows(&full) && !ran.lacks_rows(&set(&["1"], false)));
+            assert!(!ran.can_repeat() && !ran.has_unread(&[full]), "{select}");
+        }
     }
 
     #[test]
