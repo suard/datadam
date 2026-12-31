@@ -20,7 +20,7 @@ use crate::ui::anim::{self, Motion};
 use crate::ui::below::with_words_below;
 use crate::ui::caret_popup::{Popup, caret_popup};
 use crate::ui::clause_input::{clause_id, clause_input};
-use crate::ui::driver_icon::driver_icon;
+use crate::ui::driver_icon::driver_icon_on_primary;
 use crate::ui::fill::filling;
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::long_pick_list::long_pick_list;
@@ -50,7 +50,7 @@ pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
         content = content.push(
             row(DriverKind::ALL.into_iter().map(|kind| {
                 let label = text(format!("New {} connection", kind.label()));
-                let label = row![driver_icon(kind), label].spacing(8);
+                let label = row![driver_icon_on_primary(kind), label].spacing(8);
                 button(label.align_y(Alignment::Center))
                     .style(style::primary)
                     .on_press(Message::Do(Action::NewConnection(kind)))

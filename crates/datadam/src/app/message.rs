@@ -78,6 +78,15 @@ pub enum Message {
         key: key::Named,
         shift: bool,
     },
+    /// The same in the navigator, once it is known whether the filter has the focus.
+    NavigatorKey {
+        key: key::Named,
+        in_filter: bool,
+    },
+    /// The text in the filter of the navigator.
+    NavigatorFilter(String),
+    /// Ctrl+F: to the filter, when the navigator has the keyboard.
+    FocusNavigatorFilter,
     /// A click somewhere in a pane.
     PaneClicked(ActivePane),
     /// Redraws while something moves; carries the frame time.
@@ -142,6 +151,13 @@ pub enum Message {
     PaneResized(pane_grid::ResizeEvent),
     Toggle(Node),
     Select(Node),
+    /// The view of the navigator is at another place or has another size.
+    NavigatorView(NavView),
+    /// The user scrolled the navigator to here.
+    NavigatorScrolled(f32),
+    /// The view of the navigator is where it stays after a key or after a list
+    /// changed. The number is that of [`App::nav_settled`].
+    NavigatorSettled(u64),
     Editor(TabId, text_editor::Action),
     /// Undo (or redo) the last edit in a tab's SQL editor.
     UndoEdit {
@@ -183,7 +199,6 @@ pub enum Message {
     StructureView(TabId, StructureView),
     SplitResized(TabId, pane_grid::ResizeEvent),
     GridScrolled(TabId, scrollable::Viewport),
-    NavigatorScrolled(scrollable::Viewport),
     /// How far the log is from its end.
     LogScrolled(f32),
     /// The view of the columns of a table starts at this height now.

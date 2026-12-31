@@ -765,8 +765,9 @@ fn an_arrow_reaches_the_last_table() {
     assert!(window.visible("a").is_some() && window.visible("t0").is_some());
 }
 
+/// It is cut after three lines: its tooltip has the rest.
 #[test]
-fn an_error_above_the_tables_is_shown_in_full() {
+fn an_error_above_the_tables_does_not_cover_them() {
     let error = "Access denied for user 'reader'@'%' to database 'a', \
                  ask_the_owner_of_this_database_with_a_very_long_name_for_it to give you rights";
     let (mut window, conn) = databases(vec!["b".into(), "a".into(), "c".into()]);
@@ -774,10 +775,11 @@ fn an_error_above_the_tables_is_shown_in_full() {
     open(&mut window, conn, "a", Ok(10_000));
     let (above, text, below) = (
         at(&mut window, "b"),
-        at(&mut window, error),
+        window.visible_start("Access denied").expect("the error"),
         at(&mut window, "a"),
     );
-    assert!(text.height > 3.0 * 15.0, "on some lines: {text:?}");
+    let lines = text.height / 15.0;
+    assert!((2.5..3.5).contains(&lines), "on three lines: {text:?}");
     // Not over the lines around it, and with no gap.
     let before = text.y - (above.y + above.height);
     let after = below.y - (text.y + text.height);
@@ -828,21 +830,25 @@ fn two_clicks_on_different_tables_open_none() {
     assert_eq!(window.app.tabs.len(), tabs + 1, "on the same one it does");
 }
 
-/// The scrollable remembers where it was while there are fewer lines.
+/// The scrollable remembers where it was while there are fewer lines. The
+/// database that opens stays where it is, with its tables below it.
 #[test]
 fn tables_that_come_back_are_drawn_at_once() {
     let (mut window, conn) = databases(vec!["a".into()]);
     open(&mut window, conn, "a", Ok(10_000));
     scroll_to(&mut window, navigator_id(), 0.0, 5_000.0 * ROW_HEIGHT);
     let node = || Message::Toggle(Node::Db(conn, "a".into()));
-    let before = at(&mut window, "t5005");
+    assert!(window.visible("t5005").is_some());
     wait_for(window.update(node()));
     assert!(window.visible("a").is_some());
     for _ in 0..2 {
         frame(&mut window);
     }
+    let before = at(&mut window, "a");
     wait_for(window.update(node()));
-    assert_eq!(at(&mut window, "t5005"), before);
+    assert_eq!(at(&mut window, "a"), before);
+    assert!(window.visible("t0").is_some());
+    assert!(tables_in_view(&mut window) > 10);
 }
 
 /// The tables in view: "t" and a number.

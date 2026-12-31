@@ -51,11 +51,15 @@ pub struct ConnState {
     /// Made with the names, and not for every frame. Empty without names.
     pub(super) choices: Vec<DbChoice>,
     pub tables: HashMap<String, Load<Vec<TableInfo>>>,
+    /// Which of the tables of each loaded database the filter of the navigator
+    /// keeps, by their place in the list. Empty without a filter.
+    pub(super) kept: HashMap<String, Vec<usize>>,
     /// When `status` last changed (drives the "ping" on the status dot).
     pub since: Option<Instant>,
-    /// When the database list arrived, and each table list (fade-in).
-    pub databases_loaded: Option<Instant>,
-    pub tables_loaded: HashMap<String, Instant>,
+    /// When loading the databases failed, and the tables of each: such an
+    /// error shakes.
+    pub databases_failed: Option<Instant>,
+    pub tables_failed: HashMap<String, Instant>,
     /// Foreign keys per database, loaded when a result needs them.
     pub fks: FkCache,
     /// The names of tables and columns, for the suggestions in SQL editors.
@@ -130,6 +134,15 @@ pub struct GridScroll {
     pub y: f32,
     pub height: f32,
     pub width: f32,
+}
+
+/// What the navigator last said about its place in the tree. The view can be
+/// further by now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NavView {
+    pub top: f32,
+    /// Zero until it is known.
+    pub size: iced::Size,
 }
 
 /// What a run is for. All but the first two keep the rows on the screen.

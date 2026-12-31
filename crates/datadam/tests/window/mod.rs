@@ -3,7 +3,11 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
+use std::cell::RefCell;
+use std::time::Instant;
+
 use datadam::app::{App, Message};
+use datadam::ui::icon::Icon;
 use datadam::worker::{Response, Start, Worker};
 use datadam_core::domain::Script;
 use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind, ResultSet, ServerError};
@@ -18,7 +22,7 @@ use iced::{Event, Point, Rectangle, Size, Task, mouse, window};
 use iced_test::core::clipboard;
 use iced_test::futures::futures::StreamExt;
 use iced_test::futures::futures::executor::block_on;
-use iced_test::runtime::user_interface::{Cache, UserInterface};
+use iced_test::runtime::user_interface::{Cache, State, UserInterface};
 use iced_test::runtime::{Action, clipboard as clipboard_task, task};
 use iced_test::selector::{Candidate, Selector};
 use std::sync::Arc;
@@ -182,6 +186,13 @@ pub struct Window {
     /// the last operation, such as moving the focus. Everything else here lays
     /// out the window again; the real one waits with that for the next message.
     pub focus_in_view: Option<f32>,
+    /// The time of the last frame.
+    pub now: Instant,
+    /// When the widgets want the next frame, after the last event.
+    pub next_frame: window::RedrawRequest,
+    /// Messages, such as an answer of the worker, that the app hears just before
+    /// those of the next event. That event still sees the window without them.
+    pub queued: Vec<Message>,
     /// What Ctrl+V pastes.
     pub clipboard: Option<String>,
 }
@@ -212,6 +223,9 @@ impl Window {
             tasks: Vec::new(),
             focus_in_view: None,
             clipboard: None,
+            now: Instant::now(),
+            next_frame: window::RedrawRequest::Wait,
+            queued: Vec::new(),
         };
         // The app knows the size of its window from the first frame on.
         window.move_to(Point::ORIGIN);
@@ -226,9 +240,9 @@ impl Window {
                 std::mem::take(&mut self.cache),
                 &mut self.renderer,
             );
-            let mut messages = Vec::new();
+            let mut messages = std::mem::take(&mut self.queued);
             let mut clipboard = Clipboard(self.clipboard.take());
-            let _ = ui.update(
+            let (state, _) = ui.update(
                 &[event],
                 self.cursor,
                 &mut self.renderer,
@@ -236,6 +250,10 @@ impl Window {
                 &mut messages,
             );
             self.clipboard = clipboard.0;
+            self.next_frame = match state {
+                State::Updated { redraw_request, .. } => redraw_request,
+                State::Outdated => window::RedrawRequest::NextFrame,
+            };
             self.cache = ui.into_cache();
             for message in messages {
                 self.sent.push(message.clone());
@@ -338,9 +356,12 @@ impl Window {
     }
 
     pub fn bounds(&self, label: &str) -> Option<Rectangle> {
-        let settings = datadam::ui::style::settings();
-        let mut ui = iced_test::Simulator::with_size(settings, self.size, self.app.view());
-        ui.find(label).ok().map(|found| found.bounds())
+        let mut find = Selector::find(label);
+        self.look(&mut black_box(&mut find));
+        match find.finish() {
+            Outcome::Some(found) => found.map(|found| found.bounds()),
+            _ => None,
+        }
     }
 
     pub fn shows(&self, label: &str) -> bool {
@@ -429,7 +450,7 @@ impl Window {
         }
     }
 
-    /// All texts on the screen.
+    /// All texts on the screen, with an icon as its name: `[Postgres]`.
     pub fn texts(&self) -> Vec<String> {
         #[derive(Default)]
         struct Texts(Vec<String>);
@@ -438,15 +459,30 @@ impl Window {
                 operate(self);
             }
 
+            fn container(&mut self, id: Option<&Id>, _bounds: Rectangle) {
+                let icon = Icon::ALL.into_iter().find(|i| id == Some(&i.id()));
+                self.0.extend(icon.map(|i| format!("[{i:?}]")));
+            }
+
             fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, text: &str) {
                 self.0.push(text.into());
             }
         }
-        let renderer = &mut headless();
-        let mut ui = UserInterface::build(self.app.view(), self.size, Cache::default(), renderer);
         let mut texts = Texts::default();
-        ui.operate(renderer, &mut texts);
+        self.look(&mut texts);
         texts.0
+    }
+
+    /// Runs an operation that only reads, on the window as if it just opened.
+    fn look(&self, operation: &mut dyn Operation) {
+        // One for each test: the first icon in a renderer makes it read all
+        // fonts of the computer, which is slow.
+        thread_local!(static RENDERER: RefCell<iced::Renderer> = RefCell::new(headless()));
+        RENDERER.with_borrow_mut(|renderer| {
+            let view = self.app.view();
+            let mut ui = UserInterface::build(view, self.size, Cache::default(), renderer);
+            ui.operate(renderer, operation);
+        });
     }
 
     pub fn click_at(&mut self, position: Point) {
@@ -465,7 +501,12 @@ impl Window {
 
     /// The next frame. Widgets also see the mouse then, without it moving.
     pub fn redraw(&mut self) {
-        let now = std::time::Instant::now();
+        self.redraw_at(Instant::now());
+    }
+
+    /// The frame at `now`.
+    pub fn redraw_at(&mut self, now: Instant) {
+        self.now = now;
         self.send(vec![Event::Window(window::Event::RedrawRequested(now))]);
     }
 
@@ -489,31 +530,27 @@ impl Window {
     /// The window as it looks now, with `scale` pixels to a point. What only
     /// looks at the mouse while it is drawn does not see it.
     pub fn pixels(&mut self, theme: &iced::Theme, scale: f32) -> Pixels {
-        self.pixels_at(theme, scale, std::time::Instant::now())
+        self.pixels_at(theme, scale, Instant::now())
     }
 
     /// The window as it looks in the frame at `now`.
-    pub fn pixels_at(
-        &mut self,
-        theme: &iced::Theme,
-        scale: f32,
-        now: std::time::Instant,
-    ) -> Pixels {
+    pub fn pixels_at(&mut self, theme: &iced::Theme, scale: f32, now: Instant) -> Pixels {
         self.draw(theme, scale, now, mouse::Cursor::Unavailable)
     }
 
     /// The same as `pixels`, with the mouse where it is.
     pub fn pixels_with_mouse(&mut self, theme: &iced::Theme) -> Pixels {
-        self.draw(theme, 1.0, std::time::Instant::now(), self.cursor)
+        self.draw(theme, 1.0, Instant::now(), self.cursor)
     }
 
     fn draw(
         &mut self,
         theme: &iced::Theme,
         scale: f32,
-        now: std::time::Instant,
+        now: Instant,
         cursor: mouse::Cursor,
     ) -> Pixels {
+        self.now = now;
         let mut ui = UserInterface::build(
             self.app.view(),
             self.size,

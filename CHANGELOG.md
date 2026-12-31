@@ -4,6 +4,21 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.10.0
+
+The Database Navigator is calmer, shows more of the tree in less width, and finds a table for you.
+
+- Filter tables: a field above the tree that keeps the tables and views with that text in their name. It only looks in what is loaded, and asks the server for nothing. Ctrl+F, or Cmd+F on a Mac, goes to it from the navigator. Down goes to the first match, and Esc clears it. (by Tim Fennis)
+- While you scroll through a database, its row and that of its connection stay at the top. (by Tim Fennis)
+- An icon of our own for each type of database, also in the tabs, menus and dialogs: a dolphin for MySQL, a seal for MariaDB and an elephant for PostgreSQL. Databases, tables and views have icons in the same style. (by Tim Fennis)
+- The status of a connection is a dot on its icon: green is connected, amber is connecting and red is failed. Without a connection the icon is dimmed. The tooltip of the icon says it in words. (by Tim Fennis)
+- The version of the server is at the right of its connection, and the number of tables and views at the right of each database that is loaded. (by Tim Fennis)
+- Lists fold open and closed smoothly, every time, and not only the first time. With animations off everything is there at once. (by Tim Fennis)
+- Lines show which connection and database a row belongs to, and a row lights up under the mouse. (by Tim Fennis)
+- The scrollbar of the navigator is thin, takes no room, and shows when the mouse is over the tree or the tree scrolls. (by Tim Fennis)
+
+Thanks to Tim Fennis for all of this.
+
 ## 0.9.0
 
 - Export has a new layout: the formats are in a list, and nothing jumps when you choose another one. It only asks which rows when you selected some. (by Tim Fennis)

@@ -304,6 +304,8 @@ pub struct FakeDatabase {
     /// What `table_structure` answers, for every table.
     pub structure: Arc<Mutex<TableStructure>>,
     pub executed: Arc<Mutex<Vec<String>>>,
+    /// The lists it was asked for so far: "databases", or "tables of" one.
+    pub listed: Arc<Mutex<Vec<String>>>,
     /// Sessions opened so far.
     pub sessions: Arc<Mutex<usize>>,
     /// When set, the next statement a session executes fails with it.
@@ -381,6 +383,7 @@ impl FakeDatabase {
                 ddl: String::new(),
             })),
             executed: Arc::default(),
+            listed: Arc::default(),
             sessions: Arc::default(),
             session_error: Arc::default(),
             edit_error: Arc::default(),
@@ -425,11 +428,14 @@ impl Database for FakeDatabase {
 
     async fn list_databases(&self) -> Result<Vec<String>, DbError> {
         self.panic_if();
+        self.listed.lock().unwrap().push("databases".into());
         Ok(Vec::new())
     }
 
-    async fn list_tables(&self, _database: &str) -> Result<Vec<TableInfo>, DbError> {
+    async fn list_tables(&self, database: &str) -> Result<Vec<TableInfo>, DbError> {
         self.panic_if();
+        let what = format!("tables of {database}");
+        self.listed.lock().unwrap().push(what);
         let schema = self.schema.lock().unwrap();
         let tables = schema.tables.iter().map(|t| TableInfo {
             name: t.name.clone(),

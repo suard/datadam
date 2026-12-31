@@ -42,6 +42,9 @@ pub(super) fn shortcut(
         keyboard::Key::Character("c") if modifiers.command() && free => {
             return Some(Message::CopySelection);
         }
+        keyboard::Key::Character("f") if modifiers.command() && free => {
+            return Some(Message::FocusNavigatorFilter);
+        }
         keyboard::Key::Character("c" | "x") if modifiers.command() && !free => {
             return Some(Message::CopiedInField);
         }
@@ -224,9 +227,75 @@ impl App {
             },
             _ if self.active_pane() == ActivePane::Grid => self.grid_key(key, shift),
             _ if self.active_pane() == ActivePane::Drawing => self.drawing_key(key),
-            _ if self.active_pane() == ActivePane::Navigator => self.navigator_key(key),
+            _ if self.active_pane() == ActivePane::Navigator => {
+                iced::advanced::widget::operate(ui::focus::which_focused(vec![
+                    ui::navigator::filter_id(),
+                ]))
+                .map(move |field| Message::NavigatorKey {
+                    key,
+                    in_filter: field.is_some(),
+                })
+            }
             _ => Task::none(),
         }
+    }
+
+    pub(super) fn on_navigator_key(&mut self, key: key::Named, in_filter: bool) -> Task<Message> {
+        match key {
+            _ if !in_filter => self.navigator_key(key),
+            key::Named::ArrowDown => self.leave_filter_down(),
+            _ => Task::none(),
+        }
+    }
+
+    /// An arrow or Enter in the navigator.
+    pub(super) fn navigator_key(&mut self, key: key::Named) -> Task<Message> {
+        let tree = self.tree_after_folds(f32::INFINITY);
+        let at = tree.rows.iter().position(|r| r.is(self.selected.as_ref()));
+        let Some((at, node)) = at.zip(self.selected.clone()) else {
+            // Nothing (visible) selected: any key starts at the top.
+            let first = tree.rows.iter().find_map(TreeRow::node);
+            if let Some(first) = first.map(NodeRef::to_node) {
+                self.select(first);
+                self.reveal_selected();
+            }
+            return Task::none();
+        };
+        // The items around it: lines that only say something are passed.
+        let node_of = |row: &TreeRow<'_>| row.node().map(NodeRef::to_node);
+        let before = tree.rows[..at].iter().rev().find_map(node_of);
+        let after = tree.rows[at + 1..].iter().find_map(node_of);
+        let parent = parent_of(&node);
+        let expandable = !matches!(node, Node::Table(..));
+        let open = self.is_open(&node);
+        match key {
+            key::Named::ArrowUp => self.select(before.unwrap_or(node)),
+            key::Named::ArrowDown => self.select(after.unwrap_or(node)),
+            key::Named::ArrowRight if expandable && !open => self.toggle(node),
+            key::Named::ArrowRight => {
+                // Into the first child, if it is shown.
+                if let Some(next) = after.filter(|n| parent_of(n).as_ref() == Some(&node)) {
+                    self.select(next);
+                }
+            }
+            key::Named::ArrowLeft if expandable && open => self.toggle(node),
+            key::Named::ArrowLeft => {
+                if let Some(p) = parent {
+                    self.select(p);
+                }
+            }
+            key::Named::Enter => match node {
+                Node::Table(conn, database, table) => self.handle_action(Action::OpenData {
+                    conn,
+                    database,
+                    table,
+                }),
+                other => self.toggle(other),
+            },
+            _ => {}
+        }
+        self.reveal_selected();
+        Task::none()
     }
 
     /// An arrow in the grid: moves the selected cell (Shift: only the focus
@@ -348,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_by_a_text_field_is_noticed() {
+    fn shortcuts_with_a_letter_know_whether_a_field_used_it() {
         let press = |c: &str, status| {
             let key = keyboard::Key::Character(c.into());
             let event = keyboard::Event::KeyPressed {
@@ -367,6 +436,11 @@ mod tests {
             assert!(matches!(press(c, used), Some(Message::CopiedInField)));
         }
         assert!(matches!(press("c", free), Some(Message::CopySelection)));
+        assert!(matches!(
+            press("f", free),
+            Some(Message::FocusNavigatorFilter)
+        ));
+        assert!(press("f", used).is_none());
         assert!(press("x", free).is_none() && press("v", used).is_none());
     }
     #[test]

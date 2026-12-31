@@ -501,6 +501,13 @@ fn many_names(budget: &mut Budget) {
         };
         let arrows = fifteen(|| send(window, key.clone()));
         budget.all(&format!("{name}: an arrow"), &arrows);
+        let mut texts = ["1", "12", "123", "12", "", "nothing"].into_iter().cycle();
+        let typed = fifteen(|| {
+            let text = texts.next().unwrap().into();
+            send(window, Message::NavigatorFilter(text))
+        });
+        budget.all(&format!("{name}: a letter in the filter"), &typed);
+        send(window, Message::NavigatorFilter(String::new()));
     };
 
     let mut last = None;
