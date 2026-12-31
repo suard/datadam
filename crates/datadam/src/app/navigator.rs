@@ -47,14 +47,13 @@ pub enum Said<'a> {
     NoTables,
 }
 
-/// Where the navigator is scrolled to, and how much of it there is.
+/// Where the navigator is scrolled to, and the size of its view.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NavigatorScroll {
+    /// Can be past the end, which counts as the end.
     pub y: f32,
     pub height: f32,
     pub width: f32,
-    /// That of all lines.
-    content: f32,
 }
 
 impl Run<'_> {
@@ -328,20 +327,19 @@ impl App {
     }
 
     pub(super) fn navigator_scrolled(&mut self, viewport: scrollable::Viewport) -> Task<Message> {
-        let before = self.navigator_scroll;
         let view = viewport.bounds();
-        let content = viewport.content_bounds().height;
+        let end = viewport.content_bounds().height - view.height;
         let mut y = viewport.absolute_offset().y;
-        // With fewer lines it is at the end. It goes back to where it was when
-        // they return, which the scrollable does not tell until the next frame.
-        if content < before.content && y < before.y {
-            y = before.y;
+        // With fewer lines iced draws the end, and goes back to where it was when
+        // they return. It says so only a frame later. Anywhere else than at the
+        // end it is where it says.
+        if (end - y).abs() < 1.0 {
+            y = y.max(self.navigator_scroll.y);
         }
         self.navigator_scroll = NavigatorScroll {
             y,
             height: view.height,
             width: view.width,
-            content,
         };
         Task::none()
     }

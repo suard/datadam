@@ -563,6 +563,76 @@ fn tables_that_come_back_are_drawn_at_once() {
     assert_eq!(at(&mut window, "t5005"), before);
 }
 
+/// The tables in view: "t" and a number.
+fn tables_in_view(window: &mut Window) -> usize {
+    let found = window.select(|c| match c {
+        iced_test::selector::Candidate::Text {
+            content,
+            visible_bounds,
+            ..
+        } if content.starts_with('t') && content[1..].parse::<u32>().is_ok() => visible_bounds,
+        _ => None,
+    });
+    found.iter().filter(|b| b.height > 12.0).count()
+}
+
+/// Without connections the scrollable goes, and with it where it was.
+#[test]
+fn the_tables_of_another_connection_start_at_the_top() {
+    let (mut window, conn) = databases(vec!["a".into()]);
+    open(&mut window, conn, "a", Ok(10_000));
+    scroll_to(&mut window, navigator_id(), 0.0, 3_000.0 * ROW_HEIGHT);
+    assert!(tables_in_view(&mut window) > 10);
+    window.app.config.remove(conn);
+    window.app.conns.clear();
+    window.app.expanded.clear();
+    frame(&mut window);
+
+    let mut c = ConnectionConfig::new(DriverKind::MySql);
+    c.password = "secret".into();
+    let other = c.id;
+    window.app.config.upsert(c);
+    let info = ServerInfo {
+        version: "8.4".into(),
+        flavor: DriverKind::MySql,
+    };
+    let _ = window.app.update(Message::Toggle(Node::Conn(other)));
+    let connected = Response::Connected(other, Ok(info));
+    let _ = window.app.update(Message::Worker(connected));
+    let names = Response::Databases(other, Ok(vec!["a".into()]));
+    let _ = window.app.update(Message::Worker(names));
+    open(&mut window, other, "a", Ok(5_000));
+    assert!(window.visible("t0").is_some());
+    assert!(tables_in_view(&mut window) > 10);
+}
+
+/// One table less, and the wheel before the next frame.
+#[test]
+fn scrolling_right_after_a_table_went_shows_tables() {
+    for up in [2_400.0, 24.0, -2_400.0, 1.0e6, -1.0e6] {
+        for count in [9_999, 3_010, 100] {
+            let (mut window, conn) = databases(vec!["a".into()]);
+            open(&mut window, conn, "a", Ok(10_000));
+            let over = at(&mut window, "t3").center();
+            scroll_to(&mut window, navigator_id(), 0.0, 3_000.0 * ROW_HEIGHT);
+            window.move_to(over);
+            let tables = (0..count).map(|i| table(format!("t{i}"))).collect();
+            let answer = Response::Tables(conn, "a".into(), Ok(tables));
+            let _ = window.app.update(Message::Worker(answer));
+            wheel(&mut window, 0.0, -up);
+            let seen = tables_in_view(&mut window);
+            assert!(seen > 10, "{count} tables, {up} up: {seen}");
+            // And with more again.
+            let tables = (0..10_000).map(|i| table(format!("t{i}"))).collect();
+            let answer = Response::Tables(conn, "a".into(), Ok(tables));
+            let _ = window.app.update(Message::Worker(answer));
+            frame(&mut window);
+            let seen = tables_in_view(&mut window);
+            assert!(seen > 10, "{count} tables, {up} up, and back: {seen}");
+        }
+    }
+}
+
 // --- The log ----------------------------------------------------------------
 
 fn fails(window: &mut Window, tab: u64, message: &str) {

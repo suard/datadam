@@ -191,6 +191,10 @@ impl App {
         self.disconnect(id);
         self.change_password(id, None);
         self.config.remove(id);
+        if self.config.connections.is_empty() {
+            // The list goes, and a new one starts at the top.
+            self.navigator_scroll = NavigatorScroll::default();
+        }
         self.conns.remove(&id);
         self.lost_passwords.remove(&id);
         // To free a large text takes long.
