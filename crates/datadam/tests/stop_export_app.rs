@@ -311,8 +311,9 @@ async fn a_compressed_file_is_never_half() {
         }
         desk.until("exported", |d| !d.busy(tab)).await;
         let mut text = String::new();
-        let file = std::fs::File::open(&path).unwrap();
-        GzDecoder::new(file).read_to_string(&mut text).unwrap();
+        let packed = std::fs::read(&path).unwrap();
+        let mut unpack = GzDecoder::new(&packed[..]);
+        unpack.read_to_string(&mut text).unwrap();
         assert_eq!(text, "id\n1\n2\n", "{quits}");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
