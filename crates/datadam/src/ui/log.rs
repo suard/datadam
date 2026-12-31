@@ -120,8 +120,16 @@ fn lines_in_view(app: &App, size: Size) -> Element<'_, Message> {
 fn rows(line: &str, width: f32) -> Vec<&str> {
     let room = width / TEXT;
     WIDTHS.with_borrow_mut(|widths| {
-        let lines = line.split('\n');
-        lines.flat_map(|line| rows_of(line, room, widths)).collect()
+        let mut rows = Vec::new();
+        let mut rest = line;
+        while let Some(end) = rest.find(['\n', '\r']) {
+            rows.extend(rows_of(&rest[..end], room, widths));
+            // As iced: two different ones are one end of a line.
+            let both = rest[end..].starts_with("\r\n") || rest[end..].starts_with("\n\r");
+            rest = &rest[end + 1 + usize::from(both)..];
+        }
+        rows.extend(rows_of(rest, room, widths));
+        rows
     })
 }
 
@@ -193,6 +201,11 @@ mod tests {
             ["a ", "0123456789", "abc d"]
         );
         assert_eq!(rows("a\nb\n\nc", ten), ["a", "b", "", "c"]);
+        // As iced does: each of these is one end of a line.
+        assert_eq!(
+            rows("a\rb\r\nc\n\rd\r\re", ten),
+            ["a", "b", "c", "d", "", "e"]
+        );
         assert_eq!(rows("éééééééééééé é", ten), ["éééééééééé", "éé é"]);
         assert_eq!(rows("abc", 0.0), ["a", "b", "c"]);
     }

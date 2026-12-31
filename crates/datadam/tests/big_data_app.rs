@@ -758,3 +758,33 @@ fn the_log_can_be_read_from_its_start() {
     let gap = line.y - (log.y + log.height);
     assert!((0.0..10.0).contains(&gap), "{gap}");
 }
+
+/// Scrolled up, in a window that gets wider and narrower: the lines take fewer
+/// rows and then more again.
+#[test]
+fn the_log_is_never_empty_after_a_new_width() {
+    let (mut window, _, tab) = window();
+    for i in 0..60 {
+        fails(&mut window, tab, &format!("{i} {}", "words ".repeat(300)));
+    }
+    frame(&mut window);
+    let log = at(&mut window, "Log");
+    window.move_to(Point::new(log.x + 100.0, log.y + 60.0));
+    for up in [2_000.0, 1.0e6] {
+        wheel(&mut window, 0.0, -up);
+        for width in [2_400.0, 800.0, 3_000.0, 1_200.0] {
+            window.size.width = width;
+            frame(&mut window);
+            let lines = window.select(move |c| match c {
+                iced_test::selector::Candidate::Text {
+                    content,
+                    visible_bounds,
+                    ..
+                } if content.contains("words") => visible_bounds,
+                _ => None,
+            });
+            let high: f32 = lines.iter().filter(|b| b.y > log.y).map(|b| b.height).sum();
+            assert!(high > 50.0, "{width}: {high}");
+        }
+    }
+}

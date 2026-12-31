@@ -103,15 +103,15 @@ first, and an update to this file.
    has no place in the SQL: `Failure::plain` reads none of it, and the app may
    make one. Of a text of the server the error view draws at most 4,000 characters.
    A view builds only what is in view, with a little around it: a frame costs the same
-   for any number of rows, columns, tables and log lines. `ui/in_view.rs` puts each item in its own place
-   in the whole list. It also keeps the state of a widget, such as the mouse over it,
-   with its own item: iced goes by the position among the others, which changes while
-   scrolling. What every frame needs to know of all columns (`Columns`, the links) is
-   worked out at the end of `update` when it changed, and kept (`App::keep_columns`).
-   `App::navigator_runs` gives the lines of the navigator without copying a name: what is
-   drawn, where a line is and where an arrow goes all come from it.
-   A line of the log is at most 2,000 characters (`App::log`). `ui/log.rs` wraps the lines
-   itself, since it has to know how high all of them are.
+   for any number of rows, columns, tables and log lines. `ui/in_view.rs` puts each item
+   in its own place in the whole list. It also keeps the state of a widget, such as the
+   mouse over it, with its own item: iced goes by the position among the others, which
+   changes while scrolling. What every frame needs to know of all columns (`Columns`,
+   the links) is worked out at the end of `update` when it changed, and kept
+   (`App::keep_columns`). `App::navigator_runs` gives the lines of the navigator without
+   copying a name: what is drawn, where a line is and where an arrow goes all come from
+   it. A line of the log is at most 2,000 characters (`App::log`). `ui/log.rs` wraps the
+   lines itself, since it has to know how high all of them are.
 6. **Only `main.rs` picks the adapters.** The worker receives them as
    `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
    holds no port. `DriverConnector` in the worker picks a database adapter by the
