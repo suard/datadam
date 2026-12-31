@@ -212,8 +212,9 @@ pub struct App {
     pub nav_filter: String,
     /// Folded by hand since the filter last changed.
     pub filter_folded: HashSet<Node>,
-    /// Opened by hand since then, also when folded again. These stay visible, so
-    /// a database that loads without a match does not go from under the user.
+    /// Opened by hand since then, also when folded again, and those that were open
+    /// and still loading then. These stay visible, so a database that loads without
+    /// a match does not go from under the user.
     pub filter_opened: HashSet<Node>,
     pub selected: Option<Node>,
     pub nav_view: NavView,

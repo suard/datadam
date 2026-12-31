@@ -41,9 +41,35 @@ impl App {
     pub(super) fn filter_list(&mut self, id: ConnId, database: &str, tables: &[TableInfo]) {
         if self.is_filtering() {
             let kept = keep(tables, &self.wanted());
+            if kept.is_empty() {
+                self.keep_selected(Node::Db(id, database.into()));
+            }
             let state = self.conns.entry(id).or_default();
             state.kept.insert(database.into(), kept);
         }
+    }
+
+    /// Has a selected database stay without a match, open or closed as it is.
+    fn keep_selected(&mut self, node: Node) {
+        if self.selected.as_ref() == Some(&node) {
+            if !self.is_open(&node) {
+                self.filter_folded.insert(node.clone());
+            }
+            self.filter_opened.insert(node);
+        }
+    }
+
+    /// The open databases without their tables yet. The user waits for those, so
+    /// they stay when no table matches, as one opened during the filter does.
+    fn keep_loading(&mut self) {
+        let loads = |node: &&Node| match node {
+            Node::Db(id, db) => self.conns.get(id).is_some_and(|state| {
+                state.is_connected() && !matches!(state.tables.get(db), Some(Load::Ready(_)))
+            }),
+            _ => false,
+        };
+        let loading: Vec<Node> = self.expanded.iter().filter(loads).cloned().collect();
+        self.filter_opened.extend(loading);
     }
 
     fn filter_all(&mut self) {
@@ -137,7 +163,9 @@ impl App {
         // The tree is there at once.
         self.folds.clear();
         self.filter_all();
-        if !self.is_filtering() {
+        if self.is_filtering() {
+            self.keep_loading();
+        } else {
             self.open_to_selected();
         }
         self.place_filtered();

@@ -534,6 +534,65 @@ fn a_database_opened_by_hand_without_a_match_stays_until_the_text_changes() {
     assert_eq!(names(&window.app), without);
 }
 
+/// The same for one that was opened before there was a filter, and of which the
+/// tables come after that. Selected or not, and folded again or not.
+#[test]
+fn a_database_that_loads_during_a_filter_without_a_match_stays_until_the_text_changes() {
+    for (selected, open) in [(true, true), (true, false), (false, true)] {
+        let what = format!("selected {selected}, open {open}");
+        let (mut app, id) = opened();
+        let old = database(id, "old");
+        let _ = app.update(Message::Toggle(old.clone()));
+        if !open {
+            let _ = app.update(Message::Toggle(old.clone()));
+        }
+        if !selected {
+            app.selected = None;
+        }
+        // It still loads after each of these.
+        filter(&mut app, "lo");
+        filter(&mut app, "log");
+        load_tables(&mut app, id, "old");
+        assert_eq!(app.is_open(&old), open, "{what}");
+        let all = ["Shop", "audit", "log", "Customer_log", "old"];
+        assert_eq!(names(&app), all, "{what}");
+        let mut window = Window::new(app, SIZE);
+        assert!(window.shows("0 of 3"), "{what}");
+        if selected {
+            // The keys go on from there, and not from the top.
+            press(&mut window, Named::ArrowUp);
+            let above = table_node(id, "audit", "Customer_log");
+            assert_eq!(window.app.selected, Some(above), "{what}");
+        }
+        filter(&mut window.app, "lo");
+        assert_eq!(names(&window.app), all[..4], "{what}");
+        filter(&mut window.app, "");
+        assert_eq!(window.app.is_open(&old), open, "{what}");
+    }
+}
+
+/// One that opens for a match does so too when it was selected, and a refresh does
+/// not bring back what the filter hid.
+#[test]
+fn only_what_the_user_opened_or_selected_stays_without_a_match() {
+    let (mut app, id) = closed();
+    let _ = app.update(Message::Toggle(Node::Conn(id)));
+    let old = database(id, "old");
+    let _ = app.update(Message::Select(old.clone()));
+    filter(&mut app, "customer");
+    load_tables(&mut app, id, "old");
+    assert!(app.is_open(&old));
+
+    let (mut app, id) = opened();
+    filter(&mut app, "log");
+    let without = ["Shop", "audit", "log", "Customer_log", "old"];
+    assert_eq!(names(&app), without);
+    let _ = app.update(Message::Do(Action::RefreshDatabases(id)));
+    load_databases(&mut app, id, &["orders"]);
+    load_tables(&mut app, id, "orders");
+    assert_eq!(names(&app), ["Shop"]);
+}
+
 #[test]
 fn what_was_folded_or_opened_by_hand_is_forgotten_with_the_connection() {
     let (mut app, id) = closed();
@@ -544,6 +603,8 @@ fn what_was_folded_or_opened_by_hand_is_forgotten_with_the_connection() {
     assert_eq!(names(&app), ["Shop", "old", "orders"]);
     let _ = app.update(Message::Do(Action::Disconnect(id)));
     assert_eq!(names(&app), ["Shop"]);
+    // The selected one would stay for that.
+    let _ = app.update(Message::Select(Node::Conn(id)));
 
     let _ = app.update(Message::Worker(Response::Connected(id, Ok(info()))));
     load_databases(&mut app, id, &["old", "orders"]);

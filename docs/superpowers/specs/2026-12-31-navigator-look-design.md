@@ -70,6 +70,8 @@ the tree with the arrow keys never leaves the selected row behind them.
 - While there is text, databases with a match are open, also when they or their connection were closed,
   and loaded databases without one are hidden. Databases that are not loaded stay, as do all
   connections. The number at the right becomes "3 of 29".
+  A database that you opened, or that is selected, while its tables still loaded stays without a match
+  too, with "0 of 29", until the text changes.
 - You can still fold by hand. That lasts until the text changes.
 - Clearing the field brings back what was open before, with two exceptions: the connection and database
   of the selected row stay open, so it stays in view, and so does what you connected or loaded meanwhile.
