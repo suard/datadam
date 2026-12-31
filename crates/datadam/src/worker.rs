@@ -199,6 +199,32 @@ impl From<SecretError> for NoPassword {
     }
 }
 
+/// Why a change of a row, or a Commit or Rollback, was not done, as far as that is
+/// known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditError {
+    /// Nothing was changed.
+    Failed(String),
+    /// The change was sent, and nobody can tell whether it was made.
+    Unknown(String),
+}
+
+impl EditError {
+    /// The server can have made the change before it was gone.
+    fn of_change(e: DbError) -> Self {
+        match e {
+            DbError::Unreachable(_) => Self::Unknown(err(e)),
+            e => Self::Failed(err(e)),
+        }
+    }
+}
+
+impl From<&str> for EditError {
+    fn from(e: &str) -> Self {
+        Self::Failed(e.into())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Response {
     Connected(ConnId, Result<ServerInfo, String>),
@@ -238,7 +264,7 @@ pub enum Response {
     TransactionEnded {
         tab: TabId,
         commit: bool,
-        result: Result<(), String>,
+        result: Result<(), EditError>,
         /// As in `QueryDone`, after the commit or rollback.
         in_transaction: Option<bool>,
         /// As in `QueryDone`.
@@ -270,7 +296,7 @@ pub enum Response {
         conn: ConnId,
         tab: TabId,
         edit: RowEdit,
-        result: Result<u64, DbError>,
+        result: Result<u64, EditError>,
     },
     UpdateChecked(Result<Release, UpdateError>),
     UpdatePrepared(Result<(), UpdateError>),
@@ -968,10 +994,15 @@ async fn handle(req: Request, env: Env) -> Response {
                 )),
             };
             let (lost_session, in_transaction) = after_run(&sessions, tab, s, &result).await;
+            // What the server did not commit it rolls back.
+            let result = result.map_err(|e| match commit {
+                true => EditError::of_change(e),
+                false => EditError::Failed(err(e)),
+            });
             Response::TransactionEnded {
                 tab,
                 commit,
-                result: result.map_err(err),
+                result,
                 in_transaction,
                 lost_session,
             }
@@ -1090,8 +1121,8 @@ async fn handle(req: Request, env: Env) -> Response {
         }
         Request::ApplyEdit { conn, tab, edit } => {
             let result = match get(&conns, conn) {
-                Ok(c) => c.apply_edit(&edit).await,
-                Err(e) => Err(DbError::Other(e)),
+                Ok(c) => c.apply_edit(&edit).await.map_err(EditError::of_change),
+                Err(e) => Err(EditError::Failed(e)),
             };
             Response::EditDone {
                 conn,
@@ -1795,6 +1826,64 @@ mod tests {
             })
             .await;
         assert_eq!(executed(&db)[2..], ["COMMIT", "ROLLBACK"]);
+    }
+
+    /// Only a commit can have been done before the connection broke.
+    #[tokio::test]
+    async fn a_commit_without_an_answer_is_not_said_to_have_failed() {
+        let gone = || DbError::Unreachable("broken pipe".into());
+        let deadlock = || DbError::Other("deadlock".into());
+        for (commit, error, unknown) in [
+            (true, gone(), true),
+            (true, deadlock(), false),
+            (false, gone(), false),
+        ] {
+            let db = Arc::new(FakeDatabase::default());
+            let (worker, _, _) = worker(&db);
+            let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+            connect(&worker, &cfg).await;
+            worker.run(execute(cfg.id, 1, "BEGIN", false)).await;
+            let said = error.to_string();
+            *db.session_error.lock().unwrap() = Some(error);
+            let end = Request::EndTransaction { tab: 1, commit };
+            let Response::TransactionEnded { result, .. } = worker.run(end).await else {
+                panic!("another answer");
+            };
+            let expected = if unknown {
+                EditError::Unknown(said)
+            } else {
+                EditError::Failed(said)
+            };
+            assert_eq!(result, Err(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_that_ends_halfway_is_not_said_to_have_failed() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        let edit = async || {
+            let edit = Request::ApplyEdit {
+                conn: cfg.id,
+                tab: 1,
+                edit: RowEdit::Insert {
+                    database: "shop".into(),
+                    table: "orders".into(),
+                    values: Vec::new(),
+                },
+            };
+            match worker.run(edit).await {
+                Response::EditDone { result, .. } => result,
+                other => panic!("another answer: {other:?}"),
+            }
+        };
+        assert_eq!(edit().await, Err(EditError::Failed("Not connected".into())));
+        connect(&worker, &cfg).await;
+        *db.edit_error.lock().unwrap() = Some(DbError::Other("duplicate id".into()));
+        assert_eq!(edit().await, Err(EditError::Failed("duplicate id".into())));
+        *db.edit_error.lock().unwrap() = Some(DbError::Unreachable("broken pipe".into()));
+        assert_eq!(edit().await, Err(EditError::Unknown("broken pipe".into())));
     }
 
     #[tokio::test]

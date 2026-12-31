@@ -43,7 +43,7 @@ use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::results::row_to_tsv;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
-use crate::worker::{Request, Response, SessionDatabase, TabId, Worker};
+use crate::worker::{EditError, Request, Response, SessionDatabase, TabId, Worker};
 pub use datadam_core::domain::ThemeChoice;
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
@@ -96,6 +96,9 @@ use grid::{TakeAt, reset_grid_scroll, scroll_grid_to_top};
 use keys::shortcut;
 use late::Wait;
 use navigator::parent_of;
+use responses::edit_failed;
+use state::MAYBE_NOT_DONE;
+use transactions::NOT_KNOWN_COMMITTED;
 use updates::{UpdateMessage, Updates};
 
 pub use clause::{Clause, ClauseEdit, ClauseText};

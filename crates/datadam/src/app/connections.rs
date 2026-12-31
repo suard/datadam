@@ -267,21 +267,48 @@ impl App {
     fn fail_row_edits(&mut self, conn: ConnId, err: &str) {
         let now = self.motion.now;
         let on_conn = |tab: TabId| self.tabs.iter().any(|t| t.id == tab && t.conn == conn);
+        // What was sent already the server can have done.
+        let sent = |tab: TabId| self.waiting.contains_key(&(Wait::Edit, tab));
+        let error = |tab: TabId| match sent(tab) {
+            true => EditError::Unknown(err.to_string()),
+            false => EditError::Failed(err.to_string()),
+        };
+        let mut deleting = None;
         if self.deleting && self.confirm_delete.as_ref().is_some_and(|d| on_conn(d.0)) {
-            self.confirm_delete = None;
+            deleting = self.confirm_delete.take().map(|d| d.0);
             self.deleting = false;
         }
+        let deleting = deleting
+            .filter(|tab| sent(*tab))
+            .map(|tab| (tab, edit_failed(true, error(tab))));
         if let Some(editor) = self.row_editor.as_mut().filter(|e| on_conn(e.tab)) {
+            let tab = editor.tab;
             match editor.status {
                 Status::Loading => editor.loaded(Err(err.to_string()), now),
-                Status::Saving => editor.save_failed(err.to_string(), now),
+                Status::Saving => editor.save_failed(edit_failed(false, error(tab)).1, now),
                 Status::LoadFailed(_) | Status::Ready | Status::Failed(_) => {}
             }
+        }
+        if let Some((tab, (title, text))) = deleting
+            && let Some(label) = self.tab(tab).map(|t| self.tab_label(t))
+        {
+            self.log(format!("[{label}] {title}: {text}"));
+            self.toast(ToastKind::Error, title, format!("{label}: {text}"));
         }
     }
 
     fn fail_running_tabs(&mut self, conn: ConnId, err: &str) {
         let dialect = self.dialect(conn);
+        let maybe_done = |t: &&Tab| {
+            let ran = t.kind.query().filter(|q| q.running);
+            let ran = ran.and_then(|q| q.ran.as_ref());
+            self.waiting.contains_key(&(Wait::Rows, t.id))
+                && ran.is_some_and(|ran| self.may_be_done(t.id, &ran.sql))
+        };
+        let maybe_done: HashSet<TabId> = {
+            let tabs = self.tabs.iter().filter(|t| t.conn == conn);
+            tabs.filter(maybe_done).map(|t| t.id).collect()
+        };
         for tab in self.tabs.iter_mut().filter(|t| t.conn == conn) {
             if let TabKind::Data(d) = &mut tab.kind
                 && matches!(d.structure, Load::Loading)
@@ -298,7 +325,11 @@ impl App {
                     if !matches!(doing, Doing::Run | Doing::Load | Doing::Reload { .. }) {
                         query.set_results(Vec::new());
                     }
-                    query.error = Some(Failure::new(dialect, String::new(), err.into()));
+                    query.error = Some(if maybe_done.contains(&tab.id) {
+                        Failure::unknown(String::new(), err)
+                    } else {
+                        Failure::new(dialect, String::new(), err.into())
+                    });
                 }
                 TabKind::Structure(s) => {
                     if matches!(s.structure, Load::Loading) {

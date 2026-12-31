@@ -1108,6 +1108,89 @@ pub fn cannot_commit(dialect: Dialect, sql: &str) -> bool {
     })
 }
 
+/// Whether something of a script can be kept although it broke off, nobody knows
+/// where, and its session ended. `open` says that it began in a transaction. What
+/// is not certain counts as a yes.
+pub fn may_have_committed(server: DriverKind, script: &str, mut open: bool) -> bool {
+    let dialect = server.dialect();
+    // The server runs what is in such a comment.
+    if dialect == Dialect::MySql && (script.contains("/*!") || script.contains("/*M!")) {
+        return true;
+    }
+    for range in split_statements(dialect, script) {
+        let statement = &script[range];
+        let kept = match transaction_effect(dialect, statement) {
+            TxEffect::Commit | TxEffect::ImplicitCommit => true,
+            TxEffect::Begin => {
+                // In MySQL it commits the one that is open.
+                let kept = open && dialect == Dialect::MySql;
+                open = true;
+                kept
+            }
+            TxEffect::Rollback => {
+                open = false;
+                false
+            }
+            TxEffect::Standalone => !open,
+            // PostgreSQL refuses a COMMIT of a procedure in a transaction.
+            TxEffect::None if open => dialect == Dialect::MySql && !stays_in_transaction(statement),
+            TxEffect::None => {
+                !is_of_session(dialect, statement)
+                    && (is_write(dialect, statement) || !calls_only_known(server, statement))
+            }
+        };
+        if kept {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether MySQL and MariaDB surely commit nothing at this statement, which is no
+/// `COMMIT` or `ROLLBACK`.
+fn stays_in_transaction(statement: &str) -> bool {
+    const STAY: &[&str] = &[
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "REPLACE",
+        "DO",
+        "SAVEPOINT",
+        "RELEASE",
+        // To a savepoint.
+        "ROLLBACK",
+    ];
+    let words = top_level_words(Dialect::MySql, statement);
+    let word = |i: usize| words.get(i).map_or("", String::as_str);
+    match (word(0), word(1)) {
+        ("LOAD", "DATA" | "XML") | ("CREATE" | "DROP", "TEMPORARY") => true,
+        ("SET", _) => {
+            is_of_session(Dialect::MySql, statement)
+                && !configures_transactions(Dialect::MySql, statement)
+        }
+        (first, _) => STAY.contains(&first) || !is_write_mysql(statement),
+    }
+}
+
+/// Whether a statement only sets something for its session, which is gone.
+fn is_of_session(dialect: Dialect, statement: &str) -> bool {
+    const FOR_MORE: &[&str] = &[
+        "GLOBAL",
+        "PERSIST",
+        "PERSIST_ONLY",
+        "PASSWORD",
+        "STATEMENT",
+        "DEFAULT",
+    ];
+    let words = top_level_words(dialect, statement);
+    let for_more = |w: &String| {
+        let name = w.trim_start_matches('@');
+        FOR_MORE.contains(&name.split('.').next().unwrap_or(name))
+    };
+    words.first().is_some_and(|w| w == "SET")
+        && (dialect == Dialect::Postgres || !words.iter().any(for_more))
+}
+
 /// Whether the server may stop after the rows that are shown: `statement` is a
 /// query that does nothing else that counts. Not when that would lock fewer
 /// rows, write a file that is not whole, or have a function called less often
@@ -1713,6 +1796,79 @@ mod tests {
             "",
         ] {
             assert!(!changes_data(r), "{r}");
+        }
+    }
+
+    /// The rows of `true` are what the server can have kept.
+    #[test]
+    fn what_a_broken_script_can_have_kept() {
+        use DriverKind::{MariaDb, Postgres};
+        for (script, my, my_open, pg, pg_open) in [
+            ("INSERT INTO t VALUES (1)", true, false, true, false),
+            (
+                "UPDATE t SET a = 1; DELETE FROM t",
+                true,
+                false,
+                true,
+                false,
+            ),
+            ("SELECT 1", false, false, false, false),
+            ("SELECT * FROM t FOR UPDATE", false, false, false, false),
+            ("SELECT mine(1)", true, false, true, false),
+            ("SHOW TABLES", false, false, false, false),
+            ("CALL p()", true, true, true, false),
+            ("SELECT 1; call p()", true, true, true, false),
+            ("COMMIT", true, true, true, true),
+            ("UPDATE t SET a = 1; COMMIT", true, true, true, true),
+            ("ROLLBACK", false, false, false, false),
+            ("ROLLBACK; UPDATE t SET a = 1", true, true, true, true),
+            (
+                "SAVEPOINT a; UPDATE t SET a = 1; ROLLBACK TO a",
+                true,
+                false,
+                true,
+                false,
+            ),
+            ("BEGIN; UPDATE t SET a = 1", false, true, false, false),
+            ("CREATE TABLE t (a int)", true, true, true, false),
+            ("SET @a = 1", false, false, false, false),
+            ("SET autocommit = 1", false, true, false, false),
+        ] {
+            let kept = [
+                may_have_committed(MariaDb, script, false),
+                may_have_committed(MariaDb, script, true),
+                may_have_committed(Postgres, script, false),
+                may_have_committed(Postgres, script, true),
+            ];
+            assert_eq!(kept, [my, my_open, pg, pg_open], "{script}");
+        }
+        for script in [
+            "/*! CALL p() */",
+            "UPDATE t SET a = 1 /*! , b = 2 */",
+            "SET PASSWORD = 'x'",
+            "SET STATEMENT max_statement_time = 5 FOR CALL p()",
+            "SET @a = 1, autocommit = 1",
+            "BEGIN NOT ATOMIC COMMIT; END",
+            "IF 1 THEN CALL p(); END IF",
+            "EXECUTE IMMEDIATE 'COMMIT'",
+            "FLUSH TABLES",
+            "LOAD INDEX INTO CACHE t",
+            "INSTALL PLUGIN a SONAME 'b'",
+        ] {
+            assert!(may_have_committed(MariaDb, script, true), "{script}");
+        }
+        for script in [
+            "(SELECT 1) UNION (SELECT 2)",
+            "LOAD DATA INFILE 'a' INTO TABLE t",
+            "CREATE TEMPORARY TABLE t (a int)",
+            "WITH a AS (SELECT 1) SELECT * FROM a",
+            "DO sleep(1)",
+        ] {
+            assert!(!may_have_committed(MariaDb, script, true), "{script}");
+        }
+        for script in ["VACUUM t", "CREATE DATABASE a"] {
+            assert!(may_have_committed(Postgres, script, false), "{script}");
+            assert!(!may_have_committed(Postgres, script, true), "{script}");
         }
     }
 

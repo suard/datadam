@@ -9,11 +9,10 @@ use std::sync::atomic::Ordering;
 use datadam::app::{Action, App, Clause, ClauseEdit, ConnStatus, Load, Message, TabKind};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::row_editor::{RowEditorMessage, Status};
-use datadam::worker::{Response, TabId};
+use datadam::worker::{EditError, Response, TabId};
 use datadam_core::domain::{
     ColumnInfo, ConnId, ConnectionConfig, DriverKind, IndexInfo, TableStructure,
 };
-use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase};
 use iced::Task;
@@ -549,8 +548,8 @@ async fn a_late_end_of_an_older_connection_leaves_the_newer_one_alone() {
 #[tokio::test]
 async fn a_late_save_without_an_answer_of_the_server_is_not_certain() {
     for (error, certain) in [
-        (DbError::Unreachable("gone".into()), false),
-        (DbError::Other("no such value".into()), true),
+        (EditError::Unknown("gone".into()), false),
+        (EditError::Failed("no such value".into()), true),
     ] {
         for given_up in [false, true] {
             let (mut l, tab) = table_with_key().await;
@@ -573,10 +572,78 @@ async fn a_late_save_without_an_answer_of_the_server_is_not_certain() {
                 l.disconnect().await;
             }
             l.deliver(late).await;
-            let said = l.told("Saving failed");
+            let title = |certain| {
+                if certain {
+                    "Saving failed"
+                } else {
+                    "Maybe not saved"
+                }
+            };
+            let said = l.told(title(certain));
             assert_eq!(said.len(), 1, "{:?}", l.told);
-            assert_eq!(!said[0].contains("look on the server"), certain, "{said:?}");
+            assert_eq!(!said[0].contains("not known"), certain, "{said:?}");
+            assert!(l.told(title(!certain)).is_empty(), "{:?}", l.told);
         }
+    }
+}
+
+/// The user disconnects while the server works. It may never answer, so what is not
+/// known is said at once.
+#[tokio::test]
+async fn a_disconnect_says_what_is_not_known() {
+    // In the row editor, which keeps what was typed.
+    let (mut l, tab) = table_with_key().await;
+    l.send(Message::Do(Action::AddRow(tab))).await;
+    l.send(Message::RowEditor(RowEditorMessage::Line(0, "new".into())))
+        .await;
+    l.send(Message::RowEditor(RowEditorMessage::Save)).await;
+    l.disconnect().await;
+    let editor = l.app.row_editor.as_ref().expect("the editor");
+    let Status::Failed(text) = &editor.status else {
+        panic!("still saving");
+    };
+    assert!(
+        text.contains("not known whether the row was saved"),
+        "{text}"
+    );
+
+    // One that was not sent yet is known.
+    l.send(Message::RowEditor(RowEditorMessage::Save)).await;
+    l.disconnect().await;
+    let editor = l.app.row_editor.as_ref().expect("the editor");
+    let Status::Failed(text) = &editor.status else {
+        panic!("still saving");
+    };
+    assert!(!text.contains("not known"), "{text}");
+
+    let (mut l, tab) = table_with_key().await;
+    l.send(Message::Do(Action::DeleteRow(tab, 0))).await;
+    l.send(Message::ConfirmDelete).await;
+    l.disconnect().await;
+    assert!(!l.app.deleting);
+    assert_eq!(l.told("Maybe not deleted").len(), 1, "{:?}", l.told);
+
+    let (mut l, tab) = sql_tab(false).await;
+    l.run(tab, "UPDATE a SET b = 1 WHERE c = 1").await;
+    l.answer_all().await;
+    let commit = true;
+    l.send(Message::EndTransaction { tab, commit }).await;
+    l.disconnect().await;
+    assert_eq!(l.told("Maybe not committed").len(), 1, "{:?}", l.told);
+
+    for (auto, sql, known) in [
+        (true, "UPDATE a SET b = 1 WHERE c = 1", false),
+        (false, "UPDATE a SET b = 1 WHERE c = 1", true),
+        (false, "CALL p()", false),
+        (true, "SELECT 1", true),
+    ] {
+        let (mut l, tab) = sql_tab(auto).await;
+        l.run(tab, sql).await;
+        l.disconnect().await;
+        let query = l.app.tab(tab).unwrap().kind.query().unwrap();
+        let error = &query.error.as_ref().expect("an error").explained;
+        assert_eq!(!error.text.contains("not known"), known, "{sql}: {error:?}");
+        assert_eq!(error.title != "Maybe not done", known, "{sql}: {error:?}");
     }
 }
 
@@ -737,7 +804,7 @@ async fn an_answer_to_a_save_leaves_the_editor_of_another_row_open() {
                 ..
             }) = saved.first_mut()
         {
-            *result = Err(DbError::Other("no such value".into()));
+            *result = Err("no such value".into());
         }
         l.send(Message::RowEditor(RowEditorMessage::Cancel)).await;
         l.send(Message::Do(Action::AddRow(tab))).await;

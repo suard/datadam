@@ -114,10 +114,6 @@ impl App {
         let there = self.tab(sent.tab).is_some();
         match response {
             Response::EditDone { edit, result, .. } => {
-                let result = result.map_err(|e| match e {
-                    DbError::Unreachable(e) if !waited => format!("{} {UNSURE}", sentence(&e)),
-                    e => e.to_string(),
-                });
                 if waited {
                     self.edit_done(&sent.label, sent.tab, &edit, result);
                 } else {
@@ -158,30 +154,37 @@ impl App {
         self.tell_late(kind, title, sent, &what);
     }
 
-    fn late_ending(&mut self, sent: &Sent, commit: bool, result: Result<(), String>) {
+    fn late_ending(&mut self, sent: &Sent, commit: bool, result: Result<(), EditError>) {
         let (done, failed) = match commit {
             true => ("Committed", "Commit failed"),
             false => ("Rolled back", "Rollback failed"),
         };
         match result {
             Ok(()) => self.tell_late(ToastKind::Success, done, sent, "An earlier transaction."),
-            Err(e) => {
-                let unsure = if commit { UNSURE } else { "" };
-                let what = format!("{} {unsure}", sentence(&e));
-                self.tell_late(ToastKind::Error, failed, sent, what.trim_end());
+            Err(EditError::Failed(e)) => {
+                self.tell_late(ToastKind::Error, failed, sent, &sentence(&e));
+            }
+            Err(EditError::Unknown(e)) => {
+                let what = format!("{NOT_KNOWN_COMMITTED} ({e})");
+                self.tell_late(ToastKind::Error, "Maybe not committed", sent, &what);
             }
         }
     }
 
-    fn late_edit(&mut self, sent: &Sent, edit: &RowEdit, result: Result<u64, String>) {
+    fn late_edit(&mut self, sent: &Sent, edit: &RowEdit, result: Result<u64, EditError>) {
         let what = edit.describe();
         match result {
             Ok(_) => self.tell_late(ToastKind::Success, "Saved", sent, &format!("{what}.")),
             Err(e) => {
-                let title = match edit {
-                    RowEdit::Delete { .. } => "Delete failed",
-                    _ => "Saving failed",
+                // "Added a row" is too much when that is not known.
+                let what = match (&e, edit) {
+                    (EditError::Failed(_), _) => what,
+                    (_, RowEdit::Insert { .. }) => "A new row".into(),
+                    (_, RowEdit::Update { key, .. } | RowEdit::Delete { key, .. }) => {
+                        format!("Row {}", key.label())
+                    }
                 };
+                let (title, e) = edit_failed(matches!(edit, RowEdit::Delete { .. }), e);
                 let what = format!("{what}. {}", sentence(&e));
                 self.tell_late(ToastKind::Error, title, sent, &what);
             }
@@ -230,7 +233,8 @@ fn what_became(
     let script = one_line(sql, 60);
     let simple = sql::cannot_commit(dialect, sql);
     // Only this session could commit it.
-    let not_committed = simple && (sent.tx.open || sent.began);
+    let open = sent.tx.open || sent.began;
+    let not_committed = open && !sql::may_have_committed(sent.server, sql, open);
     // MySQL and MariaDB can have autocommit off, and tables without
     // transactions keep a part of what failed.
     let on_its_own = simple && !not_committed && dialect == Dialect::Postgres;
@@ -253,16 +257,21 @@ fn what_became(
             }
         }
         Err(e) => {
+            let lost = matches!(e, DbError::Unreachable(_));
+            let title = match lost && !not_committed {
+                true => MAYBE_NOT_DONE,
+                false => "An earlier run failed",
+            };
             let kept = if not_committed {
                 NOT_COMMITTED
-            } else if on_its_own && !matches!(e, DbError::Unreachable(_)) {
+            } else if on_its_own && !lost {
                 "Nothing of it was kept."
             } else {
                 UNSURE
             };
             (
                 ToastKind::Error,
-                "An earlier run failed",
+                title,
                 format!("{script}. {} {kept}", sentence(&e.to_string())),
             )
         }

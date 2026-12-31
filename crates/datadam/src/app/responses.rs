@@ -3,6 +3,29 @@
 use super::*;
 use crate::ui::format::thousands;
 use datadam_core::domain::RowEdit;
+use datadam_core::error::DbError;
+
+/// A change of a row that failed, or maybe: which of them, and what to say of it.
+pub(super) fn edit_failed(was_delete: bool, error: EditError) -> (&'static str, String) {
+    match (error, was_delete) {
+        (EditError::Failed(e), true) => ("Delete failed", e),
+        (EditError::Failed(e), false) => ("Saving failed", e),
+        (EditError::Unknown(e), true) => (
+            "Maybe not deleted",
+            format!(
+                "It is not known whether the row was deleted. Look at the table before you \
+                 delete it again. ({e})"
+            ),
+        ),
+        (EditError::Unknown(e), false) => (
+            "Maybe not saved",
+            format!(
+                "It is not known whether the row was saved. Look at the table before you \
+                 save it again. ({e})"
+            ),
+        ),
+    }
+}
 
 impl App {
     /// Whether the app would read SQL in another dialect than the server that
@@ -27,7 +50,7 @@ impl App {
         label: &str,
         tab: TabId,
         edit: &RowEdit,
-        result: Result<u64, String>,
+        result: Result<u64, EditError>,
     ) {
         let now = self.motion.now;
         let was_delete = matches!(edit, RowEdit::Delete { .. });
@@ -47,11 +70,7 @@ impl App {
                 self.refresh_rows(tab);
             }
             Err(e) => {
-                let what = if was_delete {
-                    "Delete failed"
-                } else {
-                    "Saving failed"
-                };
+                let (what, e) = edit_failed(was_delete, e);
                 self.log(format!("[{label}] {what}: {e}"));
                 if was_delete {
                     self.confirm_delete = None;
@@ -487,7 +506,7 @@ impl App {
                 result,
             } => {
                 let label = self.edit_label(conn, &edit);
-                self.edit_done(&label, tab, &edit, result.map_err(|e| e.to_string()));
+                self.edit_done(&label, tab, &edit, result);
             }
             Response::Exported {
                 tab,
@@ -508,6 +527,9 @@ impl App {
                 in_transaction,
                 session_database,
             } => {
+                let maybe_done = lost_session
+                    && matches!(result, Err(DbError::Unreachable(_)))
+                    && self.may_be_done(tab, &sql);
                 self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
                 let now = self.motion.now;
                 let active = self.active_tab == Some(tab);
@@ -612,6 +634,16 @@ impl App {
                                 format!("Done: {label}"),
                                 format!("{n} statement(s) · {summary} · {ms} ms"),
                             ),
+                        )
+                    }
+                    Err(e) if maybe_done => {
+                        let failure = Failure::unknown(sql, &e.to_string());
+                        let text = failure.explained.text.clone();
+                        query.error = Some(failure);
+                        query.set_results(Vec::new());
+                        (
+                            format!("[{label}] {MAYBE_NOT_DONE}: {text}"),
+                            (ToastKind::Error, format!("{MAYBE_NOT_DONE}: {label}"), text),
                         )
                     }
                     Err(e) => {

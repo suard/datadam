@@ -651,7 +651,7 @@ async fn a_changed_row_is_told_with_the_connection() {
             let logged = format!("[public.klant · Production] {what}");
             assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
 
-            let _ = app.update(done(Err(DbError::Other("no rights".into()))));
+            let _ = app.update(done(Err("no rights".into())));
             let toast = app.toasts.last().unwrap();
             let title = match edit {
                 RowEdit::Delete { .. } => "Delete failed",

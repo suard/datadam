@@ -4,6 +4,9 @@
 
 use super::*;
 
+pub(super) const NOT_KNOWN_COMMITTED: &str = "It is not known whether the changes were \
+     committed. Look at the data before you make them again.";
+
 impl App {
     /// SQL tabs with an open transaction that `what` would roll back.
     pub fn open_transactions(&self, what: PendingDiscard) -> Vec<TabId> {
@@ -85,7 +88,7 @@ impl App {
         &mut self,
         tab: TabId,
         commit: bool,
-        result: Result<(), String>,
+        result: Result<(), EditError>,
         in_transaction: Option<bool>,
         lost_session: bool,
     ) {
@@ -110,7 +113,8 @@ impl App {
                 self.log(format!("[{label}] {verb}"));
                 self.toast(ToastKind::Success, verb, label);
             }
-            Err(e) => {
+            Err(EditError::Unknown(e)) => self.maybe_not_committed(&label, &format!(" ({e})")),
+            Err(EditError::Failed(e)) => {
                 let what = if commit {
                     "Commit failed"
                 } else {
@@ -133,6 +137,25 @@ impl App {
         }
     }
 
+    /// The connection broke while the server had a commit to do.
+    fn maybe_not_committed(&mut self, label: &str, why: &str) {
+        let what = "Maybe not committed";
+        let body = format!("{NOT_KNOWN_COMMITTED}{why}");
+        self.log(format!("[{label}] {what}: {body}"));
+        self.toast(ToastKind::Error, what, format!("{label}: {body}"));
+    }
+
+    /// Whether the server can have kept something of the run that is going on in a
+    /// tab, when its session ends now.
+    pub(super) fn may_be_done(&self, tab: TabId, script: &str) -> bool {
+        self.tab(tab).is_some_and(|t| match &t.kind {
+            TabKind::Sql(s) => {
+                sql::may_have_committed(self.server(t.conn), script, s.tx.open || s.began)
+            }
+            _ => false,
+        })
+    }
+
     /// Follows a finished run of a SQL tab in its transaction state.
     pub(super) fn follow_transaction(
         &mut self,
@@ -142,6 +165,7 @@ impl App {
         lost: bool,
         in_transaction: Option<bool>,
     ) {
+        let maybe_done = lost && self.may_be_done(tab, script);
         let Some(t) = self.tab(tab) else {
             return;
         };
@@ -168,7 +192,9 @@ impl App {
         };
         s.tables_changed |= sql::changes_tables(dialect, script);
         self.reload_changed_names(tab);
-        if lost && was_open {
+        if maybe_done && was_open {
+            self.maybe_not_committed(&label, "");
+        } else if lost && was_open {
             self.log(format!(
                 "[{label}] The connection was lost: the open transaction was rolled back"
             ));
@@ -214,6 +240,13 @@ impl App {
 
     /// The connection's sessions are gone, and their transactions with them.
     pub(super) fn end_transactions_of(&mut self, conn: ConnId) {
+        let committing = |t: &&Tab| matches!(&t.kind, TabKind::Sql(s) if s.ending == Some(true));
+        let tabs = self.tabs.iter().filter(|t| t.conn == conn);
+        let labels: Vec<_> = tabs.filter(committing).map(|t| self.tab_label(t)).collect();
+        for label in labels {
+            // A server that does not answer any more never says more.
+            self.maybe_not_committed(&label, "");
+        }
         for t in self.tabs.iter_mut().filter(|t| t.conn == conn) {
             self.waiting.remove(&(Wait::Ending, t.id));
             if let TabKind::Sql(s) = &mut t.kind {

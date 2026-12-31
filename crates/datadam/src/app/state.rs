@@ -107,6 +107,25 @@ impl Failure {
         }
     }
 
+    /// The connection broke, and the server can have done it: that is not the same
+    /// as a query that failed.
+    pub(super) fn unknown(sql: String, why: &str) -> Self {
+        let text = format!(
+            "It is not known whether this was done. Look at the data before you run it \
+             again. ({why})"
+        );
+        Self {
+            explained: Explained {
+                title: MAYBE_NOT_DONE,
+                text: text.clone(),
+                place: None,
+                tip: None,
+            },
+            sql,
+            said: text.into(),
+        }
+    }
+
     /// All that the server said, for the log and to copy.
     pub fn full_text(&self) -> String {
         match &self.said.code {
@@ -126,6 +145,8 @@ impl Failure {
         }
     }
 }
+
+pub(super) const MAYBE_NOT_DONE: &str = "Maybe not done";
 
 /// What a run is for. All but the first two keep the rows on the screen.
 #[derive(Debug, Default, Clone)]
