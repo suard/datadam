@@ -866,6 +866,15 @@ impl TabKind {
         }
     }
 
+    /// The database and the name of the table whose rows or structure it shows.
+    pub fn table(&self) -> Option<(&str, &str)> {
+        match self {
+            TabKind::Data(d) => Some((&d.database, &d.table)),
+            TabKind::Structure(s) => Some((&s.database, &s.table)),
+            TabKind::Sql(_) | TabKind::Relations(_) => None,
+        }
+    }
+
     /// Waiting for the worker: also for a sort, or for SQL to be read.
     pub fn is_busy(&self) -> bool {
         self.is_loading()

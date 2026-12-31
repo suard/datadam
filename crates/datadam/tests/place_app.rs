@@ -241,7 +241,7 @@ fn a_tab_has_the_icon_the_title_the_name_and_the_mark() {
         let (mut app, conn) = with(Postgres, "Bob-db", mode);
         open_rows(&mut app, conn, "public", "klant", 2);
         let (_, shown) = texts(app, SIZE);
-        let mut tab = vec!["Pg", "public.klant", "· Bob-db"];
+        let mut tab = vec!["Pg", "klant", "· Bob-db"];
         tab.extend(mark);
         tab.push("✕");
         assert!(has(&shown, &tab), "{tab:?} in {shown:?}");
@@ -257,12 +257,51 @@ fn the_same_table_on_two_connections_differs() {
     }
     let (_, shown) = texts(app, SIZE);
     for name in ["· Test", "· Production"] {
-        assert!(has(&shown, &["public.klant", name]), "{shown:?}");
+        assert!(has(&shown, &["klant", name]), "{shown:?}");
     }
     // The bar is that of the tab in front.
     let bar = ["Production", "› shop › public › klant"];
     assert!(has(&shown, &bar), "{shown:?}");
     assert!(!has(&shown, &["Test", "› shop › public › klant"]));
+}
+
+#[test]
+fn a_tab_has_the_database_only_when_that_tells_tables_apart() {
+    /// The titles in the tab bar, in order.
+    fn titles(app: App) -> (App, Vec<String>) {
+        let (app, shown) = texts(app, SIZE);
+        let names = ["· Test", "· Production"];
+        let titles = shown.windows(2).filter(|t| names.contains(&t[1].as_str()));
+        let titles = titles.map(|t| t[0].clone()).collect();
+        (app, titles)
+    }
+
+    let (mut app, test) = with(MySql, "Test", Normal);
+    let production = add(&mut app, config(MySql, "Production", Normal));
+    open_rows(&mut app, test, "shop", "klant", 2);
+    // The rows and the structure of one table, and another table elsewhere.
+    open_structure(&mut app, test, "shop", "klant");
+    open_rows(&mut app, test, "archive", "orders", 2);
+    let (mut app, shown) = titles(app);
+    assert_eq!(shown, ["klant", "⚙ klant", "orders"]);
+
+    // The same table in another database, also as a structure.
+    let other = open_structure(&mut app, test, "archive", "klant");
+    let (mut app, shown) = titles(app);
+    let all = ["shop.klant", "⚙ shop.klant", "orders", "⚙ archive.klant"];
+    assert_eq!(shown, all);
+
+    let _ = app.update(Message::Do(Action::CloseTab(other)));
+    let (mut app, shown) = titles(app);
+    assert_eq!(shown, ["klant", "⚙ klant", "orders"]);
+
+    // Also when that database is on another connection.
+    open_rows(&mut app, production, "live", "klant", 2);
+    let (_, shown) = titles(app);
+    assert_eq!(
+        shown,
+        ["shop.klant", "⚙ shop.klant", "orders", "live.klant"]
+    );
 }
 
 #[test]
@@ -372,7 +411,7 @@ async fn a_changed_connection_shows_at_once() {
         ),
         "{shown:?}"
     );
-    assert!(has(&shown, &["shop.klant", "· Production", "⚠"]));
+    assert!(has(&shown, &["klant", "· Production", "⚠"]));
     assert!(has(&shown, &["SQL", "· Production", "⚠"]));
     let tabs = shown.iter().filter(|t| t.contains("Bob-db")).count();
     let logged = shown.iter().filter(|t| t.contains("Connection")).count();
@@ -906,7 +945,7 @@ fn long_names_keep_the_connection_and_the_buttons() {
             assert!(mode.height < 24.0, "{mode:?}");
             // And in the tab, with room for another one.
             let close = window.visible("✕").expect("the button to close the tab");
-            let title = shown.iter().position(|t| t.starts_with("sss")).unwrap();
+            let title = shown.iter().position(|t| t.starts_with("ttt")).unwrap();
             assert!(shown[title + 1].starts_with(&format!("· {start}")));
             assert!(shown[title + 1].contains('…') && shown[title].ends_with('…'));
             let left = window.bounds(&shown[title]).unwrap().x;
@@ -1019,17 +1058,17 @@ fn a_shortened_text_has_a_tooltip() {
         let mut window = Window::new(app, SIZE);
         assert_eq!(has_tooltip(&mut window, "⚠ Cautious"), shortened);
         // A tab never has room for the server.
-        assert!(has_tooltip(&mut window, "shop.klant"));
+        assert!(has_tooltip(&mut window, "klant"));
         // Not over an open menu: it would stay there.
         let menu = Message::ShowMenuAt(datadam::app::Menu::Help, iced::Point::new(600.0, 200.0));
         let _ = window.app.update(menu);
         assert!(!has_tooltip(&mut window, "⚠ Cautious"));
-        assert!(!has_tooltip(&mut window, "shop.klant"));
+        assert!(!has_tooltip(&mut window, "klant"));
         let _ = window.app.update(Message::CloseMenu);
-        assert!(has_tooltip(&mut window, "shop.klant"));
+        assert!(has_tooltip(&mut window, "klant"));
         // And not over a question.
         window.app.confirm_discard = Some(datadam::app::PendingDiscard::Quit);
-        assert!(!has_tooltip(&mut window, "shop.klant"));
+        assert!(!has_tooltip(&mut window, "klant"));
     }
 }
 

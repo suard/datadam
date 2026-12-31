@@ -227,6 +227,13 @@ impl Desk {
         found.unwrap_or_else(|| panic!("no {label} in {:?}", self.window.texts()))
     }
 
+    /// The same in the drawing, which is below the tabs: the tab of a table
+    /// has the text of its block.
+    fn drawn(&mut self, label: &str) -> Rectangle {
+        let found = self.window.visible_all(label).pop();
+        found.unwrap_or_else(|| panic!("no {label} in {:?}", self.window.texts()))
+    }
+
     fn shows(&self, label: &str) -> bool {
         self.window.texts().iter().any(|t| t == label)
     }
@@ -334,7 +341,7 @@ async fn opens_a_tab_titled_with_the_key() {
     assert_eq!(desk.times("customer_id"), 2, "the column and its line");
 
     // It starts in the middle, with what it refers to on the left.
-    let start = desk.place("orders").center();
+    let start = desk.drawn("orders").center();
     let drawing = desk.app().pointer.bounds();
     assert!((start.x - drawing.width * 0.61).abs() < 120.0, "{start:?}");
     assert!(desk.place("customer").x < start.x);
@@ -354,7 +361,7 @@ async fn same_row_goes_to_the_open_tab() {
     assert_eq!(desk.app().tabs.len(), 3);
     assert_eq!(desk.title(), "orders 1045");
     // Small as it is, it starts in the middle too.
-    let start = desk.place("orders");
+    let start = desk.drawn("orders");
     assert!((600.0..800.0).contains(&start.x), "{start:?}");
     assert!((250.0..450.0).contains(&start.y), "{start:?}");
 }
@@ -369,8 +376,8 @@ async fn click_grows_and_folds() {
     assert!(desk.shows("United States"));
     assert_eq!(
         desk.times("orders"),
-        2,
-        "the row, and the customer's orders"
+        3,
+        "the tab, the row, and the customer's orders"
     );
 
     let asked = desk.lookups().len();

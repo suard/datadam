@@ -354,17 +354,17 @@ fn what_is_opened_again_comes_back_into_view() {
         window.app.tabs[i].title = format!("Script {i}");
     }
     for (at, action) in [(1, &open[0]), (2, &open[1])] {
-        window.app.tabs[at].title = format!("Table {at}");
+        let label = ["orders", "⚙ orders"][at - 1];
         activate(&mut window, at);
-        assert!(seen(&mut window, at).is_some());
+        assert!(window.visible(label).is_some());
         over_tabs(&mut window);
         wheel(&mut window, -100.0);
-        assert_eq!(seen(&mut window, at), None);
+        assert_eq!(window.visible(label), None);
         let _ = window.app.update(Message::Do(action.clone()));
         assert_eq!(window.app.tabs.len(), 15, "it was open already");
-        assert!(seen(&mut window, at).is_some(), "{action:?}");
+        assert!(window.visible(label).is_some(), "{action:?}");
         // After that the user can go elsewhere again.
         wheel(&mut window, -100.0);
-        assert_eq!(seen(&mut window, at), None);
+        assert_eq!(window.visible(label), None);
     }
 }
