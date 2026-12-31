@@ -1,6 +1,8 @@
 //! The files that exports are written to, wherever the user chose.
 
 use std::fs::File;
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::io::{BufWriter, ErrorKind, Result as IoResult, Write};
 use std::path::{Path, PathBuf};
 
@@ -13,10 +15,16 @@ impl ExportFiles for DiskExports {
     fn create(&self, path: &Path) -> Result<Box<dyn ExportFile>, ExportError> {
         let failed = |e| failed(path, e);
         let target = behind_links(path).map_err(failed)?;
-        let old = std::fs::metadata(&target).ok().map(|old| old.permissions());
+        // Renaming would also replace a file that may not be written.
+        let old = match File::options().write(true).open(&target) {
+            Ok(old) => Some(old.metadata().map_err(failed)?.permissions()),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(failed(e)),
+        };
         let (part, file) = create_part(&target, old.is_some()).map_err(failed)?;
         Ok(Box::new(PartFile {
-            path: target,
+            path: path.to_path_buf(),
+            target,
             part,
             #[cfg(unix)]
             old,
@@ -73,13 +81,25 @@ fn failed(path: &Path, e: std::io::Error) -> ExportError {
 
 /// Next to the file it is for, and renamed to it when it is whole.
 struct PartFile {
+    /// As the user chose it, for the errors.
     path: PathBuf,
+    /// Where that leads to.
+    target: PathBuf,
     part: PathBuf,
     /// Of the file that it replaces.
     #[cfg(unix)]
-    old: Option<std::fs::Permissions>,
+    old: Option<Permissions>,
     /// `None` once it is finished.
     file: Option<BufWriter<File>>,
+}
+
+/// Only when they differ: not every disk lets you change them.
+#[cfg(unix)]
+fn set_permissions(file: &File, wanted: Permissions) -> IoResult<()> {
+    if file.metadata()?.permissions() == wanted {
+        return Ok(());
+    }
+    file.set_permissions(wanted)
 }
 
 impl ExportFile for PartFile {
@@ -100,10 +120,9 @@ impl ExportFile for PartFile {
         // way of the new name.
         #[cfg(unix)]
         if let Some(old) = self.old.take() {
-            let set = file.get_ref().set_permissions(old);
-            set.map_err(|e| failed(&self.path, e))?;
+            set_permissions(file.get_ref(), old).map_err(|e| failed(&self.path, e))?;
         }
-        std::fs::rename(&self.part, &self.path).map_err(|e| failed(&self.path, e))?;
+        std::fs::rename(&self.part, &self.target).map_err(|e| failed(&self.path, e))?;
         self.file = None;
         Ok(())
     }
@@ -120,6 +139,7 @@ impl Drop for PartFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TempDir;
 
     #[test]
     fn a_file_gets_its_name_only_when_it_is_whole() {
@@ -145,6 +165,114 @@ mod tests {
 
         assert!(DiskExports.create(&folder.join("no/t.csv")).is_err());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    fn export(path: &Path, text: &str) -> Result<(), ExportError> {
+        let mut file = DiskExports.create(path)?;
+        file.write(text)?;
+        file.finish()
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(folder).unwrap();
+        let mut names: Vec<_> = entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_goes_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new();
+        let (links, files) = (dir.path().join("links"), dir.path().join("files"));
+        std::fs::create_dir(&links).unwrap();
+        std::fs::create_dir(&files).unwrap();
+        std::fs::write(files.join("old.csv"), "old").unwrap();
+        symlink("../files/old.csv", links.join("old.csv")).unwrap();
+        // To another link, and that one to a file that is not there yet.
+        symlink("again.csv", links.join("new.csv")).unwrap();
+        symlink(files.join("new.csv"), links.join("again.csv")).unwrap();
+        for name in ["old.csv", "new.csv"] {
+            export(&links.join(name), name).unwrap();
+            let link = std::fs::symlink_metadata(links.join(name)).unwrap();
+            assert!(link.is_symlink(), "{name}");
+            let text = std::fs::read_to_string(files.join(name)).unwrap();
+            assert_eq!(text, name);
+        }
+        assert_eq!(names(&links), ["again.csv", "new.csv", "old.csv"]);
+        assert_eq!(names(&files), ["new.csv", "old.csv"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_keeps_the_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let path = dir.path().join("t.csv");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for expect in [0o600, 0o640] {
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(expect)).unwrap();
+            let mut file = DiskExports.create(&path).unwrap();
+            // Others may not look at it while it is written either, also not
+            // those who may once it is whole.
+            assert_eq!(mode(&dir.path().join("t.csv.part")), 0o600);
+            file.write("new").unwrap();
+            file.finish().unwrap();
+            assert_eq!(mode(&path), expect);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        }
+    }
+
+    #[test]
+    fn a_failed_export_leaves_nothing() {
+        let dir = TempDir::new();
+        let path = dir.path().join("t.csv");
+        std::fs::create_dir(&path).unwrap();
+        assert!(export(&path, "text").is_err(), "a folder has that name");
+        assert_eq!(names(dir.path()), ["t.csv"]);
+        // The same when that is only found out at the end.
+        std::fs::remove_dir(&path).unwrap();
+        let file = DiskExports.create(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(file.finish().is_err());
+        assert_eq!(names(dir.path()), ["t.csv"]);
+    }
+
+    /// Otherwise the one that is done first gives its name to a file that the
+    /// other still writes to.
+    #[test]
+    fn two_exports_to_one_file_do_not_mix() {
+        let dir = TempDir::new();
+        let path = dir.path().join("t.csv");
+        let mut first = DiskExports.create(&path).unwrap();
+        let mut second = DiskExports.create(&path).unwrap();
+        first.write("first").unwrap();
+        second.write("2").unwrap();
+        first.finish().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        second.finish().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "2");
+        assert_eq!(names(dir.path()), ["t.csv"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_may_not_be_written_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let path = dir.path().join("t.csv");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o400)).unwrap();
+        if std::fs::File::options().write(true).open(&path).is_ok() {
+            return; // Root may write to everything.
+        }
+        assert!(export(&path, "new").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(names(dir.path()), ["t.csv"]);
     }
 
     /// A folder of its own for a test.

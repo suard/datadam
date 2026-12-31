@@ -10,11 +10,12 @@ use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::fk_peek::FkPeek;
 use datadam::ui::row_editor::{Mode, RowEditor, RowEditorMessage, Status};
 use datadam::worker::{NoPassword, Response};
-use datadam_core::domain::{Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey};
+use datadam_core::domain::{Cell, ColumnInfo, ResultSet, RowKey};
 use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind};
+use datadam_core::testing::{column_meta, script};
 use iced::{Event, Point, keyboard};
 use iced_test::simulator::typewrite;
-use window::Window;
+use window::{Window, app_with, query_done};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 
@@ -34,7 +35,7 @@ const WINDOWS: [&str; 10] = [
 
 /// An app with the connection Shop, and a SQL tab of it with a row.
 fn app() -> (App, ConnId, u64) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     let mut shop = ConnectionConfig::new(DriverKind::MariaDb);
     shop.name = "Shop".into();
@@ -47,22 +48,11 @@ fn app() -> (App, ConnId, u64) {
     }));
     let tab = app.active_tab.unwrap();
     let rows = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None,
-        }],
-        rows: vec![vec![Cell::Text("1".into())]],
+        columns: vec![column_meta("id", "INT")],
+        rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: "SELECT 1".into(),
-        result: Ok(vec![rows]),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let _ = app.update(query_done(tab, "SELECT 1", Ok(vec![rows])));
     (app, conn, tab)
 }
 
@@ -119,7 +109,7 @@ fn escape_closes_what_is_drawn_on_top() {
         tab,
         conn,
         database: None,
-        sql: "UPDATE t SET a = 1 WHERE id = 1".into(),
+        sql: script(Dialect::MySql, "UPDATE t SET a = 1 WHERE id = 1"),
         writes: vec!["UPDATE t SET a = 1 WHERE id = 1".into()],
         unbounded: vec![],
         asked: Instant::now(),
@@ -147,12 +137,12 @@ fn escape_does_not_reach_below_a_busy_window() {
     let (mut app, conn, tab) = app();
     let _ = app.update(Message::Do(Action::EditConnection(conn)));
     app.confirm_delete = delete_row(tab);
-    app.deleting = true;
+    app.deleting = Some(1);
     let _ = app.update(Message::Escape);
     assert!(app.confirm_delete.is_some() && app.dialog.is_some());
 
     app.confirm_delete = None;
-    app.deleting = false;
+    app.deleting = None;
     let mut editor = add_row();
     editor.status = Status::Saving;
     app.row_editor = Some(editor);

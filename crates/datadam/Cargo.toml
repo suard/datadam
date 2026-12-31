@@ -8,15 +8,17 @@ datadam-core.workspace = true
 datadam-infra.workspace = true
 datadam-mysql.workspace = true
 datadam-postgres.workspace = true
-async-trait.workspace = true
+datadam-worker.workspace = true
 iced.workspace = true
 jiff.workspace = true
 rfd.workspace = true
-tokio.workspace = true
 
 [dev-dependencies]
 datadam-core = { workspace = true, features = ["test-support"] }
 iced_test.workspace = true
+# Only here: the app can't wait for a future or start a task. That is for the
+# worker.
+tokio.workspace = true
 
 # `quit_hook` needs the main thread, which `cargo test` keeps for itself.
 [[test]]

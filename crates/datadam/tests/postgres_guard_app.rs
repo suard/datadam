@@ -9,18 +9,17 @@ use datadam::app::{
 };
 use datadam::worker::Response;
 use datadam_core::domain::{
-    Cell, ColumnMeta, ConnId, ConnectionConfig, ConnectionMode, DriverKind, ResultSet,
-    TableStructure,
+    Cell, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, ResultSet, TableStructure,
 };
 use datadam_core::ports::Database;
-use datadam_core::testing::FakeDatabase;
+use datadam_core::testing::{FakeDatabase, column_meta, script};
 use datadam_core::usecase::transaction::Transaction;
 use iced::{Point, Rectangle, Size};
-use window::Window;
+use window::{Window, add_connection, app_with};
 
 /// An app connected to PostgreSQL in `mode`, with a SQL tab holding `sql`.
 fn sql_app(mode: ConnectionMode, sql: &str) -> (App, ConnId, u64) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     let mut c = ConnectionConfig::new(DriverKind::Postgres);
     c.password = "secret".into();
     c.mode = mode;
@@ -51,15 +50,15 @@ fn sql_tab(app: &App, tab: u64) -> &SqlTab {
 }
 
 fn run(app: &mut App, tab: u64, script: bool) {
-    let _ = app.update(Message::Run { tab, script });
+    let _ = window::run_sql(app, tab, script);
 }
 
 /// The server answers the run of `sql`.
 fn done(app: &mut App, tab: u64, sql: &str, result: ResultSet, in_transaction: bool) {
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: sql.into(),
-        result: Ok(vec![result]),
+        sql: script(Dialect::Postgres, sql),
+        result: Ok(vec![result].into()),
         lost_session: false,
         in_transaction: Some(in_transaction),
         session_database: None,
@@ -97,7 +96,10 @@ fn the_statement_under_the_cursor_ends_where_postgres_ends_it() {
         &format!("{first}; DELETE FROM u WHERE b = 1; --'"),
     );
     run(&mut app, tab, false);
-    assert_eq!(app.confirm_run.as_ref().expect("asks first").sql, first);
+    assert_eq!(
+        app.confirm_run.as_ref().expect("asks first").sql.text(),
+        first
+    );
 }
 
 /// `sql_to_run`: without a space after the dashes MySQL sees no comment.
@@ -163,12 +165,8 @@ fn select_in_sql_editor_quotes_the_table() {
 fn an_export_of_a_query_quotes_its_made_up_table() {
     let (mut app, _, tab) = sql_app(ConnectionMode::Normal, "SELECT 1");
     let result = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "a".into(),
-            type_name: "int4".into(),
-            origin: None,
-        }],
-        rows: vec![vec![Cell::Text("1".into())]],
+        columns: vec![column_meta("a", "int4")],
+        rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
     done(&mut app, tab, "SELECT 1", result, false);
@@ -203,13 +201,9 @@ fn the_ddl_view_colours_what_postgres_reads() {
 /// The Structure tab on its DDL, filling the window: the navigator names the
 /// type of the connection.
 fn ddl_view(kind: DriverKind, ddl: &str) -> App {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(kind);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let id = c.id;
-    app.config.upsert(c);
+    let id = add_connection(&mut app, kind);
     let _ = app.update(Message::Do(Action::OpenStructure {
         conn: id,
         database: "shop".into(),

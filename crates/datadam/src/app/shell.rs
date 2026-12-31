@@ -1,14 +1,26 @@
 //! The window around the work: view, subscriptions, animation, toasts, the log,
 //! menus, the clipboard and quitting.
 
+use datadam_core::domain::text::cut_short;
 use iced::Font;
 
 use super::*;
+use crate::ui::format::cut;
 use crate::ui::style;
 
 /// The largest part of the width for the navigator. In the smallest window the
 /// tabs then keep 200 points.
 const NAVIGATOR_MAX: f32 = 0.75;
+
+/// A line for the log, with a text in it that can be long. Of that no more is
+/// shown than the line has room for, and then how long it is.
+pub(super) fn log_line(before: &str, long: &str, after: &str) -> String {
+    let around = before.chars().count() + after.chars().count();
+    match LOG_LINE.checked_sub(around) {
+        Some(room) => format!("{before}{}{after}", cut(long, room)),
+        None => cut(&format!("{before}{long}{after}"), LOG_LINE).into_owned(),
+    }
+}
 
 impl App {
     pub(super) fn on_frame(&mut self) -> Task<Message> {
@@ -39,6 +51,11 @@ impl App {
     /// Closes the window on top: the last one that [`ui::view`] draws. One that
     /// is busy stays, and so does what is below it.
     pub(super) fn escape(&mut self) -> Task<Message> {
+        // Only its button ends the waiting for an export. The question about
+        // quitting is above that.
+        if self.finishing_export() && self.confirm_discard != Some(PendingDiscard::Quit) {
+            return Task::none();
+        }
         if self.completion.is_some() {
             self.dismiss_completion();
         } else if self.confirm_discard.is_some() {
@@ -48,7 +65,7 @@ impl App {
         } else if self.fk_peek.is_some() {
             self.fk_peek = None;
         } else if self.confirm_delete.is_some() {
-            if !self.deleting {
+            if self.deleting.is_none() {
                 self.confirm_delete = None;
             }
         } else if self.confirm_run.is_some() {
@@ -62,7 +79,7 @@ impl App {
         } else if let Some(editor) = &mut self.row_editor {
             // The date picker closes first; the dialog stays.
             if !editor.close_picker() && !matches!(editor.status, Status::Saving) {
-                self.row_editor = None;
+                self.close_row_editor();
             }
         } else if self.dialog.is_some() {
             self.dialog = None;
@@ -190,15 +207,7 @@ impl App {
                 animations: self.motion.enabled,
             },
         };
-        match self.settings_store.save(&settings) {
-            Ok(None) => {}
-            Ok(Some(kept)) => {
-                self.log(format!(
-                    "The settings that could not be read are kept as {kept}"
-                ));
-            }
-            Err(e) => self.log(format!("Saving the settings failed: {e}")),
-        }
+        self.save(|number| Request::SaveSettings { number, settings });
     }
 
     /// Once, at the start.
@@ -276,6 +285,7 @@ impl App {
                 .is_some_and(|d| matches!(d.test, TestState::Running))
             || self.updates.is_busy()
             || self.completion.as_ref().is_some_and(|c| c.loading)
+            || self.finishing_export()
     }
 
     /// Keeps frames coming for a one-shot animation of `ms` milliseconds.
@@ -290,10 +300,6 @@ impl App {
         title: impl Into<String>,
         body: impl Into<String>,
     ) {
-        let mut body: String = body.into();
-        if body.chars().count() > 220 {
-            body = body.chars().take(220).collect::<String>() + "…";
-        }
         let ttl = match kind {
             ToastKind::Error => Duration::from_secs(8),
             _ => Duration::from_millis(3500),
@@ -302,7 +308,7 @@ impl App {
             id: self.next_toast_id,
             kind,
             title: title.into(),
-            body,
+            body: cut_short(&body.into(), 220).into_owned(),
             born: self.motion.now,
             ttl,
             closing: None,
@@ -333,13 +339,33 @@ impl App {
         });
     }
 
-    pub(super) fn log(&mut self, msg: impl Into<String>) {
+    /// A long line is cut. What must be seen of it does not go at its end: for
+    /// that there is [`log_line`].
+    pub(super) fn log(&mut self, msg: impl AsRef<str>) {
+        self.log_cut(log_line("", msg.as_ref(), ""));
+    }
+
+    /// Logs a line about a tab, with its name before it. Nothing when it is closed.
+    pub(super) fn log_in(&mut self, tab: TabId, what: &str) {
+        if let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) {
+            self.log(format!("[{label}] {what}"));
+        }
+    }
+
+    /// Logs what [`log_line`] made.
+    pub(super) fn log_cut(&mut self, line: String) {
         self.log_at = Some(self.motion.now);
         self.animate(1500);
-        self.log.push(msg.into());
+        self.log.push(line);
+        self.log_view.logged += 1;
         if self.log.len() > MAX_LOG {
             self.log.remove(0);
         }
+    }
+
+    pub(super) fn log_scrolled(&mut self, from_end: f32) -> Task<Message> {
+        self.log_view.from_end = from_end;
+        Task::none()
     }
 
     pub(super) fn open_menu(&mut self, menu: Menu, at: Point) {
@@ -378,13 +404,13 @@ impl App {
     }
 
     /// Like the close button, but Datadam may be hidden, minimized or behind
-    /// other windows, where nobody would see the question.
+    /// other windows, where nobody would see the question, or what it waits for.
     pub(super) fn system_quit(&mut self, logout: Option<Logout>) -> Task<Message> {
         if logout.is_some() {
             self.logout = logout;
         }
         let quit = self.request_quit();
-        if self.confirm_discard != Some(PendingDiscard::Quit) {
+        if self.confirm_discard != Some(PendingDiscard::Quit) && !self.finishing_export() {
             return quit;
         }
         crate::platform::come_forward();
@@ -402,18 +428,16 @@ impl App {
         }
     }
 
-    /// Disconnects everything and installs a version that waits, then quits.
-    /// Nothing that fails here stops the quitting.
+    /// Quits, once what has to finish first has done so.
     pub(super) fn quit(&mut self) -> Task<Message> {
+        // Once is enough: everything is closed only once.
+        if self.quitting {
+            return Task::none();
+        }
         self.quitting = true;
-        let install = self.finish_updates();
-        let ids: Vec<ConnId> = self.conns.keys().copied().collect();
-        let closing = ids
-            .into_iter()
-            .map(Request::Disconnect)
-            .chain(install)
-            .map(|req| Task::future(self.worker.run(req)).discard());
-        Task::batch(closing).chain(Task::done(Message::Exit))
+        // A download must not go on to an install while quitting waits.
+        self.updates.updater.cancel();
+        self.leave(Leaving::Quit)
     }
 
     /// The end. For a logout macOS ends the app itself: that is how it knows
@@ -426,5 +450,27 @@ impl App {
             }
             None => iced::exit(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_behind_a_long_text_stays_in_its_line() {
+        assert_eq!(
+            log_line("[a] ", "SELECT 1", " · 3 rows"),
+            "[a] SELECT 1 · 3 rows"
+        );
+        let line = log_line("[a] ", &"é".repeat(5_000), " · 3 rows");
+        let start = format!("[a] {}", "é".repeat(LOG_LINE - 4 - 9));
+        assert_eq!(line, format!("{start}… (5,000 characters) · 3 rows"));
+        // Even when that is what is long.
+        let line = log_line(&"a".repeat(3_000), "SELECT 1", "");
+        assert_eq!(
+            line,
+            format!("{}… (3,008 characters)", "a".repeat(LOG_LINE))
+        );
     }
 }

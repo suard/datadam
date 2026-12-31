@@ -2,6 +2,8 @@
 //! that shows it.
 
 use super::*;
+use crate::ui::fk_peek::PeekLinks;
+use crate::ui::results::Columns;
 
 impl App {
     pub(super) fn peek_cell(&mut self, tab: TabId, row: usize, col: usize) -> Task<Message> {
@@ -79,8 +81,8 @@ impl App {
             .query()?
             .selected_result()?
             .rows
-            .get(row)?;
-        let link = self.links(tab).swap_remove_opt(col)?;
+            .row(row)?;
+        let link = self.links(tab).get(col)?.clone()?;
         let key = link.key(cells)?;
         Some((link, key))
     }
@@ -111,14 +113,8 @@ impl App {
     pub(super) fn load_fks_for_tab(&mut self, tab: TabId) {
         let Some(t) = self.tab(tab) else { return };
         let conn = t.conn;
-        let databases: Vec<String> = t
-            .kind
-            .query()
-            .into_iter()
-            .flat_map(|q| &q.results)
-            .flat_map(|rs| &rs.columns)
-            .filter_map(|c| c.origin.as_ref().map(|o| o.database.clone()))
-            .collect();
+        let databases = t.kind.query().map(|q| q.databases.clone());
+        let databases = databases.unwrap_or_default();
         self.load_fks(conn, databases);
     }
 
@@ -139,14 +135,70 @@ impl App {
     }
 
     /// Foreign key link of each column of a tab's shown result.
-    pub fn links(&self, tab: TabId) -> Vec<Option<ColumnLink>> {
-        let Some(t) = self.tab(tab) else {
-            return Vec::new();
+    pub fn links(&self, tab: TabId) -> &[Option<ColumnLink>] {
+        let query = self.tab(tab).and_then(|t| t.kind.query());
+        query.map_or(&[], QueryState::links)
+    }
+
+    /// Works out again what the grid in view needs to know of its columns, when
+    /// that changed. A tab that is not in view waits until it is.
+    pub(super) fn keep_columns(&mut self) {
+        let font = self.grid_font();
+        let Some(tab) = self.active_tab.and_then(|id| self.tab(id)) else {
+            return;
         };
-        let Some(rs) = t.kind.query().and_then(QueryState::selected_result) else {
-            return Vec::new();
+        let Some(query) = tab.kind.query() else {
+            return;
         };
-        self.links_for(t.conn, &rs.columns)
+        let state = self.conns.get(&tab.conn);
+        let of = ShownFor {
+            generation: query.generation,
+            result: query.selected_index(),
+            font,
+            keys: state.map(|s| (s.round, s.fks.changes())),
+        };
+        if query.shown_columns.of == Some(of) {
+            return;
+        }
+        let shown = match query.selected_result() {
+            Some(rs) => ShownColumns {
+                of: Some(of),
+                places: Columns::new(rs, font),
+                links: self.links_for(tab.conn, &rs.columns),
+            },
+            None => ShownColumns {
+                of: Some(of),
+                ..ShownColumns::default()
+            },
+        };
+        if let Some(query) = self.active_query_mut() {
+            query.shown_columns = shown;
+        }
+    }
+
+    /// The same for the row in the window next to the mouse.
+    pub(super) fn keep_peek_links(&mut self) {
+        let Some(peek) = &self.fk_peek else { return };
+        let state = self.conns.get(&peek.conn);
+        let of = state.map(|s| (s.round, s.fks.changes()));
+        let entry = peek.current();
+        let PeekState::Ready { columns, .. } = &entry.state else {
+            return;
+        };
+        if entry.links.of == of && entry.links.links.len() == columns.len() {
+            return;
+        }
+        let links = self.links_for(peek.conn, columns);
+        if let Some(peek) = &mut self.fk_peek {
+            peek.current_mut().links = PeekLinks { of, links };
+        }
+    }
+
+    pub(super) fn peek_scrolled(&mut self, y: f32) -> Task<Message> {
+        if let Some(peek) = &mut self.fk_peek {
+            peek.scrolled = y;
+        }
+        Task::none()
     }
 
     /// Foreign key link of each of `columns` (of a result on `conn`).

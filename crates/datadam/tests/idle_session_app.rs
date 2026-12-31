@@ -7,12 +7,11 @@ mod window;
 use std::sync::Arc;
 use std::time::Duration;
 
-use datadam::app::{Action, App, DbChoice, Message};
+use datadam::app::{Action, DbChoice, Message};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::ports::{Connector, Database, Ports};
 use datadam_mysql::MySqlConnector;
-use iced::widget::text_editor::{Action as Edit, Edit as Change};
-use window::Window;
+use window::{Window, app_with};
 
 const DELETE: &str = "DELETE FROM klant WHERE id = 12";
 
@@ -67,7 +66,7 @@ impl Live {
         }
         cfg.database = Some(shop.clone());
         let conn = cfg.id;
-        let mut app = App::new(Ports {
+        let mut app = app_with(Ports {
             connector: Arc::new(MySqlConnector),
             ..datadam_core::testing::ports()
         });
@@ -100,8 +99,7 @@ impl Live {
     /// Runs `sql`, and says yes to a question.
     async fn run(&mut self, sql: &str) {
         let tab = self.tab;
-        let paste = Edit::Edit(Change::Paste(Arc::new(sql.to_string())));
-        for edit in [Edit::SelectAll, paste] {
+        for edit in window::retype(sql) {
             self.window.update(Message::Editor(tab, edit)).await;
         }
         let run = Message::Run { tab, script: true };
@@ -128,7 +126,7 @@ impl Live {
 
     async fn number(&self, sql: &str) -> Option<String> {
         let sets = self.server.execute(sql, None, 1).await.unwrap();
-        sets[0].rows.first().map(|row| row[0].to_clipboard())
+        sets[0].rows.row(0).map(|row| row[0].to_clipboard())
     }
 
     /// How many rows there are, for a connection that sees what is committed.

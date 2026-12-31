@@ -3,14 +3,16 @@
 
 mod window;
 
-use datadam::app::{Action, App, Message, grid_body_id, grid_header_id};
+use datadam::app::{Action, Message, grid_body_id, grid_header_id};
+use datadam::ui::style;
+use datadam::ui::text_width::measure;
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
+use datadam_core::domain::{Cell, Dialect, DriverKind, ResultSet};
+use datadam_core::testing::{column_meta, script};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::{Point, Rectangle, Size, Theme};
-use iced_test::futures::futures::executor::block_on;
 use iced_test::selector::Candidate;
-use window::Window;
+use window::{Window, add_connection, app_with, wait_for};
 
 /// Wide enough for the row numbers.
 const NUMBER_WIDTH: f32 = 52.0;
@@ -18,32 +20,27 @@ const ROW_HEIGHT: f32 = 24.0;
 const PADDING: f32 = 6.0;
 
 fn window(columns: &[(&str, &str)], rows: Vec<Vec<Cell>>) -> (Window, u64) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(&mut app, DriverKind::MySql);
     let _ = app.update(Message::Do(Action::OpenSql {
         conn,
         database: None,
         sql: "SELECT 1".into(),
     }));
     let tab = app.active_tab.unwrap();
-    let columns = columns.iter().map(|(name, type_name)| ColumnMeta {
-        name: (*name).into(),
-        type_name: (*type_name).into(),
-        origin: None,
-    });
+    let columns = columns
+        .iter()
+        .map(|(name, type_name)| column_meta(name, type_name));
     let result = ResultSet {
         columns: columns.collect(),
-        rows,
+        rows: rows.into(),
         ..ResultSet::default()
     };
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "SELECT 1".into(),
-        result: Ok(vec![result]),
+        sql: script(Dialect::MySql, "SELECT 1"),
+        result: Ok(vec![result].into()),
         lost_session: false,
         in_transaction: Some(false),
         session_database: None,
@@ -81,8 +78,10 @@ fn scroll_right(window: &mut Window, tab: u64, x: f32) {
             x: Some(x),
             y: None,
         };
-        block_on(window.finish(operation::scroll_to(id, offset)));
+        wait_for(window.finish(operation::scroll_to(id, offset)));
     }
+    // The app hears of it with the next frame, and builds other columns.
+    window.redraw();
 }
 
 #[test]
@@ -125,7 +124,7 @@ fn a_number_that_does_not_fit_keeps_its_first_digits() {
     let columns = [("a", "NEWDECIMAL"), ("b", "VAR_STRING")];
     let (mut window, _) = window(&columns, vec![vec![text(&long), text("x")]]);
     let left = numbers(&mut window);
-    let shown = window.visible(&long).unwrap();
+    let shown = window.visible_start(&long[..40]).unwrap();
     assert!((shown.x - right(left) - PADDING).abs() < 0.5, "{shown:?}");
 }
 
@@ -265,4 +264,105 @@ fn columns_that_fit_do_not_scroll() {
         seen[usize::from(scrolls)] = true;
     }
     assert_eq!(seen, [true; 2]);
+}
+
+/// What the cells of a column of 360 wide show of these values, which all start
+/// with the same characters.
+fn shown(values: &[String], mono: bool) -> Vec<String> {
+    let rows = values.iter().map(|v| vec![text(v)]).collect();
+    let (mut window, _) = window(&[("a", "VAR_STRING")], rows);
+    window.app.mono_grid = mono;
+    let start: String = values[0].chars().take(20).collect();
+    let mut texts = window.texts();
+    texts.retain(|t| t.starts_with(&start));
+    assert_eq!(texts.len(), values.len(), "all rows are there");
+    texts
+}
+
+/// Only the "…" tells that there are more lines, or the part of it that fits.
+#[test]
+fn a_first_line_that_just_fits_shows_that_more_lines_follow() {
+    // A window loads the fonts, so there is one before anything is measured.
+    drop(shown(&["x".into()], false));
+    // Up to the border of the cell.
+    let edge = 360.0 - PADDING;
+    let wide = |s: &str| measure(s, style::size::BODY, style::SANS, f32::INFINITY).width;
+    let dots = wide("…");
+    let arrows = "--> <-- ==> <-> ";
+    for words in [
+        "AVATo ",
+        "customer order number ",
+        "é",
+        arrows,
+        "<==>",
+        "=> ",
+    ] {
+        // Only ASCII is laid out in another way, with a "…" as well.
+        for start in ["", "é "] {
+            let ascii = start.is_empty() && words.is_ascii();
+            // Where the line ends in its cell.
+            let end = |line: &str| match ascii {
+                true => wide(line),
+                false => wide(&format!("{line}…")) - dots,
+            };
+            let mut first = String::from(start);
+            for c in words.chars().cycle() {
+                if end(&first) > edge - 35.0 {
+                    break;
+                }
+                first.push(c);
+            }
+            // About three pixels more each time.
+            let firsts: Vec<_> = (1..=22)
+                .map(|i| format!("{first}{}", "i".repeat(i)))
+                .collect();
+            let values: Vec<_> = firsts.iter().map(|f| format!("{f}\nsecond line")).collect();
+            let [mut all, mut part, mut none] = [0; 3];
+            let one = shown(&firsts, false);
+            for ((first, shown), one) in firsts.iter().zip(shown(&values, false)).zip(one) {
+                let end = end(first);
+                if end <= edge {
+                    assert_eq!(shown, format!("{first}…"));
+                } else if ascii && end > edge + 2.0 {
+                    assert_eq!(shown, one);
+                }
+                *match end {
+                    _ if end + dots <= edge => &mut all,
+                    _ if end <= edge => &mut part,
+                    _ => &mut none,
+                } += 1;
+            }
+            assert!(all > 2 && part > 1 && none > 2, "{all} {part} {none}");
+        }
+    }
+}
+
+/// The end of the line cannot be seen, so it does not look complete. To lay out a
+/// "…" past the edge takes twice as long, for the letters before it too.
+#[test]
+fn a_first_line_wider_than_its_cell_is_laid_out_as_a_value_of_one_line() {
+    for mono in [false, true] {
+        for part in ["a -> To ", "é", "日本", "e\u{301}x"] {
+            // One that is not ASCII can be narrower than its characters.
+            let short = if part.is_ascii() { 70 } else { 110 };
+            let firsts = [short, 120, 199, 200, 201, 220]
+                .map(|length| part.chars().cycle().take(length).collect::<String>());
+            let one = shown(&firsts, mono);
+            for end in ["\nsecond line", "\r\n", "\n\n"] {
+                let several = firsts.each_ref().map(|first| format!("{first}{end}"));
+                assert_eq!(shown(&several, mono), one, "{mono}");
+            }
+        }
+    }
+}
+
+/// From right to left the end of a line is at the left of its cell, so it is seen
+/// however long the line is.
+#[test]
+fn a_long_line_from_right_to_left_shows_that_more_lines_follow() {
+    for word in ["שלום ", "مرحبا "] {
+        let first = word.repeat(30);
+        let shown = shown(&[format!("{first}\nsecond line")], false);
+        assert_eq!(shown, [format!("{first}…")]);
+    }
 }

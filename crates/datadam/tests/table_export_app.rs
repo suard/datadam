@@ -6,11 +6,12 @@ mod window;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use datadam::app::{Action, App, Clause, ClauseEdit, Message};
+use datadam::app::{Action, Clause, ClauseEdit, Message};
 use datadam::ui::export_dialog::ExportMessage;
 use datadam::worker::{Response, TabId};
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
-use datadam_core::error::DbError;
+use datadam_core::domain::{
+    Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet, Script, ServerError,
+};
 use datadam_core::ports::Database;
 use datadam_core::testing::FakeDatabase;
 use datadam_core::usecase::export_all::Exported;
@@ -33,7 +34,7 @@ struct Table {
 impl Table {
     /// The table `item`, with the rows that `filter` and `order_by` give.
     async fn new(driver: DriverKind, filter: &str, order_by: &str) -> Self {
-        let mut app = App::new(datadam_core::testing::ports());
+        let mut app = window::app_with(datadam_core::testing::ports());
         app.motion.enabled = false;
         let mut c = ConnectionConfig::new(driver);
         c.password = "secret".into();
@@ -101,25 +102,21 @@ impl Table {
         self.answer_to(&sql, Ok(vec![rows()]));
     }
 
-    fn answer_to(&mut self, sql: &str, result: Result<Vec<ResultSet>, DbError>) {
-        self.update(Message::Worker(Response::QueryDone {
-            tab: self.tab,
-            sql: sql.into(),
-            result,
-            lost_session: false,
-            in_transaction: None,
-            session_database: None,
-        }));
+    fn answer_to(&mut self, sql: &str, result: Result<Vec<ResultSet>, ServerError>) {
+        let table = (self.driver.dialect(), LIMIT);
+        self.update(window::table_done(self.tab, table, sql, result));
     }
 
     async fn exported(&mut self) {
         let done = Response::Exported {
             tab: self.tab,
-            sql: String::new(),
+            sql: Script::empty(self.driver.dialect()),
+            copy: Some(1),
             result: Ok(Exported {
                 rows: 5000,
                 path: None,
                 text: "id".into(),
+                chars: 2,
             }),
             lost_session: false,
             in_transaction: None,
@@ -130,7 +127,7 @@ impl Table {
     /// The query that an export of all rows would run now.
     fn all_of(&self) -> Option<&str> {
         let query = self.window.app.tab(self.tab)?.kind.query()?;
-        query.unread().map(|ran| ran.sql.as_str())
+        query.unread().map(|ran| ran.sql.text())
     }
 
     /// Copy all; what the notification says, when it is there at once.
@@ -155,7 +152,8 @@ fn rows() -> ResultSet {
         }],
         rows: (0..LIMIT)
             .map(|n| vec![Cell::Text(n.to_string())])
-            .collect(),
+            .collect::<Vec<_>>()
+            .into(),
         ..ResultSet::default()
     }
 }
@@ -243,7 +241,7 @@ async fn after_a_load_that_failed_there_is_nothing_to_take() {
             t.update(Message::Worker(gone));
             t.connected();
         } else {
-            t.answer_to("", Err(DbError::Query("no such column".into())));
+            t.answer_to("", Err("no such column".into()));
         }
         assert_eq!(t.all_of(), None, "{lost}");
         assert_eq!(t.copy_all().await, None, "{lost}");
@@ -263,7 +261,10 @@ async fn older_rows_that_are_out_of_view_are_not_copied() {
     let mut t = Table::plain().await;
     t.load();
     let mut few = rows();
-    few.rows.truncate(3);
+    few.rows = (0..3)
+        .map(|n| vec![Cell::Text(n.to_string())])
+        .collect::<Vec<_>>()
+        .into();
     t.answer_to("SELECT * FROM item LIMIT 200", Ok(vec![few]));
     t.write(Clause::Where, "id > 7");
     t.load();

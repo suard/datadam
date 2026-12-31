@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use datadam::app::connector::DriverConnector;
-use datadam::app::updates::before_start;
 use datadam::app::{App, Message};
 use datadam::ui::style;
+use datadam::worker::{DriverConnector, Start, Worker, before_start};
 use datadam_core::ports::Ports;
 use datadam_infra::{
     DiskExports, FileConfigStore, FileSettingsStore, GitHubReleases, SystemInstaller,
@@ -35,11 +34,13 @@ fn main() -> iced::Result {
     let Some(first) = before_start(&ports) else {
         return Ok(());
     };
+    let start = Start::load(&ports);
     let boot = move || {
         // As a message, not a call: `App::update` must only run once the
         // application has launched.
-        let first = Task::done(Message::Update(first.clone()));
-        (App::new(ports.clone()), first)
+        let first = Task::done(Message::Update(first.clone().into()));
+        let worker = Worker::new(ports.clone());
+        (App::new(worker, start.clone()), first)
     };
     iced::application(boot, App::update, App::view)
         .title(App::title)

@@ -4,20 +4,19 @@ mod window;
 
 use std::sync::Arc;
 
-use datadam::app::{Action, ActivePane, App, Clause, ClauseEdit, DataTab, Message, TabKind};
+use datadam::app::{Action, ActivePane, Clause, ClauseEdit, DataTab, Message, TabKind};
 use datadam::ui::clause_input::clause_id;
 use datadam::worker::Response;
 use datadam_core::domain::{
-    Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet, RowKey, Schema, ServerInfo,
-    TableColumn, TableInfo, TableKind,
+    Cell, DriverKind, ResultSet, RowKey, Schema, TableColumn, TableInfo, TableKind,
 };
+use datadam_core::testing::column_meta;
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers, key};
 use iced::widget::text_editor::{Action as Edits, Edit};
 use iced::{Event, Point, Rectangle, Theme, mouse};
-use iced_test::futures::futures::executor::block_on;
 use iced_test::selector::Candidate;
-use window::Window;
+use window::{Window, answers, app_with, connected, query_done, wait_for};
 
 const LONG: &str = "aaaa = 1 AND bbbb = 2 AND cccc = 3 AND dddd = 4 AND eeee = 5 AND ffff = 6 AND \
                     gggg = 7 AND hhhh = 8 AND iiii = 9 AND jjjj = 10 AND kkkk = 11 AND llll = 12";
@@ -27,19 +26,9 @@ fn window() -> Window {
 }
 
 fn window_on(driver: DriverKind) -> Window {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(driver);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
-    let _ = app.update(Message::Worker(Response::Connected(
-        conn,
-        Ok(ServerInfo {
-            version: "8".into(),
-            flavor: driver,
-        }),
-    )));
+    let conn = connected(&mut app, driver);
     let _ = app.update(Message::Do(Action::OpenData {
         conn,
         database: "shop".into(),
@@ -54,22 +43,15 @@ const QUERY: &str = "SELECT * FROM `shop`.`orders` LIMIT 200";
 
 fn load(window: &mut Window) {
     let tab = window.app.active_tab.unwrap();
-    let _ = window.app.update(Message::Worker(Response::QueryDone {
+    let _ = window.app.update(query_done(
         tab,
-        sql: QUERY.into(),
-        result: Ok(vec![ResultSet {
-            columns: vec![ColumnMeta {
-                name: "id".into(),
-                type_name: "INT".into(),
-                origin: None,
-            }],
-            rows: vec![vec![Cell::Text("7".into())]; 3],
+        QUERY,
+        Ok(vec![ResultSet {
+            columns: vec![column_meta("id", "INT")],
+            rows: vec![vec![Cell::Text("7".into())]; 3].into(),
             ..ResultSet::default()
         }]),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    ));
 }
 
 fn data(window: &Window) -> &DataTab {
@@ -80,7 +62,7 @@ fn data(window: &Window) -> &DataTab {
 }
 
 fn filter(window: &Window) -> String {
-    data(window).filter.text()
+    data(window).filter.text().to_string()
 }
 
 fn caret(window: &Window) -> usize {
@@ -111,7 +93,7 @@ fn paste(window: &mut Window, clause: Clause, text: &str) {
     let _ = window.app.update(Message::Clause {
         tab,
         clause,
-        edit: ClauseEdit::Do(Edits::Edit(Edit::Paste(Arc::new(text.into())))),
+        edit: ClauseEdit::Do(window::paste(text)),
     });
 }
 
@@ -312,6 +294,96 @@ fn a_paste_of_more_lines_becomes_one_or_is_refused() {
     assert_eq!(window.app.toasts.len(), toasts + 1);
 }
 
+/// Many lines: more than the window reads itself.
+fn long_lines(first: &str) -> String {
+    let mut lines = vec![first];
+    lines.resize(20_000, "OR a = 1");
+    lines.join("\n")
+}
+
+fn pasted(window: &Window, clause: Clause, text: &str) -> Message {
+    Message::Clause {
+        tab: window.app.active_tab.unwrap(),
+        clause,
+        edit: ClauseEdit::Do(window::paste(text)),
+    }
+}
+
+#[tokio::test]
+async fn a_long_paste_is_read_by_the_worker() {
+    let mut window = window();
+    let tab = window.app.active_tab.unwrap();
+    paste(&mut window, Clause::Where, "b = 2 ");
+    let long = long_lines("OR c = 3");
+    let read = window.app.update(pasted(&window, Clause::Where, &long));
+    assert_eq!(filter(&window), "b = 2 ", "nobody read it yet");
+    // What it goes behind stays as it is, and is not what the user wants to run.
+    let edit = |edit| Message::Clause {
+        tab,
+        clause: Clause::Where,
+        edit,
+    };
+    for message in [
+        edit(ClauseEdit::Do(Edits::Edit(Edit::Insert('x')))),
+        edit(ClauseEdit::Do(Edits::SelectAll)),
+        edit(ClauseEdit::Undo),
+        // This one is for later.
+        Message::Do(Action::ReloadData(tab)),
+    ] {
+        let _ = window.app.update(message);
+        assert_eq!(filter(&window), "b = 2 ");
+        assert!(!data(&window).query.running);
+    }
+
+    for line in answers(read) {
+        let _ = window.app.update(line);
+    }
+    let whole = format!("b = 2 {}", long.replace('\n', " "));
+    assert!(filter(&window) == whole);
+    assert_eq!(caret(&window), whole.len());
+    assert!(data(&window).query.running);
+    assert!(data(&window).unapplied() == Default::default());
+    load(&mut window);
+    assert!(!data(&window).query.running, "once");
+    let _ = window.app.update(edit(ClauseEdit::Undo));
+    assert_eq!(filter(&window), "b = 2 ", "one step");
+    let _ = window.app.update(Message::Do(Action::ReloadData(tab)));
+    assert!(data(&window).query.running);
+}
+
+#[tokio::test]
+async fn a_long_paste_that_means_something_else_is_refused() {
+    let mut window = window();
+    let toasts = window.app.toasts.len();
+    let text = long_lines("a = 'two\nlines'");
+    let read = window.app.update(pasted(&window, Clause::Where, &text));
+    assert_eq!(window.app.toasts.len(), toasts);
+    window.finish(read).await;
+    assert_eq!(filter(&window), "");
+    assert_eq!(window.app.toasts.len(), toasts + 1);
+    assert_eq!(window.app.toasts[toasts].title, "Nothing was pasted");
+    paste(&mut window, Clause::Where, "a = 1");
+    assert_eq!(filter(&window), "a = 1", "the field works again");
+}
+
+/// Another text in the field, or another paste, is newer.
+#[tokio::test]
+async fn a_long_paste_does_not_replace_what_the_app_put_there() {
+    let mut window = window();
+    let tab = window.app.active_tab.unwrap();
+    let late = window
+        .app
+        .update(pasted(&window, Clause::OrderBy, &long_lines("a")));
+    let _ = window.app.update(Message::SortColumn(tab, 0));
+    assert_eq!(data(&window).order_by.text(), "`id` ASC");
+    let newer = pasted(&window, Clause::OrderBy, &long_lines(", b"));
+    let newer = window.app.update(newer);
+    window.finish(late).await;
+    assert_eq!(data(&window).order_by.text(), "`id` ASC");
+    window.finish(newer).await;
+    assert!(data(&window).order_by.text().starts_with("`id` ASC, b OR"));
+}
+
 /// `#` is an operator in PostgreSQL and starts a comment in MySQL.
 #[test]
 fn the_dialect_decides_what_a_comment_is() {
@@ -339,7 +411,7 @@ fn a_header_click_fills_order_by_and_only_a_change_clears_its_arrow() {
 /// The app gets the key because no field used it.
 fn tab(window: &mut Window, shift: bool) {
     window.key(Named::Tab);
-    block_on(window.update(Message::NavKey {
+    wait_for(window.update(Message::NavKey {
         key: Named::Tab,
         shift,
     }));
@@ -533,7 +605,7 @@ fn the_list_goes_with_escape_and_with_the_focus() {
 
 /// Shift+Tab is never for the list; from `WHERE` this goes on.
 fn tab_away(window: &mut Window) {
-    block_on(window.update(Message::NavKey {
+    wait_for(window.update(Message::NavKey {
         key: Named::Tab,
         shift: false,
     }));
@@ -549,12 +621,7 @@ fn the_list_is_under_the_caret_and_a_click_inserts() {
     // One frame for where the caret is.
     window.pixels(&Theme::Dark, 1.0);
     let field = editor(&mut window, Clause::Where);
-    if let Ok(dir) = std::env::var("DATADAM_PICTURES") {
-        for (theme, mode) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
-            let pixels = window.pixels(&theme, 2.0);
-            std::fs::write(format!("{dir}/clause-{mode}.rgba"), pixels.raw()).unwrap();
-        }
-    }
+    window.picture("clause");
     let end = field_end(&mut window, Clause::Where);
     let y = field.y + field.height + 4.0 + 1.0 + 4.0 + 13.0;
     window.click_at(Point::new(end - 20.0, y));

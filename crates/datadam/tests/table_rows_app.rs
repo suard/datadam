@@ -3,24 +3,18 @@
 
 mod window;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use datadam::app::{
-    Action, App, Clause, ClauseEdit, DataTab, Load, Menu, Message, TabKind, grid_body_id,
+    Action, Clause, ClauseEdit, DataTab, Load, Menu, Message, TabKind, grid_body_id,
 };
 use datadam::worker::{Response, TabId};
-use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ConnectionConfig, DriverKind, IndexInfo, ResultSet,
-    TableStructure,
-};
-use datadam_core::error::DbError;
+use datadam_core::domain::{Cell, ColumnInfo, DriverKind, IndexInfo, ResultSet, TableStructure};
+use datadam_core::testing::column_meta;
 use iced::advanced::widget::operation::scrollable::AbsoluteOffset;
 use iced::widget::operation;
-use iced::widget::text_editor::{self, Edit};
 use iced::{Point, Rectangle, Size, Theme};
-use iced_test::futures::futures::executor::block_on;
-use window::Window;
+use window::{Window, add_connection, app_with, paste, query_done, wait_for};
 
 const WORKING: &str = "Running query…";
 const COLUMNS: usize = 12;
@@ -28,12 +22,9 @@ const ROWS: usize = 100;
 
 /// A table that was opened a while ago, with animations on.
 fn window() -> (Window, TabId) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = true;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(&mut app, DriverKind::MySql);
     let _ = app.update(Message::Do(Action::OpenData {
         conn,
         database: "shop".into(),
@@ -73,32 +64,27 @@ fn structure() -> TableStructure {
 }
 
 fn rows(value: &str) -> ResultSet {
-    let column = |i: usize| ColumnMeta {
-        name: format!("column {i}"),
-        type_name: "text".into(),
-        origin: None,
-    };
+    first_rows(value, ROWS, COLUMNS)
+}
+
+/// The same, with fewer of them.
+fn first_rows(value: &str, rows: usize, columns: usize) -> ResultSet {
+    let column = |i: usize| column_meta(&format!("column {i}"), "text");
     let row = |r: usize| {
-        (0..COLUMNS)
+        (0..columns)
             .map(|c| Cell::Text(format!("{value} value {r} {c}")))
             .collect()
     };
     ResultSet {
-        columns: (0..COLUMNS).map(column).collect(),
-        rows: (0..ROWS).map(row).collect(),
+        columns: (0..columns).map(column).collect(),
+        rows: (0..rows).map(row).collect::<Vec<_>>().into(),
         ..ResultSet::default()
     }
 }
 
 fn answer(tab: TabId, result: Result<ResultSet, String>) -> Message {
-    Message::Worker(Response::QueryDone {
-        tab,
-        sql: "SELECT * FROM orders".into(),
-        result: result.map(|rs| vec![rs]).map_err(DbError::Other),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    })
+    let result = result.map(|rs| vec![rs]).map_err(Into::into);
+    query_done(tab, "SELECT * FROM orders", result)
 }
 
 fn wait(window: &mut Window, ms: u64) {
@@ -115,7 +101,7 @@ fn follow_scroll(window: &mut Window) {
     window.tasks.clear();
     window.redraw();
     for task in std::mem::take(&mut window.tasks) {
-        block_on(window.finish(task));
+        wait_for(window.finish(task));
     }
 }
 
@@ -180,7 +166,7 @@ fn sorting_goes_to_the_first_row_and_stays_at_the_column() {
         x: 300.0,
         y: 1200.0,
     };
-    block_on(window.finish(operation::scroll_to(grid_body_id(tab), to)));
+    wait_for(window.finish(operation::scroll_to(grid_body_id(tab), to)));
     follow_scroll(&mut window);
     let at = data(&window, tab).query.scroll;
     assert_eq!((at.x, at.y), (300.0, 1200.0));
@@ -188,7 +174,7 @@ fn sorting_goes_to_the_first_row_and_stays_at_the_column() {
     sort(&mut window, tab, 5);
     assert_eq!(data(&window, tab).query.scroll.y, 1200.0, "not yet");
     let task = window.app.update(answer(tab, Ok(rows("new"))));
-    block_on(window.finish(task));
+    wait_for(window.finish(task));
     follow_scroll(&mut window);
     let at = data(&window, tab).query.scroll;
     assert_eq!((at.x, at.y), (300.0, 0.0));
@@ -251,14 +237,14 @@ fn a_refresh_keeps_the_rows_and_the_place() {
         x: 300.0,
         y: 1200.0,
     };
-    block_on(window.finish(operation::scroll_to(grid_body_id(tab), to)));
+    wait_for(window.finish(operation::scroll_to(grid_body_id(tab), to)));
     follow_scroll(&mut window);
 
     let mut refresh = |rows: ResultSet| {
         let _ = window.app.update(Message::Do(Action::ReloadData(tab)));
         assert!(data(&window, tab).query.running && !window.shows(WORKING));
         let task = window.app.update(answer(tab, Ok(rows)));
-        block_on(window.finish(task));
+        wait_for(window.finish(task));
         follow_scroll(&mut window);
         let q = &data(&window, tab).query;
         assert!(q.finished.is_none(), "no animation");
@@ -275,20 +261,17 @@ fn a_refresh_keeps_the_rows_and_the_place() {
 
     // Rows were deleted: the last ones are in view, or all of them.
     for left in [40, 3] {
-        let mut fewer = rows("new");
-        fewer.rows.truncate(left);
-        let (_, y, in_view) = refresh(fewer);
+        let (_, y, in_view) = refresh(first_rows("new", left, COLUMNS));
         assert!(y < 1200.0);
         assert!(in_view.contains(&(left - 1)), "{left}: {in_view:?}");
     }
 }
 
 fn typed(tab: TabId, clause: Clause, text: &str) -> Message {
-    let paste = Edit::Paste(Arc::new(text.into()));
     Message::Clause {
         tab,
         clause,
-        edit: ClauseEdit::Do(text_editor::Action::Edit(paste)),
+        edit: ClauseEdit::Do(paste(text)),
     }
 }
 
@@ -303,7 +286,7 @@ fn the_rows_stay_when_something_else_is_typed() {
         Message::Limit(tab, "50".into()),
     ] {
         let to = AbsoluteOffset { x: 0.0, y: 600.0 };
-        block_on(window.finish(operation::scroll_to(grid_body_id(tab), to)));
+        wait_for(window.finish(operation::scroll_to(grid_body_id(tab), to)));
         follow_scroll(&mut window);
         assert_eq!(data(&window, tab).query.scroll.y, 600.0);
 
@@ -311,7 +294,7 @@ fn the_rows_stay_when_something_else_is_typed() {
         let _ = window.app.update(reload());
         assert!(data(&window, tab).query.running && !window.shows(WORKING));
         let task = window.app.update(answer(tab, Ok(rows("new"))));
-        block_on(window.finish(task));
+        wait_for(window.finish(task));
         follow_scroll(&mut window);
         let q = &data(&window, tab).query;
         assert!(q.finished.is_none(), "no animation");
@@ -384,11 +367,11 @@ fn every_table_is_where_it_was_when_you_come_back() {
         x: 300.0,
         y: 1200.0,
     };
-    block_on(window.finish(operation::scroll_to(grid_body_id(first), to)));
+    wait_for(window.finish(operation::scroll_to(grid_body_id(first), to)));
     follow_scroll(&mut window);
     let second = open(&mut window, "customers");
     let task = window.app.update(answer(second, Ok(rows("new"))));
-    block_on(window.finish(task));
+    wait_for(window.finish(task));
     follow_scroll(&mut window);
     assert!(window.visible("new value 0 0").is_some());
 
@@ -398,7 +381,7 @@ fn every_table_is_where_it_was_when_you_come_back() {
             (second, "new value 0 1", "column 1"),
         ] {
             let task = window.app.update(Message::Do(Action::ActivateTab(tab)));
-            block_on(window.finish(task));
+            wait_for(window.finish(task));
             let cell = window.visible(cell).expect("the rows, in the first frame");
             assert_eq!(window.visible(header).expect("its header").x, cell.x);
             follow_scroll(&mut window);
@@ -435,14 +418,11 @@ fn what_is_asked_during_a_load_happens_after_it() {
 fn the_first_rows_are_there_when_all_of_them_fit() {
     let (mut window, tab) = window();
     let _ = window.app.update(Message::Do(Action::ReloadData(tab)));
-    let mut few = rows("new");
-    few.rows.truncate(40);
     // Also in width: iced tells no place then.
-    few.columns.truncate(3);
-    few.rows.iter_mut().for_each(|row| row.truncate(3));
+    let few = first_rows("new", 40, 3);
     let _ = window.app.update(answer(tab, Ok(few)));
     let to = AbsoluteOffset { x: 0.0, y: 900.0 };
-    block_on(window.finish(operation::scroll_to(grid_body_id(tab), to)));
+    wait_for(window.finish(operation::scroll_to(grid_body_id(tab), to)));
     follow_scroll(&mut window);
     assert!(window.visible("new value 0 0").is_none());
 
@@ -465,14 +445,14 @@ fn sorting_an_sql_result_stays_at_the_column() {
     }));
     let sql = window.app.active_tab.unwrap();
     let task = window.app.update(answer(sql, Ok(rows("sql"))));
-    block_on(window.finish(task));
+    wait_for(window.finish(task));
     let to = AbsoluteOffset { x: 300.0, y: 600.0 };
-    block_on(window.finish(operation::scroll_to(grid_body_id(sql), to)));
+    wait_for(window.finish(operation::scroll_to(grid_body_id(sql), to)));
     follow_scroll(&mut window);
     let header = window.visible("column 5").expect("the header");
 
     let task = window.app.update(Message::SortColumn(sql, 5));
-    block_on(window.finish(task));
+    wait_for(window.finish(task));
     follow_scroll(&mut window);
     let after = window.visible("column 5").expect("the header, still");
     assert_eq!(after.x, header.x);

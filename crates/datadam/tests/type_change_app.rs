@@ -4,20 +4,19 @@
 
 use std::sync::Arc;
 
-use datadam::app::connector::DriverConnector;
 use datadam::app::{Action, App, ConnStatus, CountState, Load, Message, SqlTab, TabKind};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::row_editor::Status;
-use datadam::worker::Response;
+use datadam::worker::{DriverConnector, Response};
 use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnId, ConnectionConfig, DriverKind, IndexInfo,
-    ResultSet, TableStructure,
+    Cell, ColumnInfo, ConnId, DriverKind, IndexInfo, ResultSet, TableStructure,
 };
 use datadam_core::ports::{Database, Ports};
-use datadam_core::testing::{FakeConnector, FakeDatabase};
+use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta};
 use iced::Task;
-use iced_test::futures::futures::StreamExt;
-use iced_test::runtime::{Action as RuntimeAction, task};
+
+mod window;
+use window::{add_connection, app_with, query_done, settle_task as settle};
 
 struct Servers {
     mysql: Arc<FakeDatabase>,
@@ -30,34 +29,15 @@ fn app() -> (App, ConnId, Servers) {
         mysql: Arc::new(FakeDatabase::with_flavor(DriverKind::MySql)),
         postgres: Arc::new(FakeDatabase::with_flavor(DriverKind::Postgres)),
     };
-    let mut app = App::new(Ports {
+    let mut app = app_with(Ports {
         connector: Arc::new(DriverConnector {
             mysql: Arc::new(FakeConnector::to(servers.mysql.clone())),
             postgres: Arc::new(FakeConnector::to(servers.postgres.clone())),
         }),
         ..datadam_core::testing::ports()
     });
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let id = c.id;
-    app.config.upsert(c);
+    let id = add_connection(&mut app, DriverKind::MySql);
     (app, id, servers)
-}
-
-/// Lets the worker do the task, and the app follow its answers to the end.
-async fn settle(app: &mut App, task: Task<Message>) {
-    let mut tasks = vec![task];
-    while let Some(task) = tasks.pop() {
-        let Some(mut actions) = task::into_stream(task) else {
-            continue;
-        };
-        while let Some(action) = actions.next().await {
-            if let RuntimeAction::Output(message) = action {
-                tasks.push(app.update(message));
-            }
-        }
-    }
 }
 
 fn open_sql(app: &mut App, conn: ConnId, sql: &str) -> (u64, Task<Message>) {
@@ -103,7 +83,7 @@ async fn nothing_runs_on_a_server_of_the_type_from_before() {
     let (tab, connecting) = open_sql(&mut app, id, sql);
     let saved = change_to_postgres(&mut app, id);
     // This one waits for the connection.
-    let waiting = app.update(Message::Run { tab, script: true });
+    let waiting = window::run_sql(&mut app, tab, true);
     assert!(sql_tab(&app, tab).query.running && sql_tab(&app, tab).began);
 
     settle(&mut app, saved).await;
@@ -119,7 +99,7 @@ async fn nothing_runs_on_a_server_of_the_type_from_before() {
     assert!(matches!(app.conns[&id].status, ConnStatus::Disconnected));
 
     // Running again connects to the server that was saved.
-    let again = app.update(Message::Run { tab, script: true });
+    let again = window::run_sql(&mut app, tab, true);
     settle(&mut app, again).await;
     assert_eq!(*servers.mysql.executed.lock().unwrap(), nothing);
     assert_eq!(
@@ -138,8 +118,11 @@ fn a_run_while_the_connection_closes_does_not_stay_waiting() {
     let _ = answer(&mut app, id, DriverKind::MySql);
     assert!(!app.conns[&id].is_connected());
 
-    let _ = app.update(Message::Run { tab, script: true });
+    // This one makes a new connection, which is not used either.
+    let _ = window::run_sql(&mut app, tab, true);
     let _ = app.update(Message::Worker(Response::Disconnected(id)));
+    assert!(sql_tab(&app, tab).query.running, "that was the older one");
+    let _ = answer(&mut app, id, DriverKind::MySql);
     let s = sql_tab(&app, tab);
     assert!(!s.query.running && !s.began && !s.tx.open);
     let error = s.query.error_text().expect("says why");
@@ -151,7 +134,7 @@ fn a_run_while_the_connection_closes_does_not_stay_waiting() {
 async fn a_run_that_failed_to_connect_is_not_sent_by_the_next_connect() {
     let (mut app, id, servers) = app();
     let (tab, _) = open_sql(&mut app, id, "DELETE FROM t WHERE id = 1");
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut app, tab, true);
     let failed = Response::Connected(id, Err("No answer".into()));
     let _ = app.update(Message::Worker(failed));
     assert!(sql_tab(&app, tab).query.error.is_some());
@@ -170,7 +153,7 @@ fn no_other_request_stays_waiting() {
     let _ = app.update(Message::Do(Action::Connect(id)));
     let _ = answer(&mut app, id, DriverKind::MySql);
     let data = loaded_data_tab(&mut app, id);
-    let _ = app.update(Message::Worker(Response::Disconnected(id)));
+    let _ = app.update(Message::Do(Action::Disconnect(id)));
 
     // The first of these connects; all of them wait.
     let _ = app.update(Message::Do(Action::DeleteRow(data, 0)));
@@ -189,12 +172,15 @@ fn no_other_request_stays_waiting() {
     }));
     let structure = app.active_tab.unwrap();
     let _ = app.update(Message::CountRows(structure));
-    assert!(app.deleting);
+    assert!(app.deleting.is_some());
 
     let _ = change_to_postgres(&mut app, id);
     let _ = answer(&mut app, id, DriverKind::MySql);
 
-    assert!(!app.deleting && app.confirm_delete.is_none(), "the delete");
+    assert!(
+        app.deleting.is_none() && app.confirm_delete.is_none(),
+        "the delete"
+    );
     let editor = app.row_editor.as_ref().expect("stays open, to show why");
     let Status::LoadFailed(e) = &editor.status else {
         panic!("the row editor still loads");
@@ -251,22 +237,11 @@ fn loaded_data_tab(app: &mut App, conn: ConnId) -> u64 {
     };
     let _ = app.update(Message::Worker(Response::Structure(tab, Ok(structure))));
     let rows = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None::<ColumnOrigin>,
-        }],
-        rows: vec![vec![Cell::Text("1".into())]],
+        columns: vec![column_meta("id", "INT")],
+        rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: "SELECT".into(),
-        result: Ok(vec![rows]),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let _ = app.update(query_done(tab, "SELECT", Ok(vec![rows])));
     assert!(app.rows_editable(tab).is_ok());
     tab
 }

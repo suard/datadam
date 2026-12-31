@@ -2,11 +2,12 @@
 
 mod window;
 
-use datadam::app::{Action, App, Menu, Message};
+use datadam::app::{Action, Menu, Message};
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
+use datadam_core::domain::{Cell, Dialect, DriverKind, ResultSet};
+use datadam_core::testing::{column_meta, script};
 use iced::Point;
-use window::Window;
+use window::{Window, add_connection, app_with};
 
 const ENTRY: &str = "Monospaced table font";
 const NARROW: &str = "iiiiiiiiii";
@@ -17,33 +18,26 @@ const LONG: &str = "0123456789012345678901234567890123456789";
 const LONG_NAME: &str = "number_of_orders_in_the_last_month";
 
 fn window() -> Window {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(&mut app, DriverKind::MySql);
     let _ = app.update(Message::Do(Action::OpenSql {
         conn,
         database: None,
         sql: "SELECT 1".into(),
     }));
     let tab = app.active_tab.unwrap();
-    let column = |name: &str| ColumnMeta {
-        name: name.into(),
-        type_name: "text".into(),
-        origin: None,
-    };
+    let column = |name: &str| column_meta(name, "text");
     let row = |s: &str| vec![Cell::Text(s.into()), Cell::Null, Cell::Null];
     let result = ResultSet {
         columns: ["value", "next", LONG_NAME].map(column).into(),
-        rows: [NARROW, WIDE, LONG].map(row).into(),
+        rows: [NARROW, WIDE, LONG].map(row).to_vec().into(),
         ..ResultSet::default()
     };
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "SELECT 1".into(),
-        result: Ok(vec![result]),
+        sql: script(Dialect::MySql, "SELECT 1"),
+        result: Ok(vec![result].into()),
         lost_session: false,
         in_transaction: Some(false),
         session_database: None,

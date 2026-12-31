@@ -3,24 +3,20 @@
 
 mod window;
 
-use datadam::app::{Action, App, Message};
-use datadam_core::domain::{ConnectionConfig, DriverKind};
+use datadam::app::{Action, Message};
+use datadam_core::domain::DriverKind;
 use std::time::{Duration, Instant};
 
 use iced::{Event, Point, Rectangle, Theme, mouse};
-use window::Window;
+use window::{Window, add_connection, app_with};
 
 const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
 
 /// The last of the tabs is the active one.
 fn window(tabs: usize) -> Window {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(&mut app, DriverKind::MySql);
     for i in 0..tabs {
         let _ = app.update(Message::Do(Action::OpenSql {
             conn,

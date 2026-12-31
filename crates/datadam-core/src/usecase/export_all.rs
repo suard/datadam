@@ -5,20 +5,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::domain::ResultSet;
 use crate::domain::export::{Exporter, Format, Options};
+use crate::domain::{ResultSet, Script, off_ui};
 use crate::error::{DbError, ExportError};
 use crate::ports::{ExportFile, ExportFiles, RowSink, Session};
 use crate::usecase::stop::{STOPPED, Stop};
 
 #[derive(Debug, Clone)]
 pub struct ExportJob {
-    pub sql: String,
+    pub sql: Arc<Script>,
     pub database: Option<String>,
     pub format: Format,
     pub options: Options,
     /// `None` for the clipboard.
     pub path: Option<PathBuf>,
+    /// Whether the line break at the end of a text for the clipboard stays.
+    pub line_break: bool,
     /// Counts the rows, to show how far it is.
     pub written: Arc<AtomicU64>,
     pub stop: Arc<Stop>,
@@ -30,6 +32,8 @@ pub struct Exported {
     pub path: Option<PathBuf>,
     /// For the clipboard.
     pub text: String,
+    /// The number of characters of `text`.
+    pub chars: usize,
 }
 
 enum Target {
@@ -60,7 +64,8 @@ impl RowSink for Sink<'_> {
         if self.job.stop.is_stopped() {
             return Err(ExportError(STOPPED.into()));
         }
-        self.to.write(&self.exporter.part(part))?;
+        let text = off_ui(|off| self.exporter.part(part, off));
+        self.to.write(&text)?;
         let rows = part.rows.len() as u64;
         self.job.written.fetch_add(rows, Ordering::Relaxed);
         Ok(())
@@ -86,7 +91,7 @@ pub async fn export_all(
         job,
     };
     session
-        .read_all(&job.sql, job.database.as_deref(), &mut sink)
+        .read_all(job.sql.text(), job.database.as_deref(), &mut sink)
         .await?;
     let Sink {
         exporter, mut to, ..
@@ -100,11 +105,17 @@ pub async fn export_all(
             file.finish().map_err(failed)?;
             String::new()
         }
-        Target::Clipboard(text) => text,
+        Target::Clipboard(mut text) => {
+            if !job.line_break && text.ends_with('\n') {
+                text.pop();
+            }
+            text
+        }
     };
     Ok(Exported {
         rows: job.written.load(Ordering::Relaxed),
         path: job.path.clone(),
+        chars: text.chars().count(),
         text,
     })
 }
@@ -117,7 +128,7 @@ mod tests {
     use super::*;
     use crate::domain::{Cell, ColumnMeta, Dialect};
     use crate::ports::Database;
-    use crate::testing::{FakeDatabase, MemoryExports};
+    use crate::testing::{FakeDatabase, MemoryExports, script};
 
     /// The fakes never wait.
     fn now<T>(future: impl Future<Output = T>) -> T {
@@ -129,7 +140,7 @@ mod tests {
 
     fn job(path: Option<&str>) -> ExportJob {
         ExportJob {
-            sql: "SELECT id FROM t".into(),
+            sql: script(Dialect::MySql, "SELECT id FROM t"),
             database: None,
             format: Format::Csv,
             options: Options {
@@ -139,6 +150,7 @@ mod tests {
                 dialect: Dialect::MySql,
             },
             path: path.map(PathBuf::from),
+            line_break: true,
             written: Arc::default(),
             stop: Arc::default(),
         }
@@ -153,7 +165,7 @@ mod tests {
         let mut db = FakeDatabase::default();
         db.result = ResultSet {
             columns: vec![id],
-            rows: vec![vec![Cell::Text("1".into())], vec![Cell::Text("2".into())]],
+            rows: vec![vec![Cell::Text("é".into())], vec![Cell::Text("2".into())]].into(),
             ..ResultSet::default()
         };
         db
@@ -165,7 +177,16 @@ mod tests {
         let session = now(db.open_session()).unwrap();
         let copied = now(export_all(&*session, &files, &job(None))).unwrap();
         assert_eq!((copied.rows, copied.path), (2, None));
+        assert_eq!(copied.text, "id\né\n2\n");
+        assert_eq!(copied.chars, 7);
         assert!(files.saved.lock().unwrap().is_empty());
+        let without = ExportJob {
+            line_break: false,
+            ..job(None)
+        };
+        let copied_without = now(export_all(&*session, &files, &without)).unwrap();
+        assert_eq!(copied_without.text, "id\né\n2");
+        assert_eq!(copied_without.chars, 6);
 
         let saved = now(export_all(&*session, &files, &job(Some("t.csv")))).unwrap();
         assert_eq!((saved.rows, saved.text.as_str()), (2, ""));

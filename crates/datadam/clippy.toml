@@ -1,0 +1,40 @@
+# Nothing that blocks runs on the UI thread, nor what goes through all rows of a result or
+# all of a long text: that is the work of `datadam-worker`. Ask it with a `Request`.
+
+disallowed-types = [
+    # Files.
+    "std::fs::File", "std::fs::OpenOptions",
+    # Other programs, and the network.
+    "std::process::Command",
+    "std::net::TcpStream", "std::net::TcpListener", "std::net::UdpSocket",
+    # Threads, and waiting for them: the answers of the worker come as a message.
+    "std::thread::Builder", "std::sync::Barrier", "std::sync::Condvar",
+    # Windows of the system: `rfd::AsyncFileDialog` does not freeze ours.
+    "rfd::FileDialog", "rfd::MessageDialog",
+]
+
+disallowed-methods = [
+    # Files.
+    "std::fs::canonicalize", "std::fs::copy", "std::fs::create_dir", "std::fs::create_dir_all",
+    "std::fs::exists", "std::fs::hard_link", "std::fs::metadata", "std::fs::read",
+    "std::fs::read_dir", "std::fs::read_link", "std::fs::read_to_string", "std::fs::remove_dir",
+    "std::fs::remove_dir_all", "std::fs::remove_file", "std::fs::rename",
+    "std::fs::set_permissions", "std::fs::soft_link", "std::fs::symlink_metadata",
+    "std::fs::write",
+    "std::path::Path::canonicalize", "std::path::Path::exists", "std::path::Path::is_dir",
+    "std::path::Path::is_file", "std::path::Path::is_symlink", "std::path::Path::metadata",
+    "std::path::Path::read_dir", "std::path::Path::read_link",
+    "std::path::Path::symlink_metadata", "std::path::Path::try_exists",
+    # The network: this looks up a name.
+    "std::net::ToSocketAddrs::to_socket_addrs",
+    # Threads, and waiting for them. `Bin::new` gives a `Receiver` too.
+    "std::thread::park", "std::thread::park_timeout", "std::thread::scope",
+    "std::thread::sleep", "std::thread::spawn",
+    "std::sync::mpsc::channel", "std::sync::mpsc::sync_channel",
+    "std::sync::mpsc::Receiver::iter", "std::sync::mpsc::Receiver::recv",
+    "std::sync::mpsc::Receiver::recv_timeout",
+    # What has another way in the app.
+    { path = "datadam_core::domain::off_ui", reason = "Going through all rows freezes the window: make it a job of the worker" },
+    { path = "iced::widget::text_editor::Content::with_text", reason = "Laying out a large text freezes the window: use ui::fill" },
+    { path = "iced::futures::executor::block_on", reason = "Waiting for a future freezes the window: send the worker a request" },
+]

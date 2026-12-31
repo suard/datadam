@@ -661,7 +661,7 @@ mod tests {
                 )
                 .await;
                 let row = &sets.unwrap_or_else(|e| panic!("{reset}: {e}"));
-                let row = &row.last().unwrap().rows[0];
+                let row = row.last().unwrap().rows.row(0).unwrap();
                 assert_eq!(row[0].to_clipboard(), "a\\", "{reset}");
                 assert_eq!(row[1].to_clipboard(), "0xFF", "{reset}");
                 client.restore_read_only().await.unwrap();

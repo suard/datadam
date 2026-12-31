@@ -498,6 +498,7 @@ mod tests {
     const SMALLEST: Size = Size::new(800.0, 500.0);
 
     impl Harness {
+        #[allow(clippy::disallowed_methods, reason = "a test waits for its renderer")]
         fn new() -> Self {
             let cfg = ConnectionConfig::new(DriverKind::MySql);
             let renderer =

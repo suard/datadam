@@ -2,17 +2,17 @@
 
 mod window;
 
-use datadam::app::{Action, App, Message, TabKind};
+use datadam::app::{Action, Message, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{ConnectionConfig, DriverKind, ServerError};
-use datadam_core::error::DbError;
-use window::Window;
+use datadam_core::testing::{failure, script};
+use window::{Window, app_with};
 
 const SQL: &str = "SELECT * FROM item WHERE YEAR(item.created) == YEAR(NOW())";
 
 /// An SQL tab whose run of `sql` ended with this error.
 fn failed(driver: DriverKind, sql: &str, e: ServerError) -> Window {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     let mut cfg = ConnectionConfig::new(driver);
     cfg.name = "Shop".into();
@@ -24,10 +24,11 @@ fn failed(driver: DriverKind, sql: &str, e: ServerError) -> Window {
         sql: sql.into(),
     }));
     let tab = app.active_tab.unwrap();
+    let run = script(driver.dialect(), sql);
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: sql.into(),
-        result: Err(DbError::Query(e)),
+        sql: run.clone(),
+        result: Err(failure(&run, e)),
         lost_session: false,
         in_transaction: Some(false),
         session_database: None,
@@ -107,4 +108,47 @@ fn postgres_errors_are_read_as_postgres() {
     for label in ["Syntax error", "$$a b$$", "item"] {
         assert!(window.shows(label), "{label}: {:?}", window.texts());
     }
+}
+
+/// Longer than what is drawn of one text.
+fn long_error() -> ServerError {
+    ServerError {
+        detail: Some("ö".repeat(10_000)),
+        hint: Some("ü".repeat(10_000)),
+        ..ServerError::from("é".repeat(10_000))
+    }
+}
+
+#[test]
+fn a_long_error_is_cut_on_screen() {
+    let window = failed(DriverKind::MySql, "SELECT 1", long_error());
+    let texts = window.texts();
+    let cut = |c: &str| format!("{}…", c.repeat(4_000));
+    // Each on its own: a long message does not hide the detail.
+    let said = format!("{}\n{}", cut("é"), cut("ö"));
+    assert!(texts.contains(&said));
+    assert!(texts.contains(&cut("ü")));
+}
+
+#[test]
+fn a_message_and_a_detail_are_each_cut_on_their_own() {
+    let (message, detail) = ("é".repeat(2_500), "ö".repeat(2_500));
+    let e = ServerError {
+        detail: Some(detail.clone()),
+        ..ServerError::from(message.as_str())
+    };
+    let window = failed(DriverKind::MySql, "SELECT 1", e);
+    assert!(window.texts().contains(&format!("{message}\n{detail}")));
+}
+
+#[test]
+fn copy_gives_the_whole_error() {
+    let mut window = failed(DriverKind::MySql, "SELECT 1", long_error());
+    window.click("Copy");
+    let copied = window.sent.iter().find_map(|m| match m {
+        Message::Copy(text, _) => Some(text.as_str()),
+        _ => None,
+    });
+    let expect = format!("Error: {}", long_error());
+    assert!(copied == Some(expect.as_str()), "cut or nothing");
 }

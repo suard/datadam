@@ -8,7 +8,7 @@ default-members = ["crates/datadam"]
 resolver = "3"
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 
 [workspace.dependencies]
@@ -16,6 +16,7 @@ datadam-core = { path = "crates/datadam-core" }
 datadam-infra = { path = "crates/datadam-infra" }
 datadam-mysql = { path = "crates/datadam-mysql" }
 datadam-postgres = { path = "crates/datadam-postgres" }
+datadam-worker = { path = "crates/datadam-worker" }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 base64 = "0.22"

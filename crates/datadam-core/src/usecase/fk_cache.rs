@@ -17,6 +17,7 @@ enum Entry {
 #[derive(Clone, Debug, Default)]
 pub struct FkCache {
     by_database: HashMap<String, Entry>,
+    changes: u64,
 }
 
 impl FkCache {
@@ -42,6 +43,7 @@ impl FkCache {
             Err(_) => Entry::Failed,
         };
         self.by_database.insert(database, entry);
+        self.changes += 1;
     }
 
     /// Loads that will never be answered (the connection failed) are
@@ -53,6 +55,12 @@ impl FkCache {
     /// Forgets everything (refresh).
     pub fn clear(&mut self) {
         self.by_database.clear();
+        self.changes += 1;
+    }
+
+    /// Goes up when other keys are known, so that the links can be kept until then.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     pub fn is_loading(&self, database: &str) -> bool {

@@ -1,5 +1,7 @@
 //! The popup at the caret, with a real editor in a window without a screen.
 
+use std::sync::Arc;
+
 use datadam::ui::caret_popup::{Popup, caret_popup};
 use datadam::ui::highlight::{self, SqlHighlighter};
 use datadam::ui::style;
@@ -49,7 +51,13 @@ fn view<'a>(
         .font(style::MONO)
         .size(style::size::BODY)
         .height(Fill)
-        .highlight_with::<SqlHighlighter>(Dialect::MySql, highlight::format);
+        .highlight_with::<SqlHighlighter>(
+            highlight::Settings {
+                dialect: Dialect::MySql,
+                colours: highlight::Colours::On,
+            },
+            highlight::format,
+        );
     let popup = open.then(|| Popup {
         content: mouse_area(
             container(column(LINES.map(|l| text(l).into())))
@@ -73,6 +81,7 @@ fn view<'a>(
 
 impl Host {
     /// An editor with this text and the caret at the end of it.
+    #[allow(clippy::disallowed_methods, reason = "a test waits for its renderer")]
     fn new(sql: &str, word: &'static str, top: f32) -> Self {
         let settings = style::settings();
         let (font, size) = (settings.default_font, settings.default_text_size);
@@ -87,8 +96,9 @@ impl Host {
             Some("tiny-skia"),
         ))
         .expect("a renderer");
-        let mut editor = text_editor::Content::with_text(sql);
-        editor.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        let mut editor = text_editor::Content::new();
+        let paste = text_editor::Edit::Paste(Arc::new(sql.into()));
+        editor.perform(text_editor::Action::Edit(paste));
         let mut host = Self {
             editor,
             word,

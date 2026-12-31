@@ -1,17 +1,19 @@
 //! Contents of the editor tabs: SQL editor, data viewer and structure.
 
+use std::ops::Range;
+
 use iced::keyboard::{Key, Modifiers, key};
 use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{
-    button, center, column, container, pane_grid, pick_list, responsive, row, rule, scrollable,
-    space, table, text, text_editor, text_input, tooltip,
+    button, center, column, container, pane_grid, responsive, row, rule, scrollable, space, table,
+    text, text_editor, text_input, tooltip,
 };
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{
     Action, ActivePane, App, Clause, CompletionMessage, ConnState, ConnStatus, CopyTarget,
-    CountState, DataTab, DbChoice, Doing, FromBefore, Load, Message, OpenCompletion, QueryState,
-    Sort, SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind, loaded_before,
+    CountState, DataTab, DbChoice, Doing, FillTarget, FromBefore, Load, Message, OpenCompletion,
+    QueryState, SqlPane, SqlTab, StructureTab, StructureView, Tab, TabKind, loaded_before,
     outdated_reason,
 };
 use crate::ui::anim::{self, Motion};
@@ -19,17 +21,20 @@ use crate::ui::below::with_words_below;
 use crate::ui::caret_popup::{Popup, caret_popup};
 use crate::ui::clause_input::{clause_id, clause_input};
 use crate::ui::driver_icon::driver_icon;
+use crate::ui::fill::filling;
 use crate::ui::highlight::{self, SqlHighlighter};
+use crate::ui::long_pick_list::long_pick_list;
 use crate::ui::navigator::tip;
-use crate::ui::pane_click::pane_click;
+use crate::ui::pane_click::{keep_panes, pane_click};
 use crate::ui::place::one_line;
 use crate::ui::query_error;
 use crate::ui::results::{ROW_HEIGHT, result_grid};
-use crate::ui::text_width::{shorten_middle, text_width};
+use crate::ui::text_width::{shorten, shorten_middle, text_width};
+use crate::ui::widgets::enter_once;
 use crate::ui::{completion, format, row_graph, style};
 use crate::worker::TabId;
-use datadam_core::domain::{ColumnInfo, IndexInfo, TableKind};
 use datadam_core::domain::{ConnId, ConnectionMode, Dialect, DriverKind};
+use datadam_core::domain::{IndexInfo, Sort, TableKind};
 use datadam_core::usecase::transaction::CommitMode;
 
 pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
@@ -125,7 +130,7 @@ fn copy_button<'a>(
 /// The commit mode switch, and while a transaction is open its size with
 /// Commit and Rollback.
 fn transaction_controls<'a>(id: TabId, t: &'a SqlTab, motion: Motion) -> Element<'a, Message> {
-    let busy = t.query.running || t.ending.is_some();
+    let busy = t.query.running || t.is_analysing() || t.ending.is_some();
     if t.tx.open {
         let (label, hint) = match t.tx.statements {
             0 => (
@@ -192,24 +197,16 @@ fn sql_tab<'a>(
     t: &'a SqlTab,
     conn: Option<&'a ConnState>,
 ) -> Element<'a, Message> {
-    let running = t.query.running;
-    // Loading more rows is not something the user asked for.
-    let busy = running && !matches!(t.query.doing, Doing::More);
     let motion = app.motion;
-
-    let databases: Vec<DbChoice> = std::iter::once(DbChoice(None))
-        .chain(
-            conn.map(|c| c.database_names())
-                .unwrap_or_default()
-                .iter()
-                .map(|d| DbChoice(Some(d.clone()))),
-        )
-        .collect();
+    let can_run = !(t.query.running || t.is_analysing() || t.is_filling());
+    // Loading more rows is not something the user asked for.
+    let busy = (t.query.running && !matches!(t.query.doing, Doing::More))
+        || t.analysis_takes_long(motion.now);
 
     let mut toolbar = row![
         tooltip(
             button(busy_label(busy, "▶ Run", "Running…", motion)).on_press_maybe(
-                (!running).then_some(Message::Run {
+                can_run.then_some(Message::Run {
                     tab: id,
                     script: false
                 })
@@ -220,7 +217,7 @@ fn sql_tab<'a>(
         tooltip(
             button("⏩ Script")
                 .style(style::secondary)
-                .on_press_maybe((!running).then_some(Message::Run {
+                .on_press_maybe(can_run.then_some(Message::Run {
                     tab: id,
                     script: true
                 })),
@@ -232,10 +229,12 @@ fn sql_tab<'a>(
             Dialect::MySql => "Database:",
             Dialect::Postgres => "Schema:",
         }),
-        pick_list(databases, Some(DbChoice(t.database.clone())), move |c| {
-            Message::SetDatabase(id, c)
-        })
-        .width(170),
+        long_pick_list(
+            conn.map_or(&[DbChoice(None)], ConnState::database_choices),
+            Some(DbChoice(t.database.clone())),
+            170.0,
+            move |c| Message::SetDatabase(id, c),
+        ),
     ]
     .spacing(8)
     .height(32)
@@ -299,9 +298,13 @@ fn sql_tab<'a>(
     .spacing(4);
 
     let toolbar = pane_click(toolbar, Message::PaneClicked(ActivePane::Editor));
-    column![toolbar, anim::progress_line(busy, motion), split]
-        .spacing(4)
-        .into()
+    column![
+        toolbar,
+        anim::progress_line(busy, motion),
+        keep_panes(split)
+    ]
+    .spacing(4)
+    .into()
 }
 
 /// The keys that are for the list with suggestions, and not for the editor.
@@ -395,8 +398,19 @@ fn editor<'a>(app: &'a App, id: TabId, dialect: Dialect, t: &'a SqlTab) -> Eleme
         .font(style::MONO)
         .size(style::size::BODY)
         .height(Fill)
-        .highlight_with::<SqlHighlighter>(dialect, highlight::format);
-    with_suggestions(editor, list, app.motion)
+        .highlight_with::<SqlHighlighter>(
+            highlight::Settings {
+                dialect,
+                colours: t.colours(),
+            },
+            highlight::format,
+        );
+    let go_on = move |fill| Message::GoOnFilling(FillTarget::Sql(id), fill);
+    filling(
+        with_suggestions(editor, list, app.motion),
+        t.editor.fill(),
+        go_on,
+    )
 }
 
 /// `editor`, in the size and font of the SQL editor, with the list at its caret.
@@ -556,11 +570,13 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
         ),
         text("Limit"),
         with_words_below(
-            text_input("", &t.limit)
-                .id(limit_id(id))
-                .on_input(move |v| Message::Limit(id, v))
-                .on_submit(reload.clone())
-                .width(90),
+            enter_once(
+                text_input("", &t.limit)
+                    .id(limit_id(id))
+                    .on_input(move |v| Message::Limit(id, v))
+                    .on_submit(reload.clone())
+                    .width(90),
+            ),
             mark(unapplied.limit, "not applied yet"),
         ),
         button(busy_label(loading, "⟳ Refresh", "Loading…", app.motion))
@@ -667,7 +683,9 @@ impl TableBar {
     /// right. The room for a note is always kept, so nothing moves when it comes.
     fn view(self, width: f32, parts: Vec<Part<'_>>) -> Element<'_, Message> {
         let note = |f: FromBefore| text_width(f.note(), style::size::SMALL, style::SANS);
-        let note = note(FromBefore::Loading).max(note(FromBefore::NotApplied));
+        let note = note(FromBefore::Loading)
+            .max(note(FromBefore::NotApplied))
+            .max(note(FromBefore::Changed));
         let needed = parts.iter().filter(|p| p.needed);
         let mut left = width - note - needed.map(|p| p.width + BAR_GAP).sum::<f32>();
         let mut bar = row![].spacing(BAR_GAP).align_y(Alignment::Center);
@@ -691,6 +709,156 @@ impl TableBar {
         });
         bar.push(space().width(Fill)).push(note).height(Fill).into()
     }
+}
+
+const EXPORT: &str = "Export…";
+
+/// A button in that line, as wide as [`bar_button_width`].
+fn bar_button(label: &str) -> button::Button<'_, Message> {
+    button(text(label).size(style::size::BODY)).padding([3, 8])
+}
+
+fn bar_button_width(label: &str) -> f32 {
+    text_width(label, style::size::BODY, style::SANS) + 16.0
+}
+
+/// What the line above the grid says of a result.
+struct AboutResult {
+    /// How many rows it has, when it can have any.
+    rows: Option<String>,
+    took: String,
+}
+
+/// The buttons for one of several results.
+#[derive(Clone, Copy)]
+struct ResultChoice {
+    tab: TabId,
+    count: usize,
+    selected: usize,
+}
+
+impl ResultChoice {
+    /// The results around the selected one that have a button in `room`. That one
+    /// always has.
+    fn around(self, room: f32) -> Range<usize> {
+        let width = |i: usize| bar_button_width(&result_label(i)) + BAR_GAP;
+        let mut left = room - width(self.selected);
+        let mut takes = |i: usize| {
+            let fits = width(i) <= left;
+            if fits {
+                left -= width(i);
+            }
+            fits
+        };
+        let mut shown = self.selected..self.selected + 1;
+        loop {
+            let before = shown.start > 0 && takes(shown.start - 1);
+            shown.start -= usize::from(before);
+            let after = shown.end < self.count && takes(shown.end);
+            shown.end += usize::from(after);
+            if !before && !after {
+                return shown;
+            }
+        }
+    }
+
+    /// The line, `width` wide. The selected result and Export are always in it.
+    /// `last` is what `about` says when its numbers have counted up: room is kept
+    /// for that, so no button moves meanwhile.
+    fn view<'a>(self, width: f32, about: AboutResult, last: &AboutResult) -> Element<'a, Message> {
+        let wide = |s: &str, font| text_width(s, style::size::BODY, font) + BAR_GAP;
+        let rows_width = last.rows.as_deref().map_or(0.0, |s| wide(s, style::BOLD));
+        let took_width = wide(&last.took, style::SANS);
+        let export = match about.rows {
+            Some(_) => bar_button_width(EXPORT) + BAR_GAP,
+            None => 0.0,
+        };
+        // Also for the line between the buttons and the rest.
+        let room = width - export - 1.0 - BAR_GAP;
+
+        let all = self.around(room - rows_width - took_width);
+        let all_fit = all.len() == self.count;
+        // Steps to the others, and an "…" on both sides.
+        let steps = ["«", "‹", "›", "»"].map(|s| bar_button_width(s) + BAR_GAP);
+        let around = steps.iter().sum::<f32>() + 2.0 * wide("…", style::SANS);
+        let room = if all_fit { room } else { room - around };
+        // The time goes first when there is too little room, and then the end of
+        // what is said about the rows.
+        let selected = bar_button_width(&result_label(self.selected)) + BAR_GAP;
+        let with_time = selected + rows_width + took_width <= room;
+        let took_width = if with_time { took_width } else { 0.0 };
+        let rows_width = rows_width.min((room - selected - took_width).max(0.0));
+        let shown = match all_fit {
+            true => all,
+            false => self.around(room - rows_width - took_width),
+        };
+
+        let mut bar = row![].spacing(BAR_GAP).align_y(Alignment::Center);
+        if !all_fit {
+            // Before the results, so they stay under the mouse.
+            let (before, after) = (shown.start > 0, shown.end < self.count);
+            let step = |sign, says, goes: bool, to| {
+                let step = bar_button(sign)
+                    .style(style::secondary)
+                    .on_press_maybe(goes.then_some(Message::SelectResult(self.tab, to)));
+                tooltip(step, tip(says), tooltip::Position::Bottom)
+            };
+            bar = bar
+                .push(step("«", "First result", before, 0))
+                .push(step(
+                    "‹",
+                    "Earlier results",
+                    before,
+                    shown.start.saturating_sub(1),
+                ))
+                .push(step("›", "Later results", after, shown.end))
+                .push(step("»", "Last result", after, self.count - 1));
+        }
+        let dots = || text("…").style(style::weak_text);
+        bar = bar.push((shown.start > 0).then(dots));
+        for i in shown.clone() {
+            let label = text(result_label(i)).size(style::size::BODY);
+            bar = bar.push(
+                button(label)
+                    .style(style::toggle(i == self.selected))
+                    .padding([3, 8])
+                    .on_press(Message::SelectResult(self.tab, i)),
+            );
+        }
+        bar = bar.push((shown.end < self.count).then(dots));
+        bar = bar.push(rule::vertical(1));
+        if let Some(rows) = about.rows {
+            let room = (rows_width - BAR_GAP).max(0.0);
+            let (words, cut) = shorten(&rows, room, style::size::BODY, style::BOLD);
+            let words = text(words)
+                .font(style::BOLD)
+                .wrapping(text::Wrapping::None)
+                .width(room);
+            bar = bar.push(match cut {
+                true => tooltip(words, tip(rows), tooltip::Position::Bottom).into(),
+                false => Element::from(words),
+            });
+        }
+        if with_time {
+            let words = text(about.took).wrapping(text::Wrapping::None);
+            let words = words.style(style::weak_text);
+            bar = bar.push(words.width(took_width - BAR_GAP));
+        }
+        bar.push((export > 0.0).then(|| export_button(self.tab)))
+            .height(Fill)
+            .into()
+    }
+}
+
+fn result_label(i: usize) -> String {
+    format!("Result {}", i + 1)
+}
+
+fn export_button<'a>(tab: TabId) -> Element<'a, Message> {
+    bar_button(EXPORT)
+        .style(style::secondary)
+        .on_press(Message::OpenExport(tab))
+        .into()
 }
 
 fn query_results<'a>(
@@ -736,11 +904,8 @@ fn query_results<'a>(
 
     if let Some(e) = &q.error {
         let shake = motion.shake(q.finished, 500);
-        let dialect = app
-            .tab(id)
-            .map_or(Dialect::MySql, |tab| app.dialect(tab.conn));
         let error_flash = 1.0 - motion.progress(q.finished, 900);
-        return container(query_error::view(e, dialect, error_flash))
+        return container(query_error::view(e, error_flash))
             .padding(iced::Padding {
                 top: 0.0,
                 bottom: 0.0,
@@ -763,20 +928,22 @@ fn query_results<'a>(
             .width(Fill)
             .style(style::flash(flash));
 
-        let links = app.links(id);
         // The grid fades in and rises a few pixels.
         let scroll = q.scroll;
         let selection = app.selection_block(id);
         let font = app.grid_font();
+        let sorting = q.sort_takes_long(motion.now).then_some(motion);
         let grid = container(responsive(move |size| {
             result_grid(
                 id,
                 rs,
+                q.columns(),
                 scroll,
                 sort,
+                sorting,
                 editable,
                 selection.clone(),
-                &links,
+                q.links(),
                 font,
                 size,
             )
@@ -798,19 +965,6 @@ fn query_results<'a>(
         }
     };
 
-    let mut choices = row![].spacing(BAR_GAP).align_y(Alignment::Center);
-    if q.results.len() > 1 {
-        let selected = q.selected.min(q.results.len() - 1);
-        for i in 0..q.results.len() {
-            choices = choices.push(
-                button(text(format!("Result {}", i + 1)).size(style::size::BODY))
-                    .style(style::toggle(i == selected))
-                    .padding([3, 8])
-                    .on_press(Message::SelectResult(id, i)),
-            );
-        }
-        choices = choices.push(rule::vertical(1));
-    }
     // The numbers count up from zero, which makes a fresh result stand out.
     let count = motion.progress(q.finished, 600);
     if q.shows_busy(motion.now) {
@@ -849,43 +1003,48 @@ fn query_results<'a>(
             ]
         })));
     }
-    let status = rs.has_rows().then(|| {
-        // A part does not count up: more of it comes while scrolling.
-        let count = if rs.truncated { 1.0 } else { count };
-        let shown = (rs.rows.len() as f32 * count).round() as u64;
-        let status = format!("{} row(s)", format::thousands(shown));
-        if rs.truncated {
-            format!("First {status}{}", app.about_more(id))
-        } else {
-            status
-        }
-    });
+    let about_more = app.about_more(id);
+    let about = move |count: f32| {
+        let rows = rs.has_rows().then(|| {
+            // A part does not count up: more of it comes while scrolling.
+            let count = if rs.truncated { 1.0 } else { count };
+            let shown = (rs.rows.len() as f32 * count).round() as u64;
+            let rows = format!("{} row(s)", format::thousands(shown));
+            if rs.truncated {
+                format!("First {rows}{about_more}")
+            } else {
+                rows
+            }
+        });
+        let took = (rs.elapsed.as_millis() as f32 * count).round() as u64;
+        let took = format!("{took} ms");
+        AboutResult { rows, took }
+    };
+    if q.results.len() > 1 {
+        let choice = ResultChoice {
+            tab: id,
+            count: q.results.len(),
+            selected: q.selected.min(q.results.len() - 1),
+        };
+        let bar = responsive(move |size| choice.view(size.width, about(count), &about(1.0)));
+        return with_grid(bar.into());
+    }
     let in_table = table.and_then(|t| t.in_table).filter(|_| rs.has_rows());
     let in_table = in_table.map(|n| format!("· ≈ {} in table", format::thousands(n)));
-    let took = format!(
-        "{} ms",
-        (rs.elapsed.as_millis() as f32 * count).round() as u64
-    );
-    let bar = bar_of(Box::new(move || {
+    with_grid(bar_of(Box::new(move || {
+        let AboutResult { rows, took } = about(count);
+        let has_rows = rows.is_some();
         let mut parts = Vec::new();
-        parts.extend(status.clone().map(|s| Part::text(s, true, true)));
+        parts.extend(rows.map(|s| Part::text(s, true, true)));
         parts.extend(in_table.clone().map(|s| Part::text(s, false, true)));
-        parts.push(Part::text(took.clone(), false, false));
-        if status.is_some() {
-            let label = "Export…";
-            parts.push(Part {
-                width: text_width(label, style::size::BODY, style::SANS) + 16.0,
-                needed: true,
-                view: button(text(label).size(style::size::BODY))
-                    .style(style::secondary)
-                    .padding([3, 8])
-                    .on_press(Message::OpenExport(id))
-                    .into(),
-            });
-        }
+        parts.push(Part::text(took, false, false));
+        parts.extend(has_rows.then(|| Part {
+            width: bar_button_width(EXPORT),
+            needed: true,
+            view: export_button(id),
+        }));
         parts
-    }));
-    with_grid(choices.push(bar).height(Fill).into())
+    })))
 }
 
 // ---------------------------------------------------------------------------
@@ -947,33 +1106,8 @@ fn structure_tab<'a>(
 
     let body: Element<'_, Message> = match t.view {
         StructureView::Columns => {
-            let columns = [
-                table::column(header("Column"), |c: &ColumnInfo| {
-                    text(&c.name).font(style::BOLD)
-                }),
-                table::column(header("Type"), |c: &ColumnInfo| {
-                    text(&c.column_type).font(style::MONO)
-                }),
-                table::column(header("Null"), |c: &ColumnInfo| {
-                    text(if c.nullable { "YES" } else { "NO" })
-                }),
-                table::column(header("Key"), |c: &ColumnInfo| text(&c.key)),
-                table::column(header("Default"), |c: &ColumnInfo| match &c.default {
-                    Some(d) => text(d),
-                    None => text("NULL").font(style::ITALIC).style(style::weak_text),
-                }),
-                table::column(header("Extra"), |c: &ColumnInfo| text(&c.extra)),
-                table::column(header("Comment"), |c: &ColumnInfo| {
-                    text(&c.comment).style(style::weak_text)
-                }),
-            ];
-            scrollable(table(columns, &s.columns).padding_x(10).padding_y(5))
-                .direction(scrollable::Direction::Both {
-                    vertical: scrollable::Scrollbar::default(),
-                    horizontal: scrollable::Scrollbar::default(),
-                })
-                .height(Fill)
-                .into()
+            let most = app.pointer.bounds().height;
+            t.columns.view(id, &s.columns, t.scrolled, most)
         }
         StructureView::Indexes => {
             let columns = [
@@ -994,12 +1128,22 @@ fn structure_tab<'a>(
         }
         StructureView::Ddl => column![
             copy_button(app, CopyTarget::Ddl(id), "Copy DDL", Message::CopyDdl(id)),
-            text_editor(&t.ddl)
-                .on_action(move |action| Message::Ddl(id, action))
-                .font(style::MONO)
-                .size(style::size::BODY)
-                .height(Fill)
-                .highlight_with::<SqlHighlighter>(app.dialect(conn), highlight::format),
+            filling(
+                text_editor(&t.ddl)
+                    .on_action(move |action| Message::Ddl(id, action))
+                    .font(style::MONO)
+                    .size(style::size::BODY)
+                    .height(Fill)
+                    .highlight_with::<SqlHighlighter>(
+                        highlight::Settings {
+                            dialect: app.dialect(conn),
+                            colours: highlight::Colours::of_new(&s.ddl),
+                        },
+                        highlight::format,
+                    ),
+                t.ddl.fill(),
+                move |fill| Message::GoOnFilling(FillTarget::Ddl(id), fill),
+            ),
         ]
         .spacing(6)
         .into(),

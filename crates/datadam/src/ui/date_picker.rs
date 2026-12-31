@@ -10,6 +10,7 @@ use jiff::civil::{Date, DateTime};
 
 use crate::ui::navigator::tip;
 use crate::ui::style;
+use crate::ui::widgets::enter_once;
 
 const DAY_WIDTH: f32 = 36.0;
 const DAY_HEIGHT: f32 = 30.0;
@@ -274,11 +275,13 @@ impl DatePicker {
         }
         if self.kind.has_time() {
             let part = |value: &'a str, hint: &'a str, msg: fn(String) -> PickerMessage| {
-                text_input(hint, value)
-                    .on_input(msg)
-                    .on_submit(PickerMessage::Done)
-                    .font(style::MONO)
-                    .width(Length::Fixed(46.0))
+                enter_once(
+                    text_input(hint, value)
+                        .on_input(msg)
+                        .on_submit(PickerMessage::Done)
+                        .font(style::MONO)
+                        .width(Length::Fixed(46.0)),
+                )
             };
             body = body.push(
                 row![

@@ -7,7 +7,8 @@ use std::ops::Range;
 use std::sync::mpsc::sync_channel;
 
 use super::escape::{contains, push_escaped};
-use crate::domain::{Cell, Dialect, ResultSet};
+use crate::domain::text::cut_short;
+use crate::domain::{Cell, ColumnMeta, Dialect, OffUi, ResultSet, Rows};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -113,7 +114,7 @@ impl Block {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Column names as the first line (CSV, TSV, Markdown, HTML).
     pub header: bool,
@@ -126,9 +127,14 @@ pub struct Options {
 }
 
 /// The cells of `block` (clamped to `rs`) as text in `format`.
-pub fn export(rs: &ResultSet, block: &Block, format: Format, opts: &Options) -> String {
+pub fn export(rs: &ResultSet, block: &Block, format: Format, opts: &Options, _: &OffUi) -> String {
+    whole(rs, block, format, opts)
+}
+
+/// Without an [`OffUi`], so private: [`preview`] gives it only a few rows.
+fn whole(rs: &ResultSet, block: &Block, format: Format, opts: &Options) -> String {
     let mut text = String::new();
-    let Ok(()) = export_to(rs, block, format, opts, |piece| {
+    let Ok(()) = in_pieces(rs, block, format, opts, |piece| {
         text.push_str(piece);
         Ok::<_, Infallible>(())
     });
@@ -143,6 +149,17 @@ pub fn export_to<E>(
     block: &Block,
     format: Format,
     opts: &Options,
+    sink: impl FnMut(&str) -> Result<(), E>,
+    _: &OffUi,
+) -> Result<(), E> {
+    in_pieces(rs, block, format, opts, sink)
+}
+
+fn in_pieces<E>(
+    rs: &ResultSet,
+    block: &Block,
+    format: Format,
+    opts: &Options,
     mut sink: impl FnMut(&str) -> Result<(), E>,
 ) -> Result<(), E> {
     let block = block.clamp(rs);
@@ -151,7 +168,8 @@ pub fn export_to<E>(
             .iter()
             .map(|c| c.name.as_str())
             .collect(),
-        rows: &rs.rows[block.rows],
+        all: &rs.rows,
+        rows: block.rows,
         cols: block.cols,
     };
     let mut out = Output {
@@ -167,6 +185,66 @@ pub fn export_to<E>(
         Format::Html => html(&mut out, &part, opts.header),
     }?;
     out.flush()
+}
+
+/// Rows that [`preview`] has at most.
+pub const PREVIEW_ROWS: usize = 10;
+const PREVIEW_COLUMNS: usize = 50;
+const PREVIEW_CHARS: usize = 200;
+const PREVIEW_BYTES: usize = 16_000;
+
+/// The start of what [`export`] makes: at most 10 rows, 50 columns, 200
+/// characters of a value and 16 kB. There is a "…" where a value, the columns
+/// or the text was cut; the caller says how many rows were left out.
+pub fn preview(rs: &ResultSet, block: &Block, format: Format, opts: &Options) -> String {
+    let block = block.clamp(rs);
+    let cut_columns = block.cols.len() > PREVIEW_COLUMNS;
+    let cols = block.cols.start..block.cols.end.min(block.cols.start + PREVIEW_COLUMNS);
+    let mut columns: Vec<ColumnMeta> = rs.columns[cols.clone()]
+        .iter()
+        .map(|column| ColumnMeta {
+            name: cut_short(&column.name, PREVIEW_CHARS).into_owned(),
+            type_name: String::new(),
+            origin: None,
+        })
+        .collect();
+    if cut_columns {
+        columns.push(ColumnMeta {
+            name: "…".into(),
+            type_name: String::new(),
+            origin: None,
+        });
+    }
+    let rows = block.rows.take(PREVIEW_ROWS).filter_map(|row| {
+        let row = rs.rows.row(row)?;
+        let cells = &row[cols.start.min(row.len())..cols.end.min(row.len())];
+        let mut cells: Vec<Cell> = cells.iter().map(preview_cell).collect();
+        if cut_columns && cells.len() == PREVIEW_COLUMNS {
+            cells.push(Cell::Text("…".into()));
+        }
+        Some(cells)
+    });
+    let part = ResultSet {
+        rows: rows.collect::<Vec<_>>().into(),
+        columns,
+        ..ResultSet::default()
+    };
+    let mut text = whole(&part, &Block::all(&part), format, opts);
+    if text.len() > PREVIEW_BYTES {
+        const CUT: &str = "…\n";
+        text.truncate(text.floor_char_boundary(PREVIEW_BYTES - CUT.len()));
+        text.push_str(CUT);
+    }
+    text
+}
+
+fn preview_cell(cell: &Cell) -> Cell {
+    match cell {
+        Cell::Text(s) => Cell::Text(cut_short(s, PREVIEW_CHARS).into_owned()),
+        // Only its first bytes were kept. Without all of those, SQL would say
+        // that it can't be exported.
+        Cell::Null | Cell::Binary { .. } => cell.clone(),
+    }
 }
 
 /// Rows that go to the sink in one piece.
@@ -196,23 +274,27 @@ impl<E> Output<'_, E> {
         Ok(())
     }
 
-    /// Writes all `rows`, each as `push_row` does it, which also gets the
-    /// number of the row. Many rows are divided over threads.
+    /// Writes all rows of `part`, each as `push_row` does it, which also gets
+    /// the number of the row in the part. Many rows are divided over threads.
     fn rows(
         &mut self,
-        rows: &[Vec<Cell>],
+        part: &Part,
         push_row: impl Fn(&mut String, usize, &[Cell]) + Sync,
     ) -> Result<(), E> {
-        let push_piece = |text: &mut String, piece: usize, rows: &[Vec<Cell>]| {
-            for (i, row) in (piece * ROWS_PER_PIECE..).zip(rows) {
-                push_row(text, i, row);
+        let push_piece = |text: &mut String, piece: usize| {
+            let start = piece * ROWS_PER_PIECE;
+            let end = (start + ROWS_PER_PIECE).min(part.rows.len());
+            for i in start..end {
+                if let Some(row) = part.all.row(part.rows.start + i) {
+                    push_row(text, i, row);
+                }
             }
         };
-        let threads = (rows.len() / ROWS_PER_THREAD).min(MAX_THREADS);
-        let pieces = rows.chunks(ROWS_PER_PIECE).enumerate();
+        let threads = (part.rows.len() / ROWS_PER_THREAD).min(MAX_THREADS);
+        let pieces = 0..part.rows.len().div_ceil(ROWS_PER_PIECE);
         if threads < 2 {
-            for (i, rows) in pieces {
-                push_piece(&mut self.text, i, rows);
+            for piece in pieces {
+                push_piece(&mut self.text, piece);
                 self.flush()?;
             }
             return Ok(());
@@ -227,9 +309,9 @@ impl<E> Output<'_, E> {
                     let (sender, receiver) = sync_channel(PIECES_AHEAD);
                     let (pieces, push_piece) = (pieces.clone(), &push_piece);
                     scope.spawn(move || {
-                        for (i, rows) in pieces.skip(n).step_by(threads) {
+                        for piece in pieces.skip(n).step_by(threads) {
                             let mut text = String::new();
-                            push_piece(&mut text, i, rows);
+                            push_piece(&mut text, piece);
                             if sender.send(text).is_err() {
                                 return;
                             }
@@ -238,8 +320,8 @@ impl<E> Output<'_, E> {
                     receiver
                 })
                 .collect();
-            for (i, _) in pieces {
-                let text = receivers[i % threads]
+            for piece in pieces {
+                let text = receivers[piece % threads]
                     .recv()
                     .expect("writing rows does not panic");
                 (self.sink)(&text)?;
@@ -252,8 +334,10 @@ impl<E> Output<'_, E> {
 /// What to export: a block of a result, clamped to it.
 struct Part<'a> {
     names: Vec<&'a str>,
-    /// Whole rows; `cols` says which cells of them.
-    rows: &'a [Vec<Cell>],
+    all: &'a Rows,
+    /// Which of them, in the order shown.
+    rows: Range<usize>,
+    /// Which cells of these rows.
     cols: Range<usize>,
 }
 
@@ -289,14 +373,14 @@ impl Exporter {
         }
     }
 
-    pub fn part(&mut self, rs: &ResultSet) -> String {
+    pub fn part(&mut self, rs: &ResultSet, off: &OffUi) -> String {
         let first = !std::mem::replace(&mut self.started, true);
         let had_rows = self.any;
         self.any |= !rs.rows.is_empty();
         if !first && matches!(self.format, Format::Csv | Format::Tsv) {
             self.opts.header = false;
         }
-        let text = export(rs, &Block::all(rs), self.format, &self.opts);
+        let text = export(rs, &Block::all(rs), self.format, &self.opts, off);
         let (head, tail) = match self.format {
             Format::Csv | Format::Tsv | Format::SqlInsert => return text,
             Format::Markdown => {
@@ -314,7 +398,7 @@ impl Exporter {
                     columns: rs.columns.clone(),
                     ..ResultSet::default()
                 };
-                let frame = export(&empty, &Block::all(&empty), self.format, &self.opts);
+                let frame = export(&empty, &Block::all(&empty), self.format, &self.opts, off);
                 (frame.len() - HTML_END.len(), HTML_END.len())
             }
         };
@@ -335,6 +419,18 @@ impl Exporter {
 
 const JSON_END: &str = "\n]\n";
 const HTML_END: &str = "  </tbody>\n</table>\n";
+
+/// A row as one line of TSV, with the text of each cell as it is copied.
+pub fn row_to_tsv(row: &[Cell], _: &OffUi) -> String {
+    let mut line = String::new();
+    for (i, cell) in row.iter().enumerate() {
+        if i > 0 {
+            line.push('\t');
+        }
+        push_tsv(&mut line, cell_text(cell).unwrap_or("NULL"));
+    }
+    line
+}
 
 /// `None` for NULL.
 fn cell_text(cell: &Cell) -> Option<&str> {
@@ -361,7 +457,7 @@ fn delimited<E>(
         }
         out.text.push('\n');
     }
-    out.rows(part.rows, |text, _, row| {
+    out.rows(part, |text, _, row| {
         for (i, value) in part.texts(row).enumerate() {
             if i > 0 {
                 text.push(sep);
@@ -403,7 +499,7 @@ fn markdown<E>(out: &mut Output<E>, part: &Part, header: bool) -> Result<(), E> 
         part.names.iter().map(|n| header.then_some(*n)),
     );
     markdown_line(&mut out.text, part.names.iter().map(|_| Some("---")));
-    out.rows(part.rows, |text, _, row| {
+    out.rows(part, |text, _, row| {
         markdown_line(text, part.texts(row));
     })
 }
@@ -473,7 +569,7 @@ fn json<E>(out: &mut Output<E>, part: &Part) -> Result<(), E> {
         })
         .collect();
     out.text.push_str("[\n");
-    out.rows(part.rows, |text, i, row| {
+    out.rows(part, |text, i, row| {
         text.push_str(if i > 0 { ",\n  {\n" } else { "  {\n" });
         for (key, value) in keys.iter().zip(part.texts(row)) {
             text.push_str(key);
@@ -492,7 +588,7 @@ fn sql_insert<E>(out: &mut Output<E>, part: &Part, opts: &Options) -> Result<(),
     let Options { table, dialect, .. } = opts;
     let columns: Vec<String> = part.names.iter().map(|n| dialect.quote_ident(n)).collect();
     let start = format!("INSERT INTO {table} ({}) VALUES (", columns.join(", "));
-    out.rows(part.rows, |text, _, row| {
+    out.rows(part, |text, _, row| {
         // What the row leaves out, as a comment behind it.
         let mut note = String::new();
         text.push_str(&start);
@@ -549,7 +645,7 @@ fn html<E>(out: &mut Output<E>, part: &Part, header: bool) -> Result<(), E> {
         out.text.push_str("</tr>\n  </thead>\n");
     }
     out.text.push_str("  <tbody>\n");
-    out.rows(part.rows, |text, _, row| {
+    out.rows(part, |text, _, row| {
         text.push_str("    <tr>");
         for value in part.texts(row) {
             text.push_str("<td>");
@@ -567,7 +663,30 @@ fn html<E>(out: &mut Output<E>, part: &Part, header: bool) -> Result<(), E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::ColumnMeta;
+    use crate::domain::Sort;
+    use crate::testing::with_off_ui;
+
+    fn export(rs: &ResultSet, block: &Block, format: Format, opts: &Options) -> String {
+        with_off_ui(|off| super::export(rs, block, format, opts, off))
+    }
+
+    fn export_to<E>(
+        rs: &ResultSet,
+        block: &Block,
+        format: Format,
+        opts: &Options,
+        sink: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        with_off_ui(|off| super::export_to(rs, block, format, opts, sink, off))
+    }
+
+    fn descending(rows: &Rows) -> Rows {
+        let sort = Sort {
+            column: 0,
+            descending: true,
+        };
+        with_off_ui(|off| rows.sorted(sort, off))
+    }
 
     #[test]
     fn parts_give_the_same_as_the_whole() {
@@ -583,17 +702,17 @@ mod tests {
                     };
                     let part = |rows: &[Vec<Cell>]| ResultSet {
                         columns: whole.columns.clone(),
-                        rows: rows.to_vec(),
+                        rows: rows.to_vec().into(),
                         ..ResultSet::default()
                     };
                     let mut exporter = Exporter::new(format, opts());
                     let mut text = String::new();
-                    let rows = if size == 0 { &[] } else { &whole.rows[..] };
+                    let rows = if size == 0 { &[] } else { &cells()[..] };
                     for rows in rows.chunks(size.max(1)) {
-                        text += &exporter.part(&part(rows));
+                        text += &with_off_ui(|off| exporter.part(&part(rows), off));
                     }
                     // The last part can be empty.
-                    text += &exporter.part(&part(&[]));
+                    text += &with_off_ui(|off| exporter.part(&part(&[]), off));
                     text += exporter.end();
                     let all = part(rows);
                     let expect = export(&all, &Block::all(&all), format, &opts());
@@ -603,19 +722,27 @@ mod tests {
         }
     }
 
+    fn cells() -> Vec<Vec<Cell>> {
+        let t = |s: &str| Cell::Text(s.into());
+        vec![
+            vec![t("1"), t("Ada, \"the\" first"), t("a|b\nc")],
+            vec![t("2"), Cell::Null, t("<x> & y")],
+        ]
+    }
+
     fn rs() -> ResultSet {
+        with_rows(cells())
+    }
+
+    fn with_rows(rows: Vec<Vec<Cell>>) -> ResultSet {
         let col = |n: &str| ColumnMeta {
             name: n.into(),
             type_name: "VARCHAR".into(),
             origin: None,
         };
-        let t = |s: &str| Cell::Text(s.into());
         ResultSet {
             columns: vec![col("id"), col("name"), col("note")],
-            rows: vec![
-                vec![t("1"), t("Ada, \"the\" first"), t("a|b\nc")],
-                vec![t("2"), Cell::Null, t("<x> & y")],
-            ],
+            rows: rows.into(),
             truncated: false,
             affected_rows: 0,
             last_insert_id: None,
@@ -697,15 +824,16 @@ mod tests {
 
     #[test]
     fn sql_insert_writes_blobs_as_hex_or_leaves_them_out() {
-        let mut rs = rs();
-        rs.rows[0][1] = Cell::Binary {
+        let mut cells = cells();
+        cells[0][1] = Cell::Binary {
             len: 4,
             preview: "0xDEADBEEF".into(),
         };
-        rs.rows[1][1] = Cell::Binary {
+        cells[1][1] = Cell::Binary {
             len: 100,
             preview: "0x0102…".into(),
         };
+        let rs = with_rows(cells);
         let sql = export(&rs, &Block::all(&rs), Format::SqlInsert, &opts(true));
         let lines: Vec<&str> = sql.lines().collect();
         assert!(
@@ -723,16 +851,17 @@ mod tests {
 
     #[test]
     fn sql_insert_follows_the_dialect() {
-        let mut rs = rs();
-        rs.rows[0][1] = Cell::Binary {
+        let mut cells = cells();
+        cells[0][1] = Cell::Binary {
             len: 2,
             preview: "0xDEAD".into(),
         };
-        rs.rows[0][2] = Cell::Text("it's\nC:\\".into());
-        rs.rows[1][1] = Cell::Binary {
+        cells[0][2] = Cell::Text("it's\nC:\\".into());
+        cells[1][1] = Cell::Binary {
             len: 0,
             preview: "0x".into(),
         };
+        let rs = with_rows(cells);
         let opts = Options {
             header: true,
             null: "",
@@ -799,8 +928,9 @@ mod tests {
     /// Every kind of line break is one `<br>`, wherever it is in the text.
     #[test]
     fn markdown_writes_each_line_break_once() {
-        let mut rs = rs();
-        rs.rows[0][2] = Cell::Text("\r\na\rb\n\nc\r\r\n|é\r".into());
+        let mut cells = cells();
+        cells[0][2] = Cell::Text("\r\na\rb\n\nc\r\r\n|é\r".into());
+        let rs = with_rows(cells);
         let md = export(
             &rs,
             &Block {
@@ -822,8 +952,9 @@ mod tests {
     fn long_text_is_escaped_everywhere() {
         for at in 0..70 {
             let value = format!("{}\"é{}", "x".repeat(at), "漢".repeat(20));
-            let mut rs = rs();
-            rs.rows[0][0] = Cell::Text(value.clone());
+            let mut cells = cells();
+            cells[0][0] = Cell::Text(value.clone());
+            let rs = with_rows(cells);
             let block = Block {
                 rows: 0..1,
                 cols: 0..1,
@@ -847,8 +978,9 @@ mod tests {
 
     #[test]
     fn rows_with_missing_cells_keep_their_columns() {
-        let mut rs = rs();
-        rs.rows[1].truncate(1);
+        let mut cells = cells();
+        cells[1].truncate(1);
+        let rs = with_rows(cells);
         let text = |format| export(&rs, &Block::all(&rs), format, &opts(false));
         assert!(text(Format::Csv).ends_with("\n2,,\n"));
         assert!(text(Format::Markdown).ends_with("\n| 2 |  |  |\n"));
@@ -867,10 +999,11 @@ mod tests {
             ROWS_PER_THREAD * 3 + 1,
             ROWS_PER_THREAD * (MAX_THREADS + 1) + 3,
         ] {
-            let mut rs = rs();
-            rs.rows = (0..n)
-                .map(|i| vec![Cell::Text(i.to_string()), Cell::Null])
-                .collect();
+            let rs = with_rows(
+                (0..n)
+                    .map(|i| vec![Cell::Text(i.to_string()), Cell::Null])
+                    .collect(),
+            );
             let text = |format| export(&rs, &Block::all(&rs), format, &opts(false));
             let csv: String = (0..n).map(|i| format!("{i},,\n")).collect();
             assert!(text(Format::Csv) == csv, "{n} rows");
@@ -900,6 +1033,21 @@ mod tests {
         }
     }
 
+    /// By one thread and by more, and also a part of the rows.
+    #[test]
+    fn sorted_rows_are_written_in_the_order_shown() {
+        for n in [10, ROWS_PER_THREAD * 3 + 1] {
+            let mut rs = with_rows((0..n).map(|i| vec![Cell::Text(i.to_string())]).collect());
+            rs.rows = descending(&rs.rows);
+            for rows in [0..n, 1..n - 2] {
+                let expect: String = rows.clone().map(|i| format!("{}\n", n - 1 - i)).collect();
+                let block = Block { rows, cols: 0..1 };
+                let csv = export(&rs, &block, Format::Csv, &opts(false));
+                assert!(csv == expect, "{n} rows");
+            }
+        }
+    }
+
     #[test]
     fn null_can_have_a_text_of_its_own() {
         let opts = Options {
@@ -915,8 +1063,7 @@ mod tests {
     #[test]
     fn a_big_export_comes_in_small_pieces() {
         for n in [ROWS_PER_THREAD, ROWS_PER_THREAD * MAX_THREADS] {
-            let mut rs = rs();
-            rs.rows = vec![rs.rows[0].clone(); n];
+            let rs = with_rows(vec![cells()[0].clone(); n]);
             for format in Format::ALL {
                 let (mut text, mut longest) = (String::new(), 0);
                 let done = export_to(&rs, &Block::all(&rs), format, &opts(true), |piece| {
@@ -934,8 +1081,7 @@ mod tests {
     #[test]
     fn an_export_stops_when_its_text_cannot_be_written() {
         for n in [ROWS_PER_THREAD, ROWS_PER_THREAD * MAX_THREADS] {
-            let mut rs = rs();
-            rs.rows = vec![rs.rows[0].clone(); n];
+            let rs = with_rows(vec![cells()[0].clone(); n]);
             for format in Format::ALL {
                 let mut pieces = 0;
                 let done = export_to(&rs, &Block::all(&rs), format, &opts(true), |_| {
@@ -947,10 +1093,90 @@ mod tests {
         }
     }
 
+    /// What the preview may have at most.
+    const PREVIEW: usize = 16_000;
+
+    #[test]
+    fn preview_is_bounded() {
+        let long = "é".repeat(10_000);
+        let rs = |rows, columns, value: &str| ResultSet {
+            columns: vec![rs().columns.remove(0); columns],
+            rows: vec![vec![Cell::Text(value.into()); columns]; rows].into(),
+            ..ResultSet::default()
+        };
+        // Too much of everything, and of one thing at a time.
+        for (rows, columns, value) in [
+            (11, 60, long.as_str()),
+            (10_000, 1, "a"),
+            (1, 1_000, "a"),
+            (1, 1, &long),
+        ] {
+            let rs = rs(rows, columns, value);
+            for format in Format::ALL {
+                let text = preview(&rs, &Block::all(&rs), format, &opts(true));
+                let what = format!("{format:?} {rows} × {columns}");
+                assert!(text.len() <= PREVIEW, "{what}: {}", text.len());
+                let cut = columns > 1 || value.len() > 1;
+                assert_eq!(text.contains('…'), cut, "{what}");
+                assert!(text.ends_with('\n'), "{what}");
+            }
+        }
+        let one = rs(1, 1, &long);
+        let csv = preview(&one, &Block::all(&one), Format::Csv, &opts(false));
+        assert_eq!(csv, format!("{}…\n", "é".repeat(200)));
+        let wide = rs(1, 51, "a");
+        let csv = preview(&wide, &Block::all(&wide), Format::Csv, &opts(false));
+        assert_eq!(csv, "a,".repeat(50) + "…\n");
+        let tall = rs(11, 1, "a");
+        let csv = preview(&tall, &Block::all(&tall), Format::Csv, &opts(false));
+        assert_eq!(csv, "a\n".repeat(10));
+    }
+
+    #[test]
+    fn preview_of_a_small_block_is_the_export() {
+        let mut cells = cells();
+        // One that is just not cut, and a row that lacks a cell.
+        cells[1][1] = Cell::Text("é".repeat(200));
+        cells.push(vec![Cell::Binary {
+            len: 100,
+            preview: "0x0102…".into(),
+        }]);
+        let mut rs = with_rows(cells);
+        rs.rows = descending(&rs.rows);
+        for format in Format::ALL {
+            for header in [true, false] {
+                for block in [
+                    Block::all(&rs),
+                    Block::spanning((1, 1), (2, 2)),
+                    Block::spanning((2, 0), (9, 9)),
+                    Block::spanning((3, 0), (3, 1)),
+                ] {
+                    let expect = export(&rs, &block, format, &opts(header));
+                    let shown = preview(&rs, &block, format, &opts(header));
+                    assert_eq!(shown, expect, "{format:?} {header} {block:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_is_copied_on_one_line() {
+        let row = [
+            Cell::Text("a\tb\r\nc".into()),
+            Cell::Null,
+            Cell::Binary {
+                len: 1,
+                preview: "0xFF".into(),
+            },
+        ];
+        let line = |row: &[Cell]| with_off_ui(|off| row_to_tsv(row, off));
+        assert_eq!(line(&row), "a b  c\tNULL\t0xFF");
+        assert_eq!(line(&[]), "");
+    }
+
     #[test]
     fn an_export_without_rows_is_still_valid() {
-        let mut rs = rs();
-        rs.rows.clear();
+        let rs = with_rows(Vec::new());
         let text = |format| export(&rs, &Block::all(&rs), format, &opts(true));
         assert_eq!(text(Format::Csv), "id,name,note\n");
         assert_eq!(text(Format::Json), "[]\n");

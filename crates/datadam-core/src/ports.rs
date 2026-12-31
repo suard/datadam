@@ -279,8 +279,8 @@ pub trait ExportFile: Send {
     fn finish(self: Box<Self>) -> Result<(), ExportError>;
 }
 
-/// Where the user's settings live. It is a small local file, so the app calls
-/// this directly.
+/// Where the user's settings live. Calls may block, so the app saves off the UI
+/// thread and loads before the window opens.
 pub trait SettingsStore: Send + Sync {
     /// The saved settings, with the default for what is not there or can't be
     /// read.

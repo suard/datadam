@@ -1,122 +1,106 @@
-//! Exporting a result: the export dialog, saving the file, and copying rows.
-//! The text of a big result takes a while, so it is always written on a
-//! thread of its own while the app goes on.
+//! Exporting a result: the export dialog, saving to a file, and copying rows.
+//! The text of a big result takes a while, so it is never made here: the
+//! worker makes it, and writes the files.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Weak;
 
-use datadam_core::error::{DbError, ExportError};
-use datadam_core::usecase::stop::{STOPPED, Stop};
+use datadam_core::error::DbError;
+use datadam_core::usecase::stop::STOPPED;
 
 use super::*;
 use crate::ui::format::thousands;
 
-/// What to export. Shares the rows, so they stay as they were when the user
-/// asked for it, whatever the tab shows by the time it is written.
-pub(super) struct Export {
-    pub rs: Arc<ResultSet>,
-    pub block: Block,
-    pub format: export::Format,
-    pub options: export::Options,
+/// Asks where to save an export. `None`: cancelled.
+fn ask_file(
+    file_name: &str,
+    format: export::Format,
+) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
+    // Opened here: macOS wants that on the main thread.
+    let file = rfd::AsyncFileDialog::new()
+        .set_file_name(file_name)
+        .add_filter(format.label(), &[format.extension()])
+        .save_file();
+    async { Some(file.await?.path().to_path_buf()) }
 }
 
-impl Export {
-    /// What the dialog says, of the result it was opened for.
-    fn chosen(dialog: &ExportDialog, rs: &Arc<ResultSet>) -> Export {
-        Export {
-            rs: rs.clone(),
-            block: dialog.block().clone(),
-            format: dialog.format,
-            options: dialog.options(),
-        }
+/// The cells whose text is being made for a copy. It does not keep the rows: the
+/// last one to let go of many has to do that on the worker.
+pub(super) struct MakingBlock {
+    result: Weak<ResultSet>,
+    text: (Block, export::Format, export::Options, bool),
+}
+
+impl MakingBlock {
+    /// `None` for one cell or row: that is quick.
+    fn of(what: &TextOf) -> Option<Self> {
+        let TextOf::Block {
+            result,
+            block,
+            format,
+            options,
+            line_break,
+        } = what
+        else {
+            return None;
+        };
+        Some(Self {
+            result: Arc::downgrade(result),
+            text: (block.clone(), *format, options.clone(), *line_break),
+        })
     }
 
-    /// The whole text in memory, because the clipboard takes nothing else.
-    fn text(&self) -> String {
-        export::export(&self.rs, &self.block, self.format, &self.options)
-    }
-
-    /// Writes piece by piece: the whole text never has to be in memory. When it
-    /// fails or is stopped, a file that was there before is still what it was.
-    fn write(&self, files: &dyn ExportFiles, path: &Path, stop: &Stop) -> Result<(), ExportError> {
-        let stopped = || ExportError(STOPPED.into());
-        let mut file = files.create(path)?;
-        export::export_to(&self.rs, &self.block, self.format, &self.options, |piece| {
-            if stop.is_stopped() {
-                return Err(stopped());
-            }
-            file.write(piece)
-        })?;
-        if !stop.finish() {
-            return Err(stopped());
-        }
-        file.finish()
+    fn is(&self, other: &Self) -> bool {
+        self.result.ptr_eq(&other.result) && self.text == other.text
     }
 }
 
 /// An export that can still be stopped, and where its rows come from.
 pub(super) struct Stoppable {
-    tab: TabId,
-    conn: ConnId,
+    of: Option<(TabId, ConnId)>,
+    /// The user chose where it goes, so it is told when it stops.
+    runs: bool,
     /// Gone when the export is done, or the user chose no file.
     stop: Weak<Stop>,
 }
 
-/// A copy of all rows of a query, for which that runs again.
-pub(super) struct WholeCopy {
-    /// Which copy it is, to know whether a later one was made.
-    number: u64,
-    /// Whether the line break at its end stays.
-    line_break: bool,
+/// An export or a copy of all rows of a query, for which that runs again.
+pub(super) struct WholeExport {
+    stop: Arc<Stop>,
+    copies: bool,
     /// Says that its rows do not belong to what the fields of the tab said
     /// when it began.
     from_before: Option<String>,
-}
-
-/// The text for the clipboard, with the number of its characters.
-fn ready_to_copy(mut text: String, line_break: bool) -> (String, usize) {
-    if !line_break && text.ends_with('\n') {
-        text.pop();
-    }
-    let chars = text.chars().count();
-    (text, chars)
-}
-
-/// Asks where to save an export and writes it there. `Ok(None)`: cancelled.
-async fn save_export(
-    export: Export,
-    files: Arc<dyn ExportFiles>,
-    file_name: String,
-    stop: Arc<Stop>,
-) -> Result<Option<PathBuf>, String> {
-    let format = export.format;
-    let Some(file) = rfd::AsyncFileDialog::new()
-        .set_file_name(&file_name)
-        .add_filter(format.label(), &[format.extension()])
-        .save_file()
-        .await
-    else {
-        return Ok(None);
-    };
-    let path = file.path().to_path_buf();
-    let target = path.clone();
-    tokio::task::spawn_blocking(move || export.write(&*files, &target, &stop))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    Ok(Some(path))
 }
 
 impl App {
     /// The way to stop an export of a tab that begins now.
     fn new_stop(&mut self, tab: TabId) -> Arc<Stop> {
         let stop = Arc::default();
-        self.stoppable.retain(|s| s.stop.strong_count() > 0);
-        if let Some(conn) = self.tab(tab).map(|t| t.conn) {
-            let stop = Arc::downgrade(&stop);
-            self.stoppable.push(Stoppable { tab, conn, stop });
-        }
+        let conn = self.tab(tab).map(|t| t.conn);
+        let of = conn.map(|conn| (tab, conn));
+        self.stoppable.push(Stoppable {
+            of,
+            runs: false,
+            stop: Arc::downgrade(&stop),
+        });
         stop
+    }
+
+    /// An export that was asked for with this begins.
+    fn runs(&mut self, stop: &Arc<Stop>) {
+        let stop = Arc::downgrade(stop);
+        let there = |s: &Stoppable| s.stop.strong_count() > 0;
+        self.stoppable.retain(there);
+        let known = self.stoppable.iter_mut().find(|s| s.stop.ptr_eq(&stop));
+        match known {
+            Some(known) => known.runs = true,
+            None => self.stoppable.push(Stoppable {
+                of: None,
+                runs: true,
+                stop,
+            }),
+        }
     }
 
     /// Stops the exports to a file of these tabs, and the copies for which a
@@ -124,23 +108,27 @@ impl App {
     /// as it is.
     pub(super) fn stop_exports(&mut self, which: impl Fn(TabId, ConnId) -> bool) {
         let mut stopped = Vec::new();
-        for (tab, stop) in &self.whole_exports {
+        for (tab, export) in &self.whole_exports {
             let conn = self.tab(*tab).map(|t| t.conn);
-            if conn.is_some_and(|conn| which(*tab, conn)) && stop.stop() {
-                stopped.push(*tab);
+            if conn.is_some_and(|conn| which(*tab, conn)) && export.stop.stop() {
+                stopped.push((*tab, export.copies));
             }
         }
-        // For the others there is only something to say if the user still
-        // chooses a file.
-        for s in self.stoppable.iter().filter(|s| which(s.tab, s.conn)) {
-            if let Some(stop) = s.stop.upgrade() {
-                stop.stop();
+        // The others need no server.
+        for s in &self.stoppable {
+            if let Some((tab, conn)) = s.of
+                && which(tab, conn)
+                && s.stop.upgrade().is_some_and(|stop| stop.stop())
+                && s.runs
+            {
+                stopped.push((tab, false));
             }
         }
-        for tab in stopped {
-            let title = match self.whole_copies.contains_key(&tab) {
-                true => "Copy stopped",
-                false => "Export stopped",
+        for (tab, copies) in stopped {
+            let title = if copies {
+                "Copy stopped"
+            } else {
+                "Export stopped"
             };
             let label = self.tab(tab).map_or(String::new(), |t| self.tab_label(t));
             self.log(format!("[{label}] {title}: {STOPPED}"));
@@ -148,13 +136,11 @@ impl App {
         }
     }
 
-    /// Closes a connection, and what still reads from it. For the app it is
-    /// closed at once: when the worker is ready there can be a newer one.
-    pub(super) fn disconnect(&mut self, conn: ConnId) {
-        self.stop_exports(|_, c| c == conn);
-        let closing = self.worker.run(Request::Disconnect(conn));
-        self.tasks.push(Task::future(closing).discard());
-        self.disconnected(conn);
+    /// Datadam ends, and does not wait for any of them.
+    pub(super) fn stop_all_exports(&mut self) {
+        for stop in self.stoppable.drain(..).filter_map(|s| s.stop.upgrade()) {
+            stop.stop();
+        }
     }
 
     pub(super) fn open_export_dialog(&mut self, tab: TabId) -> Task<Message> {
@@ -198,13 +184,19 @@ impl App {
                 self.export_dialog = None;
                 Task::none()
             }
-            ExportAction::Copy(mut what) => {
-                let export = Export::chosen(dialog, rs);
+            ExportAction::Copy(mut label) => {
                 if let Some(why) = dialog.part().or(dialog.from_before.as_deref()) {
-                    what = format!("{what}. {why}");
+                    label = format!("{label}. {why}");
                 }
+                let what = TextOf::Block {
+                    result: rs.clone(),
+                    block: dialog.block().clone(),
+                    format: dialog.format,
+                    options: dialog.options(),
+                    line_break: true,
+                };
                 self.export_dialog = None;
-                self.copy_export(export, true, what, None)
+                self.copy_text_of(what, label, None)
             }
             ExportAction::Whole {
                 file_name,
@@ -216,54 +208,133 @@ impl App {
                 self.start_whole_export(tab, file_name, format, options, true)
             }
             ExportAction::Save(file_name) => {
-                let export = Export::chosen(dialog, rs);
+                let mut export = LoadedExport {
+                    result: rs.clone(),
+                    block: dialog.block().clone(),
+                    format: dialog.format,
+                    options: dialog.options(),
+                    path: PathBuf::new(),
+                    stop: Arc::default(),
+                };
                 let tab = dialog.tab;
                 self.export_dialog = None;
-                let stop = self.new_stop(tab);
-                let files = self.exports.clone();
-                let saved = save_export(export, files, file_name, stop);
-                Task::perform(saved, Message::ExportSaved)
+                if self.refuses_export() {
+                    return Task::none();
+                }
+                export.stop = self.new_stop(tab);
+                let ask = ask_file(&file_name, export.format);
+                Task::perform(ask, move |path| {
+                    let export = path.map(|path| LoadedExport { path, ..export });
+                    Message::ExportLoadedTo(export.map(Box::new))
+                })
             }
         }
     }
 
-    /// Copies an export once its text is written, with or without the line
-    /// break at its end; `target` is the button that then says so.
-    pub(super) fn copy_export(
-        &mut self,
-        export: Export,
-        line_break: bool,
-        what: String,
-        target: Option<CopyTarget>,
-    ) -> Task<Message> {
-        self.copies += 1;
-        let number = self.copies;
-        let text = async move {
-            tokio::task::spawn_blocking(move || ready_to_copy(export.text(), line_break))
-                .await
-                .map_err(|e| e.to_string())
+    /// Whether it is too late to start an export to a file. Says so.
+    fn refuses_export(&mut self) -> bool {
+        let closing = self.is_leaving();
+        if closing {
+            self.toast(ToastKind::Error, "Nothing was exported", ABOUT_TO_CLOSE);
+        }
+        closing
+    }
+
+    /// Writes loaded rows to the file that was chosen.
+    pub(super) fn export_loaded(&mut self, export: Option<Box<LoadedExport>>) -> Task<Message> {
+        let Some(export) = export.filter(|_| !self.refuses_export()) else {
+            return Task::none();
         };
-        Task::perform(text, move |text| Message::CopyReady {
-            number,
-            what: what.clone(),
-            target,
-            text,
+        if export.stop.is_stopped() {
+            self.toast(ToastKind::Error, "Nothing was exported", STOPPED);
+            return Task::none();
+        }
+        self.log(format!("Exporting to {}", export.path.display()));
+        self.exports.started();
+        let stop = export.stop.clone();
+        self.runs(&stop);
+        let answer = self.worker.run(Request::ExportLoaded(*export));
+        Task::perform(answer, move |response| Message::ExportAnswered {
+            stop,
+            response,
         })
     }
 
-    pub(super) fn copy_ready(
+    /// The answer to an export of loaded rows. `stop` is what stops it.
+    pub(super) fn export_answered(&mut self, stop: &Stop, response: Response) -> Task<Message> {
+        match response {
+            Response::ExportedLoaded(result) => self.exported_loaded(result, stop.is_stopped()),
+            other => self.handle_response(other),
+        }
+        self.go_on_leaving()
+    }
+
+    /// One that was stopped was already on its way to the disk, or left nothing.
+    pub(super) fn exported_loaded(&mut self, result: Result<PathBuf, String>, stopped: bool) {
+        self.exports.ended();
+        match result {
+            Ok(path) => {
+                self.log(format!("Exported to {}", path.display()));
+                self.toast(ToastKind::Success, "Exported", path.display().to_string());
+            }
+            // The user knows that, or does not wait for it.
+            Err(e) if stopped => self.log_export_failure(&e),
+            Err(e) => {
+                self.export_failed(e);
+                self.give_up_leaving();
+            }
+        }
+    }
+
+    fn log_export_failure(&mut self, e: &str) {
+        self.log(format!("Export failed: {e}"));
+    }
+
+    fn export_failed(&mut self, e: String) {
+        self.log_export_failure(&e);
+        self.toast(ToastKind::Error, "Export failed", e);
+    }
+
+    /// Copies a text once the worker has made it; `target` is the button that
+    /// then says so.
+    pub(super) fn copy_text_of(
+        &mut self,
+        what: TextOf,
+        label: String,
+        target: Option<CopyTarget>,
+    ) -> Task<Message> {
+        let block = MakingBlock::of(&what);
+        // The newest copy is of the same, and its text is not there yet.
+        let same = |(number, making): &(u64, MakingBlock)| {
+            *number == self.copies && block.as_ref().is_some_and(|b| b.is(making))
+        };
+        if self.making.as_ref().is_some_and(same) {
+            return Task::none();
+        }
+        let number = self.next_copy(target);
+        self.making = block.map(|block| (number, block));
+        self.send(Request::MakeText {
+            number,
+            what,
+            label,
+        });
+        Task::none()
+    }
+
+    pub(super) fn text_made(
         &mut self,
         number: u64,
-        what: &str,
-        target: Option<CopyTarget>,
+        label: &str,
         text: Result<(String, usize), String>,
-    ) -> Task<Message> {
+    ) {
+        let target = self.copy_targets.remove(&number);
+        self.making.take_if(|(making, _)| *making == number);
         // The user copied something else in the meantime.
         if number < self.on_clipboard {
-            let what = format!("{what}. Something else was copied later.");
+            let what = format!("{label}. Something else was copied later.");
             self.log(format!("Not on the clipboard: {what}"));
             self.toast(ToastKind::Info, "Not on the clipboard", what);
-            return Task::none();
+            return;
         }
         match text {
             Ok((text, chars)) => {
@@ -272,15 +343,26 @@ impl App {
                     self.copied = Some((target, self.motion.now));
                     self.animate(1500);
                 }
-                self.copied_to_clipboard(what, chars);
-                iced::clipboard::write(text)
+                self.copied_to_clipboard(label, chars);
+                self.tasks.push(iced::clipboard::write(text));
             }
-            Err(e) => {
-                self.log(format!("Copy failed: {e}"));
-                self.toast(ToastKind::Error, "Copy failed", e);
-                Task::none()
-            }
+            Err(e) => self.copy_failed(e),
         }
+    }
+
+    fn copy_failed(&mut self, e: String) {
+        self.log(format!("Copy failed: {e}"));
+        self.toast(ToastKind::Error, "Copy failed", e);
+    }
+
+    /// The number of a new copy; `target` is the button that says so once the text
+    /// is there.
+    fn next_copy(&mut self, target: Option<CopyTarget>) -> u64 {
+        self.copies += 1;
+        if let Some(target) = target {
+            self.copy_targets.insert(self.copies, target);
+        }
+        self.copies
     }
 
     /// What a widget copied is the newest copy too.
@@ -359,32 +441,24 @@ impl App {
             format,
             options,
             path: None,
+            line_break,
             written: Arc::default(),
             stop: self.new_stop(tab),
         };
         let Some(file_name) = file_name else {
-            let from_before = self.rows_from_before(tab);
-            if self.run_export(tab, job) {
-                self.copies += 1;
-                let copy = WholeCopy {
-                    number: self.copies,
-                    line_break,
-                    from_before,
-                };
-                self.whole_copies.insert(tab, copy);
-            }
+            self.run_export(tab, job);
             return Task::none();
         };
-        let ask = rfd::AsyncFileDialog::new()
-            .set_file_name(&file_name)
-            .add_filter(format.label(), &[format.extension()])
-            .save_file();
-        Task::perform(ask, move |file| Message::ExportTo {
+        if self.refuses_export() {
+            return Task::none();
+        }
+        let ask = ask_file(&file_name, format);
+        Task::perform(ask, move |path| Message::ExportTo {
             tab,
-            job: file.map(|file| {
+            job: path.map(|path| {
                 Box::new(ExportJob {
-                    path: Some(file.path().to_path_buf()),
-                    ..job.clone()
+                    path: Some(path),
+                    ..job
                 })
             }),
         })
@@ -397,14 +471,17 @@ impl App {
         Task::none()
     }
 
-    /// Whether it runs.
-    fn run_export(&mut self, tab: TabId, job: ExportJob) -> bool {
+    fn run_export(&mut self, tab: TabId, job: ExportJob) {
+        let to_file = job.path.is_some();
+        if to_file && self.refuses_export() {
+            return;
+        }
         // While the user chose a file the tab can have gone on.
         let query = self.tab(tab).and_then(|t| t.kind.query());
         let same = query
             .filter(|q| q.error.is_none())
             .and_then(|q| q.ran.as_ref())
-            .is_some_and(|ran| ran.sql == job.sql && ran.database == job.database);
+            .is_some_and(|ran| ran.sql.text() == job.sql.text() && ran.database == job.database);
         let again = match self.can_ask_again(tab) {
             _ if job.stop.is_stopped() => Err(STOPPED.into()),
             Err(NotAgain::Busy) => Err("The tab is busy.".to_string()),
@@ -416,42 +493,62 @@ impl App {
             Ok(again) => again,
             Err(why) => {
                 self.toast(ToastKind::Error, "Nothing was exported", why);
-                return false;
+                return;
             }
         };
-        self.whole_exports.insert(tab, job.stop.clone());
+        let export = WholeExport {
+            stop: job.stop.clone(),
+            copies: !to_file,
+            from_before: self.rows_from_before(tab),
+        };
+        self.runs(&export.stop);
+        self.whole_exports.insert(tab, export);
         // An SQL tab goes on in its session, a table needs one for this only.
         let keep_session = matches!(self.tab(tab).map(|t| &t.kind), Some(TabKind::Sql(_)));
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
             q.start_beside(Doing::Export(Exporting::new(job.written.clone())));
         }
+        // A file is no copy: what is being copied goes on.
+        let copy = (!to_file).then(|| self.next_copy(None));
+        if to_file {
+            self.exports.started();
+        }
         self.send(Request::ExportAll {
             conn,
             tab,
             job,
+            copy,
             not_on_new,
             keep_session,
         });
-        true
     }
 
-    pub(super) fn exported(
-        &mut self,
-        tab: TabId,
-        result: Result<Exported, DbError>,
-    ) -> Task<Message> {
+    /// The answer to an export or a copy of all rows of a query, for which its tab
+    /// still waits.
+    pub(super) fn whole_export_answered(&mut self, response: Response) {
+        let Response::Exported {
+            tab,
+            sql,
+            copy,
+            result,
+            lost_session,
+            in_transaction,
+        } = response
+        else {
+            return;
+        };
+        if copy.is_none() {
+            self.exports.ended();
+        }
+        self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
             q.running = false;
             q.doing = Doing::Run;
         }
-        let copy = self.whole_copies.remove(&tab);
-        let stop = self.whole_exports.remove(&tab);
-        if stop.is_some_and(|stop| stop.is_stopped()) {
-            // That was said already. A load that waited would connect again.
-            if let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind) {
-                d.loads.again = None;
-            }
-            return Task::none();
+        let export = self.whole_exports.remove(&tab);
+        let stopped = export.as_ref().is_some_and(|e| e.stop.is_stopped());
+        if let Err(DbError::OnlyOnce(why)) = &result {
+            self.remember_refusal(tab, Some(why.clone()));
         }
         self.load_again(tab);
         match result {
@@ -459,16 +556,13 @@ impl App {
                 rows,
                 path: None,
                 text,
+                chars,
             }) => {
                 let mut what = format!("{} row(s)", thousands(rows));
-                let Some(copy) = copy else {
-                    return self.copy(text, &what);
-                };
-                if let Some(why) = copy.from_before {
+                if let Some(why) = export.and_then(|e| e.from_before) {
                     what = format!("{what}. {why}");
                 }
-                let text = ready_to_copy(text, copy.line_break);
-                self.copy_ready(copy.number, &what, None, Ok(text))
+                self.text_made(copy.unwrap_or_default(), &what, Ok((text, chars)));
             }
             Ok(Exported {
                 rows,
@@ -479,36 +573,19 @@ impl App {
                 self.log(format!("Exported {rows} row(s) to {}", path.display()));
                 let body = format!("{rows} row(s) · {}", path.display());
                 self.toast(ToastKind::Success, "Exported", body);
-                Task::none()
             }
             Err(e) => {
-                self.remember_refusal(tab, &e);
-                if copy.is_none() {
-                    return self.export_saved(Err(e.to_string()));
+                let said = e.to_string();
+                if copy.is_some() {
+                    self.copy_failed(said);
+                } else if stopped {
+                    self.log_export_failure(&said);
+                } else {
+                    self.export_failed(said);
+                    self.give_up_leaving();
                 }
-                self.log(format!("Copy failed: {e}"));
-                self.toast(ToastKind::Error, "Copy failed", e.to_string());
-                Task::none()
             }
         }
-    }
-
-    pub(super) fn export_saved(
-        &mut self,
-        result: Result<Option<PathBuf>, String>,
-    ) -> Task<Message> {
-        match result {
-            Ok(None) => {}
-            Ok(Some(path)) => {
-                self.log(format!("Exported to {}", path.display()));
-                self.toast(ToastKind::Success, "Exported", path.display().to_string());
-            }
-            Err(e) => {
-                self.log(format!("Export failed: {e}"));
-                self.toast(ToastKind::Error, "Export failed", e);
-            }
-        }
-        Task::none()
     }
 
     pub(super) fn open_export(&mut self, tab: TabId) {
@@ -565,149 +642,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datadam_core::ports::ExportFile;
-    use datadam_infra::DiskExports;
-
-    fn export(rows: usize) -> Export {
-        let rs = ResultSet {
-            columns: vec![ColumnMeta {
-                name: "a".into(),
-                type_name: "TEXT".into(),
-                origin: None,
-            }],
-            rows: (0..rows)
-                .map(|i| vec![Cell::Text(format!("é \"{i}\""))])
-                .collect(),
-            ..ResultSet::default()
-        };
-        Export {
-            block: Block::all(&rs),
-            rs: Arc::new(rs),
-            format: export::Format::Csv,
-            options: export::Options {
-                header: true,
-                null: "",
-                table: String::new(),
-                dialect: Dialect::MySql,
-            },
-        }
-    }
-
-    #[test]
-    fn a_saved_file_has_the_same_text_as_a_copy() {
-        let dir = std::env::temp_dir().join(format!("datadam-export-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.csv");
-        std::fs::write(&path, "x".repeat(10_000)).unwrap();
-        // The first replaces a longer file, the last is written by threads.
-        for rows in [0, 3, 120_000] {
-            let export = export(rows);
-            export.write(&DiskExports, &path, &Stop::default()).unwrap();
-            assert!(std::fs::read_to_string(&path).unwrap() == export.text());
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(
-            export(3)
-                .write(&DiskExports, &path, &Stop::default())
-                .is_err(),
-            "the folder is gone"
-        );
-    }
-
-    /// The disk is full after the first piece.
-    struct FullDisk;
-
-    struct FullFile(Box<dyn ExportFile>, bool);
-
-    impl ExportFiles for FullDisk {
-        fn create(&self, path: &Path) -> Result<Box<dyn ExportFile>, ExportError> {
-            Ok(Box::new(FullFile(DiskExports.create(path)?, false)))
-        }
-    }
-
-    impl ExportFile for FullFile {
-        fn write(&mut self, text: &str) -> Result<(), ExportError> {
-            if std::mem::replace(&mut self.1, true) {
-                return Err(ExportError("the disk is full".into()));
-            }
-            self.0.write(text)
-        }
-
-        fn finish(self: Box<Self>) -> Result<(), ExportError> {
-            self.0.finish()
-        }
-    }
-
-    #[test]
-    fn a_failing_export_of_loaded_rows_leaves_the_old_file() {
-        let dir = std::env::temp_dir().join(format!("datadam-full-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.csv");
-        std::fs::write(&path, "old").unwrap();
-        let failed = export(120_000).write(&FullDisk, &path, &Stop::default());
-        assert_eq!(failed, Err(ExportError("the disk is full".into())));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The tab is closed while the piece with this number is written.
-    struct ClosedAt(usize, Arc<Stop>);
-
-    struct ClosedFile(Box<dyn ExportFile>, usize, Arc<Stop>);
-
-    impl ExportFiles for ClosedAt {
-        fn create(&self, path: &Path) -> Result<Box<dyn ExportFile>, ExportError> {
-            let file = DiskExports.create(path)?;
-            Ok(Box::new(ClosedFile(file, self.0, self.1.clone())))
-        }
-    }
-
-    impl ExportFile for ClosedFile {
-        fn write(&mut self, text: &str) -> Result<(), ExportError> {
-            self.1 = self.1.wrapping_sub(1);
-            if self.1 == 0 {
-                self.2.stop();
-            }
-            self.0.write(text)
-        }
-
-        fn finish(self: Box<Self>) -> Result<(), ExportError> {
-            self.0.finish()
-        }
-    }
-
-    #[test]
-    fn loaded_rows_do_not_replace_a_file_after_closing() {
-        let dir = std::env::temp_dir().join(format!("datadam-closed-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.csv");
-        std::fs::write(&path, "old").unwrap();
-        let export = export(3_000);
-        // The last piece too: after that there is nothing left to stop.
-        for piece in 1.. {
-            let stop = Arc::<Stop>::default();
-            let saved = export.write(&ClosedAt(piece, stop.clone()), &path, &stop);
-            if !stop.is_stopped() {
-                assert!(piece > 3 && saved.is_ok(), "{piece}");
-                break;
-            }
-            assert_eq!(saved, Err(ExportError(STOPPED.into())), "{piece}");
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
+    use datadam_core::domain::{Cell, ColumnMeta};
+    use datadam_core::testing;
 
     /// The file is chosen, and the tab or its connection closed meanwhile.
     #[test]
     fn a_file_chosen_too_late_is_not_written() {
-        let dir = std::env::temp_dir().join(format!("datadam-late-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.csv");
-        std::fs::write(&path, "old").unwrap();
         for disconnect in [true, false] {
-            let mut app = App::new(datadam_core::testing::ports());
+            let ports = testing::ports();
+            let mut app = App::new(Worker::new(ports.clone()), Start::load(&ports));
             let cfg = ConnectionConfig::new(DriverKind::MySql);
             let conn = cfg.id;
             app.config.upsert(cfg);
@@ -727,35 +670,47 @@ mod tests {
             let stopped = app.toasts.iter().any(|t| t.title.contains("stopped"));
             assert!(!stopped, "nothing ran yet");
 
-            // Loaded rows, which need no server.
-            let saved = export(3).write(&DiskExports, &path, &loaded);
-            assert_eq!(saved, Err(ExportError(STOPPED.into())));
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-
-            let job = ExportJob {
-                sql: String::new(),
+            let result = Arc::new(ResultSet::default());
+            let loaded = LoadedExport {
+                block: Block::all(&result),
+                result,
+                format: export::Format::Csv,
+                options: testing::csv(),
+                path: "t.csv".into(),
+                stop: loaded,
+            };
+            let whole = ExportJob {
+                sql: Script::empty(Dialect::MySql),
                 database: None,
                 format: export::Format::Csv,
-                options: export(0).options,
-                path: Some(path.clone()),
+                options: testing::csv(),
+                path: Some("t.csv".into()),
+                line_break: true,
                 written: Arc::default(),
                 stop: whole,
             };
-            let _ = app.update(Message::ExportTo {
-                tab,
-                job: Some(Box::new(job)),
-            });
-            let told = app.toasts.last().unwrap();
-            assert_eq!(told.title, "Nothing was exported");
-            assert_eq!(told.body, STOPPED);
+            for chosen in [
+                // Loaded rows, which need no server.
+                Message::ExportLoadedTo(Some(Box::new(loaded))),
+                Message::ExportTo {
+                    tab,
+                    job: Some(Box::new(whole)),
+                },
+            ] {
+                app.toasts.clear();
+                let _ = app.update(chosen);
+                let told = app.toasts.last().unwrap();
+                assert_eq!(told.title, "Nothing was exported");
+                assert_eq!(told.body, STOPPED);
+                assert_eq!(app.toasts.len(), 1);
+            }
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn what_is_there_while_the_rest_comes_in_is_not_all() {
-        let mut app = App::new(datadam_core::testing::ports());
+        let ports = testing::ports();
+        let mut app = App::new(Worker::new(ports.clone()), Start::load(&ports));
         let cfg = ConnectionConfig::new(DriverKind::MySql);
         let conn = cfg.id;
         app.config.upsert(cfg);
@@ -765,10 +720,15 @@ mod tests {
             sql: "SELECT 1".into(),
         }));
         let tab = app.active_tab.unwrap();
-        app.start_run(tab, conn, None, "SELECT 1".into());
+        app.start_run(tab, conn, None, testing::script(Dialect::MySql, "SELECT 1"));
         let first = app.tabs[0].kind.query().unwrap().first.clone().unwrap();
-        let rs = export(FirstRows::COUNT).rs;
-        first.offer(Instant::now(), &rs.columns, &rs.rows);
+        let column = ColumnMeta {
+            name: "a".into(),
+            type_name: "TEXT".into(),
+            origin: None,
+        };
+        let rows = vec![vec![Cell::Null]; FirstRows::COUNT];
+        first.offer(Instant::now(), &[column], &rows);
         let _ = app.update(Message::Frame(Instant::now()));
         assert!(app.tabs[0].kind.query().unwrap().shows_rows());
         let why = app.only_loaded(tab);

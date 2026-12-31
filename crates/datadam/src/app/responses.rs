@@ -1,8 +1,11 @@
 //! Worker responses: what the app does when a request comes back.
 
+use super::late::maybe_edited;
+use super::shell::log_line;
 use super::*;
 use crate::ui::format::thousands;
 use datadam_core::domain::RowEdit;
+use datadam_core::domain::failure::MAYBE_NOT_DONE;
 
 impl App {
     /// Whether the app would read SQL in another dialect than the server that
@@ -20,71 +23,83 @@ impl App {
         self.label(&format!("{database}.{table}"), conn)
     }
 
-    /// `label` is as it was called when it was sent: that can be another server
-    /// by now.
+    /// Tells about a change of a row, and what waits for it. By now that can be
+    /// closed, or another one can be open. `label` is as it was called when it was
+    /// sent: that can be another server by now. And the connection of the tab is
+    /// maybe not the `current` one that it was on.
     pub(super) fn edit_done(
         &mut self,
         label: &str,
         tab: TabId,
+        number: u64,
         edit: &RowEdit,
-        result: Result<u64, String>,
+        result: Result<u64, EditError>,
+        current: bool,
     ) {
         let now = self.motion.now;
-        let was_delete = matches!(edit, RowEdit::Delete { .. });
-        // The one that asked can be closed, and another one opened.
-        let saving = |e: &&mut RowEditor| e.tab == tab && matches!(e.status, Status::Saving);
-        match result {
-            Ok(_) => {
-                let summary = edit.describe();
-                self.log(format!("[{label}] {summary}"));
-                if was_delete {
-                    self.confirm_delete = None;
-                    self.deleting = false;
-                } else if self.row_editor.as_mut().filter(saving).is_some() {
-                    self.row_editor = None;
+        let changed = !matches!(result, Err(EditError::Failed(_)));
+        let was_delete = self.deleting == Some(number);
+        let saving =
+            |e: &&mut RowEditor| e.save_number == number && matches!(e.status, Status::Saving);
+        let was_save = self.row_editor.as_mut().filter(saving).is_some();
+        if was_delete {
+            self.confirm_delete = None;
+            self.deleting = None;
+        }
+        if !was_delete && !was_save {
+            self.late_edit(label, edit, result);
+        } else {
+            match result {
+                Ok(_) => {
+                    let summary = edit.describe();
+                    if was_save {
+                        self.close_row_editor();
+                    }
+                    self.log(format!("[{label}] {summary}"));
+                    self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
                 }
-                self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
-                self.refresh_rows(tab);
+                Err(error) => {
+                    let (what, e) = match (error, was_delete) {
+                        (EditError::Failed(e), true) => ("Delete failed", e),
+                        (EditError::Failed(e), false) => ("Saving failed", e),
+                        (EditError::Unknown(e), deletes) => maybe_edited(deletes, &e),
+                    };
+                    self.log(format!("[{label}] {what}: {e}"));
+                    match self.row_editor.as_mut().filter(saving) {
+                        Some(editor) => editor.save_failed(e, now),
+                        None => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
+                    }
+                }
             }
-            Err(e) => {
-                let what = if was_delete {
-                    "Delete failed"
-                } else {
-                    "Saving failed"
-                };
-                self.log(format!("[{label}] {what}: {e}"));
-                if was_delete {
-                    self.confirm_delete = None;
-                    self.deleting = false;
-                }
-                match self.row_editor.as_mut().filter(saving) {
-                    Some(editor) if !was_delete => editor.save_failed(e, now),
-                    _ => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
-                }
-            }
+        }
+        if changed {
+            self.refresh_changed(tab, current);
         }
         self.animate(900);
     }
 
     /// Uses a new connection only when it was made with the settings that are
-    /// saved now: they can change, or go, while it is connecting.
+    /// saved now: they can change while it is connecting. The answer to a connect
+    /// that was given up says nothing: there can be a newer one by now, and the
+    /// worker closes what it opened.
     pub(super) fn connect_answered(
         &mut self,
         sent: &ConnectionConfig,
+        attempt: u64,
         no_password: bool,
         response: Response,
     ) -> Task<Message> {
         let id = sent.id;
+        let waits = |c: &ConnState| c.attempt == attempt;
+        if !self.conns.get(&id).is_some_and(waits) {
+            return Task::none();
+        }
         let connected = match &response {
             Response::Connected(_, Ok(info)) => Some(info),
             _ => None,
         };
         let Some(saved) = self.config.get(id) else {
-            // Deleted: nobody waits for it, or wants to hear about it.
-            return match connected {
-                Some(_) => Task::future(self.worker.run(Request::Disconnect(id))).discard(),
-                None => Task::none(),
-            };
+            return Task::none();
         };
         // A password that was typed and saved in the meantime is one of them.
         let outdated = saved.needs_new_session(sent);
@@ -112,15 +127,10 @@ impl App {
 
     /// The password for older settings could not be read, which says nothing
     /// about the ones saved now. Asking for it here would send what is typed,
-    /// and the SQL that waits, to another server. Only a connection that still
-    /// waits for the answer has to hear it: after a Disconnect there can be a
-    /// newer one.
+    /// and the SQL that waits, to another server.
     fn ignore_need(&mut self, id: ConnId, reason: String) {
         let now = self.motion.now;
         let state = self.conns.entry(id).or_default();
-        if !matches!(state.status, ConnStatus::Connecting) {
-            return;
-        }
         state.set_status(ConnStatus::Disconnected, now);
         self.not_connected(id, reason);
     }
@@ -223,16 +233,10 @@ impl App {
         self.refuse_connection(id, reason);
     }
 
-    /// Drops a connection the app must not use. It stays "connecting" until it
-    /// is closed, so nothing is sent to it and no new connection crosses the
-    /// closing of this one.
+    /// Drops a connection the app must not use.
     fn refuse_connection(&mut self, id: ConnId, reason: String) {
-        let now = self.motion.now;
-        let state = self.conns.entry(id).or_default();
-        // It can be something else after a Disconnect.
-        state.set_status(ConnStatus::Connecting, now);
         self.not_connected(id, reason);
-        self.send(Request::Disconnect(id));
+        self.disconnect(id);
     }
 
     pub(super) fn on_response(&mut self, resp: Response) -> Task<Message> {
@@ -240,7 +244,7 @@ impl App {
             return self.update_relaunched(result);
         }
         self.handle_response(resp);
-        Task::none()
+        self.go_on_leaving()
     }
 
     pub(super) fn handle_response(&mut self, resp: Response) {
@@ -249,6 +253,7 @@ impl App {
             Response::UpdatePrepared(result) => self.update_prepared(result),
             Response::UpdateInstalled(result) => self.update_installed(result),
             Response::UpdateCleanedUp => self.update_cleaned_up(),
+            Response::Saved { what, result } => self.saved(what, result),
             // Can quit the app: see `on_response`.
             Response::UpdateRelaunched(_) => {}
             Response::ForeignKeys {
@@ -309,10 +314,15 @@ impl App {
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.set_status(ConnStatus::Connected(info), now);
-                state.databases = Load::Loading;
-                let pending = std::mem::take(&mut state.pending);
+                state.set_databases(Load::Loading);
                 self.send(Request::ListDatabases(id));
-                for req in pending {
+                if self.is_leaving() {
+                    // What waits would still change something on the server, and
+                    // nobody would see how it ends.
+                    self.fail_waiting(id, ABOUT_TO_CLOSE);
+                }
+                let state = self.conns.entry(id).or_default();
+                for req in std::mem::take(&mut state.pending) {
                     self.send(req);
                 }
                 self.load_names_for_tabs(id);
@@ -362,8 +372,8 @@ impl App {
                 self.transaction_ended(tab, commit, result, in_transaction, lost_session);
             }
             Response::SessionClosed(_) => {}
-            // A connection that was refused, which kept a newer one away.
-            Response::Disconnected(id) => self.disconnected(id),
+            // For the app it was closed already: see `disconnect`.
+            Response::Disconnected(_) => {}
             Response::TestResult(result) => {
                 if let Some(dialog) = &mut self.dialog {
                     dialog.tested_at = Some(self.motion.now);
@@ -376,6 +386,8 @@ impl App {
                     };
                 }
             }
+            Response::Databases(id, _) | Response::Tables(id, ..)
+                if self.config.get(id).is_none() => {}
             Response::Databases(id, result) => {
                 if let Err(e) = &result {
                     self.log(format!("Loading databases failed: {e}"));
@@ -385,10 +397,7 @@ impl App {
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.databases_loaded = Some(now);
-                state.databases = match result {
-                    Ok(v) => Load::Ready(v),
-                    Err(e) => Load::Failed(e),
-                };
+                state.set_databases(result.into());
                 self.refresh_completion(id);
             }
             Response::Tables(id, db, result) => {
@@ -404,28 +413,15 @@ impl App {
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.tables_loaded.insert(db.clone(), now);
-                state.tables.insert(
-                    db,
-                    match result {
-                        Ok(v) => Load::Ready(v),
-                        Err(e) => Load::Failed(e),
-                    },
-                );
+                state.tables.insert(db, result.into());
             }
             Response::TableProps(tab, result) => {
-                if let Some(t) = self.tab_mut(tab)
-                    && let TabKind::Structure(s) = &mut t.kind
-                {
-                    s.props = match result {
-                        Ok(p) => Load::Ready(*p),
-                        Err(e) => Load::Failed(e),
-                    };
+                if let Some(s) = self.structure_mut(tab) {
+                    s.props = result.map(|p| *p).into();
                 }
             }
             Response::RowCount(tab, result) => {
-                if let Some(t) = self.tab_mut(tab)
-                    && let TabKind::Structure(s) = &mut t.kind
-                {
+                if let Some(s) = self.structure_mut(tab) {
                     s.count = match result {
                         Ok(rows) => CountState::Done {
                             rows,
@@ -441,65 +437,77 @@ impl App {
                 let active = self.active_tab == Some(tab);
                 let label = self.tab(tab).map(|t| self.tab_label(t));
                 let mut failed = None;
-                if let Some(t) = self.tab_mut(tab)
-                    && let TabKind::Data(d) = &mut t.kind
-                {
-                    d.structure = match result {
-                        Ok(v) => Load::Ready(v),
-                        Err(e) => Load::Failed(e),
-                    };
-                    return;
-                }
-                if let Some(t) = self.tab_mut(tab)
-                    && let TabKind::Structure(s) = &mut t.kind
-                {
-                    t.unseen = !active;
-                    s.loaded = Some(now);
-                    s.structure = match result {
-                        Ok(v) => {
-                            s.ddl = text_editor::Content::with_text(&v.ddl);
-                            Load::Ready(v)
+                if let Some(t) = self.tab_mut(tab) {
+                    match &mut t.kind {
+                        TabKind::Data(d) => {
+                            d.structure = result.into();
+                            return;
                         }
-                        Err(e) => {
-                            failed = Some(e.clone());
-                            Load::Failed(e)
+                        TabKind::Structure(s) => {
+                            t.unseen = !active;
+                            s.loaded = Some(now);
+                            match &result {
+                                Ok(v) => {
+                                    s.ddl.start_over(v.ddl.clone().into(), Then::Start);
+                                    s.columns = ColumnList::new(&v.columns);
+                                }
+                                Err(e) => failed = Some(e.clone()),
+                            }
+                            s.structure = result.into();
                         }
-                    };
+                        _ => {}
+                    }
                 }
+                self.keep_filling(FillTarget::Ddl(tab));
                 if let (Some(label), Some(e)) = (label, failed) {
                     self.toast(ToastKind::Error, format!("Loading {label} failed"), e);
                 }
                 self.animate(600);
             }
-            Response::RowFetched(tab, result) => {
+            Response::RowFetched { number, result } => {
                 let now = self.motion.now;
-                if let Some(editor) = &mut self.row_editor
-                    && editor.tab == tab
-                {
-                    editor.loaded(result, now);
-                    self.animate(900);
+                // By now the dialog can be closed, or another one can be open.
+                match &mut self.row_editor {
+                    Some(editor)
+                        if editor.number == number && matches!(editor.status, Status::Loading) =>
+                    {
+                        editor.loaded(result, now);
+                        self.animate(900);
+                    }
+                    _ => self.worker.free(result),
                 }
             }
             Response::EditDone {
                 conn,
                 tab,
+                number,
                 edit,
                 result,
             } => {
                 let label = self.edit_label(conn, &edit);
-                self.edit_done(&label, tab, &edit, result.map_err(|e| e.to_string()));
+                self.edit_done(&label, tab, number, &edit, result, true);
             }
-            Response::Exported {
+            Response::Analysed { tab, number, found } => self.analysed(tab, number, found),
+            // Those of a file come through `export_answered`.
+            Response::ExportedLoaded(result) => self.exported_loaded(result, false),
+            Response::Exported { .. } => self.whole_export_answered(resp),
+            Response::Sorted {
                 tab,
-                sql,
-                result,
-                lost_session,
-                in_transaction,
-            } => {
-                self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
-                let task = self.exported(tab, result);
-                self.tasks.push(task);
-            }
+                generation,
+                sort,
+                rows,
+            } => self.sorted(tab, generation, sort, rows),
+            Response::OnOneLine {
+                tab,
+                clause,
+                number,
+                line,
+            } => self.on_one_line(tab, clause, number, line),
+            Response::TextMade {
+                number,
+                label,
+                text,
+            } => self.text_made(number, &label, text),
             Response::QueryDone {
                 tab,
                 sql,
@@ -508,147 +516,160 @@ impl App {
                 in_transaction,
                 session_database,
             } => {
+                let maybe_done = lost_session && self.may_be_done(tab, &sql);
+                let result = result.map_err(|failure| match maybe_done && failure.no_answer {
+                    true => Box::new(Failure::unknown(sql.clone(), &failure.said.to_string())),
+                    false => failure,
+                });
                 self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
-                let now = self.motion.now;
-                let active = self.active_tab == Some(tab);
-                let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
-                    return;
-                };
-                let dialect = self
-                    .tab(tab)
-                    .map_or(Dialect::MySql, |t| self.dialect(t.conn));
-                let server = self.tab(tab).map(|t| self.server(t.conn));
-                let Some(t) = self.tab_mut(tab) else {
-                    return;
-                };
-                t.unseen = !active;
-                if let TabKind::Data(d) = &mut t.kind {
-                    d.loads.shown = d.loads.asked.clone();
-                    let limit = d.loads.shown.limit;
-                    let server = server.filter(|_| result.is_ok());
-                    d.query.ran = server.map(|s| Ran::of_table(s, &sql, limit));
-                }
-                let ran = t.kind.query_mut().and_then(|q| q.ran.as_mut());
-                if let (Some(ran), Some(server)) = (ran, server) {
-                    ran.confirm(server);
-                }
-                if let (TabKind::Sql(s), Some(now)) = (&mut t.kind, session_database) {
-                    s.session_database = now;
-                    self.load_names(tab);
-                }
-                let Some(t) = self.tab_mut(tab) else {
-                    return;
-                };
-                if matches!(t.kind.query(), Some(q) if matches!(q.doing, Doing::More)) {
-                    t.unseen = false;
-                    self.more_rows(tab, result);
-                    return;
-                }
-                // A data tab in view shows its new rows itself (e.g. after a
-                // sort click), so a success toast would only be noise.
-                let quiet = active && matches!(t.kind, TabKind::Data(_));
-                let is_table = matches!(t.kind, TabKind::Data(_));
-                let Some(query) = t.kind.query_mut() else {
-                    return;
-                };
-                query.running = false;
-                query.first = None;
-                // The user may be looking at the first rows already: they stay
-                // where they are, with the others below them.
-                let doing = std::mem::take(&mut query.doing);
-                let seen = matches!(doing, Doing::Rest) && result.is_ok();
-                // The table was in view already: that is not worth an animation,
-                // and the user goes on at the same columns. With the same rows
-                // also at the same height.
-                let reloaded = match doing {
-                    Doing::Reload { same } if result.is_ok() => Some(same),
-                    _ => None,
-                };
-                let selection = query.selection.filter(|_| seen);
-                if let Some(same) = reloaded {
-                    if !same {
-                        query.scroll.y = 0.0;
-                    }
-                } else if !seen {
-                    // The rows of a table just appear: opening one is no news.
-                    let opened = matches!(doing, Doing::Load) && result.is_ok();
-                    query.finished = (!opened).then_some(now);
-                    query.scroll = GridScroll::default();
-                }
-                let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
-                let ms = elapsed.as_millis();
-                let (log_line, toast) = match result {
-                    Ok(sets) => {
-                        // Prefer showing the first set that has rows.
-                        query.selected = sets
-                            .iter()
-                            .position(|s| s.has_rows())
-                            .unwrap_or(sets.len().saturating_sub(1));
-                        let rows: usize = sets.iter().map(|s| s.rows.len()).sum();
-                        let affected: u64 = sets.iter().map(|s| s.affected_rows).sum();
-                        let summary = if sets.iter().any(|s| s.has_rows()) {
-                            let part = sets.iter().any(|s| s.truncated);
-                            let first = if part { "first " } else { "" };
-                            format!("{first}{} row(s)", thousands(rows as u64))
-                        } else {
-                            format!("{affected} row(s) affected")
-                        };
-                        let n = sets.len();
-                        query.sort = None;
-                        query.natural = None;
-                        query.set_results(sets);
-                        query.selection = selection;
-                        query.error = None;
-                        let line = if is_table {
-                            // Nobody typed this query, so say what it was.
-                            format!("[{label}] {sql} · {summary} in {ms} ms")
-                        } else {
-                            format!("[{label}] {n} statement(s) executed in {ms} ms")
-                        };
-                        (
-                            line,
-                            (
-                                ToastKind::Success,
-                                format!("Done: {label}"),
-                                format!("{n} statement(s) · {summary} · {ms} ms"),
-                            ),
-                        )
-                    }
-                    Err(e) => {
-                        let failure = Failure::new(dialect, sql, e.into());
-                        let log_line = format!("[{label}] {}", failure.full_text());
-                        let summary = failure.summary();
-                        query.error = Some(failure);
-                        query.set_results(Vec::new());
-                        (
-                            log_line,
-                            (ToastKind::Error, format!("Failed: {label}"), summary),
-                        )
-                    }
-                };
-                match reloaded {
-                    Some(true) => {}
-                    Some(false) => self.tasks.push(scroll_grid_to_top(tab)),
-                    None if seen => {}
-                    None => self.tasks.push(reset_grid_scroll(tab)),
-                }
-                // A menu of a cell is about the row that was there.
-                let of_cell =
-                    |m: &OpenMenu| matches!(m.menu, Menu::Cell { tab: t, .. } if t == tab);
-                if !seen && self.menu.as_ref().is_some_and(of_cell) {
-                    self.menu = None;
-                }
-                self.log(log_line);
-                if quiet && toast.0 == ToastKind::Success {
-                    // The rows are the news, not the line about them.
-                    self.log_at = None;
-                } else {
-                    self.toast(toast.0, toast.1, toast.2);
-                }
-                self.animate(1200);
-                self.load_fks_for_tab(tab);
-                self.load_again(tab);
+                self.query_done(tab, &sql, result, session_database);
             }
         }
+    }
+
+    /// What a run or a load gave. `session_database` is where the session of the tab is
+    /// now, when that is known.
+    fn query_done(
+        &mut self,
+        tab: TabId,
+        sql: &Arc<Script>,
+        result: Result<Results, Box<Failure>>,
+        session_database: Option<SessionDatabase>,
+    ) {
+        let now = self.motion.now;
+        let active = self.active_tab == Some(tab);
+        let Some(t) = self.tab(tab) else {
+            return;
+        };
+        let (label, server) = (self.tab_label(t), self.server(t.conn));
+        let Some(t) = self.tab_mut(tab) else {
+            return;
+        };
+        t.unseen = !active;
+        if let TabKind::Data(d) = &mut t.kind {
+            d.loads.shown = d.loads.asked.clone();
+            d.loads.changed_since = false;
+            let limit = d.loads.shown.limit;
+            d.query.ran = result.is_ok().then(|| Ran::of_table(server, sql, limit));
+        }
+        if let Some(ran) = t.kind.query_mut().and_then(|q| q.ran.as_mut()) {
+            ran.confirm(server);
+        }
+        if let (TabKind::Sql(s), Some(now)) = (&mut t.kind, session_database) {
+            s.session_database = now;
+            self.load_names(tab);
+        }
+        let Some(t) = self.tab_mut(tab) else {
+            return;
+        };
+        if matches!(t.kind.query(), Some(q) if matches!(q.doing, Doing::More)) {
+            t.unseen = false;
+            self.more_rows(tab, result);
+            return;
+        }
+        // A data tab in view shows its new rows itself (e.g. after a
+        // sort click), so a success toast would only be noise.
+        let is_table = matches!(t.kind, TabKind::Data(_));
+        let quiet = active && is_table;
+        let Some(query) = t.kind.query_mut() else {
+            return;
+        };
+        query.running = false;
+        query.first = None;
+        // The user may be looking at the first rows already: they stay
+        // where they are, with the others below them.
+        let doing = std::mem::take(&mut query.doing);
+        let seen = matches!(doing, Doing::Rest) && result.is_ok();
+        // The table was in view already: that is not worth an animation,
+        // and the user goes on at the same columns. With the same rows
+        // also at the same height.
+        let reloaded = match doing {
+            Doing::Reload { same } if result.is_ok() => Some(same),
+            _ => None,
+        };
+        let selection = query.selection.filter(|_| seen);
+        if let Some(same) = reloaded {
+            if !same {
+                query.scroll.y = 0.0;
+            }
+        } else if !seen {
+            // The rows of a table just appear: opening one is no news.
+            let opened = matches!(doing, Doing::Load) && result.is_ok();
+            query.finished = (!opened).then_some(now);
+            query.scroll = GridScroll::default();
+        }
+        let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
+        let ms = elapsed.as_millis();
+        let (line, toast) = match result {
+            Ok(results) => {
+                query.selected = results.shown;
+                let summary = if results.has_rows {
+                    let first = if results.truncated { "first " } else { "" };
+                    format!("{first}{} row(s)", thousands(results.rows as u64))
+                } else {
+                    format!("{} row(s) affected", results.affected)
+                };
+                let n = results.sets.len();
+                query.set_results(results);
+                query.selection = selection;
+                query.error = None;
+                let line = if is_table {
+                    // Nobody typed this query, so say what it was.
+                    let after = format!(" · {summary} in {ms} ms");
+                    log_line(&format!("[{label}] "), sql.text(), &after)
+                } else {
+                    format!("[{label}] {n} statement(s) executed in {ms} ms")
+                };
+                (
+                    line,
+                    (
+                        ToastKind::Success,
+                        format!("Done: {label}"),
+                        format!("{n} statement(s) · {summary} · {ms} ms"),
+                    ),
+                )
+            }
+            Err(failure) => {
+                let unknown = failure.explained.title == MAYBE_NOT_DONE;
+                let (line, title, summary) = match unknown {
+                    true => {
+                        let text = failure.explained.text.clone();
+                        let line = format!("[{label}] {MAYBE_NOT_DONE}: {text}");
+                        (line, MAYBE_NOT_DONE, text)
+                    }
+                    false => {
+                        let line = format!("[{label}] {}", failure.full_text());
+                        (line, "Failed", failure.summary())
+                    }
+                };
+                query.error = Some(*failure);
+                query.set_results(Results::default());
+                (
+                    log_line("", &line, ""),
+                    (ToastKind::Error, format!("{title}: {label}"), summary),
+                )
+            }
+        };
+        match reloaded {
+            Some(true) => {}
+            Some(false) => self.tasks.push(scroll_grid_to_top(tab)),
+            None if seen => {}
+            None => self.tasks.push(reset_grid_scroll(tab)),
+        }
+        // A menu of a cell is about the row that was there.
+        let of_cell = |m: &OpenMenu| matches!(m.menu, Menu::Cell { tab: t, .. } if t == tab);
+        if !seen && self.menu.as_ref().is_some_and(of_cell) {
+            self.menu = None;
+        }
+        self.log_cut(line);
+        if quiet && toast.0 == ToastKind::Success {
+            // The rows are the news, not the line about them.
+            self.log_at = None;
+        } else {
+            self.toast(toast.0, toast.1, toast.2);
+        }
+        self.animate(1200);
+        self.load_fks_for_tab(tab);
+        self.load_again(tab);
     }
 }

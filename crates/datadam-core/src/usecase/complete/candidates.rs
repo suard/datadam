@@ -11,6 +11,7 @@ use super::scope::{Clause, Role, Scope, Source, Step, What};
 use super::tokens::{Kind as TokKind, Tok};
 use super::words::{self, Function};
 use super::{Kind, MOST, Names, Suggestion};
+use crate::domain::text::thousands;
 use crate::domain::{Dialect, ForeignKey, SchemaTable, TableColumn, TableKind};
 
 #[derive(Default)]
@@ -1033,7 +1034,7 @@ fn keys_between<'n>(from: Real<'n>, to: Real<'n>) -> impl Iterator<Item = &'n Fo
 fn about_table(table: &SchemaTable) -> String {
     let rows = table.rows.map(|n| match n {
         1 => "about 1 row".to_string(),
-        n => format!("about {} rows", grouped(n)),
+        n => format!("about {} rows", thousands(n)),
     });
     let columns = match table.columns.len() {
         0 => None,
@@ -1073,16 +1074,4 @@ fn about_column(info: Option<&TableColumn>, link: Option<&ForeignKey>) -> String
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }

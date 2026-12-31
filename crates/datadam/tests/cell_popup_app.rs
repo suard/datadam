@@ -2,28 +2,18 @@
 
 mod window;
 
-use datadam::app::{Action, App, Message};
+use datadam::app::{Action, Message};
 use datadam::worker::Response;
-use datadam_core::domain::{
-    Cell, ColumnMeta, ColumnOrigin, ConnectionConfig, DriverKind, ForeignKey, ResultSet, ServerInfo,
-};
+use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, DriverKind, ForeignKey, ResultSet};
 use iced::{Event, Theme, mouse};
-use window::Window;
+use window::{Window, app_with, connected, query_done};
 
 /// `shop.orders` in the monospaced font, with these values in `ids`.
 fn window(values: &[&str], linked: bool) -> Window {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     app.mono_grid = true;
-    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
-    let info = ServerInfo {
-        version: "11.4.5-MariaDB".into(),
-        flavor: DriverKind::MariaDb,
-    };
-    let _ = app.update(Message::Worker(Response::Connected(conn, Ok(info))));
+    let conn = connected(&mut app, DriverKind::MariaDb);
     let _ = app.update(Message::Do(Action::OpenData {
         conn,
         database: "shop".into(),
@@ -44,17 +34,15 @@ fn window(values: &[&str], linked: bool) -> Window {
         rows: values
             .iter()
             .map(|v| vec![Cell::Text((*v).into())])
-            .collect(),
+            .collect::<Vec<_>>()
+            .into(),
         ..ResultSet::default()
     };
-    let _ = app.update(Message::Worker(Response::QueryDone {
+    let _ = app.update(query_done(
         tab,
-        sql: "SELECT * FROM `shop`.`orders`".into(),
-        result: Ok(vec![result]),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+        "SELECT * FROM `shop`.`orders`",
+        Ok(vec![result]),
+    ));
     if linked {
         let key = ForeignKey {
             name: "fk_ids".into(),
@@ -78,7 +66,10 @@ fn window(values: &[&str], linked: bool) -> Window {
 
 /// Whether anything changes in the window while the mouse is on this value.
 fn has_popup(window: &mut Window, value: &str) -> bool {
-    window.hover(value);
+    // Of a long value only the start is there.
+    let start: String = value.chars().take(20).collect();
+    let cell = window.visible_start(&start).expect("the value");
+    window.move_to(cell.center());
     let with_mouse = window.pixels(&Theme::Light, 1.0);
     window.cursor = mouse::Cursor::Unavailable;
     window.send(vec![Event::Mouse(mouse::Event::CursorLeft)]);
@@ -114,4 +105,15 @@ fn the_link_of_a_foreign_key_takes_room_from_the_value() {
     assert!(!has_popup(&mut window(&[&key], false), &key));
     assert!(has_popup(&mut window(&[&key], true), &key));
     assert!(!has_popup(&mut window(&["7"], true), "7"));
+}
+
+/// Whether its first line fits or not.
+#[test]
+fn a_value_of_several_lines_has_a_popup() {
+    for first in ["short", &"0123456789".repeat(4), &"0123456789".repeat(10)] {
+        for linked in [false, true] {
+            let value = format!("{first}\nsecond line");
+            assert!(has_popup(&mut window(&[&value], linked), first), "{first}");
+        }
+    }
 }

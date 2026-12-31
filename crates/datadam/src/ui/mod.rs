@@ -4,23 +4,29 @@ pub mod anim;
 pub mod below;
 pub mod caret_popup;
 pub mod clause_input;
+pub(crate) mod column_list;
 pub mod completion;
 pub mod connection_dialog;
 pub mod date_picker;
 pub mod driver_icon;
 pub mod export_dialog;
+pub mod fill;
 pub mod fk_peek;
 pub mod focus;
 pub mod footer;
 pub mod format;
 pub mod frozen;
 pub mod highlight;
+pub mod in_view;
+pub mod log;
+pub mod long_pick_list;
 pub mod navigator;
 pub mod pane_click;
 pub mod place;
 pub mod query_error;
 pub mod results;
 pub mod row_editor;
+mod row_field;
 pub mod row_graph;
 pub mod scroll_at;
 pub mod sort_icon;
@@ -40,10 +46,11 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Point, Vector};
 
 use crate::app::{
-    Action, ActivePane, App, LargeCopy, MainPane, Menu, Message, OpenMenu, PendingDiscard,
-    PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
+    Action, ActivePane, App, FillTarget, LargeCopy, MainPane, Menu, Message, OpenMenu,
+    PendingDiscard, PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
 };
 use crate::ui::driver_icon::driver_icon;
+use crate::ui::row_editor::RowEditorMessage;
 use datadam_core::domain::{ConnectionMode, DriverKind};
 
 const MENU_BAR_HEIGHT: f32 = 32.0;
@@ -98,7 +105,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
             on.unwrap_or_default(),
             app.pointer.bounds().height,
         );
-        layers = layers.push(modal(view.map(Message::RowEditor), shown));
+        let view = view.map(|message| match message {
+            RowEditorMessage::GoOnFilling(i, id) => {
+                Message::GoOnFilling(FillTarget::RowField(i), id)
+            }
+            message => Message::RowEditor(message),
+        });
+        layers = layers.push(modal(view, shown));
         if let Some(picker) = editor.picker_view() {
             let shown = app.motion.progress(editor.picker_opened, 260);
             layers = layers.push(modal(picker.map(Message::RowEditor), shown));
@@ -129,9 +142,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if let Some(open) = &app.menu {
         layers = layers.push(popup_menu(app, open));
     }
-    // Quitting can be asked at any moment, so its question is on top.
-    if let Some(what) = app.confirm_discard {
-        layers = layers.push(modal(confirm_discard(app, what), 1.0));
+    // Quitting can be asked at any moment, so its question is on top. Any other
+    // question waits below what says that Datadam is about to close.
+    let question = app
+        .confirm_discard
+        .map(|what| modal(confirm_discard(app, what), 1.0));
+    let finishing = app
+        .finishing_export()
+        .then(|| modal(finishing_export(app), 1.0));
+    let last = match app.confirm_discard {
+        Some(PendingDiscard::Quit) => [finishing, question],
+        _ => [question, finishing],
+    };
+    for layer in last.into_iter().flatten() {
+        layers = layers.push(layer);
     }
     widgets::track_pointer(&app.pointer, layers)
 }
@@ -246,23 +270,7 @@ fn log_pane(app: &App) -> Element<'_, Message> {
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    // The newest line lights up, so you see that something was logged.
-    let flash = 1.0 - app.motion.progress(app.log_at, 1500);
-    let last = app.log.len().saturating_sub(1);
-    let lines = column(app.log.iter().enumerate().map(|(i, line)| {
-        let line = container(text(line).size(style::size::SMALL).font(style::MONO)).width(Fill);
-        if i == last && flash > 0.0 {
-            line.style(style::flash(flash)).into()
-        } else {
-            line.into()
-        }
-    }));
-    column![
-        header,
-        scrollable(lines).anchor_bottom().width(Fill).height(Fill)
-    ]
-    .spacing(4)
-    .into()
+    column![header, log::view(app)].spacing(4).into()
 }
 
 /// Asks for a password the keychain could not provide.
@@ -272,11 +280,13 @@ fn password_prompt(prompt: &crate::app::PasswordPrompt) -> Element<'_, Message> 
             .size(style::size::TITLE)
             .font(style::BOLD),
         text(&prompt.reason).style(style::weak_text),
-        iced::widget::text_input("Password", &prompt.input)
-            .id(crate::app::password_prompt_id())
-            .secure(true)
-            .on_input(Message::PromptInput)
-            .on_submit(Message::PromptSubmit),
+        widgets::enter_once(
+            iced::widget::text_input("Password", &prompt.input)
+                .id(crate::app::password_prompt_id())
+                .secure(true)
+                .on_input(Message::PromptInput)
+                .on_submit(Message::PromptSubmit),
+        ),
         row![
             space().width(Fill),
             button("Connect").on_press(Message::PromptSubmit),
@@ -318,7 +328,7 @@ fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> El
         place::on_connection(before, app.named(tab.conn), ".", room)
     });
     let cautious = tab.is_some_and(|t| app.mode(t.conn) == ConnectionMode::Cautious);
-    let busy = app.deleting;
+    let busy = app.deleting.is_some();
     let delete_label: Element<'a, Message> = if busy {
         row![anim::spinner(14.0, app.motion), text("Deleting…")]
             .spacing(6)
@@ -346,9 +356,10 @@ fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> El
                 button::danger
             })
             .on_press_maybe((!busy).then_some(Message::ConfirmDelete)),
-        button("Cancel")
+        // The server may never answer.
+        button(if busy { "Close" } else { "Cancel" })
             .style(style::secondary)
-            .on_press_maybe((!busy).then_some(Message::CancelDelete)),
+            .on_press(Message::CancelDelete),
     ]
     .spacing(8);
     question(app, body.into(), buttons.into(), WIDTH)
@@ -609,6 +620,30 @@ fn confirm_discard<'a>(app: &'a App, what: PendingDiscard) -> Element<'a, Messag
         .width(560)
         .style(style::popup);
     focus::question(dialog, app.questions_asked)
+}
+
+/// Says what quitting, or a restart for an update, waits for.
+fn finishing_export(app: &App) -> Element<'_, Message> {
+    /// Enter that was held for the question before this must not press the
+    /// button, so this is another one than all questions.
+    const NUMBER: u64 = u64::MAX;
+    let line = row![
+        anim::spinner(16.0, app.motion),
+        text("Finishing export…").font(style::BOLD),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let quit = focus::button(
+        button("Quit anyway")
+            .style(style::secondary)
+            .on_press(Message::QuitAnyway),
+        Some(Message::QuitAnyway),
+    );
+    let dialog = container(column![line, row![space().width(Fill), quit]].spacing(16))
+        .padding(16)
+        .width(320)
+        .style(style::popup);
+    focus::question(dialog, NUMBER)
 }
 
 /// A dialog over a dimmed backdrop. `shown` (0 → 1) fades the backdrop in
@@ -881,14 +916,25 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
             Message::Copy(value.clone(), "Cell value".into()),
         )],
         Menu::Cell { tab, row, col } => {
-            let Some((value, row_tsv)) = app.cell_texts(*tab, *row, *col) else {
+            let rows = app.shown_rows(*tab);
+            if rows.is_none_or(|rows| rows.cell(*row, *col).is_none()) {
                 return Vec::new();
-            };
+            }
             let mut items = vec![
-                entry("Copy value", Message::Copy(value, "Cell value".into())),
+                entry(
+                    "Copy value",
+                    Message::CopyCell {
+                        tab: *tab,
+                        row: *row,
+                        col: *col,
+                    },
+                ),
                 entry(
                     "Copy row (TSV)",
-                    Message::Copy(row_tsv, "Row as TSV".into()),
+                    Message::CopyRow {
+                        tab: *tab,
+                        row: *row,
+                    },
                 ),
                 entry("Copy all (TSV with header)", Message::CopyResult(*tab)),
                 entry("Export…", Message::OpenExport(*tab)),

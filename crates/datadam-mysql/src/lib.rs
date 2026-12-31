@@ -914,7 +914,7 @@ async fn read_sets(
         let now = Instant::now();
         sets.push(ResultSet {
             columns,
-            rows,
+            rows: rows.into(),
             truncated,
             affected_rows,
             last_insert_id,
@@ -978,18 +978,23 @@ async fn again<T>(
 async fn read_all(conn: &mut Conn, sql: &str, sink: &mut dyn RowSink) -> Result<()> {
     let mut result = conn.query_iter(sql).await?;
     let raw_columns = result.columns().unwrap_or_default();
-    let mut part = ResultSet {
-        columns: raw_columns.iter().map(column_meta).collect(),
-        ..ResultSet::default()
+    let columns: Vec<ColumnMeta> = raw_columns.iter().map(column_meta).collect();
+    let mut send = |rows: Vec<Vec<Cell>>| {
+        let part = ResultSet {
+            columns: columns.clone(),
+            rows: rows.into(),
+            ..ResultSet::default()
+        };
+        sink.rows(&part).map_err(anyhow::Error::new)
     };
+    let mut rows = Vec::new();
     while let Some(row) = result.next().await? {
-        part.rows.push(convert_row(row, &raw_columns, false));
-        if part.rows.len() == PART {
-            sink.rows(&part).map_err(anyhow::Error::new)?;
-            part.rows.clear();
+        rows.push(convert_row(row, &raw_columns, false));
+        if rows.len() == PART {
+            send(std::mem::take(&mut rows))?;
         }
     }
-    sink.rows(&part).map_err(anyhow::Error::new)
+    send(rows)
 }
 
 /// A connection of its own for one SQL tab, outside the pool, so nothing

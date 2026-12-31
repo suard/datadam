@@ -1,14 +1,12 @@
 //! Updating Datadam itself: checking, the strip under the menu bar, and
 //! restarting. The rules are in `datadam_core::usecase::update`.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use super::*;
 use crate::version;
-use crate::worker::update_panicked;
-use datadam_core::domain::{Release, UpdateSettings, Version};
+use crate::worker::{First, Start};
+use datadam_core::domain::{Release, Version};
 use datadam_core::error::UpdateError;
-use datadam_core::usecase::update::{Job, Next, Say, StartStep, State, Updater, at_start};
+use datadam_core::usecase::update::{Job, Next, Say, State, Updater};
 
 #[derive(Debug, Clone)]
 pub enum UpdateMessage {
@@ -51,33 +49,14 @@ pub struct Updates {
     pub(super) agreed: Vec<TabId>,
 }
 
-/// Installs a version that waits, before the window opens. Returns the first
-/// message for the app, or `None` when the new version runs and this process
-/// is done. Nothing that goes wrong here, not even a panic, may keep the
-/// window from opening.
-pub fn before_start(ports: &Ports) -> Option<UpdateMessage> {
-    let installer = &*ports.installer;
-    let settings = ports.settings.load().settings.updates;
-    let step = caught(|| at_start(installer, &settings, version())).unwrap_or_else(|| {
-        // As after any other failure: not again at every start.
-        let _ = caught(|| installer.clean_up());
-        StartStep::Failed(update_panicked())
-    });
-    match step {
-        StartStep::Continue => Some(UpdateMessage::Started),
-        StartStep::Failed(e) => Some(UpdateMessage::StartFailed(e)),
-        StartStep::Relaunch(installed) => {
-            match caught(|| installer.relaunch()).unwrap_or_else(|| Err(update_panicked())) {
-                Ok(()) => None,
-                Err(e) => Some(UpdateMessage::NotRelaunched(installed, e)),
-            }
+impl From<First> for UpdateMessage {
+    fn from(first: First) -> Self {
+        match first {
+            First::Started => Self::Started,
+            First::StartFailed(e) => Self::StartFailed(e),
+            First::NotRelaunched(installed, e) => Self::NotRelaunched(installed, e),
         }
     }
-}
-
-/// What `f` returns, or `None` when it panicked.
-fn caught<T>(f: impl FnOnce() -> T) -> Option<T> {
-    catch_unwind(AssertUnwindSafe(f)).ok()
 }
 
 fn unix_now() -> u64 {
@@ -87,13 +66,13 @@ fn unix_now() -> u64 {
 }
 
 impl Updates {
-    pub(super) fn new(ports: &Ports, settings: UpdateSettings) -> Self {
-        let blocked = ports
-            .releases
-            .ready()
-            .and_then(|()| ports.installer.ready());
+    pub(super) fn new(start: &Start) -> Self {
         Self {
-            updater: Updater::new(version(), blocked.err(), settings),
+            updater: Updater::new(
+                version(),
+                start.blocked.clone(),
+                start.settings.settings.updates.clone(),
+            ),
             notes: false,
             relaunching: false,
             relaunched: false,
@@ -274,11 +253,13 @@ impl App {
             Ok(()) => {
                 self.updates.relaunched = true;
                 if self.held_back(PendingDiscard::Quit) {
+                    self.stay();
                     return Task::none();
                 }
                 self.quit()
             }
             Err(e) => {
+                self.stay();
                 let next = self.updates.updater.relaunch_failed(e);
                 self.log_failed_update();
                 self.follow_update(next);
@@ -337,7 +318,10 @@ impl App {
             Some(Job::Install) => self.send(Request::InstallUpdate),
             Some(Job::Relaunch) if !self.updates.relaunching => {
                 self.updates.relaunching = true;
-                self.send(Request::RelaunchUpdate);
+                // For a restart there is no task to run: the request is
+                // queued, here or once nothing is out.
+                let task = self.leave(Leaving::Relaunch);
+                self.tasks.push(task);
             }
             Some(Job::CleanUp) => self.send(Request::CleanUpUpdate { staged_too: true }),
             Some(Job::Relaunch) | None => {}

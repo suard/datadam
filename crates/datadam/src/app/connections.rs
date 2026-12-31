@@ -1,6 +1,7 @@
 //! Connections: connecting, passwords, the connection dialog and the password
 //! prompt.
 
+use super::late::maybe_edited;
 use super::*;
 
 pub fn password_prompt_id() -> Id {
@@ -44,6 +45,16 @@ impl App {
             self.fail_waiting(p.conn, "No password given");
         }
         Task::none()
+    }
+
+    /// Takes away the question for the password of a connection: it is not what that
+    /// connection waits for any more. Whatever waited is for the caller to tell.
+    pub(super) fn end_question(&mut self, id: ConnId) -> bool {
+        let asked = self.password_prompt.take_if(|p| p.conn == id).is_some();
+        if asked {
+            self.focus_below_prompt();
+        }
+        asked
     }
 
     /// The question for a password took the focus from what was below it. Gives
@@ -103,23 +114,103 @@ impl App {
     }
 
     pub(super) fn save_config(&mut self) {
-        if let Err(e) = self.config_store.save(&self.config) {
-            self.log(format!("Saving failed: {e:#}"));
-        }
+        let config = self.config.clone();
+        self.save(|number| Request::SaveConfig { number, config });
+    }
+
+    /// Asks the worker to save a file; quitting waits for the answer.
+    pub(super) fn save(&mut self, request: impl FnOnce(u64) -> Request) {
+        self.saves_out += 1;
+        let request = request(self.next_number());
+        self.send(request);
+    }
+
+    pub(super) fn saved(&mut self, what: Saved, result: Result<Option<String>, String>) {
+        self.saves_out = self.saves_out.saturating_sub(1);
+        let e = match result {
+            Ok(None) => return,
+            Ok(Some(kept)) => {
+                self.log(format!(
+                    "The settings that could not be read are kept as {kept}"
+                ));
+                return;
+            }
+            Err(e) => e,
+        };
+        let (line, title) = match what {
+            Saved::Config => ("Saving failed", "Connections not saved"),
+            Saved::Settings => ("Saving the settings failed", "Settings not saved"),
+        };
+        self.log(format!("{line}: {e}"));
+        self.toast(ToastKind::Error, title, e);
+        self.animate(900);
     }
 
     /// Queues a request for the worker; it runs when `update` returns.
     pub(super) fn send(&mut self, req: Request) {
         // What is only known now goes with the answer.
         let sent = self.number(&req).map(Box::new);
-        let task = Task::perform(self.worker.run(req), move |response| match &sent {
-            Some(sent) => Message::Answered {
-                sent: sent.clone(),
-                response,
-            },
-            None => Message::Worker(response),
-        });
-        self.tasks.push(task);
+        let answer = self.worker.run(req);
+        self.tasks
+            .push(Task::perform(answer, move |response| match sent {
+                Some(sent) => Message::Answered { sent, response },
+                None => Message::Worker(response),
+            }));
+    }
+
+    /// Closes a connection, and all that still runs on it or waits for it. For the
+    /// app it is closed at once: when the worker is ready there can be a newer one.
+    /// What still has to be read before it runs does not run any more, and a load
+    /// that waits does not start: that would connect again.
+    pub(super) fn disconnect(&mut self, id: ConnId) {
+        let why = "The connection was closed.";
+        self.stop_exports(|_, conn| conn == id);
+        self.forget_runs(Some(id), why);
+        self.forget_loads(Some(id), why);
+        self.end_question(id);
+        // Else the worker heard it already, and there is nothing newer to close.
+        let state = self.conns.entry(id).or_default();
+        if !matches!(state.status, ConnStatus::Disconnected) {
+            self.send(self.end_request(id));
+        }
+        self.disconnected(id);
+    }
+
+    /// Asks the worker to end a connection, with every connect to it so far: one that
+    /// is still being made can't come after all.
+    pub(super) fn end_request(&self, conn: ConnId) -> Request {
+        let up_to = self.last_number;
+        Request::Disconnect { conn, up_to }
+    }
+
+    /// The connection has settings that need a new session. What the user asked
+    /// to run or to load before was meant for what they saw then, so it does not
+    /// happen.
+    fn settings_changed(&mut self, id: ConnId) {
+        *self.settings_changes.entry(id).or_default() += 1;
+        let why = format!(
+            "The settings of {} changed before the SQL ran. Nothing was run.",
+            self.conn_name(id)
+        );
+        if self.fail_runs(id, &why) {
+            self.toast(ToastKind::Error, "Nothing was run", why);
+        }
+        let why = format!(
+            "The settings of {} changed before the rows were asked for.",
+            self.conn_name(id)
+        );
+        if self.forget_loads(Some(id), &why) {
+            self.toast(ToastKind::Error, "Nothing was loaded", why);
+        }
+        if self.end_question(id) {
+            let why = format!(
+                "The settings of {} changed while it was asking for a password. \
+                 Nothing was run; connect again.",
+                self.conn_name(id)
+            );
+            self.log(why.clone());
+            self.fail_waiting(id, &why);
+        }
     }
 
     /// Sends a request for a connection; connects first if needed.
@@ -135,7 +226,19 @@ impl App {
         }
     }
 
+    /// Connects because the user asks for just that: a question for the password that
+    /// is there already belongs to an earlier connect.
+    pub(super) fn connect(&mut self, id: ConnId) {
+        self.password_prompt.take_if(|p| p.conn == id);
+        self.start_connect(id);
+    }
+
+    /// Connects for something that needs it. While the password is being asked for that
+    /// waits for the answer, and what is typed there stays.
     pub(super) fn start_connect(&mut self, id: ConnId) {
+        if matches!(&self.password_prompt, Some(p) if p.conn == id) {
+            return;
+        }
         let Some(cfg) = self.config.get(id).cloned() else {
             return;
         };
@@ -151,6 +254,7 @@ impl App {
             self.ask_password(id, reason.into(), false);
             return;
         }
+        let state = self.conns.entry(id).or_default();
         state.set_status(ConnStatus::Connecting, self.motion.now);
         self.log(format!("Connecting to {}…", cfg.display_name()));
         let from_keychain = cfg.password.is_empty();
@@ -158,11 +262,18 @@ impl App {
     }
 
     fn send_connect(&mut self, cfg: ConnectionConfig, from_keychain: bool, no_password: bool) {
+        let attempt = self.next_number();
+        self.conns.entry(cfg.id).or_default().attempt = attempt;
         let sent = Box::new(cfg.clone());
-        let answer = self.worker.run(Request::Connect { cfg, from_keychain });
+        let answer = self.worker.run(Request::Connect {
+            cfg,
+            from_keychain,
+            attempt,
+        });
         self.tasks.push(Task::perform(answer, move |response| {
             Message::ConnectAnswered {
-                sent: sent.clone(),
+                sent,
+                attempt,
                 no_password,
                 response,
             }
@@ -230,7 +341,7 @@ impl App {
         self.tasks.push(Task::perform(answer, move |response| {
             Message::PasswordAnswered {
                 number,
-                name: name.clone(),
+                name,
                 response,
             }
         }));
@@ -249,44 +360,70 @@ impl App {
     }
 
     /// No connection came: nothing that waits for it will be answered. Forgets
-    /// the queued requests and tells what was waiting for them why.
+    /// the queued requests and tells what was waiting for them why. Of a change of
+    /// a row that was sent already nobody knows whether it was made.
     pub(super) fn fail_waiting(&mut self, conn: ConnId, reason: &str) {
         let state = self.conns.entry(conn).or_default();
-        state.pending.clear();
+        let pending = std::mem::take(&mut state.pending);
         state.fks.forget_loading();
         state.schemas.forget_loading();
         if let Some(peek) = self.fk_peek.as_mut().filter(|p| p.conn == conn) {
             peek.fail_loading(reason);
         }
-        self.fail_row_edits(conn, reason);
+        self.fail_row_edits(conn, &pending, reason);
         self.fail_running_tabs(conn, reason);
         self.fail_row_lookups(conn, reason);
         self.give_up(conn);
     }
 
-    fn fail_row_edits(&mut self, conn: ConnId, err: &str) {
+    fn fail_row_edits(&mut self, conn: ConnId, pending: &[Request], err: &str) {
         let now = self.motion.now;
+        let unsent = |change: u64| pending.iter().any(|r| is_edit(r, change));
         let on_conn = |tab: TabId| self.tabs.iter().any(|t| t.id == tab && t.conn == conn);
-        if self.deleting && self.confirm_delete.as_ref().is_some_and(|d| on_conn(d.0)) {
+        let mut maybe_deleted = None;
+        if let Some(number) = self.deleting
+            && let Some((tab, ..)) = self.confirm_delete
+            && on_conn(tab)
+        {
+            maybe_deleted = (!unsent(number)).then_some(tab);
             self.confirm_delete = None;
-            self.deleting = false;
+            self.deleting = None;
         }
         if let Some(editor) = self.row_editor.as_mut().filter(|e| on_conn(e.tab)) {
             match editor.status {
                 Status::Loading => editor.loaded(Err(err.to_string()), now),
-                Status::Saving => editor.save_failed(err.to_string(), now),
-                Status::LoadFailed(_) | Status::Ready | Status::Failed(_) => {}
+                Status::Saving if unsent(editor.save_number) => {
+                    editor.save_failed(err.to_string(), now);
+                }
+                Status::Saving => editor.save_failed(maybe_edited(false, err).1, now),
+                _ => {}
             }
+        }
+        if let Some(tab) = maybe_deleted {
+            let (title, text) = maybe_edited(true, err);
+            self.log_in(tab, &format!("{title}: {text}"));
+            let label = self.tab(tab).map_or(String::new(), |t| self.tab_label(t));
+            self.toast(ToastKind::Error, title, format!("{label}: {text}"));
         }
     }
 
     fn fail_running_tabs(&mut self, conn: ConnId, err: &str) {
-        let dialect = self.dialect(conn);
+        // What is still being read waits for the connection as well.
+        self.fail_runs(conn, err);
+        self.forget_loads(Some(conn), err);
+        let sql = Script::empty(self.dialect(conn));
+        let maybe_done = |t: &&Tab| {
+            let ran = t.kind.query().filter(|q| q.running);
+            let ran = ran.and_then(|q| q.ran.as_ref());
+            // What was not sent yet is known.
+            self.waiting.contains_key(&(Wait::Rows, t.id))
+                && ran.is_some_and(|ran| self.may_be_done(t.id, &ran.sql))
+        };
+        let on_conn = self.tabs.iter().filter(|t| t.conn == conn);
+        let maybe_done: HashSet<TabId> = on_conn.filter(maybe_done).map(|t| t.id).collect();
         for tab in self.tabs.iter_mut().filter(|t| t.conn == conn) {
-            if let TabKind::Data(d) = &mut tab.kind
-                && matches!(d.structure, Load::Loading)
-            {
-                d.structure = Load::Failed(err.to_string());
+            if let TabKind::Data(d) = &mut tab.kind {
+                d.structure.fail_loading(err);
             }
             match &mut tab.kind {
                 TabKind::Sql(SqlTab { query, .. }) | TabKind::Data(DataTab { query, .. })
@@ -296,17 +433,16 @@ impl App {
                     // Those of an earlier run stay, a part of this one does not.
                     let doing = std::mem::take(&mut query.doing);
                     if !matches!(doing, Doing::Run | Doing::Load | Doing::Reload { .. }) {
-                        query.set_results(Vec::new());
+                        query.set_results(Results::default());
                     }
-                    query.error = Some(Failure::new(dialect, String::new(), err.into()));
+                    query.error = Some(match maybe_done.contains(&tab.id) {
+                        true => Failure::unknown(sql.clone(), err),
+                        false => Failure::plain(sql.clone(), err.into()),
+                    });
                 }
                 TabKind::Structure(s) => {
-                    if matches!(s.structure, Load::Loading) {
-                        s.structure = Load::Failed(err.to_string());
-                    }
-                    if matches!(s.props, Load::Loading) {
-                        s.props = Load::Failed(err.to_string());
-                    }
+                    s.structure.fail_loading(err);
+                    s.props.fail_loading(err);
                     if s.count == CountState::Counting {
                         s.count = CountState::Failed(err.to_string());
                     }
@@ -386,15 +522,15 @@ impl App {
             KeychainChange::Store(p) => self.change_password(id, Some(p)),
             KeychainChange::Remove => self.change_password(id, None),
         }
-        if new_session {
-            *self.settings_changes.entry(id).or_default() += 1;
-        }
         let name = cfg.display_name();
         self.config.upsert(cfg);
         self.save_config();
         self.dialog = None;
         self.log(format!("Connection {name} saved"));
         self.toast(ToastKind::Success, "Connection saved", name);
+        if new_session {
+            self.settings_changed(id);
+        }
         if disconnects {
             self.disconnect(id);
         }

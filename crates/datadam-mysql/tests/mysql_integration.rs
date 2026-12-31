@@ -14,13 +14,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use datadam_core::domain::Script;
 use datadam_core::domain::calls::known_functions;
-use datadam_core::domain::failure::explain;
+use datadam_core::domain::failure::Failure;
 use datadam_core::domain::{
     Cell, ColumnOrigin, Dialect, EditValue, FirstRows, ForeignKey, ResultSet, RowEdit, RowKey,
     ServerError, TableKind,
 };
-use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
+use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind, Rows, off_ui};
 use datadam_core::error::{DbError, ExportError};
 use datadam_core::ports::{
     CHANGES_SOMETHING, Connector, Database, IN_TRANSACTION, RowSink, Session,
@@ -111,8 +112,8 @@ async fn end_to_end() {
     let rs = &sets[0];
     assert_eq!(rs.columns.len(), 5);
     assert_eq!(rs.rows.len(), 2);
-    assert!(matches!(&rs.rows[0][1], Cell::Text(s) if s == "Émile"));
-    assert!(matches!(&rs.rows[1][2], Cell::Null));
+    assert!(matches!(&rs.rows.row(0).unwrap()[1], Cell::Text(s) if s == "Émile"));
+    assert!(matches!(&rs.rows.row(1).unwrap()[2], Cell::Null));
 
     // A comment ends with its own field.
     for (filter, order_by) in [
@@ -123,8 +124,10 @@ async fn end_to_end() {
     ] {
         let sql = conn.select_table_sql("datadam_test", "customer", filter, order_by, 2);
         let sets = conn.execute(&sql, None, 200).await.unwrap();
-        let names: Vec<_> = sets[0].rows.iter().map(|r| r[1].to_clipboard()).collect();
-        assert_eq!(names, ["Émile", "Grace"], "{sql}");
+        let rows = &sets[0].rows;
+        let name = |row| rows.cell(row, 1).unwrap().to_clipboard();
+        assert_eq!(rows.len(), 2, "{sql}");
+        assert_eq!([name(0), name(1)], ["Émile", "Grace"], "{sql}");
     }
 
     // Binary column, default database, truncation and multiple result sets.
@@ -138,7 +141,7 @@ async fn end_to_end() {
         .unwrap();
     assert_eq!(sets.len(), 2);
     assert!(
-        matches!(&sets[0].rows[0][0], Cell::Binary { len: 4, preview } if preview == "0xDEADBEEF")
+        matches!(&sets[0].rows.row(0).unwrap()[0], Cell::Binary { len: 4, preview } if preview == "0xDEADBEEF")
     );
     assert!(sets[1].truncated);
     assert_eq!(sets[1].rows.len(), 1);
@@ -265,7 +268,7 @@ async fn read_only_session_refuses_writes() {
         .execute("SELECT COUNT(*) FROM t", Some("datadam_ro"), 10)
         .await
         .expect("reading still works");
-    assert!(matches!(&sets[0].rows[0][0], Cell::Text(s) if s == "1"));
+    assert!(matches!(&sets[0].rows.row(0).unwrap()[0], Cell::Text(s) if s == "1"));
 
     // Several times, so more than one pooled connection is checked.
     for _ in 0..3 {
@@ -350,8 +353,11 @@ async fn names_are_quoted_when_the_server_needs_it() {
     let sets = conn.execute(words, None, 5_000).await.expect("keywords");
     let mut wrong = Vec::new();
     let mut tried = 0;
-    for row in &sets[0].rows {
-        let Cell::Text(word) = &row[0] else { continue };
+    let rows = &sets[0].rows;
+    for row in 0..rows.len() {
+        let Some(Cell::Text(word)) = rows.cell(row, 0) else {
+            continue;
+        };
         // MariaDB lists its operators too.
         if !word.starts_with(|c: char| c.is_ascii_alphabetic()) {
             continue;
@@ -362,7 +368,7 @@ async fn names_are_quoted_when_the_server_needs_it() {
         let sql = format!("SELECT {ident} FROM (SELECT 42 AS {quoted}) t");
         let answer = conn.execute(&sql, None, 10).await;
         let fits = answer.is_ok_and(
-            |sets| matches!(sets[0].rows.first().map(|r| &r[0]), Some(Cell::Text(v)) if v == "42"),
+            |sets| matches!(sets[0].rows.row(0).map(|r| &r[0]), Some(Cell::Text(v)) if v == "42"),
         );
         if !fits {
             wrong.push(word.clone());
@@ -580,7 +586,9 @@ async fn sessions_keep_a_transaction_between_runs() {
         .execute("SELECT COUNT(*) FROM datadam_tx.t", None, 1)
         .await
         .unwrap()[0]
-        .rows[0][0]
+        .rows
+        .row(0)
+        .unwrap()[0]
     {
         Cell::Text(n) => n.clone(),
         other => panic!("unexpected {other:?}"),
@@ -730,7 +738,7 @@ async fn a_server_that_does_not_say_which_it_is_opens_sessions() {
         let session = conn.open_session().await;
         let session = session.unwrap_or_else(|e| panic!("late: {late}: {e}"));
         let sets = session.execute("SELECT 1", None, 1).await.unwrap();
-        assert_eq!(sets[0].rows[0][0].to_clipboard(), "1");
+        assert_eq!(sets[0].rows.row(0).unwrap()[0].to_clipboard(), "1");
         assert!(!session.in_transaction().await.unwrap());
         session.current_database().await.expect_err("not known");
         session.close().await.unwrap();
@@ -761,20 +769,20 @@ async fn asking_for_the_database_leaves_no_trace_in_the_session() {
     .await
     .expect("setup");
     let s = conn.open_session().await.expect("session");
+    let texts = |rows: &Rows| -> Vec<Vec<String>> {
+        let row = |row: &[Cell]| row.iter().map(Cell::to_clipboard).collect();
+        off_ui(|off| rows.iter(off).map(row).collect())
+    };
     let run = async |sql: &str| {
         let sets = s.execute(sql, Some("datadam_trace"), 100).await;
         let sets = sets.unwrap_or_else(|e| panic!("{sql}: {e}"));
         let last = sets.last().unwrap();
-        let rows = last.rows.iter();
-        rows.map(|r| r.iter().map(Cell::to_clipboard).collect::<Vec<_>>())
-            .collect::<Vec<_>>()
+        texts(&last.rows)
     };
     let read = async |sql: &str| {
         // Not through `run`: that chooses the database first.
         let sets = s.execute(sql, None, 100).await.unwrap();
-        let rows = sets[0].rows.iter();
-        rows.map(|r| r.iter().map(Cell::to_clipboard).collect::<Vec<_>>())
-            .collect::<Vec<_>>()
+        texts(&sets[0].rows)
     };
     for statement in [
         "SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 1",
@@ -828,7 +836,7 @@ async fn each_session_says_its_own_database() {
 
     // The server ended it: not "in no database".
     let id = b.execute("SELECT CONNECTION_ID()", None, 1).await.unwrap();
-    let id = id[0].rows[0][0].to_clipboard();
+    let id = id[0].rows.row(0).unwrap()[0].to_clipboard();
     conn.execute(&format!("KILL {id}"), None, 1).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     b.current_database().await.expect_err("a killed session");
@@ -963,7 +971,7 @@ async fn a_fetched_row_shows_dates_as_the_grid_does() {
     );
     assert_eq!(
         text(&row),
-        text(&grid[0].rows[0]),
+        text(grid[0].rows.row(0).unwrap()),
         "fetched row matches the grid"
     );
     conn.execute("DROP DATABASE datadam_dates", None, 1)
@@ -1082,7 +1090,7 @@ async fn relations_tell_tables_apart_by_case() {
         .execute("SELECT @@lower_case_table_names", None, 1)
         .await
         .unwrap();
-    if sets[0].rows[0][0].to_clipboard() != "0" {
+    if sets[0].rows.row(0).unwrap()[0].to_clipboard() != "0" {
         eprintln!("This server ignores case in table names — test skipped");
         return;
     }
@@ -1198,7 +1206,7 @@ async fn no_limit_is_left(conn: &Arc<dyn Database>) {
         .collect();
     for call in calls {
         let sets = call.await.unwrap().expect("no time limit is left");
-        let row = &sets[0].rows[0];
+        let row = &sets[0].rows.row(0).unwrap();
         // SLEEP gives 1 when it was interrupted.
         assert_eq!(row[0].to_clipboard(), "0");
         assert_eq!(row[1].to_clipboard(), "1", "lock_wait_timeout is back");
@@ -1248,7 +1256,7 @@ async fn time_limit_stops_the_query_on_the_server() {
         )
         .await
         .unwrap();
-    assert_eq!(sets[0].rows[0][0].to_clipboard(), "0");
+    assert_eq!(sets[0].rows.row(0).unwrap()[0].to_clipboard(), "0");
     tokio::join!(no_limit_is_left(&conn), no_limit_is_left(&read_only));
 
     // Any other failure stays what it was.
@@ -1301,7 +1309,7 @@ async fn time_limit_covers_waiting_for_a_lock() {
             )
             .await
             .unwrap();
-        if waits[0].rows[0][0].to_clipboard() != "0" {
+        if waits[0].rows.row(0).unwrap()[0].to_clipboard() != "0" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1347,10 +1355,10 @@ async fn never_goes_to_another_server_through_a_socket() {
     let first = MySqlConnector.connect(&cfg).await.expect("connect");
     let name = async |conn: &Arc<dyn Database>| {
         let sets = conn.execute("SELECT name FROM datadam_where.t", None, 9);
-        sets.await.unwrap()[0].rows[0][0].to_clipboard()
+        sets.await.unwrap()[0].rows.row(0).unwrap()[0].to_clipboard()
     };
     let socket = first.execute("SELECT @@socket", None, 1).await.unwrap();
-    let socket = socket[0].rows[0][0].to_clipboard();
+    let socket = socket[0].rows.row(0).unwrap()[0].to_clipboard();
     for (conn, name) in [(&first, "first"), (&other, "other")] {
         let setup = format!(
             "DROP DATABASE IF EXISTS datadam_where; CREATE DATABASE datadam_where;
@@ -1377,7 +1385,7 @@ async fn never_goes_to_another_server_through_a_socket() {
         seen.push(name(&conn).await);
         let session = conn.open_session().await.unwrap();
         let sets = session.execute("SELECT name FROM datadam_where.t", None, 1);
-        seen.push(sets.await.unwrap()[0].rows[0][0].to_clipboard());
+        seen.push(sets.await.unwrap()[0].rows.row(0).unwrap()[0].to_clipboard());
         session.close().await.unwrap();
     }
     // The reviewer's case: a row deleted on the wrong server.
@@ -1454,7 +1462,9 @@ async fn mistakes_are_found_in_the_sql() {
             panic!("{sql}: {e:?}");
         };
         assert!(!e.message.contains("ERROR"), "{sql}: {e}");
-        let explained = explain(DriverKind::MySql.dialect(), sql, &e);
+        let script = off_ui(|off| Script::analyse(DriverKind::MySql.dialect(), sql, off));
+        let failure = off_ui(|off| Failure::new(script.into(), e.clone(), off));
+        let explained = failure.explained;
         let place = explained.place.clone().map(|place| &sql[place]);
         assert_eq!(place, Some(marked), "{sql}: {e}");
         let said = explained.tip.unwrap_or_default();
@@ -1532,7 +1542,7 @@ async fn the_server_limits_the_rows() {
     assert_eq!((early.columns.len(), early.rows.len()), (1, 200));
     assert_eq!((sets[1].rows.len(), sets[1].truncated), (1000, true));
 
-    let count = async |sql: &str| match &run(sql).await.last().unwrap().rows[0][0] {
+    let count = async |sql: &str| match &run(sql).await.last().unwrap().rows.row(0).unwrap()[0] {
         Cell::Text(n) => n.clone(),
         other => panic!("unexpected: {other:?}"),
     };
@@ -1619,7 +1629,7 @@ async fn with_functions(name: &str) -> Option<[Arc<dyn Session>; 2]> {
 async fn value(session: &Arc<dyn Session>, sql: &str) -> String {
     let sets = session.execute(sql, None, 3).await;
     let sets = sets.unwrap_or_else(|e| panic!("{sql}: {e}"));
-    sets.last().unwrap().rows[0][0].to_clipboard()
+    sets.last().unwrap().rows.cell(0, 0).unwrap().to_clipboard()
 }
 
 async fn drop_with_functions(name: &str, [session, other]: [Arc<dyn Session>; 2]) {
@@ -1703,7 +1713,7 @@ async fn a_stored_function_never_sees_the_limit() {
     let sets = session.run_again("SELECT n FROM telt", None, 5).await;
     let set = sets.unwrap().remove(0);
     assert_eq!((set.rows.len(), set.truncated), (5, true));
-    assert_eq!(set.rows[0][0].to_clipboard(), "30");
+    assert_eq!(set.rows.cell(0, 0).unwrap().to_clipboard(), "30");
 
     // Neither does the user's own setting go away.
     value(&session, "SET sql_select_limit = 2; SELECT 1").await;
@@ -1755,9 +1765,11 @@ async fn a_limit_never_gets_into_a_string() {
     struct Text(String);
     impl RowSink for Text {
         fn rows(&mut self, part: &ResultSet) -> Result<(), ExportError> {
-            for row in &part.rows {
-                self.0 += &row[0].to_clipboard();
-            }
+            off_ui(|off| {
+                for row in part.rows.iter(off) {
+                    self.0 += &row[0].to_clipboard();
+                }
+            });
             Ok(())
         }
     }
@@ -1774,7 +1786,7 @@ async fn a_limit_never_gets_into_a_string() {
         assert_eq!(value(&session, sql).await, r"\' -- ", "{before}");
     }
     let sets = session.run_again(sql, None, 3).await.unwrap();
-    assert_eq!(sets[0].rows[0][0].to_clipboard(), r"\' -- ");
+    assert_eq!(sets[0].rows.cell(0, 0).unwrap().to_clipboard(), r"\' -- ");
     let mut text = Text(String::new());
     session.read_all(sql, None, &mut text).await.unwrap();
     assert_eq!(text.0, r"\' -- ");
@@ -1927,8 +1939,10 @@ async fn an_error_does_not_show_the_limit() {
         assert_eq!(found, expect, "{sql}");
         let all = session.read_all(sql, None, &mut All(0)).await;
         assert_eq!(all, Err(DbError::Query(expect.clone())), "{sql}");
-        let explained = explain(Dialect::MySql, sql, &found);
-        assert_eq!(explained, explain(Dialect::MySql, sql, &expect));
+        let script = Arc::new(off_ui(|off| Script::analyse(Dialect::MySql, sql, off)));
+        let explain = |said| off_ui(|off| Failure::new(script.clone(), said, off)).explained;
+        let explained = explain(found);
+        assert_eq!(explained, explain(expect));
         if sql.contains("==") {
             let place = explained.place.expect(sql);
             assert_eq!(&sql[place], "==", "{sql}");
@@ -1965,7 +1979,7 @@ async fn closing_ends_a_query_that_nobody_waits_for() {
         );
         let running = async || {
             let sets = conn.execute(&busy, None, 1).await.unwrap();
-            sets[0].rows[0][0].to_clipboard() != "0"
+            sets[0].rows.cell(0, 0).unwrap().to_clipboard() != "0"
         };
         let session = conn.open_session().await.expect("session");
         let mut sink = Nothing;

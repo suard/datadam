@@ -38,12 +38,23 @@ pub enum Action {
     CloseTab(TabId),
 }
 
+/// The editor that text is going into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillTarget {
+    Sql(TabId),
+    Ddl(TabId),
+    /// The field of this column in the row editor.
+    RowField(usize),
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Worker(Response),
     /// The answer to a connect, with the settings that were sent with it.
     ConnectAnswered {
         sent: Box<ConnectionConfig>,
+        /// Which connect this was: the app can have given it up since.
+        attempt: u64,
         /// Whether to remember that the account has no password, when the server
         /// accepts this connect.
         no_password: bool,
@@ -114,19 +125,20 @@ pub enum Message {
     CopyDdl(TabId),
     /// Count the rows of a Structure tab's table exactly.
     CountRows(TabId),
+    /// Copies one cell of a result.
+    CopyCell {
+        tab: TabId,
+        row: usize,
+        col: usize,
+    },
+    /// Copies one row of a result as TSV.
+    CopyRow {
+        tab: TabId,
+        row: usize,
+    },
     CopyResult(TabId),
     /// A text field or the editor put something on the clipboard itself.
     CopiedInField,
-    /// The text of [`App::copy_export`] number `number` is there.
-    CopyReady {
-        number: u64,
-        /// What it is, for the notification.
-        what: String,
-        /// The button that was used.
-        target: Option<CopyTarget>,
-        /// With its number of characters.
-        text: Result<(String, usize), String>,
-    },
     PaneResized(pane_grid::ResizeEvent),
     Toggle(Node),
     Select(Node),
@@ -139,6 +151,9 @@ pub enum Message {
     /// The list with suggestions in a tab's SQL editor.
     Completion(TypedIn, CompletionMessage),
     Ddl(TabId, text_editor::Action),
+    /// More of the text with this id can go into the editor. It may have got another
+    /// text meanwhile.
+    GoOnFilling(FillTarget, iced::advanced::widget::Id),
     Run {
         tab: TabId,
         script: bool,
@@ -168,6 +183,13 @@ pub enum Message {
     StructureView(TabId, StructureView),
     SplitResized(TabId, pane_grid::ResizeEvent),
     GridScrolled(TabId, scrollable::Viewport),
+    NavigatorScrolled(scrollable::Viewport),
+    /// How far the log is from its end.
+    LogScrolled(f32),
+    /// The view of the columns of a table starts at this height now.
+    StructureScrolled(TabId, f32),
+    /// The same for the window with a row.
+    PeekScrolled(f32),
     /// The header row of a grid was scrolled (horizontal offset).
     GridHeaderScrolled(TabId, f32),
     Dialog(DialogMessage),
@@ -226,8 +248,16 @@ pub enum Message {
         job: Option<Box<ExportJob>>,
     },
     Export(ExportMessage),
-    /// The export file was written (`None`: the save dialog was cancelled).
-    ExportSaved(Result<Option<std::path::PathBuf>, String>),
+    /// Where to save loaded rows was chosen; `None` is cancelled.
+    ExportLoadedTo(Option<Box<LoadedExport>>),
+    /// The answer to an export of loaded rows.
+    ExportAnswered {
+        /// What stops it.
+        stop: Arc<Stop>,
+        response: Response,
+    },
+    /// Do not wait for the exports that are still going on.
+    QuitAnyway,
     /// Run the SQL in `App::confirm_run` (after the user confirmed).
     ConfirmRun,
     CancelRun,

@@ -3,25 +3,100 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
+use crate::domain::export::Options;
+use crate::domain::failure::Failure;
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
     AppConfig, Blocked, Cell, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, FirstRows,
-    ForeignKey, FoundSettings, PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit,
-    RowKey, Schema, ServerInfo, Settings, TableColumn, TableInfo, TableProps, TableRelations,
-    TableStructure, Version,
+    ForeignKey, FoundSettings, OffUi, PeekRow, Progress, ReferringRows, Release, ResultSet,
+    RowEdit, RowKey, Schema, Script, ServerError, ServerInfo, Settings, TableColumn, TableInfo,
+    TableProps, TableRelations, TableStructure, Version, off_ui,
 };
 use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
 use crate::ports::{
     ConfigStore, Connector, Database, ExportFile, ExportFiles, IN_TRANSACTION, Installer, Ports,
     ReleaseSource, RowSink, SecretStore, Session, SettingsStore,
 };
+
+thread_local! {
+    static READINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CELLS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread read SQL for the suggestions. A long script takes
+/// milliseconds, so a key may do it only once.
+pub fn readings() -> usize {
+    READINGS.get()
+}
+
+pub(crate) fn count_reading() {
+    READINGS.set(READINGS.get() + 1);
+}
+
+/// How many cells of results this thread read: all of a row for `Rows::row`, one
+/// for `Rows::cell`, and those of the first rows when `Rows::widest` works out
+/// how wide they are. The UI may not read more of them for a bigger result.
+pub fn cells_read() -> usize {
+    CELLS_READ.get()
+}
+
+pub(crate) fn count_cells(cells: usize) {
+    CELLS_READ.set(CELLS_READ.get() + cells);
+}
+
+/// Runs `job` with an [`OffUi`], for a test that looks at all rows.
+pub fn with_off_ui<T>(job: impl FnOnce(&OffUi) -> T) -> T {
+    off_ui(job)
+}
+
+/// Why `sql` gave nothing, as the worker explains it.
+pub fn failure(sql: &Arc<Script>, said: impl Into<ServerError>) -> Box<Failure> {
+    let said = said.into();
+    Box::new(with_off_ui(|off| Failure::new(sql.clone(), said, off)))
+}
+
+/// The same for an error of a port.
+pub fn failure_of(sql: &Arc<Script>, error: DbError) -> Box<Failure> {
+    Box::new(with_off_ui(|off| Failure::of(sql.clone(), error, off)))
+}
+
+/// The query for the rows of a table, as the worker reads it.
+pub fn table_script(dialect: Dialect, select: &str, limit: usize) -> Arc<Script> {
+    Arc::new(with_off_ui(|off| {
+        Script::of_table(dialect, select, limit, off)
+    }))
+}
+
+/// SQL as the worker reads it.
+pub fn script(dialect: Dialect, sql: &str) -> Arc<Script> {
+    Arc::new(with_off_ui(|off| Script::analyse(dialect, sql, off)))
+}
+
+/// A column that comes from no table.
+pub fn column_meta(name: &str, type_name: &str) -> ColumnMeta {
+    ColumnMeta {
+        name: name.into(),
+        type_name: type_name.into(),
+        origin: None,
+    }
+}
+
+/// CSV with a header.
+pub fn csv() -> Options {
+    Options {
+        header: true,
+        null: "",
+        table: String::new(),
+        dialect: Dialect::MySql,
+    }
+}
 
 /// Fakes for every port: no saved connections, no saved passwords, no server
 /// to connect to, and a copy of the app that cannot update itself.
@@ -62,12 +137,15 @@ impl ConfigStore for MemoryConfig {
 #[derive(Default)]
 pub struct MemoryExports {
     pub saved: Arc<Mutex<HashMap<PathBuf, String>>>,
+    /// While set, an export can't be finished.
+    pub error: Arc<Mutex<Option<ExportError>>>,
 }
 
 impl ExportFiles for MemoryExports {
     fn create(&self, path: &Path) -> Result<Box<dyn ExportFile>, ExportError> {
         Ok(Box::new(MemoryExport {
             saved: self.saved.clone(),
+            error: self.error.clone(),
             path: path.to_path_buf(),
             text: String::new(),
         }))
@@ -76,6 +154,7 @@ impl ExportFiles for MemoryExports {
 
 struct MemoryExport {
     saved: Arc<Mutex<HashMap<PathBuf, String>>>,
+    error: Arc<Mutex<Option<ExportError>>>,
     path: PathBuf,
     text: String,
 }
@@ -87,6 +166,9 @@ impl ExportFile for MemoryExport {
     }
 
     fn finish(self: Box<Self>) -> Result<(), ExportError> {
+        if let Some(e) = self.error.lock().unwrap().clone() {
+            return Err(e);
+        }
         self.saved.lock().unwrap().insert(self.path, self.text);
         Ok(())
     }
@@ -136,19 +218,22 @@ impl SecretStore for MemorySecrets {
 
 /// Hands out a [`FakeDatabase`], or refuses every connection.
 pub struct FakeConnector {
-    database: Option<Arc<FakeDatabase>>,
+    database: Mutex<Option<Arc<FakeDatabase>>>,
     /// Other databases by their host, for a test that needs more than one.
     hosts: HashMap<String, Arc<FakeDatabase>>,
     /// The config of each connect, password included.
     pub connects: Mutex<Vec<ConnectionConfig>>,
+    /// While set, connecting panics.
+    pub panics: AtomicBool,
 }
 
 impl FakeConnector {
     pub fn refusing() -> Self {
         Self {
-            database: None,
+            database: Mutex::default(),
             hosts: HashMap::new(),
             connects: Mutex::default(),
+            panics: AtomicBool::default(),
         }
     }
 
@@ -162,9 +247,14 @@ impl FakeConnector {
 
     pub fn to(database: Arc<FakeDatabase>) -> Self {
         Self {
-            database: Some(database),
+            database: Mutex::new(Some(database)),
             ..Self::refusing()
         }
+    }
+
+    /// From now on connects to another server, or refuses.
+    pub fn switch(&self, to: Option<Arc<FakeDatabase>>) {
+        *self.database.lock().unwrap() = to;
     }
 }
 
@@ -172,8 +262,10 @@ impl FakeConnector {
 impl Connector for FakeConnector {
     async fn connect(&self, cfg: &ConnectionConfig) -> Result<Arc<dyn Database>, DbError> {
         self.connects.lock().unwrap().push(cfg.clone());
-        match self.hosts.get(&cfg.host).or(self.database.as_ref()) {
-            Some(db) => Ok(db.clone()),
+        assert!(!self.panics.load(Ordering::SeqCst), "on purpose");
+        let of_host = self.hosts.get(&cfg.host).cloned();
+        match of_host.or_else(|| self.database.lock().unwrap().clone()) {
+            Some(db) => Ok(db),
             None => Err(DbError::Unreachable("No server in tests".into())),
         }
     }
@@ -200,6 +292,11 @@ fn answer<T: Clone + Default>(answers: &Answers<T>, wanted: &str) -> Result<T, D
 /// `COMMIT`, `ROLLBACK` and `CLOSE`).
 pub struct FakeDatabase {
     info: ServerInfo,
+    /// When set, the next that a session is asked to run, commit or roll back
+    /// waits until the test ends it.
+    pub held: Arc<Mutex<Option<Arc<Held>>>>,
+    /// The same for the next `in_transaction`.
+    pub probe_held: Arc<Mutex<Option<Arc<Held>>>>,
     pub result: ResultSet,
     /// When set, every query gives one row instead: this name and the SQL. One
     /// with `no_such` in it fails.
@@ -211,6 +308,12 @@ pub struct FakeDatabase {
     pub sessions: Arc<Mutex<usize>>,
     /// When set, the next statement a session executes fails with it.
     pub session_error: Arc<Mutex<Option<DbError>>>,
+    /// When set, the next change of a row fails with it.
+    pub edit_error: Arc<Mutex<Option<DbError>>>,
+    /// While set, a change of a row waits, as one that the server does not answer.
+    pub edit_waits: AtomicBool,
+    /// While set, a change of a row panics.
+    pub edit_panics: AtomicBool,
     /// When set, the next session fails to open with it.
     pub open_error: Arc<Mutex<Option<DbError>>>,
     /// When set, the next `in_transaction` check fails with it.
@@ -225,12 +328,18 @@ pub struct FakeDatabase {
     pub database_questions: Arc<Mutex<usize>>,
     /// While set, reading all rows of a query never ends.
     pub reading_hangs: Arc<AtomicBool>,
-    /// The next time a session does this, it waits until `fails` is set, and
-    /// then the server is gone. As in `executed`, or `in_transaction`.
-    pub stops_at: Arc<Mutex<Option<String>>>,
-    pub fails: Arc<AtomicBool>,
     /// When set, closing never ends, as with a server that stopped answering.
     pub close_hangs: Arc<AtomicBool>,
+    /// How many changes of rows it was sent.
+    pub edits: AtomicUsize,
+    /// How often the connection itself was closed.
+    pub closed: AtomicUsize,
+    /// While set, every question panics, and all that is run on a session.
+    pub panics: Arc<AtomicBool>,
+    /// While set, `in_transaction` panics, as a bug in a driver would.
+    pub probe_panics: Arc<AtomicBool>,
+    /// While set, closing a session panics.
+    pub close_panics: Arc<AtomicBool>,
     /// The answers of `table_relations`.
     pub relations: Answers<TableRelations>,
     /// The answers of `fetch_referenced`.
@@ -262,6 +371,8 @@ impl FakeDatabase {
                 version: version.into(),
                 flavor,
             },
+            held: Arc::default(),
+            probe_held: Arc::default(),
             result: ResultSet::default(),
             echo: None,
             structure: Arc::new(Mutex::new(TableStructure {
@@ -272,15 +383,21 @@ impl FakeDatabase {
             executed: Arc::default(),
             sessions: Arc::default(),
             session_error: Arc::default(),
+            edit_error: Arc::default(),
+            edit_waits: AtomicBool::default(),
+            edit_panics: AtomicBool::default(),
             open_error: Arc::default(),
             probe_error: Arc::default(),
             in_transaction: Arc::default(),
             current_database: Arc::new(Mutex::new(Ok(None))),
             database_questions: Arc::default(),
             reading_hangs: Arc::default(),
-            stops_at: Arc::default(),
-            fails: Arc::default(),
             close_hangs: Arc::default(),
+            edits: AtomicUsize::default(),
+            closed: AtomicUsize::default(),
+            panics: Arc::default(),
+            probe_panics: Arc::default(),
+            close_panics: Arc::default(),
             relations: Arc::default(),
             referenced: Arc::default(),
             referring: Arc::default(),
@@ -289,7 +406,12 @@ impl FakeDatabase {
         }
     }
 
+    fn panic_if(&self) {
+        assert!(!self.panics.load(Ordering::SeqCst), "on purpose");
+    }
+
     fn log_lookup(&self, wanted: &str, time_limit: Option<Duration>) {
+        self.panic_if();
         let mut lookups = self.lookups.lock().unwrap();
         lookups.push((wanted.into(), time_limit));
     }
@@ -302,10 +424,12 @@ impl Database for FakeDatabase {
     }
 
     async fn list_databases(&self) -> Result<Vec<String>, DbError> {
+        self.panic_if();
         Ok(Vec::new())
     }
 
     async fn list_tables(&self, _database: &str) -> Result<Vec<TableInfo>, DbError> {
+        self.panic_if();
         let schema = self.schema.lock().unwrap();
         let tables = schema.tables.iter().map(|t| TableInfo {
             name: t.name.clone(),
@@ -318,6 +442,7 @@ impl Database for FakeDatabase {
     }
 
     async fn columns(&self, _database: &str) -> Result<Vec<TableColumn>, DbError> {
+        self.panic_if();
         let schema = self.schema.lock().unwrap();
         Ok(schema
             .tables
@@ -331,6 +456,7 @@ impl Database for FakeDatabase {
         _database: &str,
         _table: &str,
     ) -> Result<TableStructure, DbError> {
+        self.panic_if();
         Ok(self.structure.lock().unwrap().clone())
     }
 
@@ -340,6 +466,7 @@ impl Database for FakeDatabase {
         _database: Option<&str>,
         _max_rows: usize,
     ) -> Result<Vec<ResultSet>, DbError> {
+        self.panic_if();
         self.executed.lock().unwrap().push(sql.into());
         Ok(vec![result_of(&self.echo, &self.result, sql)?])
     }
@@ -368,22 +495,36 @@ impl Database for FakeDatabase {
         _table: &str,
         _key: &RowKey,
     ) -> Result<Vec<Cell>, DbError> {
+        self.panic_if();
         Err(DbError::NotFound("No rows in tests".into()))
     }
 
     async fn apply_edit(&self, _edit: &RowEdit) -> Result<u64, DbError> {
-        Ok(1)
+        self.edits.fetch_add(1, Ordering::SeqCst);
+        std::future::poll_fn(|cx| {
+            if self.edit_waits.load(Ordering::SeqCst) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        })
+        .await;
+        assert!(!self.edit_panics.load(Ordering::SeqCst), "on purpose");
+        self.edit_error.lock().unwrap().take().map_or(Ok(1), Err)
     }
 
     async fn table_properties(&self, _database: &str, _table: &str) -> Result<TableProps, DbError> {
+        self.panic_if();
         Ok(TableProps::default())
     }
 
     async fn count_rows(&self, _database: &str, _table: &str) -> Result<u64, DbError> {
+        self.panic_if();
         Ok(self.result.rows.len() as u64)
     }
 
     async fn foreign_keys(&self, _database: &str) -> Result<Vec<ForeignKey>, DbError> {
+        self.panic_if();
         Ok(self.schema.lock().unwrap().foreign_keys.clone())
     }
 
@@ -427,6 +568,7 @@ impl Database for FakeDatabase {
     }
 
     async fn close(&self) -> Result<(), DbError> {
+        self.closed.fetch_add(1, Ordering::SeqCst);
         hang_if(&self.close_hangs).await;
         Ok(())
     }
@@ -441,15 +583,18 @@ impl Database for FakeDatabase {
             result: self.result.clone(),
             echo: self.echo.clone(),
             executed: self.executed.clone(),
+            held: self.held.clone(),
+            probe_held: self.probe_held.clone(),
             error: self.session_error.clone(),
             probe_error: self.probe_error.clone(),
             in_transaction: self.in_transaction.clone(),
             current_database: self.current_database.clone(),
             database_questions: self.database_questions.clone(),
             reading_hangs: self.reading_hangs.clone(),
-            stops_at: self.stops_at.clone(),
-            fails: self.fails.clone(),
             close_hangs: self.close_hangs.clone(),
+            panics: self.panics.clone(),
+            probe_panics: self.probe_panics.clone(),
+            close_panics: self.close_panics.clone(),
         }))
     }
 }
@@ -460,15 +605,68 @@ struct FakeSession {
     result: ResultSet,
     echo: Option<String>,
     executed: Arc<Mutex<Vec<String>>>,
+    held: Arc<Mutex<Option<Arc<Held>>>>,
+    probe_held: Arc<Mutex<Option<Arc<Held>>>>,
     error: Arc<Mutex<Option<DbError>>>,
     probe_error: Arc<Mutex<Option<DbError>>>,
     in_transaction: Arc<Mutex<bool>>,
     current_database: Arc<Mutex<Result<Option<String>, DbError>>>,
     database_questions: Arc<Mutex<usize>>,
     reading_hangs: Arc<AtomicBool>,
-    stops_at: Arc<Mutex<Option<String>>>,
-    fails: Arc<AtomicBool>,
     close_hangs: Arc<AtomicBool>,
+    panics: Arc<AtomicBool>,
+    probe_panics: Arc<AtomicBool>,
+    close_panics: Arc<AtomicBool>,
+}
+
+/// How something ends that a session was slow with.
+#[derive(Clone, Debug)]
+pub enum HeldEnd {
+    /// As it would have at once.
+    Runs,
+    Fails(DbError),
+    Panics,
+}
+
+/// Something that a session is slow with, until the test ends it.
+#[derive(Default)]
+pub struct Held(Mutex<(Option<HeldEnd>, Option<Waker>)>);
+
+impl Held {
+    pub fn end(&self, how: HeldEnd) {
+        let waker = {
+            let mut held = self.0.lock().unwrap();
+            held.0 = Some(how);
+            held.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    async fn wait(&self) -> Result<(), DbError> {
+        let how = std::future::poll_fn(|cx| {
+            let mut held = self.0.lock().unwrap();
+            if let Some(how) = held.0.take() {
+                return Poll::Ready(how);
+            }
+            held.1 = Some(cx.waker().clone());
+            Poll::Pending
+        });
+        match how.await {
+            HeldEnd::Runs => Ok(()),
+            HeldEnd::Fails(e) => Err(e),
+            HeldEnd::Panics => panic!("on purpose"),
+        }
+    }
+}
+
+async fn wait_if_held(held: &Mutex<Option<Arc<Held>>>) -> Result<(), DbError> {
+    let held = held.lock().unwrap().take();
+    match held {
+        Some(held) => held.wait().await,
+        None => Ok(()),
+    }
 }
 
 /// See [`FakeDatabase::echo`].
@@ -479,14 +677,9 @@ fn result_of(echo: &Option<String>, result: &ResultSet, sql: &str) -> Result<Res
     if sql.contains("no_such") {
         return Err(DbError::Other("no such column".into()));
     }
-    let column = |name: &str| ColumnMeta {
-        name: name.into(),
-        type_name: "text".into(),
-        origin: None,
-    };
     Ok(ResultSet {
-        columns: vec![column("server"), column("sql")],
-        rows: vec![vec![Cell::Text(name.clone()), Cell::Text(sql.into())]],
+        columns: vec![column_meta("server", "text"), column_meta("sql", "text")],
+        rows: vec![vec![Cell::Text(name.clone()), Cell::Text(sql.into())]].into(),
         ..ResultSet::default()
     })
 }
@@ -498,23 +691,9 @@ async fn hang_if(hangs: &AtomicBool) {
 }
 
 impl FakeSession {
-    async fn stop_at(&self, what: &str) -> Result<(), DbError> {
-        let wanted = |at: &mut String| at == what;
-        if self.stops_at.lock().unwrap().take_if(wanted).is_none() {
-            return Ok(());
-        }
-        std::future::poll_fn(|cx| {
-            if self.fails.load(Ordering::SeqCst) {
-                return Poll::Ready(());
-            }
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .await;
-        Err(DbError::Unreachable("The server is gone".into()))
-    }
-
     fn log(&self, sql: &str) -> Result<(), DbError> {
+        let panics = self.panics.load(Ordering::SeqCst) && sql != "CLOSE";
+        assert!(!panics, "on purpose");
         if let Some(e) = self.error.lock().unwrap().take() {
             return Err(e);
         }
@@ -543,7 +722,7 @@ impl Session for FakeSession {
         _max_rows: usize,
         first: &FirstRows,
     ) -> Result<Vec<ResultSet>, DbError> {
-        self.stop_at(sql).await?;
+        wait_if_held(&self.held).await?;
         self.log(sql)?;
         for range in sql::split_statements(self.dialect, sql) {
             match sql::transaction_effect(self.dialect, &sql[range]) {
@@ -555,8 +734,10 @@ impl Session for FakeSession {
             }
         }
         let result = result_of(&self.echo, &self.result, sql)?;
-        for n in 1..=result.rows.len() {
-            first.offer(Instant::now(), &result.columns, &result.rows[..n]);
+        let rows: Vec<Vec<Cell>> =
+            with_off_ui(|off| result.rows.iter(off).map(<[Cell]>::to_vec).collect());
+        for n in 1..=rows.len() {
+            first.offer(Instant::now(), &result.columns, &rows[..n]);
         }
         Ok(vec![result])
     }
@@ -567,7 +748,7 @@ impl Session for FakeSession {
         _database: Option<&str>,
         _max_rows: usize,
     ) -> Result<Vec<ResultSet>, DbError> {
-        self.stop_at(&format!("again: {sql}")).await?;
+        wait_if_held(&self.held).await?;
         self.log_again(sql)?;
         Ok(vec![self.result.clone()])
     }
@@ -578,7 +759,7 @@ impl Session for FakeSession {
         _database: Option<&str>,
         sink: &mut dyn RowSink,
     ) -> Result<(), DbError> {
-        self.stop_at(&format!("again: {sql}")).await?;
+        wait_if_held(&self.held).await?;
         self.log_again(sql)?;
         hang_if(&self.reading_hangs).await;
         sink.rows(&self.result)
@@ -592,20 +773,22 @@ impl Session for FakeSession {
     }
 
     async fn commit(&self) -> Result<(), DbError> {
-        self.stop_at("COMMIT").await?;
+        wait_if_held(&self.held).await?;
         self.log("COMMIT")?;
         self.set_in_transaction(false);
         Ok(())
     }
 
     async fn rollback(&self) -> Result<(), DbError> {
+        wait_if_held(&self.held).await?;
         self.log("ROLLBACK")?;
         self.set_in_transaction(false);
         Ok(())
     }
 
     async fn in_transaction(&self) -> Result<bool, DbError> {
-        self.stop_at("in_transaction").await?;
+        wait_if_held(&self.probe_held).await?;
+        assert!(!self.probe_panics.load(Ordering::SeqCst), "on purpose");
         if let Some(e) = self.probe_error.lock().unwrap().take() {
             return Err(e);
         }
@@ -619,6 +802,7 @@ impl Session for FakeSession {
 
     async fn close(&self) -> Result<(), DbError> {
         hang_if(&self.close_hangs).await;
+        assert!(!self.close_panics.load(Ordering::SeqCst), "on purpose");
         self.log("CLOSE")?;
         self.set_in_transaction(false);
         Ok(())

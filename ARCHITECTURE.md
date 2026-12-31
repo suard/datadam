@@ -14,11 +14,15 @@ add a crate, a dependency or a new kind of I/O.
 - `datadam-infra`: `SecretStore` (OS keychain, and on macOS a file of
   encrypted passwords), `ConfigStore` and `SettingsStore` (JSON files),
   `ReleaseSource` and `Installer` (updating Datadam itself), and `ExportFiles`
-  (exports that are written while the query runs).
+  (exports, each in a temporary file until it is whole).
+- `datadam-worker`: the worker. It owns the ports, does the app's I/O and its
+  long jobs on results off the UI thread (`Request` in, `Response` out) and
+  reads what the app starts with.
+  `DriverConnector` is here too. No UI.
 - `datadam-release`: the tool that builds and signs a release, for CI and
   developers. Never part of what users get.
-- `datadam`: the iced app. It owns the UI state and wires the adapters in
-  `main.rs`.
+- `datadam`: the iced app. It owns the UI state, asks the worker for the rest
+  and wires the adapters in `main.rs`.
 
 ## Invariants
 
@@ -29,8 +33,9 @@ first, and an update to this file.
    only on `async-trait`, `serde` (derives) and `thiserror`. No iced, database
    driver, keychain, file system or tokio. Its `Cargo.toml` enforces this:
    such an import does not compile.
-2. **Dependencies point inward.** The adapters and the app depend on the core.
-   The core depends on none of them, and adapters do not depend on each other.
+2. **Dependencies point inward.** The adapters, the worker and the app depend
+   on the core. The core depends on none of them, and adapters do not depend on
+   each other. The app depends on the worker, which depends on the core only.
    The release tool may use `datadam-infra`, so that it writes the signed
    release file with the code that reads it. Nothing depends on the release
    tool.
@@ -43,21 +48,144 @@ first, and an update to this file.
    only turns the outcome into UI state.
 5. **`App::update` is the only place UI state changes.** Message handlers live
    in `crates/datadam/src/app/`, one module per topic. I/O never runs in
-   `update`: it goes to the worker and comes back as a message. The exception
-   is saving the two small local files: `save_config` writes
-   `connections.json` and `save_settings` writes `settings.json` directly.
-   Before the window opens there is no worker yet: `before_start` installs a
-   version that waits.
-6. **Only `main.rs` picks the adapters.** The worker and the app receive them
-   as `Arc<dyn …>` and never name a concrete adapter. `DriverConnector` in the
-   app picks one of them by the connection's `DriverKind`, but only `main.rs`
-   fills it.
+   `update`: it goes to the worker and comes back as a message. The app has no
+   tokio, so it can't wait for a future or start a task itself. Quitting, and
+   restarting for an update, wait until the files that are being saved are on
+   disk, and for exports to a file unless the user chooses "Quit anyway"
+   (`app/leaving.rs`). An export that fails meanwhile gives up the quitting.
+   A sort or a copy is not waited for: the jobs of the worker run on threads that
+   die with the process (`on_own_thread`). Before the window opens `main.rs` calls
+   `before_start`, which installs a version that waits, and `Start::load`, which
+   reads what the app starts with. Both may block. `crates/datadam/clippy.toml`
+   refuses the usual blocking calls in the app; an `#[allow]` or `#[expect]` there says why.
+   Nor may `update` or `view` take longer for more data, SQL or text: see
+   [The UI thread](#the-ui-thread).
+6. **Only `main.rs` picks the adapters.** The worker receives them as
+   `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
+   holds no port. `DriverConnector` in the worker picks a database adapter by the
+   connection's `DriverKind`, but only `main.rs` fills it.
 7. **Errors are typed at the core boundary.** Adapters may use `anyhow`
    inside but return `DbError`, `SecretError`, `ConfigError` or `UpdateError`
    through a port.
 8. **SQL has a dialect.** Every function that writes or reads SQL text takes a
    `Dialect`, which has no default. A place in the app that uses one has a test
    with a PostgreSQL connection that fails when the dialect is wrong.
+
+## The UI thread
+
+`update`, `view` and the layout of a frame run on one thread. As long as one of them is
+busy the window stands still, so each gets **4 ms at most**, also with a million rows.
+The limit is never raised for a case that does not meet it: that one is made faster, or
+it goes in the list of known limits below, with its cause.
+
+### What stops a mistake
+
+| Mistake | Caught by |
+|---|---|
+| calling the database, the keychain or a store from the app | the compiler: the app gets none of them. Only `main.rs` may name the crates that have them: `tests/adapters.rs` |
+| going through all rows, or reading all of the SQL, in `update` or `view` | the compiler: that needs an `&OffUi` |
+| making an `OffUi` in the app | clippy, in `crates/datadam/clippy.toml` |
+| using a file, another program, the network or a thread in the app, or waiting for something: `sleep`, a channel, `block_on`, a file dialog that blocks | clippy, in the same file |
+| putting a large text in an editor at once, with `Content::with_text` | clippy, in the same file |
+| using the fakes and helpers of `datadam_core::testing` in the app | `cargo check --workspace`: with `--all-targets` they are there for the tests, and so for the app too |
+| a loop with `Rows::row` or `Rows::cell` | `no_message_reads_more_of_a_bigger_result`, for the messages that it sends. And an `update` through the `Window` of the tests may read 5,000 cells at most |
+| leaving `Rows::widest` to the app | `rows_come_with_their_widest_values` in the worker |
+| more widgets for more rows, columns, tables or lines | the tests named `…_draws_the_same_for_any_number_of_…` |
+| anything else that got slow | `tests/budget.rs`, which you run by hand |
+
+`no_message_reads_more_of_a_bigger_result` (in `tests/big_data_app.rs`) does the same on 1,000
+and on 100,000 rows, and wants as many cells to be read. A loop that stops before the 1,000th
+row passes. Nothing tells you to add a new message there: do that when it touches rows.
+
+A new view of something that can be long gets a test like the others.
+
+### How it works
+
+- **Rows.** What goes through all of them needs an `&OffUi`, which only the worker makes
+  (`jobs.rs`, and `usecase/export_all.rs` in the core). Do not add a way around it. What each
+  frame needs, such as the widest values, is worked out before the rows get to the app.
+- **Freeing** many rows takes long too. The worker gives data a `Bin`, which frees it on
+  another thread. The app uses `Worker::free`.
+- **SQL that the user runs** goes to the worker first (`Request::Analyse`), which gives back a
+  `Script`: the text, and what the guards need to know. Only a `Script` can be executed, so
+  what runs is the text that was judged. Until it is there nothing is sent or connected.
+- **The mode of a connection** can change in between. The stricter one counts: that of the
+  click or that when it runs (`Decisions`). After settings that need a new session nothing
+  runs (`App::settings_changed`).
+- **Errors of the server** come back explained (`Failure`), as finding the mistake reads all
+  of the SQL. For an error of Datadam itself there is `Failure::plain`, which reads none.
+- **Text in an editor** goes in piece by piece, and only through `ui/fill.rs`. Until all of it
+  is there the editor only scrolls, and its SQL does not run. Who needs the whole text takes
+  it from the state (`EditHistory::text`), not from the editor.
+- **The row editor** (`ui/row_editor.rs`) builds a field once it is in view. What it saves comes
+  from the whole values, not from the SQL that it shows: that has long values cut short.
+- **A view builds only what is in view**: `ui/in_view.rs`, and `ui/column_list.rs` for the
+  Structure tab.
+- **What every frame needs of all columns** is worked out at the end of `update` when it
+  changed (`App::keep_columns`, `App::keep_peek_links`).
+- **The log** has at most 500 lines of at most 2,000 characters. `ui/log.rs` wraps them.
+- **The panes of an SQL tab** go through `pane_click::keep_panes`: iced would lay out all of
+  them twice.
+
+### Answers that come late
+
+Between a question and its answer the user can close the tab, disconnect, or connect with
+another server. `app/late.rs` keeps that right for all that a tab asks of a server:
+
+- **One numbering.** `App::send` gives each such request a number (`App::next_number`), and
+  notes that the tab waits for it. The answer comes back with it, as `Message::Answered`, and
+  is only used when the tab still waits for that number.
+- **A connection is closed at once** for the app (`App::disconnect`): its tabs wait for nothing
+  any more. The worker still has to end it, and there can be a newer one by then. Nothing of
+  the older one is used for that: not its rows, structure or counts, nor how its transaction ended.
+- **A late change is told.** Rows that come late are never shown. A change, a commit or a
+  rollback that ends late is, and only what is certain is called done or rolled back. When
+  nobody knows, `maybe_edited` and `maybe_committed` have the words.
+- **One way to stop.** An export has one `Stop` (`usecase/stop.rs` in the core), for closing its
+  tab, disconnecting and quitting. Either it is stopped and leaves nothing, or it is finished and
+  told as such. The worker then drops the query, and the adapters end it on the server.
+
+### Adding a job
+
+1. Add a `Request` and its `Response` to `datadam-worker`. Give it what it needs as it is
+   now, in an `Arc` or a `Rows`: those are shared, not copied.
+2. Do the work in `jobs.rs` with `run`. It gives an `&OffUi`, on a thread of its own, and
+   an answer when the job panics.
+3. For a request to a server on behalf of a tab, add it to `App::number` in `app/late.rs`.
+   For other jobs put a number or a generation in the request that comes back in the answer. When it is
+   there `update` compares that with what the tab shows by then, and gives an answer that is
+   too late to `Worker::free`.
+4. Say on screen that it is busy when it can take long, and think of what the user can do
+   meanwhile: close the tab, disconnect, ask for something else, quit.
+5. When its messages touch rows, add them to the steps in `tests/big_data_app.rs`. When it can
+   get slow, add it to `tests/budget.rs`.
+
+### Measuring
+
+```sh
+cargo test --release -p datadam --test budget -- --ignored --nocapture
+```
+
+This prints how long each case takes, and fails when one takes longer than 4 ms: the longest
+of five for an `update`, and the median of fifteen for a frame. A frame is the view, its
+layout and what the widgets say, not the drawing of the pixels. Nothing else may be busy on
+the computer, and a debug build says nothing.
+
+### Known limits
+
+These take longer than 4 ms, and are not in `tests/budget.rs`.
+
+- iced lays out a line as a whole. So a line of 1 MB is slow in the SQL editor and in the row
+  editor, and a `WHERE` or `ORDER BY` from about 8 kB on. After such a line of 1 MB each new
+  text on the screen stays a little slower, as the text engine keeps its large buffers.
+- The undo history copies the whole text after each edit. That shows from about 3 MB of SQL on.
+- The suggestions read the whole statement, which shows when that is about 1 MB.
+- The drawing of related rows builds all its blocks, also those out of view.
+- A jump in a grid with long text in every cell takes longer in a larger window. It does not
+  depend on how much data there is.
+- A value of about 10 MB in the row editor is copied on Save.
+- For a log full of Japanese the width of each character is looked up when the window gets
+  another width.
 
 ## Where does my change go?
 
@@ -67,7 +195,9 @@ first, and an update to this file.
 | add a field or type the whole app shares | `datadam-core/src/domain/` |
 | ask the database something new | a method on `Database` in `ports.rs`, implemented in `datadam-mysql` and `datadam-postgres`, faked in `testing.rs` |
 | talk to a new outside system | a new port in `ports.rs`, an adapter in `datadam-infra` (or a new crate), wired in `main.rs` |
-| change what is on screen | `crates/datadam/src/ui/` |
+| do I/O or other blocking work for the app | a `Request` and its `Response` in `datadam-worker` |
+| sort, copy, export or compare rows, or anything else that takes longer with more rows | a job in `jobs.rs` of `datadam-worker` ([how](#adding-a-job)); what is needed in every frame is worked out when the `Rows` are made |
+| change what is on screen | `crates/datadam/src/ui/`; for a list that can be long `ui/in_view.rs` |
 | react to a click or key | the topic module in `crates/datadam/src/app/` |
 | change when Datadam checks, downloads, installs or restarts for an update | `usecase/update.rs` in `datadam-core` |
 | change the strip, the Help menu or the restart | `ui/updates.rs` and `app/updates.rs` in `crates/datadam/src/` |
@@ -77,15 +207,20 @@ first, and an update to this file.
 | change how macOS asks Datadam to quit | `platform.rs` in `crates/datadam/src/`; what then happens is in `app/shell.rs` |
 | change how many rows a query loads, and when more | `usecase/paging.rs` in `datadam-core` |
 | add a setting | a field with a default on `ViewSettings` in `domain/settings.rs` or `UpdateSettings` in `domain/update.rs`; an older `settings.json` lacks it |
-| change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect` |
+| change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect`; `domain/script.rs` keeps the answers per statement |
+| change what is refused or asked before a run | `usecase/run.rs` in `datadam-core`; when that is decided, and what can happen meanwhile, is in `app/query.rs` |
+| change what happens to an answer that comes late | `app/late.rs` in `crates/datadam/src/` ([how](#answers-that-come-late)) |
+| change what the row editor shows or saves | `ui/row_editor.rs`, and `ui/row_field.rs` for one value, in `crates/datadam/src/`; which columns are written is in `usecase/rows.rs` in `datadam-core` |
+| put text in an editor, or change how an edit or undo does | `ui/fill.rs` and `app/edit_history.rs` in `crates/datadam/src/` |
 | change what the SQL editor and the `WHERE` and `ORDER BY` fields suggest | `usecase/complete/` in `datadam-core`; the popup is `app/completion.rs` and `ui/completion.rs` in `crates/datadam/src/` |
 | change the `WHERE` and `ORDER BY` fields of the data viewer | `app/clause.rs` and `ui/clause_input.rs` in `crates/datadam/src/` |
-| add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector`, and an icon of our own in `ui/driver_icon.rs` |
+| add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector` (`datadam-worker`), and an icon of our own in `ui/driver_icon.rs` |
 
 ## Testing
 
 - Use cases and domain: unit tests in `datadam-core`, using the in-memory fakes
   in `testing.rs` (`test-support` feature for other crates).
+- Worker: unit tests in `datadam-worker`, with the same fakes.
 - Adapters: tests in their own crate. Those that need a database server or the real keychain are skipped
   unless their environment variables are set (see the README). The macOS keychain calls are tested on a
   temporary keychain. Those for updating always run, with a local server and temporary folders, and
@@ -94,6 +229,8 @@ first, and an update to this file.
 - A whole update with the real app: `update_end_to_end` in `datadam-release`, skipped unless
   `DATADAM_TEST_UPDATE` is set.
 - UI: `iced_test` simulator tests in `crates/datadam/tests/`.
+- How long the UI thread takes: `tests/budget.rs` there, by hand ([how](#measuring)).
 
-`cargo test --workspace` and `cargo clippy --workspace --all-targets` are
-green before every merge.
+`cargo test --workspace`, `cargo clippy --workspace --all-targets` and
+`cargo check --workspace` are green before every merge. The last one builds the app as
+users get it, without what is only there for the tests.

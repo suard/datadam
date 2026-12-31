@@ -2,34 +2,18 @@
 
 use super::completion::Typed;
 use super::*;
-use datadam_core::error::{DbError, OnlyOnce};
+use datadam_core::error::OnlyOnce;
 
-/// Decides which SQL to run (like DBeaver):
-/// selection > statement under the cursor > everything (for a script).
-pub(super) fn sql_to_run(
-    dialect: Dialect,
-    editor: &text_editor::Content,
-    script: bool,
-) -> Option<String> {
+/// What the user asks to run: all of it (`script`), or what is selected or at the
+/// cursor. The worker picks that out of the text.
+fn pick(editor: &text_editor::Content, script: bool) -> Pick {
     let text = editor.text();
-    let picked = if script {
-        text
-    } else if let Some(selection) = editor.selection().filter(|s| !s.trim().is_empty()) {
-        selection
-    } else {
-        let range = sql::statement_at(dialect, &text, cursor_offset(editor))?;
-        text[range].to_string()
-    };
-    // Run nothing if there are only comments or whitespace.
-    if sql::split_statements(dialect, &picked).is_empty() {
-        return None;
+    Pick {
+        cursor: edit_history::offset_of(editor, editor.cursor().position, text.len()),
+        text,
+        selection: (!script).then(|| editor.selection()).flatten(),
+        whole: script,
     }
-    Some(picked.trim().to_string())
-}
-
-/// Byte offset of the editor cursor in `editor.text()`.
-pub(super) fn cursor_offset(editor: &text_editor::Content) -> usize {
-    edit_history::offset_of(editor, editor.cursor().position)
 }
 
 /// Where a query can run again.
@@ -81,49 +65,96 @@ impl NotAgain {
     }
 }
 
+const TRANSACTION_GONE: &str = "The server closed this tab's session, and with it the open \
+                                transaction. Nothing was run; run it again.";
+
 const SESSION_CLOSED: &str = "The session that these rows came from was closed, so nothing was \
                               loaded. Run the query again.";
 
 impl App {
+    pub(super) fn sql_mut(&mut self, tab: TabId) -> Option<&mut SqlTab> {
+        match &mut self.tab_mut(tab)?.kind {
+            TabKind::Sql(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub(super) fn editor_action(
         &mut self,
         tab: TabId,
         action: text_editor::Action,
     ) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Sql(s),
-            ..
-        }) = self.tab_mut(tab)
-        {
+        if let Some(s) = self.sql_mut(tab) {
+            if s.is_filling() {
+                s.editor.look(action);
+                return Task::none();
+            }
             let typed = Typed::by(&action);
             s.history.perform(&mut s.editor, action);
+            self.keep_filling(FillTarget::Sql(tab));
             self.follow_typing(tab.into(), typed);
         }
         Task::none()
     }
 
-    pub(super) fn undo_edit(&mut self, tab: TabId, redo: bool) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Sql(s),
-            ..
-        }) = self.tab_mut(tab)
+    fn editor_mut(&mut self, target: FillTarget) -> Option<&mut Editor> {
+        match target {
+            FillTarget::Sql(tab) => Some(&mut self.sql_mut(tab)?.editor),
+            FillTarget::Ddl(tab) => Some(&mut self.structure_mut(tab)?.ddl),
+            FillTarget::RowField(i) => self.row_editor.as_mut()?.editor_mut(i),
+        }
+    }
+
+    /// After text was put in an editor: more goes in with the next message. One that
+    /// has to be laid out first asks for it itself: see [`ui::fill::filling`].
+    pub(super) fn keep_filling(&mut self, target: FillTarget) {
+        let Some(editor) = self.editor_mut(target) else {
+            return;
+        };
+        let old = editor.take_old();
+        let next = editor.fill().filter(|fill| !fill.waits());
+        let next = next.map(|fill| fill.id().clone());
+        if let Some(old) = old {
+            self.worker.free(old);
+        }
+        if let Some(id) = next {
+            let go_on = Message::GoOnFilling(target, id);
+            self.tasks.push(Task::done(go_on));
+        }
+    }
+
+    pub(super) fn go_on_filling(&mut self, target: FillTarget, id: &Id) -> Task<Message> {
+        if let FillTarget::RowField(i) = target {
+            // It says itself which field is next.
+            return self.row_editor_message(RowEditorMessage::GoOnFilling(i, id.clone()));
+        }
+        if self
+            .editor_mut(target)
+            .is_some_and(|editor| editor.go_on(id))
         {
+            self.keep_filling(target);
+        }
+        Task::none()
+    }
+
+    pub(super) fn undo_edit(&mut self, tab: TabId, redo: bool) -> Task<Message> {
+        if let Some(s) = self.sql_mut(tab) {
+            if s.is_filling() {
+                return Task::none();
+            }
             if redo {
                 s.history.redo(&mut s.editor);
             } else {
                 s.history.undo(&mut s.editor);
             }
+            self.keep_filling(FillTarget::Sql(tab));
         }
         self.completion = None;
         Task::none()
     }
 
     pub(super) fn set_database(&mut self, tab: TabId, choice: DbChoice) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Sql(s),
-            ..
-        }) = self.tab_mut(tab)
-        {
+        if let Some(s) = self.sql_mut(tab) {
             s.database = choice.0;
         }
         self.completion = None;
@@ -144,49 +175,170 @@ impl App {
     }
 
     pub(super) fn resize_split(&mut self, tab: TabId, e: pane_grid::ResizeEvent) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Sql(s),
-            ..
-        }) = self.tab_mut(tab)
-        {
+        if let Some(s) = self.sql_mut(tab) {
             s.split.resize(e.split, e.ratio);
         }
         Task::none()
     }
 
+    /// Has the worker read what the user asked to run, before anything is sent or
+    /// connected. [`Self::go_on_with_run`] does the rest.
     pub(super) fn run_sql(&mut self, tab: TabId, script: bool) -> Task<Message> {
         self.completion = None;
-        let Some(conn) = self.tab(tab).map(|t| t.conn) else {
+        let Some(t) = self.tab(tab) else {
             return Task::none();
         };
-        let dialect = self.dialect(conn);
-        let Some(t) = self.tab_mut(tab) else {
+        let (mode, dialect) = (self.mode(t.conn), self.dialect(t.conn));
+        let TabKind::Sql(s) = &t.kind else {
             return Task::none();
         };
-        let TabKind::Sql(s) = &mut t.kind else {
-            return Task::none();
-        };
-        if s.query.running {
+        if s.query.running || s.is_analysing() || s.is_filling() || self.refuses_run() {
             return Task::none();
         }
-        let Some(sql) = sql_to_run(dialect, &s.editor, script) else {
+        let (number, since) = (self.next_number(), self.motion.now);
+        let Some(s) = self.sql_mut(tab) else {
             return Task::none();
         };
-        let database = s.database.clone();
-        match decide_run(dialect, self.mode(conn), &sql) {
+        let pick = pick(&s.editor, script);
+        s.analysing = Some(Analysing {
+            number,
+            mode,
+            database: s.database.clone(),
+            ending: s.ending.is_some(),
+            since,
+            found: None,
+        });
+        self.send(Request::Analyse {
+            tab,
+            number,
+            pick,
+            dialect,
+        });
+        Task::none()
+    }
+
+    /// Whether it is too late to run anything. Says so.
+    fn refuses_run(&mut self) -> bool {
+        let closing = self.is_leaving();
+        if closing {
+            self.log(format!("Nothing was run: {ABOUT_TO_CLOSE}"));
+            self.toast(ToastKind::Error, "Nothing was run", ABOUT_TO_CLOSE);
+        }
+        closing
+    }
+
+    /// The answer to what [`Self::run_sql`] asked.
+    pub(super) fn analysed(&mut self, tab: TabId, number: u64, found: Result<Analysis, String>) {
+        let Some(s) = self.sql_mut(tab) else {
+            return;
+        };
+        let Some(asked) = s.analysing.as_mut().filter(|a| a.number == number) else {
+            return;
+        };
+        match found {
+            Ok(Some(found)) => {
+                asked.found = Some(found);
+                self.go_on_with_run(tab);
+            }
+            Ok(None) => s.analysing = None,
+            Err(e) => {
+                s.analysing = None;
+                self.log(format!("Nothing was run: {e}"));
+                self.toast(ToastKind::Error, "Nothing was run", e);
+            }
+        }
+    }
+
+    /// Forgets what is still being read, or waits, in the tabs on `conn`, or in
+    /// all of them. For when the user knows: it is only in the log.
+    pub(super) fn forget_runs(&mut self, conn: Option<ConnId>, why: &str) {
+        for tab in self.take_runs(conn) {
+            self.log_in(tab, &format!("Nothing was run: {why}"));
+        }
+    }
+
+    /// The same, but the tabs get `why` as the error of the run. Says whether
+    /// there were any.
+    pub(super) fn fail_runs(&mut self, conn: ConnId, why: &str) -> bool {
+        let sql = Script::empty(self.dialect(conn));
+        let tabs = self.take_runs(Some(conn));
+        for &tab in &tabs {
+            if let Some(query) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
+                query.start();
+                query.running = false;
+                query.error = Some(Failure::plain(sql.clone(), why.into()));
+            }
+            self.log_in(tab, why);
+        }
+        !tabs.is_empty()
+    }
+
+    /// Nothing runs any more of what the worker still reads. Gives the tabs that
+    /// asked for it.
+    fn take_runs(&mut self, conn: Option<ConnId>) -> Vec<TabId> {
+        let tabs = self.tabs.iter_mut();
+        let tabs = tabs.filter(|t| conn.is_none_or(|conn| conn == t.conn));
+        tabs.filter_map(|t| match &mut t.kind {
+            TabKind::Sql(s) => s.analysing.take().map(|_| t.id),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// Refuses what was read, asks about it or runs it. The stricter mode counts:
+    /// the one of the click or the one of now. Only one question is asked at a
+    /// time: a click that was meant for another must not land on this one.
+    fn go_on_with_run(&mut self, tab: TabId) {
+        let Some(t) = self.tab(tab) else {
+            return;
+        };
+        let TabKind::Sql(s) = &t.kind else {
+            return;
+        };
+        let Some(asked) = &s.analysing else {
+            return;
+        };
+        let Some((_, decisions)) = &asked.found else {
+            return;
+        };
+        let conn = t.conn;
+        let mode = asked.mode.stricter(self.mode(conn));
+        // To run now would ask for the password again, and forget what is typed.
+        let password = self
+            .password_prompt
+            .as_ref()
+            .is_some_and(|p| p.conn == conn);
+        // Agreeing to lose transactions must not lose one that starts now.
+        let discards = self.confirm_discard.is_some();
+        if password || discards || (decisions.asks_in(mode) && self.modal_open()) {
+            return;
+        }
+        let Some(s) = self.sql_mut(tab) else {
+            return;
+        };
+        let Some(Analysing {
+            database,
+            ending,
+            found: Some((sql, decisions)),
+            ..
+        }) = s.analysing.take()
+        else {
+            return;
+        };
+        match decisions.into_mode(mode) {
             RunDecision::Refuse { statement } => {
                 // Refuse the whole run: nothing is sent to the server.
-                if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) {
-                    s.query.start();
-                }
+                s.query.start();
                 let e = format!(
                     "Connection is read only; nothing was run. This statement may change data: {}",
                     one_line(&statement, 120)
                 );
+                // It is about no place in the SQL, so nothing has to read that.
+                let failure = Failure::plain(sql.clone(), e.into());
                 self.handle_response(Response::QueryDone {
                     tab,
                     sql,
-                    result: Err(DbError::Other(e)),
+                    result: Err(Box::new(failure)),
                     lost_session: false,
                     in_transaction: None,
                     session_database: None,
@@ -202,11 +354,32 @@ impl App {
                     unbounded,
                     asked: self.motion.now,
                 });
+                // They would be above the question.
+                self.menu = None;
+                self.fk_peek = None;
+                self.completion = None;
                 self.animate(300);
             }
+            RunDecision::Run if ending => {}
             RunDecision::Run => self.start_run(tab, conn, database, sql),
         }
-        Task::none()
+    }
+
+    /// Goes on with what waits for another question to be answered.
+    pub(super) fn ask_about_runs(&mut self) {
+        if self.modal_open() {
+            return;
+        }
+        let waiting = self.tabs.iter().filter_map(|t| match &t.kind {
+            TabKind::Sql(s) => {
+                let asked = s.analysing.as_ref().filter(|a| a.found.is_some())?;
+                Some((asked.number, t.id))
+            }
+            _ => None,
+        });
+        if let Some((_, tab)) = waiting.min() {
+            self.go_on_with_run(tab);
+        }
     }
 
     pub(super) fn start_run(
@@ -214,21 +387,27 @@ impl App {
         tab: TabId,
         conn: ConnId,
         database: Option<String>,
-        sql: String,
+        sql: Arc<Script>,
     ) {
-        let (dialect, mode) = (self.dialect(conn), self.mode(conn));
+        if self.refuses_run() {
+            return;
+        }
+        let mode = self.mode(conn);
         let server = self.server(conn);
-        let not_on_new = match database {
+        let elsewhere = match database {
             Some(_) => None,
             None => self.elsewhere_on_new_session(tab),
         };
         let settings = self.settings_number(conn);
-        let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+        let Some(s) = self.sql_mut(tab) else {
             return;
         };
         if s.query.running || s.ending.is_some() {
             return;
         }
+        // On another session it would not be part of the transaction, and nobody
+        // could roll it back.
+        let not_on_new = elsewhere.or_else(|| s.tx.open.then(|| TRANSACTION_GONE.into()));
         s.query.start();
         s.query.asked_with = settings;
         let first = Arc::new(FirstRows::default());
@@ -236,7 +415,7 @@ impl App {
         let ran = Ran::new(server, &sql, database.clone());
         let max_rows = ran.rows;
         s.query.ran = Some(ran);
-        let begin = s.tx.begins_before(dialect, s.commit_mode, mode, &sql);
+        let begin = s.tx.begins_before(s.commit_mode, mode, &sql);
         s.began = begin;
         // It may end the transaction the user agreed to lose and open another.
         self.updates.agreed.retain(|agreed| *agreed != tab);
@@ -250,6 +429,7 @@ impl App {
             again: false,
             not_on_new,
             first,
+            after: None,
         };
         self.dispatch(conn, req);
     }
@@ -292,9 +472,11 @@ impl App {
         let Ok(Again { conn, not_on_new }) = self.can_ask_again(tab) else {
             return;
         };
+        let mut after = None;
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
             q.start_beside(Doing::More);
             q.ran = Some(ran.clone());
+            after = q.selected_result().map(|rs| rs.rows.clone());
         }
         self.send(Request::Execute {
             conn,
@@ -306,15 +488,16 @@ impl App {
             again: true,
             not_on_new,
             first: Arc::default(),
+            after,
         });
     }
 
-    /// When this error says that the query never runs again, the next copy or
+    /// When there is a reason that the query never runs again, the next copy or
     /// export takes the loaded rows, and says why.
-    pub(super) fn remember_refusal(&mut self, tab: TabId, error: &DbError) {
+    pub(super) fn remember_refusal(&mut self, tab: TabId, why: Option<OnlyOnce>) {
         let query = self.tab_mut(tab).and_then(|t| t.kind.query_mut());
-        if let (DbError::OnlyOnce(why), Some(ran)) = (error, query.and_then(|q| q.ran.as_mut())) {
-            ran.refuse(why.clone());
+        if let (Some(why), Some(ran)) = (why, query.and_then(|q| q.ran.as_mut())) {
+            ran.refuse(why);
         }
     }
 
@@ -328,7 +511,7 @@ impl App {
         };
         let query = t.kind.query().ok_or(NotAgain::NothingRan)?;
         let ran = query.ran.as_ref().ok_or(NotAgain::NothingRan)?;
-        if query.running || sql_tab.is_some_and(|s| s.ending.is_some()) {
+        if query.running || sql_tab.is_some_and(|s| s.is_analysing() || s.ending.is_some()) {
             return Err(NotAgain::Busy);
         }
         match ran.refused() {
@@ -389,32 +572,33 @@ impl App {
     }
 
     /// The answer to [`Self::load_more_rows`].
-    pub(super) fn more_rows(&mut self, tab: TabId, result: Result<Vec<ResultSet>, DbError>) {
+    pub(super) fn more_rows(&mut self, tab: TabId, result: Result<Results, Box<Failure>>) {
         let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) else {
             return;
         };
         q.running = false;
         q.doing = Doing::Run;
-        let same = match result {
-            Ok(sets) => {
-                let starts_same = goes_on(&q.results, &sets);
-                let selection = q.selection.filter(|_| starts_same);
-                q.set_results(sets);
+        let goes_on = match result {
+            Ok(results) => {
+                let goes_on = results.goes_on;
+                let selection = q.selection.filter(|_| goes_on);
+                q.set_results(results);
                 q.selection = selection;
-                starts_same
+                goes_on
             }
-            Err(e) => {
+            Err(failure) => {
+                let e = failure.said;
                 // What is there stays, and it is not asked again and again.
                 if let Some(ran) = &mut q.ran {
                     ran.stop_growing();
                 }
-                self.remember_refusal(tab, &e);
+                self.remember_refusal(tab, failure.only_once);
                 self.log(format!("Could not load more rows: {e}"));
                 self.toast(ToastKind::Error, "Could not load more rows", e.to_string());
                 return;
             }
         };
-        if !same {
+        if !goes_on {
             self.toast(
                 ToastKind::Info,
                 "The rows changed place",
@@ -454,7 +638,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datadam_core::domain::Cell;
+    use datadam_core::error::DbError;
+    use datadam_core::testing::{failure_of, script, table_script};
     use datadam_core::usecase::paging::FIRST_ROWS;
+
+    fn cells(rows: usize) -> Vec<Vec<Cell>> {
+        (0..rows).map(|n| vec![Cell::Text(n.to_string())]).collect()
+    }
 
     fn set(rows: usize) -> ResultSet {
         let column = |name: &str| ColumnMeta {
@@ -464,14 +655,20 @@ mod tests {
         };
         ResultSet {
             columns: vec![column("id")],
-            rows: (0..rows).map(|n| vec![Cell::Text(n.to_string())]).collect(),
+            rows: cells(rows).into(),
             ..ResultSet::default()
         }
     }
 
+    fn app() -> App {
+        let ports = datadam_core::testing::ports();
+        let start = Start::load(&ports);
+        App::new(Worker::new(ports), start)
+    }
+
     /// An app with the first rows of `sql` in its tab.
     fn first_rows_of(driver: DriverKind, database: Option<&str>, sql: &str) -> (App, TabId) {
-        let mut app = App::new(datadam_core::testing::ports());
+        let mut app = app();
         let cfg = ConnectionConfig::new(driver);
         let conn = cfg.id;
         app.config.upsert(cfg);
@@ -483,9 +680,58 @@ mod tests {
             sql: String::new(),
         }));
         let tab = app.active_tab.unwrap();
-        app.start_run(tab, conn, database, sql.into());
+        app.start_run(tab, conn, database, script(driver.dialect(), sql));
         let _ = app.update(done(tab, Ok(vec![first_of_more()])));
         (app, tab)
+    }
+
+    /// Whatever the tab began since: the transaction went with the session.
+    #[test]
+    fn that_the_session_was_lost_is_heard_of_also_when_the_run_was_overtaken() {
+        let (mut app, tab) = first_rows_of(DriverKind::MariaDb, None, "SELECT 1");
+        let conn = app.tab(tab).unwrap().conn;
+        for (sessions_ended, open) in [(false, false), (true, true)] {
+            let run = || Request::Execute {
+                conn,
+                tab,
+                sql: script(Dialect::MySql, "SELECT 1"),
+                database: None,
+                max_rows: FIRST_ROWS,
+                begin: false,
+                again: false,
+                not_on_new: None,
+                first: Arc::default(),
+                after: None,
+            };
+            let sent = app.number(&run()).unwrap();
+            if sessions_ended {
+                app.end_transactions_of(conn);
+            }
+            let t = app.tab_mut(tab).unwrap();
+            let TabKind::Sql(s) = &mut t.kind else {
+                panic!("no SQL tab");
+            };
+            s.tx.open = true;
+            app.number(&run());
+            let _ = app.update(Message::Answered {
+                sent: Box::new(sent),
+                response: Response::QueryDone {
+                    tab,
+                    sql: script(Dialect::MySql, "SELECT 1"),
+                    result: Err(failure_of(
+                        &script(Dialect::MySql, "SELECT 1"),
+                        DbError::Unreachable("broken pipe".into()),
+                    )),
+                    lost_session: true,
+                    in_transaction: Some(false),
+                    session_database: Some(SessionDatabase::FromSettings),
+                },
+            });
+            let TabKind::Sql(s) = &app.tab(tab).unwrap().kind else {
+                panic!("no SQL tab");
+            };
+            assert_eq!(s.tx.open, open);
+        }
     }
 
     fn connected(app: &mut App, conn: ConnId, flavor: DriverKind) {
@@ -528,7 +774,7 @@ mod tests {
     /// that has other functions.
     #[test]
     fn the_server_that_answers_decides_what_is_known() {
-        let mut app = App::new(datadam_core::testing::ports());
+        let mut app = app();
         let cfg = ConnectionConfig::new(DriverKind::MySql);
         let conn = cfg.id;
         app.config.upsert(cfg);
@@ -538,7 +784,8 @@ mod tests {
             sql: String::new(),
         }));
         let tab = app.active_tab.unwrap();
-        app.start_run(tab, conn, None, "SELECT any_value(a) FROM t".into());
+        let sql = script(Dialect::MySql, "SELECT any_value(a) FROM t");
+        app.start_run(tab, conn, None, sql);
         connected(&mut app, conn, DriverKind::MariaDb);
         let _ = app.update(done(tab, Ok(vec![first_of_more()])));
         assert_eq!(app.can_ask_again(tab), Err(NotAgain::OnlyOnce));
@@ -603,7 +850,7 @@ mod tests {
 
     /// An app with a run going on in its tab.
     fn running() -> (App, TabId, Arc<FirstRows>) {
-        let mut app = App::new(datadam_core::testing::ports());
+        let mut app = app();
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
         let conn = cfg.id;
         app.config.upsert(cfg);
@@ -618,7 +865,7 @@ mod tests {
             sql: "SELECT 1".into(),
         }));
         let tab = app.active_tab.unwrap();
-        app.start_run(tab, conn, None, "SELECT 1".into());
+        app.start_run(tab, conn, None, script(Dialect::MySql, "SELECT 1"));
         let first = query(&app).first.clone().expect("a run");
         (app, tab, first)
     }
@@ -630,8 +877,10 @@ mod tests {
     fn done(tab: TabId, result: Result<Vec<ResultSet>, DbError>) -> Message {
         Message::Worker(Response::QueryDone {
             tab,
-            sql: "SELECT 1".into(),
-            result,
+            sql: script(Dialect::MySql, "SELECT 1"),
+            result: result
+                .map(Into::into)
+                .map_err(|e| failure_of(&script(Dialect::MySql, "SELECT 1"), e)),
             lost_session: false,
             in_transaction: None,
             session_database: None,
@@ -639,8 +888,7 @@ mod tests {
     }
 
     fn offer(first: &FirstRows, rows: usize) {
-        let set = set(rows);
-        first.offer(Instant::now(), &set.columns, &set.rows);
+        first.offer(Instant::now(), &set(0).columns, &cells(rows));
     }
 
     #[test]
@@ -734,9 +982,21 @@ mod tests {
     fn rows_that_changed_place_are_said_to() {
         let (mut app, tab) = first_page();
         scroll_to_row(&mut app, 900);
-        let mut other = set(2500);
-        other.rows.reverse();
-        let _ = app.update(done(tab, Ok(vec![other])));
+        let mut other = cells(2500);
+        other.reverse();
+        let other = ResultSet {
+            rows: other.into(),
+            ..set(0)
+        };
+        let mut answer = done(tab, Ok(vec![other]));
+        if let Message::Worker(Response::QueryDone {
+            result: Ok(results),
+            ..
+        }) = &mut answer
+        {
+            results.goes_on = false;
+        }
+        let _ = app.update(answer);
         assert_eq!(app.toasts.last().unwrap().title, "The rows changed place");
     }
 
@@ -762,11 +1022,13 @@ mod tests {
         assert!(q.running && q.shows_rows() && matches!(q.doing, Doing::Export(_)));
         let _ = app.update(Message::Worker(Response::Exported {
             tab,
-            sql: "SELECT 1".into(),
+            sql: script(Dialect::MySql, "SELECT 1"),
+            copy: Some(1),
             result: Ok(Exported {
                 rows: 5000,
                 path: None,
                 text: "id".into(),
+                chars: 2,
             }),
             lost_session: false,
             in_transaction: None,
@@ -802,10 +1064,11 @@ mod tests {
     }
 
     fn table_rows(tab: TabId, sql: &str, rows: usize) -> Message {
+        let limit = sql.rsplit(' ').next().unwrap().parse().unwrap();
         Message::Worker(Response::QueryDone {
             tab,
-            sql: sql.into(),
-            result: Ok(vec![set(rows)]),
+            sql: table_script(Dialect::MySql, sql, limit),
+            result: Ok(vec![set(rows)].into()),
             lost_session: false,
             in_transaction: None,
             session_database: None,
@@ -832,7 +1095,7 @@ mod tests {
             let dialog = app.export_dialog.as_ref().unwrap();
             assert!(dialog.whole && dialog.part().is_none());
             assert_eq!(dialog.all_label, label);
-            assert_eq!(query(&app).unread().unwrap().sql, sql);
+            assert_eq!(query(&app).unread().unwrap().sql.text(), sql);
             assert!(!query(&app).grows(), "scrolling keeps to the limit");
             let _ = app.update(Message::Export(ExportMessage::Copy));
             assert!(matches!(query(&app).doing, Doing::Export(_)));
@@ -862,7 +1125,8 @@ mod tests {
         assert!(matches!(query(&app).doing, Doing::Export(_)));
         let _ = app.update(Message::Worker(Response::Exported {
             tab,
-            sql: String::new(),
+            sql: Script::empty(Dialect::MySql),
+            copy: Some(1),
             result: Err(DbError::Other("the disk is full".into())),
             lost_session: false,
             in_transaction: None,
@@ -941,7 +1205,8 @@ mod tests {
         assert!(matches!(query(&app).doing, Doing::Export(_)));
         let _ = app.update(Message::Worker(Response::Exported {
             tab,
-            sql: sql.into(),
+            sql: script(Dialect::MySql, sql),
+            copy: Some(app.copies),
             result: Err(DbError::OnlyOnce(OnlyOnce::ChangesSomething)),
             lost_session: false,
             in_transaction: None,
@@ -970,6 +1235,7 @@ mod tests {
                     dialect: Dialect::MySql,
                 },
                 path: Some("t.csv".into()),
+                line_break: true,
                 written: Arc::default(),
                 stop: Arc::default(),
             };
@@ -979,7 +1245,8 @@ mod tests {
         assert!(matches!(query(app).doing, Doing::Export(_)));
         let _ = app.update(Message::Worker(Response::Exported {
             tab,
-            sql: "SELECT id FROM groot".into(),
+            sql: script(Dialect::MySql, "SELECT id FROM groot"),
+            copy: copy.then_some(app.copies),
             result: Err(error),
             lost_session: false,
             in_transaction: None,
@@ -1060,6 +1327,7 @@ mod tests {
             format: export::Format::Csv,
             options,
             path: Some("t.csv".into()),
+            line_break: true,
             written: Arc::default(),
             stop: Arc::default(),
         };
@@ -1073,7 +1341,7 @@ mod tests {
             "There are more rows, but the query changes something, so it can't run again to \
              get them."
         );
-        job.sql = "SELECT 2".into();
+        job.sql = script(Dialect::MySql, "SELECT 2");
         let _ = app.update(to(&job));
         let body = &app.toasts.last().unwrap().body;
         assert_eq!(body, "The tab shows another result now.");

@@ -3,27 +3,20 @@
 
 use datadam::app::{Action, App, CountState, Load, Message, TabKind};
 use datadam::worker::Response;
-use datadam_core::domain::{ConnectionConfig, DriverKind};
-use datadam_core::domain::{ServerInfo, TableKind, TableProps};
+use datadam_core::domain::DriverKind;
+use datadam_core::domain::{TableKind, TableProps};
+
+mod window;
+use window::{app_with, connected};
 
 fn app() -> App {
-    App::new(datadam_core::testing::ports())
+    app_with(datadam_core::testing::ports())
 }
 
 /// A connected app with the Structure tab of `shop.orders` open.
 fn structure_tab() -> (App, u64) {
     let mut app = app();
-    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
-    c.password = "secret".into();
-    let id = c.id;
-    app.config.upsert(c);
-    let _ = app.update(Message::Worker(Response::Connected(
-        id,
-        Ok(ServerInfo {
-            version: "11.4.5-MariaDB".into(),
-            flavor: DriverKind::MariaDb,
-        }),
-    )));
+    let id = connected(&mut app, DriverKind::MariaDb);
     let _ = app.update(Message::Do(Action::OpenStructure {
         conn: id,
         database: "shop".into(),

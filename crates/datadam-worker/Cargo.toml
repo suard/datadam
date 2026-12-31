@@ -1,0 +1,15 @@
+[package]
+name = "datadam-worker"
+description = "Datadam's worker: owns the ports and does all I/O for the app, off the UI thread. No UI"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+datadam-core.workspace = true
+async-trait.workspace = true
+futures-util = { workspace = true, features = ["std"] }
+tokio.workspace = true
+
+[dev-dependencies]
+datadam-core = { workspace = true, features = ["test-support"] }
+datadam-infra.workspace = true

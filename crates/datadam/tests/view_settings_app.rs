@@ -11,15 +11,15 @@ use datadam::ui::text_width::measure;
 use datadam_core::domain::{FoundSettings, Settings, SettingsProblem};
 use datadam_core::error::ConfigError;
 use datadam_core::ports::{Ports, SettingsStore};
-use window::Window;
+use window::{Window, app_with, settle};
 
 /// Starts the app, lets it handle `messages`, and starts it again.
-fn restarted_after<const N: usize>(ports: &Ports, messages: [Message; N]) -> App {
-    let mut app = App::new(ports.clone());
+async fn restarted_after<const N: usize>(ports: &Ports, messages: [Message; N]) -> App {
+    let mut app = app_with(ports.clone());
     for message in messages {
-        let _ = app.update(message);
+        settle(&mut app, message).await;
     }
-    App::new(ports.clone())
+    app_with(ports.clone())
 }
 
 fn ports() -> Ports {
@@ -28,44 +28,52 @@ fn ports() -> Ports {
 
 #[test]
 fn the_first_start_follows_the_system_with_animations() {
-    let app = App::new(ports());
+    let app = app_with(ports());
     assert_eq!(app.theme, ThemeChoice::System);
     assert!(app.motion.enabled);
     assert!(!app.mono_grid);
 }
 
-#[test]
-fn the_theme_is_remembered() {
+#[tokio::test]
+async fn the_theme_is_remembered() {
     let ports = ports();
     for theme in [ThemeChoice::Dark, ThemeChoice::Light, ThemeChoice::System] {
-        let app = restarted_after(&ports, [Message::SetTheme(theme)]);
+        let app = restarted_after(&ports, [Message::SetTheme(theme)]).await;
         assert_eq!(app.theme, theme);
     }
 }
 
-#[test]
-fn the_font_of_the_rows_is_remembered() {
+#[tokio::test]
+async fn the_font_of_the_rows_is_remembered() {
     let ports = ports();
-    assert!(restarted_after(&ports, [Message::ToggleMonoGrid]).mono_grid);
-    assert!(!restarted_after(&ports, [Message::ToggleMonoGrid]).mono_grid);
+    assert!(
+        restarted_after(&ports, [Message::ToggleMonoGrid])
+            .await
+            .mono_grid
+    );
+    assert!(
+        !restarted_after(&ports, [Message::ToggleMonoGrid])
+            .await
+            .mono_grid
+    );
 }
 
-#[test]
-fn animations_stay_off_and_on() {
+#[tokio::test]
+async fn animations_stay_off_and_on() {
     let ports = ports();
-    let app = restarted_after(&ports, [Message::ToggleAnimations]);
+    let app = restarted_after(&ports, [Message::ToggleAnimations]).await;
     assert!(!app.motion.enabled);
-    let app = restarted_after(&ports, [Message::ToggleAnimations]);
+    let app = restarted_after(&ports, [Message::ToggleAnimations]).await;
     assert!(app.motion.enabled);
 }
 
 /// Both are in one file.
-#[test]
-fn choices_about_the_view_and_about_updating_keep_each_other() {
+#[tokio::test]
+async fn choices_about_the_view_and_about_updating_keep_each_other() {
     let auto = || Message::Update(UpdateMessage::SetAuto(true));
     let dark = || Message::SetTheme(ThemeChoice::Dark);
     for messages in [[auto(), dark()], [dark(), auto()]] {
-        let app = restarted_after(&ports(), messages);
+        let app = restarted_after(&ports(), messages).await;
         assert_eq!(app.theme, ThemeChoice::Dark);
         assert!(app.updates.updater.settings().auto_update);
     }
@@ -100,14 +108,14 @@ impl SettingsStore for Wrong {
 }
 
 fn started_with(problem: SettingsProblem, kept: Option<&'static str>) -> App {
-    App::new(Ports {
+    app_with(Ports {
         settings: Arc::new(Wrong(problem, kept)),
         ..ports()
     })
 }
 
-#[test]
-fn settings_that_could_not_be_read_are_said_to_be_kept() {
+#[tokio::test]
+async fn settings_that_could_not_be_read_are_said_to_be_kept() {
     let problem = SettingsProblem::Unreadable("settings.json: cut off".into());
     let mut app = started_with(problem, Some("/config/old.json"));
     assert_eq!(app.toasts.len(), 1);
@@ -117,7 +125,7 @@ fn settings_that_could_not_be_read_are_said_to_be_kept() {
     let logged = |app: &App, text: &str| app.log.iter().any(|line| line.contains(text));
     assert!(logged(&app, "settings.json: cut off"));
 
-    let _ = app.update(Message::SetTheme(ThemeChoice::Dark));
+    settle(&mut app, Message::SetTheme(ThemeChoice::Dark)).await;
     assert_eq!(app.toasts.len(), 1, "it is said once");
     assert!(logged(&app, "kept as /config/old.json"));
 }
@@ -142,16 +150,16 @@ fn a_value_that_means_nothing_is_named() {
     let app = started_with(problem, None);
     assert_eq!(app.toasts.len(), 1);
     assert!(app.toasts[0].body.contains("mono_grid"));
-    assert!(App::new(ports()).toasts.is_empty(), "nothing is wrong here");
+    assert!(app_with(ports()).toasts.is_empty(), "nothing is wrong here");
 }
 
-#[test]
-fn a_choice_that_cannot_be_saved_still_works_and_is_logged() {
-    let mut app = App::new(Ports {
+#[tokio::test]
+async fn a_choice_that_cannot_be_saved_still_works_and_is_logged() {
+    let mut app = app_with(Ports {
         settings: Arc::new(ReadOnly),
         ..ports()
     });
-    let _ = app.update(Message::SetTheme(ThemeChoice::Dark));
+    settle(&mut app, Message::SetTheme(ThemeChoice::Dark)).await;
     assert_eq!(app.theme, ThemeChoice::Dark);
     assert!(app.log.iter().any(|line| line.contains("disk full")));
 }

@@ -25,7 +25,7 @@ impl App {
             }
             Action::Connect(id) => {
                 self.expanded.insert(Node::Conn(id));
-                self.start_connect(id);
+                self.connect(id);
             }
             Action::Disconnect(id) => {
                 if !self.ask_before_discard(PendingDiscard::Disconnect(id)) {
@@ -34,7 +34,7 @@ impl App {
             }
             Action::RefreshDatabases(id) => {
                 let state = self.conns.entry(id).or_default();
-                state.databases = Load::Loading;
+                state.set_databases(Load::Loading);
                 state.tables.clear();
                 state.forget_keys();
                 self.dispatch(id, Request::ListDatabases(id));
@@ -68,16 +68,17 @@ impl App {
                     a: Box::new(Configuration::Pane(SqlPane::Editor)),
                     b: Box::new(Configuration::Pane(SqlPane::Results)),
                 });
-                let editor = text_editor::Content::with_text(&sql);
+                let editor = Editor::new(&sql);
                 self.open_tab(
                     conn,
                     "SQL".into(),
                     TabKind::Sql(SqlTab {
-                        history: edit_history::EditHistory::new(&editor),
+                        history: edit_history::EditHistory::new(sql),
                         editor,
                         database,
                         split,
                         query: QueryState::default(),
+                        analysing: None,
                         commit_mode: CommitMode::default(),
                         tx: Transaction::default(),
                         began: false,
@@ -115,10 +116,12 @@ impl App {
                         database: database.clone(),
                         table: table.clone(),
                         structure: Load::Loading,
+                        columns: ColumnList::default(),
+                        scrolled: 0.0,
                         props: Load::Loading,
                         count: CountState::Idle,
                         view: StructureView::Columns,
-                        ddl: text_editor::Content::new(),
+                        ddl: Editor::default(),
                         loaded: None,
                     }),
                 );
@@ -187,9 +190,17 @@ impl App {
         self.disconnect(id);
         self.change_password(id, None);
         self.config.remove(id);
+        if self.config.connections.is_empty() {
+            // The list goes, and a new one starts at the top.
+            self.navigator_scroll = NavigatorScroll::default();
+        }
+        self.fail_waiting(id, "The connection was deleted.");
         self.conns.remove(&id);
         self.lost_passwords.remove(&id);
-        self.tabs.retain(|t| t.conn != id);
+        // To free a large text takes long.
+        for tab in self.tabs.extract_if(.., |t| t.conn == id) {
+            self.worker.free(tab);
+        }
         if self.active_tab.is_some_and(|a| self.tab(a).is_none()) {
             self.active_tab = self.tabs.last().map(|t| t.id);
         }
@@ -201,13 +212,16 @@ impl App {
     /// Closes a tab, and its session (rolling back what is open).
     pub(super) fn close_tab(&mut self, id: TabId) {
         self.stop_exports(|tab, _| tab == id);
+        self.whole_exports.remove(&id);
         // A data tab has a session while it exports.
         if self.tab(id).is_some_and(|t| t.kind.query().is_some()) {
             self.send(Request::CloseSession(id));
         }
         self.fk_peek = None;
+        self.close_row_dialogs(id);
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
-            self.tabs.remove(pos);
+            // To free a large text takes long.
+            self.worker.free(self.tabs.remove(pos));
             if self.active_tab == Some(id) {
                 self.active_tab = self
                     .tabs

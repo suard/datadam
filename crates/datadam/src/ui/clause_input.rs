@@ -6,7 +6,7 @@ use iced::advanced::{Clipboard, Layout, Shell, Widget};
 use iced::advanced::{layout, mouse, renderer};
 use iced::keyboard::{Key, key};
 use iced::widget::text::{LineHeight, Wrapping};
-use iced::widget::text_editor::{self, Binding, Content, KeyPress};
+use iced::widget::text_editor::{self, Binding, KeyPress};
 use iced::widget::{Id, text, text_input};
 use iced::{Color, Element, Event, Length, Pixels, Point, Rectangle, Size, Vector, window};
 
@@ -15,6 +15,7 @@ use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::style;
 use crate::ui::tabs::{completion_key, undo_key, with_suggestions};
 use crate::ui::text_width::text_width;
+use crate::ui::widgets::enter_once;
 use crate::worker::TabId;
 use datadam_core::domain::Dialect;
 use datadam_core::domain::sql::TokenKind;
@@ -53,8 +54,9 @@ pub fn clause_input<'a>(
         clause: Some(clause),
     };
     let list = app.completion.as_ref().filter(|c| c.at == at);
-    let content = data.clause(clause).content();
-    let empty = content.is_empty();
+    let clause_text = data.clause(clause);
+    let content = clause_text.content();
+    let empty = clause_text.text().is_empty();
     let edit = move |edit| Message::Clause { tab, clause, edit };
     let keyword_text = text(keyword)
         .font(style::MONO)
@@ -78,19 +80,25 @@ pub fn clause_input<'a>(
         .padding(0)
         .height(Length::Fill)
         .wrapping(Wrapping::None)
-        .highlight_with::<SqlHighlighter>(dialect, highlight::format)
+        .highlight_with::<SqlHighlighter>(
+            highlight::Settings {
+                dialect,
+                colours: clause_text.colours(),
+            },
+            highlight::format,
+        )
         .style(|theme, status| text_editor::Style {
             background: Color::TRANSPARENT.into(),
             border: iced::Border::default(),
             ..text_editor::default(theme, status)
         });
-    let field = Element::new(ClauseInput {
+    let field = enter_once(Element::new(ClauseInput {
         children: [keyword_text.into(), editor.into()],
-        content,
+        widths: clause_text.widths(),
         keyword_width: text_width(keyword, SIZE, style::MONO) + text_width(" ", SIZE, style::MONO),
         portion,
         min_width,
-    });
+    }));
     with_suggestions(field, list, app.motion)
 }
 
@@ -129,7 +137,8 @@ fn binding(
 struct ClauseInput<'a> {
     /// The keyword and the editor.
     children: [Element<'a, Message>; 2],
-    content: &'a Content,
+    /// Where the caret is in the text, and how wide the text is.
+    widths: (f32, f32),
     /// With the space behind it.
     keyword_width: f32,
     portion: u16,
@@ -161,18 +170,6 @@ fn follow(offset: f32, caret: f32, text: f32, room: f32) -> f32 {
 }
 
 impl ClauseInput<'_> {
-    /// Where the caret is in the text, and how wide the text is.
-    fn widths(&self) -> (f32, f32) {
-        let at = self.content.cursor().position;
-        let Some(line) = self.content.line(at.line) else {
-            return (0.0, 0.0);
-        };
-        let width = |s: &str| text_width(s, SIZE, style::MONO);
-        let (before, after) = line.text.split_at(at.column.min(line.text.len()));
-        let caret = width(before);
-        (caret, caret + width(after))
-    }
-
     /// The part of the field where the text is.
     fn text_area(&self, field: Rectangle) -> Rectangle {
         let inner = field.shrink(PADDING);
@@ -231,7 +228,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for ClauseInput<'_> {
         let line = f32::from(LineHeight::default().to_absolute(Pixels(SIZE)));
         let size = Size::new(limits.max().width.max(self.min_width), line + 2.0 * PADDING);
         let area = self.text_area(Rectangle::with_size(size));
-        let (caret, text) = self.widths();
+        let (caret, text) = self.widths;
         let focused = has_focus(&tree.children[1]);
         let state = tree.state.downcast_mut::<State>();
         state.focused = focused;

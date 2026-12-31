@@ -13,21 +13,21 @@ use datadam::worker::Response;
 use datadam_core::domain::ConnectionMode::{self, Cautious, Normal, ReadOnly};
 use datadam_core::domain::DriverKind::{self, MariaDb, MySql, Postgres};
 use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ConnId, ConnectionConfig, IndexInfo, ResultSet, RowEdit,
+    Cell, ColumnInfo, ColumnMeta, ConnId, ConnectionConfig, Dialect, IndexInfo, ResultSet, RowEdit,
     TableStructure,
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase};
+use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta, failure, script};
 use iced::{Event, Rectangle, Size, Theme, mouse};
-use window::Window;
+use window::{Window, app_with, query_done, retype};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const SMALLEST: (f32, f32) = (800.0, 500.0);
 const MODES: [ConnectionMode; 3] = [Normal, Cautious, ReadOnly];
 
 fn app() -> App {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     app
 }
@@ -74,14 +74,7 @@ fn open_sql(app: &mut App, conn: ConnId, database: Option<&str>, sql: &str) -> u
 }
 
 fn answer(app: &mut App, tab: u64, result: Result<Vec<ResultSet>, String>) {
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: "SELECT 1".into(),
-        result: result.map_err(DbError::Other),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let _ = app.update(query_done(tab, "SELECT 1", result.map_err(Into::into)));
 }
 
 /// A tab with the row `id = 12` of a table with this many columns.
@@ -108,11 +101,7 @@ fn open_rows(app: &mut App, conn: ConnId, database: &str, table: &str, columns: 
         extra: String::new(),
         comment: String::new(),
     };
-    let meta = |i| ColumnMeta {
-        name: name(i),
-        type_name: "INT".into(),
-        origin: None,
-    };
+    let meta = |i| column_meta(&name(i), "INT");
     let structure = TableStructure {
         columns: (0..columns).map(info).collect(),
         indexes: vec![IndexInfo {
@@ -127,7 +116,7 @@ fn open_rows(app: &mut App, conn: ConnId, database: &str, table: &str, columns: 
     let _ = app.update(Message::Worker(Response::Structure(tab, Ok(structure))));
     let rows = ResultSet {
         columns: (0..columns).map(meta).collect(),
-        rows: vec![vec![Cell::Text("12".into()); columns]],
+        rows: vec![vec![Cell::Text("12".into()); columns]].into(),
         ..ResultSet::default()
     };
     answer(app, tab, Ok(vec![rows]));
@@ -301,7 +290,7 @@ fn delete_row(app: &mut App, tab: u64) {
 }
 
 fn run(app: &mut App, tab: u64) {
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(app, tab, true);
     assert!(app.confirm_run.is_some());
 }
 
@@ -394,14 +383,14 @@ async fn a_changed_connection_shows_at_once() {
 fn transaction(app: &mut App, conn: ConnId) -> u64 {
     let sql = "UPDATE t SET a = 1 WHERE id = 1";
     let tab = open_sql(app, conn, None, sql);
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(app, tab, true);
     if app.confirm_run.is_some() {
         let _ = app.update(Message::ConfirmRun);
     }
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: sql.into(),
-        result: Ok(vec![]),
+        sql: script(Dialect::MySql, sql),
+        result: Ok(vec![].into()),
         lost_session: false,
         in_transaction: Some(true),
         session_database: None,
@@ -495,8 +484,10 @@ fn every_window_names_the_connection() {
                 (Action::EditRow(tab, 0), "Edit row"),
             ] {
                 let _ = app.update(Message::Do(action));
-                let row = Ok(vec![Cell::Text("12".into()); 2]);
-                let _ = app.update(Message::Worker(Response::RowFetched(tab, row)));
+                let number = app.row_editor.as_ref().expect("the row editor").number;
+                let result = Ok(vec![Cell::Text("12".into()); 2]);
+                let answer = Response::RowFetched { number, result };
+                let _ = app.update(Message::Worker(answer));
                 (app, all) = check(app, title);
                 assert!(all.contains(&table), "{all}");
                 let value = RowEditorMessage::Line(1, "13".into());
@@ -640,6 +631,7 @@ async fn a_changed_row_is_told_with_the_connection() {
                 Message::Worker(Response::EditDone {
                     conn: production,
                     tab,
+                    number: 0,
                     edit: edit.clone(),
                     result,
                 })
@@ -647,19 +639,22 @@ async fn a_changed_row_is_told_with_the_connection() {
             let _ = app.update(done(Ok(1)));
             let toast = app.toasts.last().unwrap();
             let said = format!("public.klant · Production: {what}");
-            assert_eq!((&*toast.title, &toast.body), ("Saved", &said));
-            let logged = format!("[public.klant · Production] {what}");
+            assert_eq!(toast.title, "Saved");
+            assert!(toast.body.starts_with(&said), "{}", toast.body);
+            let logged = format!("[public.klant · Production] Saved: {what}");
             assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
 
-            let _ = app.update(done(Err(DbError::Other("no rights".into()))));
+            let _ = app.update(done(Err("no rights".into())));
             let toast = app.toasts.last().unwrap();
             let title = match edit {
                 RowEdit::Delete { .. } => "Delete failed",
                 _ => "Saving failed",
             };
-            let said = "public.klant · Production: no rights";
-            assert_eq!((&*toast.title, &*toast.body), (title, said));
-            let logged = format!("[public.klant · Production] {title}: no rights");
+            let said = format!("{what}. no rights.");
+            assert_eq!(toast.title, title);
+            let body = format!("public.klant · Production: {said}");
+            assert!(toast.body.starts_with(&body), "{}", toast.body);
+            let logged = format!("[public.klant · Production] {title}: {said}");
             assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
         }
     }
@@ -673,11 +668,11 @@ fn every_message_about_a_transaction_names_the_connection() {
     fn run(tab: u64, sql: &str, ok: bool, lost: bool, open: Option<bool>) -> Response {
         Response::QueryDone {
             tab,
-            sql: sql.into(),
+            sql: script(Dialect::MySql, sql),
             result: if ok {
-                Ok(vec![])
+                Ok(Default::default())
             } else {
-                Err(DbError::Query("gone".into()))
+                Err(failure(&script(Dialect::MySql, sql), "gone"))
             },
             lost_session: lost,
             in_transaction: open,
@@ -953,7 +948,7 @@ fn long_names_keep_the_connection_and_the_buttons() {
                 tab,
                 conn,
                 database: None,
-                sql: "DELETE FROM t".into(),
+                sql: script(Dialect::MySql, "DELETE FROM t"),
                 writes: statements(9),
                 unbounded: statements(7),
                 asked: Instant::now(),
@@ -1114,7 +1109,7 @@ struct Live {
 impl Live {
     async fn new(driver: DriverKind, in_settings: Option<&str>) -> Self {
         let server = Arc::new(FakeDatabase::with_flavor(driver));
-        let mut app = App::new(Ports {
+        let mut app = app_with(Ports {
             connector: Arc::new(FakeConnector::to(server.clone())),
             ..datadam_core::testing::ports()
         });
@@ -1158,12 +1153,9 @@ impl Live {
     }
 
     async fn type_sql(&mut self, sql: &str) {
-        let tab = self.tab;
-        let all = iced::widget::text_editor::Action::SelectAll;
-        self.window.update(Message::Editor(tab, all)).await;
-        let edit = iced::widget::text_editor::Edit::Paste(Arc::new(sql.to_string()));
-        let edit = iced::widget::text_editor::Action::Edit(edit);
-        self.window.update(Message::Editor(tab, edit)).await;
+        for edit in retype(sql) {
+            self.window.update(Message::Editor(self.tab, edit)).await;
+        }
     }
 
     fn running(&self) -> bool {
@@ -1564,12 +1556,8 @@ fn old_rows_have_a_refresh_button_in_reach() {
 
 fn one_row() -> ResultSet {
     ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None,
-        }],
-        rows: vec![vec![Cell::Text("12".into())]],
+        columns: vec![column_meta("id", "INT")],
+        rows: vec![vec![Cell::Text("12".into())]].into(),
         ..ResultSet::default()
     }
 }
@@ -1591,13 +1579,12 @@ fn sql_results_from_before_other_settings_say_so() {
     for mode in MODES {
         let (mut app, conn) = with(Postgres, "Shop", mode);
         let tab = open_sql(&mut app, conn, None, "select * from klant");
-        let run = Message::Run { tab, script: false };
         let port = |port: &str| vec![DialogMessage::Port(port.into())];
         // Nothing there yet.
         change(&mut app, conn, port("32841"));
         let (mut app, old) = says_old(app);
         assert!(!old);
-        let _ = app.update(run.clone());
+        let _ = window::run_sql(&mut app, tab, false);
         answer(&mut app, tab, Ok(vec![one_row()]));
         // A new name is no other server.
         change(&mut app, conn, vec![DialogMessage::Name("Shop".into())]);
@@ -1608,14 +1595,14 @@ fn sql_results_from_before_other_settings_say_so() {
         let (mut app, old) = says_old(app);
         assert!(old);
         // It is only said: the rows stay, and another run goes on.
-        let _ = app.update(run.clone());
+        let _ = window::run_sql(&mut app, tab, false);
         assert!(app.tab(tab).unwrap().kind.is_busy());
         answer(&mut app, tab, Ok(vec![one_row()]));
         let (mut app, old) = says_old(app);
         assert!(!old);
 
         // The answer to what was asked before the change.
-        let _ = app.update(run);
+        let _ = window::run_sql(&mut app, tab, false);
         change(&mut app, conn, port("32841"));
         answer(&mut app, tab, Ok(vec![one_row()]));
         assert!(says_old(app).1);
@@ -1648,7 +1635,7 @@ fn relations_from_before_other_settings_say_so() {
             name: "column_1".into(),
             ..row.columns[0].clone()
         });
-        row.rows[0].push(Cell::Text("12".into()));
+        row.rows = vec![vec![Cell::Text("12".into()); 2]].into();
         answer(&mut app, rows, Ok(vec![row]));
         let new = open(&mut app, Action::ShowRelations(rows, 0));
         assert_ne!(new, relations);
@@ -1678,7 +1665,7 @@ fn old_rows_that_are_read_only_say_so_too() {
 async fn a_changed_row_is_told_with_the_name_it_was_sent_with() {
     for delete in [false, true] {
         let server = Arc::new(FakeDatabase::with_flavor(Postgres));
-        let mut app = App::new(Ports {
+        let mut app = app_with(Ports {
             connector: Arc::new(FakeConnector::to(server)),
             ..datadam_core::testing::ports()
         });

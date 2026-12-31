@@ -182,11 +182,13 @@ impl App {
         let caret = word.start + item.insert.len() - item.caret_back;
         let kind = self.tab_mut(list.at.tab).map(|t| &mut t.kind);
         match (kind, list.at.clause) {
-            (Some(TabKind::Sql(s)), None) => {
+            (Some(TabKind::Sql(s)), None) if !s.is_filling() => {
                 s.history.insert(&mut s.editor, word, &item.insert, caret);
+                self.keep_filling(FillTarget::Sql(list.at.tab));
             }
             (Some(TabKind::Data(d)), Some(clause)) => {
                 d.change(clause, |text| text.insert(word, &item.insert, caret));
+                self.free_old_clauses(list.at.tab);
             }
             _ => return,
         }
@@ -224,22 +226,22 @@ impl App {
     /// Opens, refreshes or closes the list for the word at the caret.
     fn suggest(&mut self, at: TypedIn, asked: bool) {
         let old = self.completion.take().filter(|c| c.at == at);
-        let forced = asked || old.as_ref().is_some_and(|c| c.forced);
-        let mut found = self.find_suggestions(at, forced);
-        if let (Some(new), Some(old)) = (&found, &old)
-            && forced
-            && !asked
-            && new.word.start != old.found.word.start
-        {
-            // It was asked for the word before this one.
-            found = self.find_suggestions(at, false);
+        if matches!(self.tab(at.tab).map(|t| &t.kind), Some(TabKind::Sql(s)) if s.is_filling()) {
+            // The caret is not where the user left it.
+            return;
         }
-        let Some(found) = found else {
+        let was_forced = old.as_ref().is_some_and(|c| c.forced);
+        let asked_for = match &old {
+            _ if asked => complete::Asked::Now,
+            Some(old) if old.forced => complete::Asked::ForWordAt(old.found.word.start),
+            _ => complete::Asked::No,
+        };
+        let Some(found) = self.find_suggestions(at, asked_for) else {
             self.dismissed = self.dismissed.filter(|(other, _)| *other != at);
             return;
         };
         let same_word = old.as_ref().map(|c| c.found.word.start) == Some(found.word.start);
-        let forced = asked || forced && same_word;
+        let forced = asked || was_forced && same_word;
         let word = (at, found.word.start);
         if self.dismissed != Some(word) {
             self.dismissed = None;
@@ -279,7 +281,7 @@ impl App {
         self.completion = Some(list);
     }
 
-    fn find_suggestions(&self, at: TypedIn, forced: bool) -> Option<Completion> {
+    fn find_suggestions(&self, at: TypedIn, asked: complete::Asked) -> Option<Completion> {
         let t = self.tab(at.tab)?;
         let dialect = self.dialect(t.conn);
         let state = self.conns.get(&t.conn);
@@ -293,23 +295,25 @@ impl App {
             used: &used,
         };
         match (&t.kind, at.clause) {
-            (TabKind::Sql(s), None) => complete::complete(
-                dialect,
-                &s.editor.text(),
-                query::cursor_offset(&s.editor),
-                &names,
-                forced,
-            ),
+            (TabKind::Sql(s), None) => {
+                let text = s.history.text();
+                let caret = s.editor.cursor().position;
+                let caret = edit_history::offset_of(&s.editor, caret, text.len());
+                complete::complete(dialect, text, caret, &names, asked)
+            }
             (TabKind::Data(d), Some(clause)) => {
                 let text = d.clause(clause);
+                if text.is_reading() {
+                    return None;
+                }
                 complete::complete_clause(
                     dialect,
                     (&d.database, &d.table),
                     clause,
-                    &text.text(),
+                    text.text(),
                     text.caret(),
                     &names,
-                    forced,
+                    asked,
                 )
             }
             _ => None,

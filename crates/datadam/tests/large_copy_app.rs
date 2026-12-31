@@ -11,9 +11,10 @@ use datadam::ui::export_dialog::{ExportMessage, Scope};
 use datadam::worker::{Response, TabId};
 use datadam_core::domain::export::Format;
 use datadam_core::domain::{
-    Cell, ColumnMeta, ConnId, ConnectionConfig, DriverKind, ResultSet, ServerInfo, TableInfo,
-    TableKind,
+    Cell, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, ResultSet, Script, ServerInfo,
+    TableInfo, TableKind,
 };
+use datadam_core::testing::script;
 use datadam_core::usecase::export_all::Exported;
 use iced::keyboard::key::Named;
 use iced::widget::text_editor::{Action as Edit, Edit as Change};
@@ -32,25 +33,22 @@ fn rows(n: usize) -> ResultSet {
             type_name: "INT".into(),
             origin: None,
         }],
-        rows: (0..n).map(|i| vec![Cell::Text(i.to_string())]).collect(),
+        rows: (0..n)
+            .map(|i| vec![Cell::Text(i.to_string())])
+            .collect::<Vec<_>>()
+            .into(),
         ..ResultSet::default()
     }
 }
 
 fn answer(app: &mut App, tab: TabId, sql: &str, n: usize) {
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: sql.into(),
-        result: Ok(vec![rows(n)]),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let table = (Dialect::MySql, 200);
+    let _ = app.update(window::table_done(tab, table, sql, Ok(vec![rows(n)])));
 }
 
 /// A connected app that knows about how many rows `shop.orders` has.
 fn app(name: &str, estimate: Option<u64>) -> (App, ConnId) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = window::app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     let mut cfg = ConnectionConfig::new(DriverKind::MariaDb);
     cfg.name = name.into();
@@ -107,11 +105,13 @@ fn copies(app: &App, tab: TabId) -> bool {
 fn finish(app: &mut App, tab: TabId) -> String {
     let _ = app.update(Message::Worker(Response::Exported {
         tab,
-        sql: String::new(),
+        sql: Script::empty(Dialect::MySql),
+        copy: Some(1),
         result: Ok(Exported {
             rows: 400_000,
             path: None,
             text: "id".into(),
+            chars: 2,
         }),
         lost_session: false,
         in_transaction: None,
@@ -275,17 +275,18 @@ fn a_selection_or_rows_that_are_all_there_need_no_question() {
         sql: sql.into(),
     }));
     let tab = app.active_tab.unwrap();
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut app, tab, true);
     let mut first = rows(1000);
     first.truncated = true;
-    let _ = app.update(Message::Worker(Response::QueryDone {
+    let done = Response::QueryDone {
         tab,
-        sql: sql.into(),
-        result: Ok(vec![first]),
+        sql: script(Dialect::MySql, sql),
+        result: Ok(vec![first].into()),
         lost_session: false,
         in_transaction: Some(false),
         session_database: None,
-    }));
+    };
+    let _ = app.update(Message::Worker(done));
     let _ = app.update(Message::CopyResult(tab));
     assert!(app.large_copy.is_none() && copies(&app, tab));
 }

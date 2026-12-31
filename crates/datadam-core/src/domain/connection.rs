@@ -75,6 +75,13 @@ impl ConnectionMode {
         self != ConnectionMode::ReadOnly
     }
 
+    /// The one of the two that allows less without a question.
+    pub fn stricter(self, other: Self) -> Self {
+        let strictest = [Self::ReadOnly, Self::Cautious];
+        let either = strictest.into_iter().find(|m| [self, other].contains(m));
+        either.unwrap_or(Self::Normal)
+    }
+
     /// Changing data needs the user's confirmation first.
     pub fn confirms_writes(self) -> bool {
         self == ConnectionMode::Cautious
@@ -406,6 +413,21 @@ mod tests {
             "::2",
         ] {
             assert!(!is_this_computer(host), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn the_stricter_mode_does_not_depend_on_the_order() {
+        use ConnectionMode::{Cautious, Normal, ReadOnly};
+        for (a, b, stricter) in [
+            (Normal, Normal, Normal),
+            (Normal, Cautious, Cautious),
+            (Normal, ReadOnly, ReadOnly),
+            (Cautious, Cautious, Cautious),
+            (Cautious, ReadOnly, ReadOnly),
+            (ReadOnly, ReadOnly, ReadOnly),
+        ] {
+            assert_eq!((a.stricter(b), b.stricter(a)), (stricter, stricter));
         }
     }
 

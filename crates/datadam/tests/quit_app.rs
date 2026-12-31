@@ -4,15 +4,26 @@
 
 use std::sync::{Arc, Mutex};
 
-use datadam::app::{Action, App, Menu, Message, PendingDiscard, TabKind};
+use datadam::app::{
+    Action, App, Doing, LoadedExport, Menu, Message, PendingDiscard, TabKind, ToastKind,
+};
 use datadam::platform::Logout;
 use datadam::worker::Response;
-use datadam_core::domain::{ConnectionConfig, DriverKind, ServerInfo};
+use datadam_core::domain::export::{Block, Format};
+use datadam_core::domain::{Cell, Dialect, DriverKind, ResultSet};
+use datadam_core::error::DbError;
+use datadam_core::error::ExportError;
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeInstaller, FakeReleases, InstallerCall, MemorySettings};
+use datadam_core::testing::{
+    FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, InstallerCall, MemoryExports,
+    MemorySettings, column_meta, csv, script,
+};
+use datadam_core::usecase::export_all::ExportJob;
 use iced::Task;
-use iced_test::futures::futures::StreamExt;
-use iced_test::runtime::{Action as RuntimeAction, task};
+use iced::keyboard::key::Named;
+
+mod window;
+use window::{Window, app_with, connected, settle, settle_task};
 
 /// Of a window of 1280 by 800: where the question is.
 const MIDDLE: iced::Point = iced::Point::new(640.0, 400.0);
@@ -22,29 +33,38 @@ struct Setup {
     app: App,
     tab: u64,
     installer: Arc<FakeInstaller>,
+    exports: Arc<MemoryExports>,
     answers: Arc<Mutex<Vec<bool>>>,
+}
+
+/// The first rows of a result that has more.
+fn two_rows() -> ResultSet {
+    ResultSet {
+        columns: vec![column_meta("id", "INT")],
+        rows: vec![vec![Cell::Text("2".into())], vec![Cell::Text("1".into())]].into(),
+        truncated: true,
+        ..ResultSet::default()
+    }
 }
 
 /// A connected app with a SQL tab.
 fn setup() -> Setup {
     let installer = Arc::new(FakeInstaller::default());
+    let exports = Arc::new(MemoryExports::default());
+    let mut db = FakeDatabase::default();
+    db.result = two_rows();
     let settings = Arc::new(MemorySettings::default());
     settings.saved.lock().unwrap().updates.auto_update = true;
-    let mut app = App::new(Ports {
+    let mut app = app_with(Ports {
         releases: Arc::new(FakeReleases::default()),
         installer: installer.clone(),
+        connector: Arc::new(FakeConnector::to(Arc::new(db))),
+        exports: exports.clone(),
         settings,
         ..datadam_core::testing::ports()
     });
     app.motion.enabled = false;
-    let connection = ConnectionConfig::new(DriverKind::MariaDb);
-    let conn = connection.id;
-    app.config.upsert(connection);
-    let info = ServerInfo {
-        version: "11.4.5-MariaDB".into(),
-        flavor: DriverKind::MariaDb,
-    };
-    let _ = app.update(Message::Worker(Response::Connected(conn, Ok(info))));
+    let conn = connected(&mut app, DriverKind::MariaDb);
     let _ = app.update(Message::Do(Action::OpenSql {
         conn,
         database: None,
@@ -55,6 +75,7 @@ fn setup() -> Setup {
         app,
         tab,
         installer,
+        exports,
         answers: Arc::default(),
     }
 }
@@ -63,11 +84,11 @@ fn setup_with_transaction() -> Setup {
     let mut s = setup();
     let _ = s.app.update(Message::ToggleCommitMode(s.tab));
     let tab = s.tab;
-    let _ = s.app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(&mut s.app, tab, true);
     let _ = s.app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "UPDATE t SET a = 1".into(),
-        result: Ok(vec![]),
+        sql: script(Dialect::MySql, "UPDATE t SET a = 1"),
+        result: Ok(vec![].into()),
         lost_session: false,
         in_transaction: Some(true),
         session_database: None,
@@ -99,26 +120,11 @@ impl Setup {
 
     /// Returns whether the app quit by itself.
     async fn send(&mut self, message: Message) -> bool {
-        let task = self.app.update(message);
-        self.settle(task).await
+        settle(&mut self.app, message).await
     }
 
     async fn settle(&mut self, task: Task<Message>) -> bool {
-        let mut quit = false;
-        let mut tasks = vec![task];
-        while let Some(task) = tasks.pop() {
-            let Some(mut actions) = task::into_stream(task) else {
-                continue;
-            };
-            while let Some(action) = actions.next().await {
-                match action {
-                    RuntimeAction::Output(message) => tasks.push(self.app.update(message)),
-                    RuntimeAction::Exit => quit = true,
-                    _ => {}
-                }
-            }
-        }
-        quit
+        settle_task(&mut self.app, task).await
     }
 
     fn click(&mut self, label: &str) -> Vec<Message> {
@@ -257,6 +263,49 @@ async fn quitting_twice_quits_once() {
 }
 
 #[tokio::test]
+async fn quitting_waits_for_a_save() {
+    use datadam::app::updates::UpdateMessage;
+    let mut s = setup();
+    s.stage().await;
+    let save = s
+        .app
+        .update(Message::Update(UpdateMessage::SetCheck(false)));
+    let quit = s.app.update(s.logout());
+    assert!(!s.settle(quit).await);
+    assert_eq!(s.answers(), [], "the settings are not saved yet");
+    assert_eq!(s.installs(), 0);
+    s.settle(save).await;
+    assert_eq!(s.installs(), 1);
+    assert_eq!(s.answers(), [true]);
+}
+
+#[tokio::test]
+async fn a_save_started_while_quitting_is_waited_for() {
+    use datadam::app::updates::UpdateMessage;
+    for logout in [false, true] {
+        let mut s = setup();
+        s.stage().await;
+        let quit = if logout {
+            s.logout()
+        } else {
+            Message::CloseRequested
+        };
+        let quit = s.app.update(quit);
+        let save = s
+            .app
+            .update(Message::Update(UpdateMessage::SetCheck(false)));
+        // Everything is closed and installed, but the settings are not saved.
+        assert!(!s.settle(quit).await, "logout: {logout}");
+        assert_eq!(s.answers(), []);
+        // macOS ends the app itself after a logout.
+        assert_eq!(s.settle(save).await, !logout);
+        let answered: &[bool] = if logout { &[true] } else { &[] };
+        assert_eq!(s.answers(), answered);
+        assert_eq!(s.installs(), 1, "closed once");
+    }
+}
+
+#[tokio::test]
 async fn the_question_to_quit_is_above_everything_else() {
     let mut s = setup_with_transaction();
     let _ = s
@@ -300,6 +349,362 @@ async fn the_question_to_quit_is_above_an_open_submenu() {
     assert!(matches!(sent[..], [Message::CancelDiscard]), "{sent:?}");
     let _ = s.send(Message::Escape).await;
     assert!(!s.asks());
+}
+
+const SELECT: &str = "SELECT id FROM t";
+const FINISHING: &str = "Finishing export…";
+const SAVED: &str = "id\n2\n1\n";
+
+/// The user chose a file for loaded rows.
+fn export_loaded() -> Message {
+    let result = Arc::new(two_rows());
+    Message::ExportLoadedTo(Some(Box::new(LoadedExport {
+        block: Block::all(&result),
+        result,
+        format: Format::Csv,
+        options: csv(),
+        path: "t.csv".into(),
+        stop: Arc::default(),
+    })))
+}
+
+/// An export that can be asked for, of loaded rows or of all rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Of {
+    Loaded,
+    All,
+}
+
+impl Setup {
+    /// A part of the result of a query is in view.
+    async fn with_rows() -> Setup {
+        let mut s = setup();
+        let conn = s.app.tab(s.tab).unwrap().conn;
+        s.app.config.connections[0].password = "secret".into();
+        let _ = s.send(Message::Do(Action::Disconnect(conn))).await;
+        let open = Action::OpenSql {
+            conn,
+            database: None,
+            sql: SELECT.into(),
+        };
+        s.send(Message::Do(open)).await;
+        let tab = s.app.active_tab.unwrap();
+        s.tab = tab;
+        s.send(Message::Run { tab, script: false }).await;
+        s.app.toasts.clear();
+        s
+    }
+
+    /// The user chose a file for all rows, or (without a path) copies them.
+    fn export_all(&self, path: Option<&str>) -> Message {
+        Message::ExportTo {
+            tab: self.tab,
+            job: Some(Box::new(ExportJob {
+                sql: script(Dialect::MySql, SELECT),
+                database: None,
+                format: Format::Csv,
+                options: csv(),
+                path: path.map(Into::into),
+                line_break: true,
+                written: Arc::default(),
+                stop: Arc::default(),
+            })),
+        }
+    }
+
+    /// Starts an export. It goes on when the task is run.
+    fn export(&mut self, of: Of) -> Task<Message> {
+        let message = match of {
+            Of::Loaded => export_loaded(),
+            Of::All => self.export_all(Some("t.csv")),
+        };
+        self.app.update(message)
+    }
+
+    fn saved(&self) -> Option<String> {
+        let saved = self.exports.saved.lock().unwrap();
+        saved.get(std::path::Path::new("t.csv")).cloned()
+    }
+
+    fn fail_exports(&self) {
+        *self.exports.error.lock().unwrap() = Some(ExportError("t.csv: disk full".into()));
+    }
+
+    fn shows(&self, label: &str) -> bool {
+        let settings = datadam::ui::style::settings();
+        let view = self.app.view();
+        let mut ui = iced_test::Simulator::with_size(settings, (1280.0, 800.0), view);
+        ui.find(label).is_ok()
+    }
+
+    fn errors(&self) -> Vec<(&str, &str)> {
+        let errors = self
+            .app
+            .toasts
+            .iter()
+            .filter(|t| t.kind == ToastKind::Error);
+        errors
+            .map(|t| (t.title.as_str(), t.body.as_str()))
+            .collect()
+    }
+
+    async fn waits_for_an_export(of: Of) {
+        let mut s = Setup::with_rows().await;
+        s.stage().await;
+        let export = s.export(of);
+        assert!(!s.shows(FINISHING), "{of:?}: nobody quits yet");
+        let quit = s.app.update(Message::CloseRequested);
+        assert!(!s.settle(quit).await, "{of:?}");
+        assert!(s.shows(FINISHING) && s.app.modal_open());
+        assert_eq!((s.installs(), s.saved()), (0, None));
+        // Asking again, or Escape, changes nothing.
+        for message in [Message::QuitRequested(None), Message::Escape] {
+            assert!(!s.send(message).await);
+            assert!(s.shows(FINISHING));
+        }
+        assert!(s.settle(export).await, "{of:?}");
+        assert_eq!(s.saved().as_deref(), Some(SAVED));
+        assert_eq!(s.installs(), 1);
+    }
+}
+
+#[tokio::test]
+async fn quitting_waits_for_an_export() {
+    Setup::waits_for_an_export(Of::Loaded).await;
+}
+
+#[tokio::test]
+async fn quitting_waits_for_an_export_of_all_rows() {
+    Setup::waits_for_an_export(Of::All).await;
+}
+
+#[tokio::test]
+async fn an_export_says_that_it_started_and_where_it_went() {
+    let mut s = setup();
+    s.app.toasts.clear();
+    let export = s.export(Of::Loaded);
+    assert_eq!(s.app.log.last().unwrap(), "Exporting to t.csv");
+    assert!(s.app.toasts.is_empty());
+    assert!(!s.settle(export).await);
+    assert_eq!(s.app.log.last().unwrap(), "Exported to t.csv");
+    assert_eq!(s.app.toasts.last().unwrap().title, "Exported");
+    assert_eq!(s.saved().as_deref(), Some(SAVED));
+}
+
+#[tokio::test]
+async fn a_logout_waits_for_an_export() {
+    let mut s = setup();
+    let export = s.export(Of::Loaded);
+    s.send(s.logout()).await;
+    assert_eq!(s.answers(), []);
+    s.settle(export).await;
+    assert_eq!(s.answers(), [true]);
+}
+
+#[tokio::test]
+async fn quitting_waits_for_every_export() {
+    let mut s = Setup::with_rows().await;
+    let (first, second) = (s.export(Of::Loaded), s.export(Of::All));
+    assert!(!s.send(Message::CloseRequested).await);
+    assert!(!s.settle(first).await);
+    assert!(s.shows(FINISHING));
+    assert!(s.settle(second).await);
+}
+
+#[tokio::test]
+async fn quit_anyway_does_not_wait() {
+    for of in [Of::Loaded, Of::All] {
+        let mut s = Setup::with_rows().await;
+        s.stage().await;
+        let export = s.export(of);
+        assert!(!s.send(Message::CloseRequested).await);
+        let clicked = s.click("Quit anyway");
+        assert!(matches!(clicked[..], [Message::QuitAnyway]), "{clicked:?}");
+        let quit = s.app.update(Message::QuitAnyway);
+        assert!(!s.shows(FINISHING));
+        // A second click comes too late.
+        assert!(!s.send(Message::QuitAnyway).await);
+        assert!(s.settle(quit).await, "{of:?}");
+        assert_eq!(s.installs(), 1);
+
+        // What becomes of the export changes nothing, and nobody hears of it.
+        s.fail_exports();
+        assert!(!s.settle(export).await);
+        assert_eq!(s.errors(), [], "{of:?}");
+        assert_eq!(s.saved(), None);
+        // The log does.
+        let logged = |l: &String| l.starts_with("Export failed: ");
+        assert!(s.app.log.iter().any(logged), "{of:?}: {:?}", s.app.log);
+        assert!(!s.send(Message::CloseRequested).await, "it is quitting");
+    }
+}
+
+/// An export of loaded rows stops, and leaves no temporary file.
+#[tokio::test]
+async fn quit_anyway_stops_an_export() {
+    let mut s = setup();
+    let export = s.export(Of::Loaded);
+    let _ = s.app.update(Message::CloseRequested);
+    let _ = s.app.update(Message::QuitAnyway);
+    s.settle(export).await;
+    assert_eq!(s.saved(), None);
+}
+
+#[tokio::test]
+async fn quit_anyway_still_waits_for_a_save() {
+    use datadam::app::updates::UpdateMessage;
+    let mut s = setup();
+    let _export = s.export(Of::Loaded);
+    let save = s
+        .app
+        .update(Message::Update(UpdateMessage::SetCheck(false)));
+    assert!(!s.send(Message::CloseRequested).await);
+    assert!(!s.send(Message::QuitAnyway).await);
+    assert!(!s.shows(FINISHING), "it is not what this waits for now");
+    assert!(s.settle(save).await);
+}
+
+#[tokio::test]
+async fn a_failed_export_stops_quitting() {
+    for of in [Of::Loaded, Of::All] {
+        for logout in [false, true] {
+            let mut s = Setup::with_rows().await;
+            s.stage().await;
+            s.fail_exports();
+            let export = s.export(of);
+            let quit = if logout {
+                s.logout()
+            } else {
+                Message::CloseRequested
+            };
+            assert!(!s.send(quit).await);
+            assert!(!s.settle(export).await, "{of:?}");
+            let answers: &[bool] = if logout { &[false] } else { &[] };
+            assert_eq!(s.answers(), answers);
+            assert_eq!(s.errors(), [("Export failed", "t.csv: disk full")]);
+            assert!(!s.shows(FINISHING));
+            assert_eq!(s.installs(), 0);
+
+            // It can be tried again, and Datadam can quit.
+            *s.exports.error.lock().unwrap() = None;
+            let export = s.export(of);
+            s.settle(export).await;
+            assert_eq!(s.saved().as_deref(), Some(SAVED));
+            assert!(s.send(Message::CloseRequested).await);
+            assert_eq!(s.installs(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_export_starts_while_quitting() {
+    let mut s = Setup::with_rows().await;
+    let running = s.export(Of::Loaded);
+    let _ = s.app.update(Message::CloseRequested);
+    for of in [Of::Loaded, Of::All] {
+        s.app.toasts.clear();
+        let refused = s.export(of);
+        s.settle(refused).await;
+        assert_eq!(s.saved(), None, "{of:?}");
+        let expect = [("Nothing was exported", "Datadam is about to close.")];
+        assert_eq!(s.errors(), expect);
+        let tab = s.app.tab(s.tab).unwrap();
+        assert!(!tab.kind.is_busy());
+    }
+    assert!(s.settle(running).await);
+}
+
+#[tokio::test]
+async fn quitting_does_not_wait_for_a_sort() {
+    let mut s = Setup::with_rows().await;
+    let sort = s.app.update(Message::SortColumn(s.tab, 0));
+    assert!(s.send(Message::CloseRequested).await);
+    drop(sort);
+}
+
+/// Its text is dropped, like that of a copy of loaded rows.
+#[tokio::test]
+async fn quitting_does_not_wait_for_a_copy_of_all_rows() {
+    let mut s = Setup::with_rows().await;
+    let copy = s.app.update(s.export_all(None));
+    let query = s.app.tab(s.tab).unwrap().kind.query().unwrap();
+    assert!(matches!(query.doing, Doing::Export(_)));
+    assert!(s.send(Message::CloseRequested).await);
+    drop(copy);
+}
+
+#[tokio::test]
+async fn a_failed_copy_does_not_stop_quitting() {
+    let mut s = Setup::with_rows().await;
+    let export = s.export(Of::Loaded);
+    let _ = s.app.update(Message::CloseRequested);
+    let failed = Response::Exported {
+        tab: s.tab,
+        sql: script(Dialect::MySql, SELECT),
+        copy: Some(1),
+        result: Err(DbError::Other("gone".into())),
+        lost_session: false,
+        in_transaction: None,
+    };
+    assert!(!s.send(Message::Worker(failed)).await);
+    assert!(s.shows(FINISHING));
+    assert!(s.settle(export).await);
+}
+
+#[tokio::test]
+async fn the_question_comes_before_the_waiting() {
+    let mut s = setup_with_transaction();
+    let export = s.export(Of::Loaded);
+    assert!(!s.send(Message::CloseRequested).await);
+    assert!(s.asks() && !s.shows(FINISHING));
+    let mut window = Window::new(s.app, (1280.0, 800.0));
+    // From "Cancel" to the other button.
+    window.key(Named::Tab);
+    window.key(Named::Enter);
+    let sent = |w: &Window| format!("{:?}", w.sent.last());
+    assert_eq!(sent(&window), "Some(ConfirmDiscard)");
+    assert!(window.shows(FINISHING));
+    // Enter was held a bit long: that is not for the button that is there now.
+    window.key(Named::Enter);
+    window.key(Named::Escape);
+    assert_eq!(sent(&window), "Some(ConfirmDiscard)");
+    assert!(window.shows(FINISHING));
+    // The keyboard can still get there.
+    window.key(Named::Tab);
+    window.key(Named::Enter);
+    assert_eq!(sent(&window), "Some(QuitAnyway)");
+    drop(export);
+}
+
+#[tokio::test]
+async fn what_is_below_the_layer_gets_no_clicks_or_keys() {
+    let mut s = Setup::with_rows().await;
+    let _export = s.export(Of::Loaded);
+    let mut window = Window::new(s.app, (1280.0, 800.0));
+    window.click("File");
+    assert!(
+        window.app.menu.take().is_some(),
+        "without the layer it opens"
+    );
+    let run = window.bounds("▶ Run").expect("the button of the SQL tab");
+    let _ = window.app.update(Message::CloseRequested);
+    window.sent.clear();
+    window.click("File");
+    window.click_at(run.center());
+    for key in [Named::Enter, Named::Space, Named::ArrowDown] {
+        window.key(key);
+    }
+    assert!(window.sent.is_empty(), "{:?}", window.sent);
+    let tabs = window.app.tabs.len();
+    for shortcut in [
+        Message::RunActive { script: false },
+        Message::CopySelection,
+        Message::Navigate { forward: false },
+    ] {
+        let _ = window.app.update(shortcut);
+    }
+    let tab = window.app.tabs.last().unwrap();
+    assert!(!tab.kind.is_busy() && window.app.tabs.len() == tabs);
 }
 
 /// Tests do not run on the main thread, so here macOS cannot be watched.

@@ -2,10 +2,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use iced::Font;
+
 use super::*;
-use crate::ui::results::ROW_HEIGHT;
-use datadam_core::domain::ServerError;
-use datadam_core::domain::failure::{Explained, explain};
+use crate::ui::column_list::ColumnList;
+use crate::ui::results::{Columns, ROW_HEIGHT};
 
 #[derive(Default)]
 pub enum Load<T> {
@@ -14,6 +15,23 @@ pub enum Load<T> {
     Loading,
     Ready(T),
     Failed(String),
+}
+
+impl<T> Load<T> {
+    pub(super) fn fail_loading(&mut self, why: &str) {
+        if matches!(self, Load::Loading) {
+            *self = Load::Failed(why.into());
+        }
+    }
+}
+
+impl<T> From<Result<T, String>> for Load<T> {
+    fn from(result: Result<T, String>) -> Self {
+        match result {
+            Ok(v) => Load::Ready(v),
+            Err(e) => Load::Failed(e),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -29,6 +47,9 @@ pub enum ConnStatus {
 pub struct ConnState {
     pub status: ConnStatus,
     pub databases: Load<Vec<String>>,
+    /// What an SQL editor can choose from: these, after no database at all.
+    /// Made with the names, and not for every frame. Empty without names.
+    pub(super) choices: Vec<DbChoice>,
     pub tables: HashMap<String, Load<Vec<TableInfo>>>,
     /// When `status` last changed (drives the "ping" on the status dot).
     pub since: Option<Instant>,
@@ -47,9 +68,29 @@ pub struct ConnState {
     pub round: u64,
     /// Requests waiting for the connection to be established.
     pub(super) pending: Vec<Request>,
+    /// The last connect: the answers to those before it do not count. None has the
+    /// number 0.
+    pub(super) attempt: u64,
 }
 
 impl ConnState {
+    pub(super) fn set_databases(&mut self, databases: Load<Vec<String>>) {
+        self.databases = databases;
+        let names = self.database_names().iter().cloned().map(Some);
+        self.choices = match names.len() {
+            0 => Vec::new(),
+            _ => std::iter::once(None).chain(names).map(DbChoice).collect(),
+        };
+    }
+
+    /// The databases that an SQL editor can choose from, and none.
+    pub fn database_choices(&self) -> &[DbChoice] {
+        match &self.choices[..] {
+            [] => &[DbChoice(None)],
+            choices => choices,
+        }
+    }
+
     pub fn database_names(&self) -> &[String] {
         match &self.databases {
             Load::Ready(v) => v,
@@ -89,42 +130,6 @@ pub struct GridScroll {
     pub y: f32,
     pub height: f32,
     pub width: f32,
-}
-
-/// Why a run gave nothing.
-pub struct Failure {
-    pub sql: String,
-    pub said: ServerError,
-    pub explained: Explained,
-}
-
-impl Failure {
-    pub(super) fn new(dialect: Dialect, sql: String, said: ServerError) -> Self {
-        Self {
-            explained: explain(dialect, &sql, &said),
-            sql,
-            said,
-        }
-    }
-
-    /// All that the server said, for the log and to copy.
-    pub fn full_text(&self) -> String {
-        match &self.said.code {
-            Some(code) => format!("Error {code}: {}", self.said),
-            None => format!("Error: {}", self.said),
-        }
-    }
-
-    /// The short version, for a notification.
-    pub(super) fn summary(&self) -> String {
-        let Explained {
-            title, text, tip, ..
-        } = &self.explained;
-        match tip {
-            Some(tip) => format!("{title}. {tip}"),
-            None => format!("{title}. {text}"),
-        }
-    }
 }
 
 /// What a run is for. All but the first two keep the rows on the screen.
@@ -206,16 +211,20 @@ pub struct QueryState {
     pub(super) ran: Option<Ran>,
     /// Shared with the exports that are still running.
     pub results: Vec<Arc<ResultSet>>,
+    /// The databases that their columns come from.
+    pub(super) databases: Vec<String>,
     pub selected: usize,
     pub error: Option<Failure>,
     pub scroll: GridScroll,
     /// When the last run finished (flash, count-up, fade-in, shake).
     pub finished: Option<Instant>,
-    /// Client-side sort of the selected result (SQL tabs).
+    /// Client-side sort of the selected result (SQL tabs), as the header shows
+    /// it: the rows follow when the worker has sorted them.
     pub sort: Option<Sort>,
-    /// Rows of the selected result in the order the server sent them, kept
-    /// while it is sorted so the sort can be undone.
-    pub(super) natural: Option<Vec<Vec<Cell>>>,
+    /// The order the rows are in.
+    pub(super) applied: Option<Sort>,
+    /// When the sort that the worker is busy with was asked for.
+    pub(super) sort_out: Option<Instant>,
     /// Selected block of cells in the shown result.
     pub selection: Option<GridSelection>,
     /// [`App::settings_number`] when the last run was asked for, and that of
@@ -225,6 +234,27 @@ pub struct QueryState {
     /// Changes whenever the shown rows change (new run, result, sort), so
     /// anything holding row/column positions can tell it is out of date.
     pub generation: u64,
+    pub(super) shown_columns: ShownColumns,
+}
+
+/// What the grid needs in every frame to know of the columns of the shown
+/// result: see [`App::keep_columns`].
+#[derive(Default)]
+pub(super) struct ShownColumns {
+    /// What it was worked out for.
+    pub of: Option<ShownFor>,
+    pub places: Columns,
+    pub links: Vec<Option<ColumnLink>>,
+}
+
+/// With another one of these, [`ShownColumns`] can be different.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct ShownFor {
+    pub generation: u64,
+    pub result: usize,
+    pub font: Font,
+    /// Which foreign keys of the connection are known.
+    pub keys: Option<(u64, u64)>,
 }
 
 /// A block of selected cells: from where it started to where it ends now,
@@ -243,12 +273,9 @@ impl GridSelection {
     }
 }
 
-/// Sort on one result column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sort {
-    pub column: usize,
-    pub descending: bool,
-}
+/// Before this a sort or an analysis is not shown to be busy: that would only
+/// flicker.
+const TAKES_LONG: Duration = Duration::from_millis(150);
 
 /// Next step when a column header is clicked: ascending → descending → off.
 pub(super) fn next_sort(current: Option<Sort>, column: usize) -> Option<Sort> {
@@ -267,12 +294,9 @@ pub(super) fn next_sort(current: Option<Sort>, column: usize) -> Option<Sort> {
 
 impl QueryState {
     pub(super) fn start(&mut self) {
-        self.running = true;
-        self.started = Some(Instant::now());
+        self.start_beside(Doing::Run);
         self.error = None;
-        self.first = None;
-        self.doing = Doing::Run;
-        self.changed();
+        self.clear_sort();
     }
 
     /// What the last run failed with, as the server said it.
@@ -341,18 +365,16 @@ impl QueryState {
         let Some(set) = set.and_then(|first| first.take()) else {
             return false;
         };
-        if matches!(self.doing, Doing::Rest) {
-            // More of the same rows.
-            let selection = self.selection;
-            self.set_results(vec![set]);
-            self.selection = selection;
-        } else {
-            self.clear_sort();
+        // More of the same rows.
+        let more = matches!(self.doing, Doing::Rest);
+        let selection = self.selection.filter(|_| more);
+        if !more {
             self.selected = 0;
             self.scroll = GridScroll::default();
             self.finished = Some(now);
-            self.set_results(vec![set]);
         }
+        self.set_results(vec![set].into());
+        self.selection = selection;
         self.doing = Doing::Rest;
         true
     }
@@ -367,12 +389,14 @@ impl QueryState {
     pub(super) fn show_result(&mut self, i: usize) {
         self.clear_sort();
         self.selected = i;
-        self.changed();
     }
 
     /// Replaces the results with those of a finished run.
-    pub(super) fn set_results(&mut self, sets: Vec<ResultSet>) {
-        self.results = sets.into_iter().map(Arc::new).collect();
+    pub(super) fn set_results(&mut self, results: Results) {
+        self.results = results.sets;
+        self.databases = results.databases;
+        self.sort = None;
+        self.applied = None;
         self.loaded_with = self.asked_with;
         self.changed();
     }
@@ -389,50 +413,56 @@ impl QueryState {
         self.selected.min(self.results.len().saturating_sub(1))
     }
 
-    /// Sorts the shown result on the client, or restores the server order.
-    pub(super) fn sort_by(&mut self, sort: Option<Sort>) {
-        let i = self.selected_index();
-        let Some(rs) = self.results.get_mut(i) else {
-            return;
-        };
-        let natural = self.natural.get_or_insert_with(|| rs.rows.clone());
-        let mut rows = natural.clone();
-        if let Some(s) = sort {
-            rows.sort_by(|a, b| {
-                let ord = match (a.get(s.column), b.get(s.column)) {
-                    (Some(x), Some(y)) => x.sort_cmp(y),
-                    _ => std::cmp::Ordering::Equal,
-                };
-                if s.descending { ord.reverse() } else { ord }
-            });
-        } else {
-            self.natural = None;
-        }
-        // A new one: an export may still be reading the old rows.
-        *rs = Arc::new(ResultSet {
-            rows,
-            columns: rs.columns.clone(),
-            truncated: rs.truncated,
-            affected_rows: rs.affected_rows,
-            last_insert_id: rs.last_insert_id,
-            elapsed: rs.elapsed,
-        });
-        self.sort = sort;
-        self.changed();
+    /// The rows to sort now, and how: those of the shown result, unless they are
+    /// in the order of the header or the worker is still busy with a sort.
+    pub(super) fn next_job(&self) -> Option<(Rows, Sort)> {
+        let sort = self.sort.filter(|_| self.sort != self.applied)?;
+        let rows = &self.selected_result()?.rows;
+        self.sort_out.is_none().then(|| (rows.clone(), sort))
+    }
+
+    /// Shows the rows as the worker sorted them.
+    pub(super) fn apply_sort(&mut self, sort: Sort, rows: Rows) {
+        self.reorder(|_| rows);
+        self.applied = Some(sort);
     }
 
     /// Forgets the client-side sort, putting the shown result back in server order.
     pub(super) fn clear_sort(&mut self) {
-        if self.sort.is_some() {
-            self.sort_by(None);
-        }
+        self.reorder(Rows::unsorted);
         self.sort = None;
-        self.natural = None;
+        self.applied = None;
+    }
+
+    fn reorder(&mut self, order: impl FnOnce(&Rows) -> Rows) {
+        let i = self.selected_index();
+        if let Some(rs) = self.results.get_mut(i) {
+            let rows = order(&rs.rows);
+            // An export that is still reading the old order keeps it.
+            Arc::make_mut(rs).rows = rows;
+        }
+        self.changed();
+    }
+
+    /// Whether the rows have not followed the header for so long that it has to
+    /// show that.
+    pub fn sort_takes_long(&self, now: Instant) -> bool {
+        let long = |out| now.saturating_duration_since(out) >= TAKES_LONG;
+        self.sort != self.applied && self.sort_out.is_some_and(long)
+    }
+
+    /// Foreign key link of each column of the shown result, while the tab is in view.
+    pub fn links(&self) -> &[Option<ColumnLink>] {
+        &self.shown_columns.links
+    }
+
+    /// Where the columns of the shown result are, while the tab is in view.
+    pub(crate) fn columns(&self) -> &Columns {
+        &self.shown_columns.places
     }
 
     pub fn selected_result(&self) -> Option<&Arc<ResultSet>> {
-        self.results
-            .get(self.selected.min(self.results.len().saturating_sub(1)))
+        self.results.get(self.selected_index())
     }
 }
 
@@ -442,14 +472,34 @@ pub enum SqlPane {
     Results,
 }
 
+/// What the user asked to run, as it was at that moment, while the worker reads
+/// it. Nothing was sent to a server yet, or connected. It is gone as soon as the
+/// connection gets other settings: see [`App::settings_changed`].
+pub(super) struct Analysing {
+    /// Only the answer with this number counts.
+    pub number: u64,
+    /// What this mode did not allow, or asked about, still is not allowed or is
+    /// asked about in another one.
+    pub mode: ConnectionMode,
+    pub database: Option<String>,
+    /// A commit or rollback was on its way: then a run did not start.
+    pub ending: bool,
+    pub since: Instant,
+    /// The answer, while it waits for the user to answer something else.
+    pub found: Option<(Arc<Script>, Box<Decisions>)>,
+}
+
 pub struct SqlTab {
-    pub editor: text_editor::Content,
+    /// `history` has the whole text, also while it is filling.
+    pub editor: Editor,
     /// What was edited in `editor`, to undo it.
     pub(super) history: edit_history::EditHistory,
     pub database: Option<String>,
     /// Split between the editor (top) and the results (bottom).
     pub split: pane_grid::State<SqlPane>,
     pub query: QueryState,
+    /// What will run next, when it may.
+    pub(super) analysing: Option<Analysing>,
     pub commit_mode: CommitMode,
     /// The transaction on the tab's session.
     pub tx: Transaction,
@@ -461,6 +511,30 @@ pub struct SqlTab {
     pub session_database: SessionDatabase,
     /// Tables were changed since their names were last loaded.
     pub(super) tables_changed: bool,
+}
+
+impl SqlTab {
+    /// Text is still going into the editor. Until it is there, nothing can be
+    /// edited or run.
+    pub fn is_filling(&self) -> bool {
+        self.editor.is_filling()
+    }
+
+    /// The colours of what is in the editor.
+    pub fn colours(&self) -> Colours {
+        self.history.colours()
+    }
+
+    /// The worker reads what the user asked to run. No other run can start.
+    pub fn is_analysing(&self) -> bool {
+        self.analysing.is_some()
+    }
+
+    /// Whether that takes so long that the tab has to show it.
+    pub fn analysis_takes_long(&self, now: Instant) -> bool {
+        let long = |a: &Analysing| now.saturating_duration_since(a.since) >= TAKES_LONG;
+        self.analysing.as_ref().is_some_and(long)
+    }
 }
 
 /// What the rows of a table are asked for with.
@@ -475,14 +549,14 @@ impl Asked {
     /// Whether it is about the same rows: the server gets the text of a field
     /// without the spaces around it.
     fn is_same(&self, other: &Asked) -> bool {
-        self.differs(other) == Unapplied::default()
+        self.differs(&other.filter, &other.order_by, other.limit) == Unapplied::default()
     }
 
-    fn differs(&self, other: &Asked) -> Unapplied {
+    fn differs(&self, filter: &str, order_by: &str, limit: usize) -> Unapplied {
         Unapplied {
-            filter: self.filter.trim() != other.filter.trim(),
-            order_by: self.order_by.trim() != other.order_by.trim(),
-            limit: self.limit != other.limit,
+            filter: self.filter.trim() != filter.trim(),
+            order_by: self.order_by.trim() != order_by.trim(),
+            limit: self.limit != limit,
         }
     }
 }
@@ -503,6 +577,8 @@ pub enum FromBefore {
     Loading,
     /// Something was typed, and nobody asked for its rows.
     NotApplied,
+    /// A row was changed, or maybe, and there was no connection to read them again.
+    Changed,
 }
 
 impl FromBefore {
@@ -511,6 +587,7 @@ impl FromBefore {
         match self {
             FromBefore::Loading => "Rows from before, loading…",
             FromBefore::NotApplied => "Rows from before, press Enter",
+            FromBefore::Changed => "Rows from before the last change",
         }
     }
 
@@ -519,6 +596,7 @@ impl FromBefore {
         match self {
             FromBefore::Loading => "These rows are from before, the new ones are still loading.",
             FromBefore::NotApplied => "From before what you typed, which is not applied yet.",
+            FromBefore::Changed => "These rows are from before the last change.",
         }
     }
 }
@@ -527,7 +605,7 @@ impl FromBefore {
 /// the time their rows come.
 #[derive(Default)]
 pub(super) struct Loads {
-    /// The last one that was sent.
+    /// What the last one is for.
     pub asked: Asked,
     /// The one that the rows are from.
     pub shown: Asked,
@@ -536,6 +614,8 @@ pub(super) struct Loads {
     /// The last one began while the tab said already that its rows are from
     /// before, so that is no news.
     pub said_before: bool,
+    /// A row was changed after those that are shown were read.
+    pub changed_since: bool,
 }
 
 pub struct DataTab {
@@ -571,9 +651,12 @@ impl DataTab {
         match clause {
             Clause::Where => change(&mut self.filter),
             Clause::OrderBy => {
-                let before = self.order_by.text();
+                let sorted_by = self
+                    .sort
+                    .is_some()
+                    .then(|| self.order_by.text().to_string());
                 let result = change(&mut self.order_by);
-                if self.order_by.text() != before {
+                if sorted_by.is_some_and(|before| before != self.order_by.text()) {
                     self.sort = None;
                 }
                 result
@@ -628,10 +711,26 @@ impl DataTab {
     /// What is in the fields.
     pub(super) fn typed(&self) -> Asked {
         Asked {
-            filter: self.filter.text(),
-            order_by: self.order_by.text(),
-            limit: parse_limit(&self.limit, DEFAULT_DATA_LIMIT),
+            filter: self.filter.text().to_string(),
+            order_by: self.order_by.text().to_string(),
+            limit: self.typed_limit(),
         }
+    }
+
+    fn typed_limit(&self) -> usize {
+        parse_limit(&self.limit, DEFAULT_DATA_LIMIT)
+    }
+
+    /// Forgets the load that waits, for another one or for a long paste. Says
+    /// whether there was one.
+    pub(super) fn forget_load(&mut self) -> bool {
+        let again = self.loads.again.take().is_some();
+        self.forget_load_of_paste() || again
+    }
+
+    pub(super) fn forget_load_of_paste(&mut self) -> bool {
+        let filter = self.filter.forget_load();
+        self.order_by.forget_load() || filter
     }
 
     /// What the rows will be from when all that was asked for is there.
@@ -651,7 +750,8 @@ impl DataTab {
         if !self.has_rows_in_view() {
             return Unapplied::default();
         }
-        self.typed().differs(self.wanted())
+        let (filter, order_by) = (self.filter.text(), self.order_by.text());
+        self.wanted().differs(filter, order_by, self.typed_limit())
     }
 
     /// Whether the rows in view are not those of the fields.
@@ -662,7 +762,11 @@ impl DataTab {
         {
             return Some(FromBefore::Loading);
         }
-        (self.unapplied() != Unapplied::default()).then_some(FromBefore::NotApplied)
+        if self.unapplied() != Unapplied::default() {
+            return Some(FromBefore::NotApplied);
+        }
+        let changed = self.loads.changed_since && self.has_rows_in_view();
+        changed.then_some(FromBefore::Changed)
     }
 
     /// How much of that note is to be seen. When it is news it comes slowly:
@@ -715,11 +819,15 @@ pub struct StructureTab {
     pub database: String,
     pub table: String,
     pub structure: Load<TableStructure>,
+    /// Where each column of the structure is in the list of them.
+    pub(crate) columns: ColumnList,
+    /// How far that list is scrolled.
+    pub(crate) scrolled: f32,
     pub props: Load<TableProps>,
     pub count: CountState,
     pub view: StructureView,
     /// Read-only editor that shows the DDL (selectable, with highlighting).
-    pub ddl: text_editor::Content,
+    pub ddl: Editor,
     /// When the structure arrived (fade-in).
     pub loaded: Option<Instant>,
 }
@@ -734,8 +842,6 @@ impl StructureTab {
     }
 }
 
-// There are only a few tabs, so their size does not matter.
-#[allow(clippy::large_enum_variant)]
 pub enum TabKind {
     Sql(SqlTab),
     Data(DataTab),
@@ -760,8 +866,15 @@ impl TabKind {
         }
     }
 
-    /// Waiting for the worker: a query, the structure or related rows.
+    /// Waiting for the worker: also for a sort, or for SQL to be read.
     pub fn is_busy(&self) -> bool {
+        self.is_loading()
+            || self.query().is_some_and(|q| q.sort_out.is_some())
+            || matches!(self, TabKind::Sql(s) if s.is_analysing())
+    }
+
+    /// Waiting for the server: a query, the structure or related rows.
+    pub fn is_loading(&self) -> bool {
         match self {
             TabKind::Structure(s) => s.is_loading(),
             TabKind::Relations(r) => r.is_loading(),
@@ -769,9 +882,9 @@ impl TabKind {
         }
     }
 
-    /// Whether the tab shows that it waits.
+    /// Whether the tab shows that it waits for the server.
     pub fn shows_busy(&self, now: Instant) -> bool {
-        self.is_busy() && self.query().is_none_or(|q| q.shows_busy(now))
+        self.is_loading() && self.query().is_none_or(|q| q.shows_busy(now))
     }
 }
 
@@ -922,7 +1035,7 @@ pub struct PendingRun {
     pub tab: TabId,
     pub conn: ConnId,
     pub database: Option<String>,
-    pub sql: String,
+    pub sql: Arc<Script>,
     /// The statements that write, for the confirmation.
     pub writes: Vec<String>,
     /// The `UPDATE` and `DELETE` statements without a `WHERE`.
@@ -933,6 +1046,13 @@ pub struct PendingRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datadam_core::domain::Cell;
+    use datadam_core::testing::with_off_ui;
+
+    /// The shown rows as the worker sorts them.
+    fn sorted(q: &QueryState, sort: Sort) -> Rows {
+        with_off_ui(|off| q.results[0].rows.sorted(sort, off))
+    }
 
     #[test]
     pub(super) fn selection_block_any_direction() {
@@ -959,7 +1079,7 @@ mod tests {
                     type_name: "INT".into(),
                     origin: None,
                 }],
-                rows: vec![vec![Cell::Text("2".into())], vec![Cell::Text("1".into())]],
+                rows: vec![vec![Cell::Text("2".into())], vec![Cell::Text("1".into())]].into(),
                 truncated: false,
                 affected_rows: 0,
                 last_insert_id: None,
@@ -972,10 +1092,11 @@ mod tests {
             }),
             ..QueryState::default()
         };
-        q.sort_by(Some(Sort {
+        let sort = Sort {
             column: 0,
             descending: false,
-        }));
+        };
+        q.apply_sort(sort, sorted(&q, sort));
         assert_eq!(q.selection, None);
         q.selection = Some(GridSelection {
             anchor: (0, 0),
@@ -995,7 +1116,7 @@ mod tests {
                     type_name: "INT".into(),
                     origin: None,
                 }],
-                rows: vec![vec![Cell::Text("1".into())]],
+                rows: vec![vec![Cell::Text("1".into())]].into(),
                 truncated: false,
                 affected_rows: 0,
                 last_insert_id: None,
@@ -1004,10 +1125,11 @@ mod tests {
             ..QueryState::default()
         };
         let mut seen = vec![q.generation];
-        q.sort_by(Some(Sort {
+        let sort = Sort {
             column: 0,
             descending: true,
-        }));
+        };
+        q.apply_sort(sort, sorted(&q, sort));
         seen.push(q.generation);
         q.clear_sort();
         seen.push(q.generation);
@@ -1015,7 +1137,7 @@ mod tests {
         seen.push(q.generation);
         q.show_result(0);
         seen.push(q.generation);
-        q.set_results(Vec::new());
+        q.set_results(Results::default());
         seen.push(q.generation);
         let mut unique = seen.clone();
         unique.dedup();

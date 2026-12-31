@@ -2,20 +2,18 @@
 
 mod window;
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use datadam::app::{Action, App, Clause, ClauseEdit, DataTab, Message};
+use datadam::app::{Action, Clause, ClauseEdit, DataTab, Message};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::export_dialog::ExportMessage;
 use datadam::worker::{Response, TabId};
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
-use datadam_core::error::DbError;
+use datadam_core::domain::{Cell, DriverKind, ResultSet, Rows};
+use datadam_core::testing::column_meta;
 use iced::keyboard::key::Named;
 use iced::widget::pane_grid::{Node, ResizeEvent};
-use iced::widget::text_editor::{self, Edit};
 use iced::{Rectangle, Size, Theme};
-use window::Window;
+use window::{Window, add_connection, app_with, query_done, retype};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const SMALLEST: (f32, f32) = (800.0, 500.0);
@@ -27,13 +25,9 @@ const LIMIT: &str = "not applied yet";
 const NOTES: [&str; 4] = [LOADING, PRESS, FIELD, LIMIT];
 
 fn window(size: (f32, f32)) -> (Window, TabId) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = true;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(&mut app, DriverKind::MySql);
     let _ = app.update(open(conn, "orders"));
     let tab = app.active_tab.unwrap();
     let mut window = Window::new(app, size);
@@ -51,31 +45,22 @@ fn open(conn: u64, table: &str) -> Message {
 }
 
 fn rows(value: &str) -> ResultSet {
-    let column = |i: usize| ColumnMeta {
-        name: format!("column {i}"),
-        type_name: "text".into(),
-        origin: None,
-    };
+    let column = |i: usize| column_meta(&format!("column {i}"), "text");
     let row = |r: usize| {
         let cell = |c| Cell::Text(format!("{value} {r} {c}"));
         (0..3).map(cell).collect()
     };
     ResultSet {
         columns: (0..3).map(column).collect(),
-        rows: (0..100).map(row).collect(),
+        rows: (0..100).map(row).collect::<Vec<_>>().into(),
         ..ResultSet::default()
     }
 }
 
 fn answer(window: &mut Window, tab: TabId, result: Result<ResultSet, String>) {
-    let _ = window.app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: "SELECT * FROM orders".into(),
-        result: result.map(|rs| vec![rs]).map_err(DbError::Other),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let result = result.map(|rs| vec![rs]).map_err(Into::into);
+    let answer = query_done(tab, "SELECT * FROM orders", result);
+    let _ = window.app.update(answer);
 }
 
 fn data(window: &Window, tab: TabId) -> &DataTab {
@@ -88,14 +73,7 @@ fn write(tab: TabId, clause: Clause, text: &str) -> [Message; 2] {
         clause,
         edit: ClauseEdit::Do(action),
     };
-    let paste = Edit::Paste(Arc::new(text.into()));
-    [
-        edit(text_editor::Action::SelectAll),
-        edit(match text {
-            "" => text_editor::Action::Edit(Edit::Delete),
-            _ => text_editor::Action::Edit(paste),
-        }),
-    ]
+    retype(text).map(edit)
 }
 
 fn update(window: &mut Window, messages: impl IntoIterator<Item = Message>) {
@@ -187,7 +165,7 @@ fn a_field_that_was_not_run_says_so_there_and_at_the_rows() {
 fn an_answer_without_rows_counts_and_an_error_does_not() {
     let (mut window, tab) = window(SIZE);
     let mut none = rows("");
-    none.rows.clear();
+    none.rows = Rows::default();
     update(&mut window, reload(tab));
     answer(&mut window, tab, Ok(none));
     update(&mut window, write(tab, Clause::Where, "id = 4"));

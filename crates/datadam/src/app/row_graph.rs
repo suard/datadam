@@ -369,7 +369,7 @@ impl App {
         let Some(rs) = data.query.selected_result() else {
             return;
         };
-        let Some(cells) = rs.rows.get(row) else {
+        let Some(cells) = rs.rows.row(row) else {
             return;
         };
         let conn = t.conn;
@@ -386,7 +386,7 @@ impl App {
             self.handle_action(Action::ActivateTab(open));
             return;
         }
-        let (columns, cells) = (rs.columns.clone(), cells.clone());
+        let (columns, cells) = (rs.columns.clone(), cells.to_vec());
         let graph = RowGraph::open(database.clone(), table.clone(), columns, cells);
         let title = graph.title().to_string();
         let relations = TabKind::Relations(Box::new(RelationsTab::new(graph, loaded_with)));

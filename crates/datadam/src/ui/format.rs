@@ -1,16 +1,42 @@
-//! Numbers and sizes for people.
+//! Numbers, sizes and long texts for people.
 
-/// `1,234,567`.
-pub fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, d) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
+use std::borrow::Cow;
+
+pub use datadam_core::domain::text::thousands;
+
+/// The start of a text of so many characters, that says how long it is.
+pub fn start_of(start: &str, chars: usize) -> String {
+    format!("{start}… ({} characters)", thousands(chars as u64))
+}
+
+/// Of a text with more bytes the characters are not counted: that reads all of it.
+const COUNTED: usize = 200_000;
+
+/// A text of at most `max` characters, or as many of its first ones and how long it
+/// is.
+pub fn cut(s: &str, max: usize) -> Cow<'_, str> {
+    match s.char_indices().nth(max) {
+        Some((end, _)) if s.len() > COUNTED => {
+            format!("{}… ({})", &s[..end], human_size(s.len() as u64)).into()
         }
-        out.push(d);
+        Some((end, _)) => start_of(&s[..end], s.chars().count()).into(),
+        None => s.into(),
     }
-    out
+}
+
+/// The lines of a text as iced draws them. Two different characters for the end of a
+/// line are one end: "\r\n", and also "\n\r".
+pub fn lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let Some(end) = text.find(['\n', '\r']) else {
+            return rest.take();
+        };
+        let both = text[end..].starts_with("\r\n") || text[end..].starts_with("\n\r");
+        rest = Some(&text[end + 1 + usize::from(both)..]);
+        Some(&text[..end])
+    })
 }
 
 /// `0 B`, `1023 B`, `1.5 KiB`, `12.4 MiB`: binary units, one decimal above
@@ -34,12 +60,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thousands_separators() {
-        assert_eq!(thousands(0), "0");
-        assert_eq!(thousands(999), "999");
-        assert_eq!(thousands(1204), "1,204");
-        assert_eq!(thousands(1_234_567), "1,234,567");
-        assert_eq!(thousands(u64::MAX), "18,446,744,073,709,551,615");
+    fn a_long_text_says_how_long_it_is() {
+        assert_eq!(cut("één", 3), "één");
+        assert_eq!(cut("drie", 3), "dri… (4 characters)");
+        assert_eq!(cut(&"é".repeat(1204), 1), "é… (1,204 characters)");
+    }
+
+    #[test]
+    fn of_a_very_long_text_the_size_is_said() {
+        assert_eq!(cut(&"a".repeat(100_000), 1), "a… (100,000 characters)");
+        assert_eq!(cut(&"é".repeat(1024 * 1024), 1), "é… (2.0 MiB)");
     }
 
     #[test]

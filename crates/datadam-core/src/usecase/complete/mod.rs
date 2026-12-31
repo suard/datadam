@@ -72,8 +72,19 @@ pub struct Completion {
 /// More than anyone will scroll through.
 const MOST: usize = 200;
 
-/// The suggestions at `caret`, a position in bytes. `forced`: someone asked for
-/// them, so rather too much than nothing.
+/// Whether someone asked for suggestions: then rather too many than none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    No,
+    /// For the word at the caret, whichever that is.
+    Now,
+    /// Earlier, for the word that starts here. It does not count for another one.
+    ForWordAt(usize),
+}
+
+/// The suggestions at `caret`, a position in bytes.
+///
+/// It reads all of the text before the caret, so call it once per key.
 ///
 /// `None` where there is nothing to suggest: in a string or a comment, where a
 /// new name is made up, or when nothing fits.
@@ -82,9 +93,9 @@ pub fn complete(
     text: &str,
     caret: usize,
     names: &Names<'_>,
-    forced: bool,
+    asked: Asked,
 ) -> Option<Completion> {
-    complete_part(dialect, text, caret, names, forced, false)
+    complete_part(dialect, text, caret, names, asked, false)
 }
 
 /// The clauses of the data viewer that have a field of their own.
@@ -112,12 +123,16 @@ pub fn complete_clause(
     text: &str,
     caret: usize,
     names: &Names<'_>,
-    forced: bool,
+    asked: Asked,
 ) -> Option<Completion> {
     let table = dialect.table_ref(database, table);
     let start = format!("SELECT * FROM {table} {} ", clause.keyword());
     let query = format!("{start}{text}");
-    let found = complete_part(dialect, &query, start.len() + caret, names, forced, true)?;
+    let asked = match asked {
+        Asked::ForWordAt(word) => Asked::ForWordAt(start.len() + word),
+        asked => asked,
+    };
+    let found = complete_part(dialect, &query, start.len() + caret, names, asked, true)?;
     let word = found.word.start - start.len()..found.word.end - start.len();
     Some(Completion { word, ..found })
 }
@@ -127,11 +142,16 @@ fn complete_part(
     text: &str,
     caret: usize,
     names: &Names<'_>,
-    forced: bool,
+    asked: Asked,
     one_clause: bool,
 ) -> Option<Completion> {
     let statement = tokens::read(dialect, text, caret)?;
     let word = statement.word.clone();
+    let forced = match asked {
+        Asked::No => false,
+        Asked::Now => true,
+        Asked::ForWordAt(start) => start == word.range.start,
+    };
     let scope = scope::read(statement);
     let found = candidates::find(dialect, &scope, names, forced, one_clause);
     let now = &text[word.range.clone()];

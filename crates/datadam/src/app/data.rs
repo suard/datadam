@@ -1,6 +1,7 @@
 //! The data viewer: filter, order and limit, and editing, adding and deleting
 //! rows.
 
+use super::clause::Edited;
 use super::completion::Typed;
 use super::*;
 
@@ -15,6 +16,11 @@ pub fn outdated_reason(name: &str) -> String {
     format!("{}; refresh first", loaded_before(name))
 }
 
+/// Whether a request is the change of a row with this number.
+pub(super) fn is_edit(request: &Request, change: u64) -> bool {
+    matches!(request, Request::ApplyEdit { number, .. } if *number == change)
+}
+
 impl App {
     pub(super) fn edit_clause(
         &mut self,
@@ -25,39 +31,104 @@ impl App {
         let Some(dialect) = self.tab(tab).map(|t| self.dialect(t.conn)) else {
             return Task::none();
         };
-        let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
-        else {
+        let Some(d) = self.data_mut(tab) else {
             return Task::none();
         };
         let typed = match &edit {
             ClauseEdit::Do(action) => Typed::by(action),
             ClauseEdit::Undo | ClauseEdit::Redo => Typed::Other,
         };
-        let done = d.change(clause, |text| text.edit(dialect, edit));
+        if d.clause(clause).is_reading() {
+            return Task::none();
+        }
+        let edited = d.change(clause, |text| text.edit(dialect, edit));
+        self.free_old_clauses(tab);
         // Before the first letter, so that the names are there by then.
         self.load_names(tab);
-        let clause = Some(clause);
-        self.follow_typing(TypedIn { tab, clause }, typed);
-        if !done {
-            self.toast(
-                ToastKind::Error,
-                "Nothing was pasted",
-                "This field has one line, and there a comment or a text of more lines would mean \
-                 something else.",
-            );
+        let at = TypedIn {
+            tab,
+            clause: Some(clause),
+        };
+        self.follow_typing(at, typed);
+        match edited {
+            Edited::Done => {}
+            Edited::Refused => self.say_not_pasted(),
+            Edited::Long { before, text } => {
+                let number = self.next_number();
+                if let Some(d) = self.data_mut(tab) {
+                    d.change(clause, |text| text.read(number));
+                }
+                self.send(Request::OneLine {
+                    tab,
+                    clause,
+                    number,
+                    dialect,
+                    before,
+                    text,
+                });
+            }
         }
         Task::none()
     }
 
+    /// The worker has read a long paste.
+    pub(super) fn on_one_line(
+        &mut self,
+        tab: TabId,
+        clause: Clause,
+        number: u64,
+        line: Result<Option<String>, String>,
+    ) {
+        let Some(d) = self.data_mut(tab) else {
+            return;
+        };
+        let refused = matches!(line, Ok(None));
+
+        let (line, error) = match line {
+            Ok(line) => (line, None),
+            Err(e) => (None, Some(e)),
+        };
+        let pasted = line.is_some();
+        let awaited = d.change(clause, |text| text.paste_line(number, line));
+        if awaited.is_some() && !pasted {
+            // The rows were asked for with this text in the field.
+            d.forget_load_of_paste();
+        }
+        self.free_old_clauses(tab);
+        let Some(load) = awaited else {
+            return;
+        };
+        if load && pasted && !self.is_leaving() {
+            self.reload_data(tab);
+        }
+        if refused {
+            self.say_not_pasted();
+        }
+        if let Some(e) = error {
+            self.toast(ToastKind::Error, "Nothing was pasted", e);
+        }
+    }
+
+    fn say_not_pasted(&mut self) {
+        self.toast(
+            ToastKind::Error,
+            "Nothing was pasted",
+            "This field has one line, and there a comment or a text of more lines would mean \
+             something else.",
+        );
+    }
+
+    pub(super) fn free_old_clauses(&mut self, tab: TabId) {
+        if let Some(d) = self.data_mut(tab) {
+            let old = [d.filter.take_old(), d.order_by.take_old()];
+            for old in old.into_iter().flatten() {
+                self.worker.free(old);
+            }
+        }
+    }
+
     pub(super) fn set_limit(&mut self, tab: TabId, v: String) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
-        {
+        if let Some(d) = self.data_mut(tab) {
             d.limit = digits(v);
         }
         Task::none()
@@ -67,6 +138,9 @@ impl App {
         let Some(editor) = &mut self.row_editor else {
             return Task::none();
         };
+        let before = editor.next_fill().map(|(_, fill)| fill.id().clone());
+        let goes_on =
+            matches!(&msg, RowEditorMessage::GoOnFilling(_, id) if Some(id) == before.as_ref());
         let had_picker = editor.picker().is_some();
         let action = editor.update(msg);
         if !had_picker && editor.picker().is_some() {
@@ -78,20 +152,52 @@ impl App {
         };
         match action {
             RowEditorAction::None => {}
-            RowEditorAction::Cancel => self.row_editor = None,
+            RowEditorAction::Cancel => self.close_row_editor(),
             RowEditorAction::Save(edit) => {
                 let tab = editor.tab;
+                self.last_number += 1;
+                let number = self.last_number;
+                editor.save_number = number;
                 if let Some(conn) = self.tab(tab).map(|t| t.conn) {
-                    self.dispatch(conn, Request::ApplyEdit { conn, tab, edit });
+                    let request = Request::ApplyEdit {
+                        conn,
+                        tab,
+                        number,
+                        edit,
+                    };
+                    self.dispatch(conn, request);
                 }
             }
+        }
+        let Some(editor) = &mut self.row_editor else {
+            return Task::none();
+        };
+        for old in editor.take_old() {
+            self.worker.free(old);
+        }
+        // Not after every message: the next piece can be on its way already.
+        if let Some((i, fill)) = editor.next_fill()
+            && (goes_on || Some(fill.id()) != before.as_ref())
+        {
+            self.keep_filling(FillTarget::RowField(i));
         }
         Task::none()
     }
 
+    /// A save that was sent goes on, and a notification tells how it ended. One that
+    /// was not sent yet does not happen.
+    pub(super) fn close_row_editor(&mut self) {
+        if let Some(editor) = self.row_editor.take() {
+            if matches!(editor.status, Status::Saving) {
+                self.drop_waiting_edit(editor.save_number);
+            }
+            self.worker.free(editor);
+        }
+    }
+
     pub(super) fn delete_confirmed(&mut self) -> Task<Message> {
         if let Some((tab, key, _)) = &self.confirm_delete
-            && !self.deleting
+            && self.deleting.is_none()
             && let Some(t) = self.tab(*tab)
             && let TabKind::Data(d) = &t.kind
         {
@@ -102,17 +208,44 @@ impl App {
                 key: key.clone(),
             };
             let tab = *tab;
-            self.deleting = true;
-            self.dispatch(conn, Request::ApplyEdit { conn, tab, edit });
+            let number = self.next_number();
+            self.deleting = Some(number);
+            let request = Request::ApplyEdit {
+                conn,
+                tab,
+                number,
+                edit,
+            };
+            self.dispatch(conn, request);
         }
         Task::none()
     }
 
+    /// Also while the server deletes the row: it may never answer. When it does, a
+    /// notification says so. A delete that was not sent yet does not happen.
     pub(super) fn delete_cancelled(&mut self) -> Task<Message> {
-        if !self.deleting {
-            self.confirm_delete = None;
+        self.confirm_delete = None;
+        if let Some(number) = self.deleting.take() {
+            self.drop_waiting_edit(number);
         }
         Task::none()
+    }
+
+    /// Forgets a change of a row that still waits for a connection.
+    fn drop_waiting_edit(&mut self, change: u64) {
+        for state in self.conns.values_mut() {
+            state.pending.retain(|r| !is_edit(r, change));
+        }
+    }
+
+    /// Closes the row editor and the question about a delete that belong to a tab.
+    pub(super) fn close_row_dialogs(&mut self, tab: TabId) {
+        if self.row_editor.as_ref().is_some_and(|e| e.tab == tab) {
+            self.close_row_editor();
+        }
+        if matches!(&self.confirm_delete, Some((of, ..)) if *of == tab) {
+            let _ = self.delete_cancelled();
+        }
     }
 
     /// Whether the rows of a tab are from before settings that need a new
@@ -199,8 +332,16 @@ impl App {
     }
 
     /// Asks for the rows of a data tab with what is in its fields now. While a
-    /// load is running, it waits for that one.
+    /// load is running, it waits for that one, and while the worker reads a long
+    /// paste for a field, for that.
     pub(super) fn reload_data(&mut self, tab: TabId) {
+        if let Some(d) = self.data_mut(tab)
+            && (d.filter.is_reading() || d.order_by.is_reading())
+        {
+            d.filter.load_when_read();
+            d.order_by.load_when_read();
+            return;
+        }
         self.load_with(tab, |_| {});
     }
 
@@ -209,16 +350,13 @@ impl App {
         if self.completion.as_ref().is_some_and(|c| c.at.tab == tab) {
             self.completion = None;
         }
-        let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
-        else {
+        let Some(d) = self.data_mut(tab) else {
             return;
         };
         let said_before = d.from_before().is_some();
         change(d);
         let asked = d.typed();
+        self.free_old_clauses(tab);
         self.load_rows(tab, asked, said_before);
     }
 
@@ -229,12 +367,50 @@ impl App {
         }
     }
 
+    /// After a row was changed. Not when that was on a connection that is gone:
+    /// it would connect again, maybe to another server. Then the tab says so. And
+    /// not when it was not on the `current` one: the rows can be newer.
+    pub(super) fn refresh_changed(&mut self, tab: TabId, current: bool) {
+        let Some(conn) = self.tab(tab).map(|t| t.conn) else {
+            return;
+        };
+        let open = self.conns.get(&conn).is_some_and(ConnState::is_connected);
+        if self.rows_outdated(tab) {
+            return;
+        }
+        if open && current && !self.is_leaving() {
+            self.refresh_rows(tab);
+        } else if let Some(d) = self.data_mut(tab) {
+            d.loads.changed_since = true;
+        }
+    }
+
+    /// Forgets the loads that wait, for another one or for a long paste, in the
+    /// data tabs on `conn` or in all of them. Later they would connect again by
+    /// themselves, maybe to another server than the user saw. Says whether there
+    /// were any.
+    pub(super) fn forget_loads(&mut self, conn: Option<ConnId>, why: &str) -> bool {
+        let tabs = self.tabs.iter_mut();
+        let tabs = tabs.filter(|t| conn.is_none_or(|conn| conn == t.conn));
+        let tabs: Vec<TabId> = tabs
+            .filter_map(|t| match &mut t.kind {
+                TabKind::Data(d) => d.forget_load().then_some(t.id),
+                _ => None,
+            })
+            .collect();
+        for &tab in &tabs {
+            self.log_in(tab, &format!("Nothing was loaded: {why}"));
+        }
+        !tabs.is_empty()
+    }
+
     /// Does the load that waited for another one.
     pub(super) fn load_again(&mut self, tab: TabId) {
-        if let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
+        if self.is_leaving() {
+            self.forget_loads(None, ABOUT_TO_CLOSE);
+            return;
+        }
+        if let Some(d) = self.data_mut(tab)
             && let Some(asked) = d.loads.again.take()
         {
             // While it waited the tab said so.
@@ -251,11 +427,7 @@ impl App {
         };
         let mode = self.mode(conn);
         let settings = self.settings_number(conn);
-        let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
-        else {
+        let Some(d) = self.data_mut(tab) else {
             return;
         };
         if d.query.running {
@@ -296,7 +468,13 @@ impl App {
         }
     }
 
-    /// Text for the context menu of a result cell: (value, row as TSV).
+    pub(super) fn data_mut(&mut self, tab: TabId) -> Option<&mut DataTab> {
+        match &mut self.tab_mut(tab)?.kind {
+            TabKind::Data(d) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn data_tab(&self, tab: TabId) -> Option<&DataTab> {
         match &self.tab(tab)?.kind {
             TabKind::Data(d) => Some(d),
@@ -305,12 +483,13 @@ impl App {
     }
 
     pub(super) fn open_row_editor(&mut self, tab: TabId, mode: Mode) {
-        let Some(t) = self.tab(tab) else { return };
-        let conn = t.conn;
-        let TabKind::Data(d) = &t.kind else { return };
         if !self.can_change_rows(tab) {
             return;
         }
+        let number = self.next_number();
+        let Some(t) = self.tab(tab) else { return };
+        let conn = t.conn;
+        let TabKind::Data(d) = &t.kind else { return };
         let Some(columns) = d.columns() else {
             return;
         };
@@ -322,19 +501,19 @@ impl App {
             columns,
             mode,
         )
-        .with_caution(self.mode(conn).confirms_writes());
-        let fetch = editor.fetch_key().map(|key| Request::FetchRow {
-            conn,
-            tab,
-            database: d.database.clone(),
-            table: d.table.clone(),
-            key: key.clone(),
-        });
-        // An editor that was closed can have left something.
-        self.stop_waiting(Wait::Row, tab);
-        if let Some(req) = fetch {
+        .with_caution(self.mode(conn).confirms_writes())
+        .with_number(number);
+        if let Some(key) = editor.fetch_key() {
+            let req = Request::FetchRow {
+                conn,
+                number,
+                database: d.database.clone(),
+                table: d.table.clone(),
+                key: key.clone(),
+            };
             self.dispatch(conn, req);
         }
+        self.close_row_editor();
         self.row_editor = Some(editor);
         self.row_editor_opened = Some(self.motion.now);
         self.menu = None;

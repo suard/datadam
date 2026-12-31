@@ -2,6 +2,8 @@
 //! still runs for it: with fakes, and on real servers with the variables that
 //! `run_again_app` uses too; see the README.
 
+mod window;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -37,7 +39,7 @@ struct Desk {
 impl Desk {
     async fn new(ports: Ports, cfg: ConnectionConfig) -> Self {
         let conn = cfg.id;
-        let mut app = App::new(ports);
+        let mut app = window::app_with(ports);
         app.motion.enabled = false;
         app.config.upsert(cfg);
         let mut desk = Self {
@@ -142,6 +144,7 @@ impl Desk {
                 dialect: self.app.dialect(self.conn),
             },
             path: Some(path.into()),
+            line_break: false,
             written: Arc::default(),
             stop: Arc::default(),
         };
@@ -184,7 +187,7 @@ async fn fake() -> (Desk, Arc<FakeDatabase>, Arc<MemoryExports>) {
             type_name: "INT".into(),
             origin: None,
         }],
-        rows: vec![vec![Cell::Text("1".into())], vec![Cell::Text("2".into())]],
+        rows: vec![vec![Cell::Text("1".into())], vec![Cell::Text("2".into())]].into(),
         truncated: true,
         ..ResultSet::default()
     };
@@ -383,6 +386,7 @@ fn servers() -> Vec<ConnectionConfig> {
 }
 
 /// The first rows are there at once, and the others take the server a minute.
+#[allow(clippy::disallowed_methods, reason = "a test looks at its files")]
 #[tokio::test]
 async fn the_server_does_not_go_on_after_closing() {
     let folder = std::env::temp_dir().join(format!("datadam-stop-{}", std::process::id()));
@@ -420,7 +424,7 @@ async fn the_server_does_not_go_on_after_closing() {
         };
         let count = async || {
             let sets = server.execute(busy, None, 1).await.unwrap();
-            sets[0].rows[0][0].to_clipboard()
+            sets[0].rows.cell(0, 0).unwrap().to_clipboard()
         };
         for (how, table, copy) in [
             (How::Tab, true, true),

@@ -2,8 +2,9 @@
 //! the user gets near their end. For that the query runs again.
 
 use std::borrow::Borrow;
+use std::sync::Arc;
 
-use crate::domain::{DriverKind, ResultSet, sql};
+use crate::domain::{DriverKind, OffUi, ResultSet, Rows, Script};
 use crate::error::OnlyOnce;
 
 /// The rows of a query to begin with. Scrolling gets more.
@@ -18,7 +19,7 @@ pub const MAX_ROWS: usize = 1_000_000;
 /// What was run, to ask for more of its rows.
 #[derive(Debug, Clone)]
 pub struct Ran {
-    pub sql: String,
+    pub sql: Arc<Script>,
     pub database: Option<String>,
     /// How many rows were asked for.
     pub rows: usize,
@@ -33,11 +34,11 @@ pub struct Ran {
 }
 
 impl Ran {
-    pub fn new(server: DriverKind, sql: &str, database: Option<String>) -> Self {
-        let again = sql::can_read_again(server, sql);
-        let single = sql::split_statements(server.dialect(), sql).len() == 1;
+    pub fn new(server: DriverKind, script: &Arc<Script>, database: Option<String>) -> Self {
+        let again = script.can_read_again(server);
+        let single = script.statements().len() == 1;
         Self {
-            sql: sql.into(),
+            sql: script.clone(),
             database,
             rows: if again || !single {
                 FIRST_ROWS
@@ -51,14 +52,11 @@ impl Ran {
         }
     }
 
-    /// The rows of a table, from a `select` that a driver made: it ends with
-    /// the `limit`. Asking again is for all rows, so without it. When that is
-    /// not how it ends, it can't be asked again.
-    pub fn of_table(server: DriverKind, select: &str, limit: usize) -> Self {
-        let all = select
-            .strip_suffix(&format!("LIMIT {limit}"))
-            // After a comment the limit is on the next line.
-            .and_then(|all| all.strip_suffix([' ', '\n']));
+    /// The rows of a table, from a `select` that was read with
+    /// [`Script::of_table`]. Asking again is for all rows, so without the `limit`.
+    /// When the script does not know that query, it can't be asked again.
+    pub fn of_table(server: DriverKind, select: &Arc<Script>, limit: usize) -> Self {
+        let all = select.all_rows();
         let mut ran = Self::new(server, all.unwrap_or(select), None);
         ran.again &= all.is_some();
         ran.limit = Some(limit);
@@ -77,7 +75,7 @@ impl Ran {
 
     /// Which server it was is only sure once there was an answer.
     pub fn confirm(&mut self, server: DriverKind) {
-        self.again &= sql::can_read_again(server, &self.sql);
+        self.again &= self.sql.can_read_again(server);
     }
 
     /// With more rows, unless that would be too many to show. Of a table there
@@ -116,9 +114,12 @@ impl Ran {
 
 /// Whether the rows in `old` are still the first ones in `new`, which came when
 /// the query ran again. Without an `ORDER BY` they can change place.
-pub fn goes_on(old: &[impl Borrow<ResultSet>], new: &[ResultSet]) -> bool {
-    match (old, new) {
-        ([old], [new]) => new.rows.starts_with(&old.borrow().rows),
+pub fn goes_on(old: &Rows, new: &[impl Borrow<ResultSet>], off: &OffUi) -> bool {
+    match new {
+        [new] => {
+            let new = &new.borrow().rows;
+            old.len() <= new.len() && old.iter(off).zip(new.iter(off)).all(|(a, b)| a == b)
+        }
         _ => false,
     }
 }
@@ -126,15 +127,24 @@ pub fn goes_on(old: &[impl Borrow<ResultSet>], new: &[ResultSet]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::Cell;
+    use crate::domain::{Cell, Dialect};
+    use crate::testing::{script, table_script, with_off_ui};
+
+    fn asked(server: DriverKind, sql: &str) -> Ran {
+        Ran::new(server, &script(server.dialect(), sql), None)
+    }
 
     fn ran(sql: &str) -> Ran {
-        Ran::new(DriverKind::MySql, sql, None)
+        asked(DriverKind::MySql, sql)
     }
 
     fn set(rows: &[&str], truncated: bool) -> ResultSet {
         ResultSet {
-            rows: rows.iter().map(|r| vec![Cell::Text((*r).into())]).collect(),
+            rows: rows
+                .iter()
+                .map(|r| vec![Cell::Text((*r).into())])
+                .collect::<Vec<_>>()
+                .into(),
             truncated,
             ..ResultSet::default()
         }
@@ -164,18 +174,26 @@ mod tests {
                 "SELECT NEXTVAL(s) FROM t",
                 "SELECT schrijf(id) FROM t",
             ] {
-                let ran = Ran::new(server, sql, None);
+                let ran = asked(server, sql);
                 assert!(!ran.can_repeat() && ran.more().is_none(), "{sql}");
                 assert_eq!(ran.rows, ONLY_ONCE_ROWS, "{sql}");
             }
-            let mut ran = Ran::new(server, "SELECT nvl(a, 1) FROM t", None);
+            let mut ran = asked(server, "SELECT nvl(a, 1) FROM t");
             // The saved settings can name the wrong server.
             ran.confirm(DriverKind::MySql);
             assert!(!ran.can_repeat(), "{server:?}");
-            let mut ran = Ran::new(server, "SELECT upper(a), count(*) FROM t", None);
+            let mut ran = asked(server, "SELECT upper(a), count(*) FROM t");
             ran.confirm(DriverKind::MariaDb);
             assert!(ran.can_repeat() && ran.more().is_some(), "{server:?}");
         }
+    }
+
+    #[test]
+    fn the_dialect_decides_what_only_reads() {
+        // A comment for PostgreSQL only.
+        let sql = "SELECT 1 --a FOR UPDATE";
+        assert!(asked(DriverKind::MySql, sql).more().is_none());
+        assert!(asked(DriverKind::Postgres, sql).more().is_some());
     }
 
     #[test]
@@ -194,9 +212,10 @@ mod tests {
 
     #[test]
     fn a_table_is_asked_again_without_its_limit() {
-        let table = |select| Ran::of_table(DriverKind::MySql, select, 2);
+        let of = |select| table_script(Dialect::MySql, select, 2);
+        let table = |select| Ran::of_table(DriverKind::MySql, &of(select), 2);
         let ran = table("SELECT * FROM t WHERE a = 1 ORDER BY b LIMIT 2");
-        assert_eq!(ran.sql, "SELECT * FROM t WHERE a = 1 ORDER BY b");
+        assert_eq!(ran.sql.text(), "SELECT * FROM t WHERE a = 1 ORDER BY b");
         assert!(ran.has_unread(&[set(&["1", "2"], false)]));
         assert!(!ran.has_unread(&[set(&["1"], false)]), "that is all");
         assert!(ran.more().is_none(), "scrolling keeps to the limit");
@@ -210,7 +229,7 @@ mod tests {
         for server in DriverKind::ALL {
             let of = |filter: &str, order_by: &str| {
                 let select = server.dialect().select_table("s", "t", filter, order_by, 2);
-                Ran::of_table(server, &select, 2)
+                Ran::of_table(server, &table_script(server.dialect(), &select, 2), 2)
             };
             let full = [set(&["1", "2"], false)];
             for (filter, order_by, end) in [
@@ -219,8 +238,9 @@ mod tests {
                 ("", "b -- LIMIT 2", "ORDER BY b -- LIMIT 2"),
             ] {
                 let ran = of(filter, order_by);
-                assert!(ran.sql.ends_with(end), "{}", ran.sql);
-                assert!(ran.has_unread(&full), "{}", ran.sql);
+                let sql = ran.sql.text();
+                assert!(sql.ends_with(end), "{sql}");
+                assert!(ran.has_unread(&full), "{sql}");
             }
         }
     }
@@ -228,7 +248,8 @@ mod tests {
     #[test]
     fn a_table_query_that_is_not_recognised_can_have_more_rows() {
         for select in ["SELECT * FROM t LIMIT 3", "SELECT * FROM t"] {
-            let ran = Ran::of_table(DriverKind::MySql, select, 2);
+            let select_of_table = table_script(Dialect::MySql, select, 2);
+            let ran = Ran::of_table(DriverKind::MySql, &select_of_table, 2);
             let full = set(&["1", "2"], false);
             assert!(ran.lacks_rows(&full) && !ran.lacks_rows(&set(&["1"], false)));
             assert!(!ran.can_repeat() && !ran.has_unread(&[full]), "{select}");
@@ -237,10 +258,11 @@ mod tests {
 
     #[test]
     fn notices_rows_that_changed_place() {
-        let old = [set(&["1", "2"], true)];
-        assert!(goes_on(&old, &[set(&["1", "2", "3"], false)]));
-        assert!(!goes_on(&old, &[set(&["2", "1", "3"], false)]));
-        assert!(!goes_on(&old, &[set(&["1"], false)]));
-        assert!(!goes_on(&old, &[]));
+        let same_start = |old: &Rows, new: &[ResultSet]| with_off_ui(|off| goes_on(old, new, off));
+        let old = set(&["1", "2"], true).rows;
+        assert!(same_start(&old, &[set(&["1", "2", "3"], false)]));
+        assert!(!same_start(&old, &[set(&["2", "1", "3"], false)]));
+        assert!(!same_start(&old, &[set(&["1"], false)]));
+        assert!(!same_start(&old, &[] as &[ResultSet]));
     }
 }

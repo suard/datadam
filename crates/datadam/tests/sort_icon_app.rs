@@ -3,11 +3,14 @@
 
 mod window;
 
-use datadam::app::{Action, App, Message, TabKind};
+use std::time::Duration;
+
+use datadam::app::{Action, Message, TabKind};
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
+use datadam_core::domain::{Cell, Dialect, DriverKind, ResultSet};
+use datadam_core::testing::{column_meta, script};
 use iced::{Color, Point, Rectangle, Size, Theme, Vector};
-use window::Window;
+use window::{Window, add_connection, app_with};
 
 const LONG: &str = "a_very_long_column_name_that_does_not_fit_in_the_widest_column_of_the_grid";
 /// What a cell keeps free at its left and right.
@@ -15,32 +18,25 @@ const PADDING: Vector = Vector::new(6.0, 3.0);
 const BUTTON: Size = Size::new(24.0, 24.0);
 
 fn window() -> (Window, u64) {
-    let mut app = App::new(datadam_core::testing::ports());
+    let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(&mut app, DriverKind::MySql);
     let _ = app.update(Message::Do(Action::OpenSql {
         conn,
         database: None,
         sql: "SELECT 1".into(),
     }));
     let tab = app.active_tab.unwrap();
-    let column = |name: &str| ColumnMeta {
-        name: name.into(),
-        type_name: "int".into(),
-        origin: None,
-    };
+    let column = |name: &str| column_meta(name, "int");
     let result = ResultSet {
         columns: ["first", LONG, "last"].map(column).into(),
-        rows: vec![vec![Cell::Text("1".into()); 3]; 3],
+        rows: vec![vec![Cell::Text("1".into()); 3]; 3].into(),
         ..ResultSet::default()
     };
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
-        sql: "SELECT 1".into(),
-        result: Ok(vec![result]),
+        sql: script(Dialect::MySql, "SELECT 1"),
+        result: Ok(vec![result].into()),
         lost_session: false,
         in_transaction: Some(false),
         session_database: None,
@@ -78,8 +74,8 @@ fn sorted(window: &Window, tab: u64) -> Option<(usize, bool)> {
     }
 }
 
-#[test]
-fn the_icon_shows_how_a_column_is_sorted() {
+#[tokio::test]
+async fn the_icon_shows_how_a_column_is_sorted() {
     for theme in [Theme::Light, Theme::Dark] {
         let (mut window, tab) = window();
         let icon = icon_before(&mut window, LONG);
@@ -89,15 +85,42 @@ fn the_icon_shows_how_a_column_is_sorted() {
         assert!(!up.is_empty() && !down.is_empty(), "both: not sorted");
         assert!(!up.contains(&accent) && !down.contains(&accent), "muted");
 
-        let _ = window.app.update(Message::SortColumn(tab, 0));
+        window.update(Message::SortColumn(tab, 0)).await;
         let [up, down] = halves(&mut window, &theme, icon);
         let count = |half: &[[u8; 3]]| half.iter().filter(|p| **p == accent).count();
         assert!(count(&down) > count(&up), "ascending: wide below");
 
-        let _ = window.app.update(Message::SortColumn(tab, 0));
+        window.update(Message::SortColumn(tab, 0)).await;
         let [up, down] = halves(&mut window, &theme, icon);
         assert!(count(&up) > count(&down), "descending: wide above");
     }
+}
+
+#[tokio::test]
+async fn a_sort_that_takes_long_shows_that_it_is_busy() {
+    let (mut window, tab) = window();
+    let theme = Theme::Light;
+    let icon = icon_before(&mut window, LONG);
+    let sort = window.app.update(Message::SortColumn(tab, 0));
+    let begun = window.app.motion.now;
+    let arrow = halves(&mut window, &theme, icon);
+    let accent = rgb(theme.palette().primary);
+    let count = |half: &[[u8; 3]]| half.iter().filter(|p| **p == accent).count();
+    assert!(
+        count(&arrow[1]) > count(&arrow[0]),
+        "the arrow is there at once"
+    );
+
+    let after = |ms| Message::Frame(begun + Duration::from_millis(ms));
+    let _ = window.app.update(after(149));
+    assert_eq!(halves(&mut window, &theme, icon), arrow);
+    let _ = window.app.update(after(150));
+    let spinner = halves(&mut window, &theme, icon);
+    assert!(spinner.iter().all(|half| !half.is_empty()), "a spinner");
+    assert_ne!(spinner, arrow);
+
+    window.finish(sort).await;
+    assert_eq!(halves(&mut window, &theme, icon), arrow);
 }
 
 #[test]

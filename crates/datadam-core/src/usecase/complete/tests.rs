@@ -62,6 +62,10 @@ fn shop() -> HashMap<&'static str, Schema> {
     HashMap::from([("shop", shop), ("stock", stock)])
 }
 
+fn asked(forced: bool) -> Asked {
+    if forced { Asked::Now } else { Asked::No }
+}
+
 fn ask(dialect: Dialect, marked: &str, forced: bool) -> Option<Completion> {
     let caret = marked.find('|').expect("a | for the caret");
     let text = marked.replacen('|', "", 1);
@@ -74,7 +78,7 @@ fn ask(dialect: Dialect, marked: &str, forced: bool) -> Option<Completion> {
         schema: &|name| schemas.get(name),
         used: &|_| 0,
     };
-    complete(dialect, &text, caret, &names, forced)
+    complete(dialect, &text, caret, &names, asked(forced))
 }
 
 /// What is suggested, by what it inserts.
@@ -525,7 +529,7 @@ fn what_was_used_before_goes_up() {
         used: &|name| u32::from(name == "email"),
     };
     let text = "SELECT  FROM customers";
-    let found = complete(Dialect::MySql, text, 7, &names, true).unwrap();
+    let found = complete(Dialect::MySql, text, 7, &names, Asked::Now).unwrap();
     assert_eq!(found.items[0].label, "email");
 }
 
@@ -587,7 +591,10 @@ fn broken_sql_never_panics() {
 }
 
 fn check(dialect: Dialect, marked: &str) {
-    let Some(found) = ask_cached(dialect, marked) else {
+    let Some(found) = ask_cached(dialect, marked, Asked::Now) else {
+        // Asking only ever adds something.
+        let found = ask_cached(dialect, marked, Asked::No);
+        assert!(found.is_none(), "{dialect:?}: {marked}: {found:?}");
         return;
     };
     for item in &found.items {
@@ -598,7 +605,7 @@ fn check(dialect: Dialect, marked: &str) {
     }
 }
 
-fn ask_cached(dialect: Dialect, marked: &str) -> Option<Completion> {
+fn ask_cached(dialect: Dialect, marked: &str, asked: Asked) -> Option<Completion> {
     thread_local! {
         static SHOP: HashMap<&'static str, Schema> = shop();
     }
@@ -614,8 +621,27 @@ fn ask_cached(dialect: Dialect, marked: &str) -> Option<Completion> {
             schema: &|name| copy.get(name),
             used: &|_| 0,
         };
-        complete(dialect, &text, caret, &names, true)
+        complete(dialect, &text, caret, &names, asked)
     })
+}
+
+#[test]
+fn asking_counts_for_one_word() {
+    let of = |asked| {
+        let schemas = shop();
+        let names = Names {
+            databases: &[],
+            default: Some("shop"),
+            schema: &|name| schemas.get(name),
+            used: &|_| 0,
+        };
+        complete(Dialect::MySql, "SELECT id, ema", 14, &names, asked)
+    };
+    let found = of(Asked::Now).expect("the columns of all tables");
+    assert_eq!(found.word.start, 11);
+    assert_eq!(of(Asked::ForWordAt(11)), Some(found));
+    assert_eq!(of(Asked::ForWordAt(7)), None);
+    assert_eq!(of(Asked::No), None);
 }
 
 /// A `SELECT *` of a `SELECT *` doubles the columns every time.
@@ -674,17 +700,17 @@ fn fast_enough_for_every_key() {
         let mut best = Duration::MAX;
         for _ in 0..10 {
             let started = Instant::now();
-            complete(Dialect::MySql, &text, caret, &names, forced);
+            complete(Dialect::MySql, &text, caret, &names, asked(forced));
             best = best.min(started.elapsed());
         }
         println!("{typed:?}: {best:?}");
         assert!(best < Duration::from_millis(500), "{best:?}");
     }
     let started = Instant::now();
-    complete(Dialect::MySql, "SELECT co", 9, &names, true);
+    complete(Dialect::MySql, "SELECT co", 9, &names, Asked::Now);
     println!("all columns: {:?}", started.elapsed());
     let started = Instant::now();
-    complete(Dialect::MySql, "SELECT * FROM t", 15, &names, false);
+    complete(Dialect::MySql, "SELECT * FROM t", 15, &names, Asked::No);
     println!("all tables: {:?}", started.elapsed());
 }
 
@@ -749,6 +775,15 @@ fn names_without_a_database_are_in_the_chosen_or_the_current_one() {
 }
 
 fn in_clause(dialect: Dialect, clause: TableClause, marked: &str) -> Completion {
+    ask_in_clause(dialect, clause, marked, Asked::Now).unwrap_or_default()
+}
+
+fn ask_in_clause(
+    dialect: Dialect,
+    clause: TableClause,
+    marked: &str,
+    asked: Asked,
+) -> Option<Completion> {
     let caret = marked.find('|').expect("a | for the caret");
     let text = marked.replacen('|', "", 1);
     let schemas = shop();
@@ -760,7 +795,7 @@ fn in_clause(dialect: Dialect, clause: TableClause, marked: &str) -> Completion 
         used: &|_| 0,
     };
     let table = ("shop", "orders");
-    complete_clause(dialect, table, clause, &text, caret, &names, true).unwrap_or_default()
+    complete_clause(dialect, table, clause, &text, caret, &names, asked)
 }
 
 #[test]
@@ -776,6 +811,14 @@ fn a_clause_on_its_own_knows_its_table() {
         // Quoted where the dialect needs it.
         assert!(has(&dialect.quote_ident("order")));
     }
+}
+
+#[test]
+fn asking_in_a_clause_counts_for_the_word_in_that_clause() {
+    let of = |asked| ask_in_clause(Dialect::MySql, TableClause::Where, "id = 1 |", asked);
+    let opens = |asked| of(asked).is_some_and(|found| found.opens);
+    assert!(opens(Asked::Now) && opens(Asked::ForWordAt(7)));
+    assert!(!opens(Asked::No) && !opens(Asked::ForWordAt(0)));
 }
 
 #[test]

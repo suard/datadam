@@ -4,14 +4,17 @@
 use iced::mouse;
 use iced::widget::button;
 use iced::widget::canvas::{Canvas, Frame, Geometry, Path, Program};
+use iced::widget::container;
 use iced::{Element, Fill, Point, Rectangle, Renderer, Theme};
 
+use crate::ui::anim::{self, Motion};
 use crate::ui::style;
 
 const TRIANGLE_WIDTH: f32 = 8.0;
 const TRIANGLE_HEIGHT: f32 = 4.5;
 /// Between the triangles.
 const GAP: f32 = 2.5;
+const SPINNER: f32 = 10.0;
 
 /// A square button with sides of `size`. `descending` is `None` for a column
 /// that is not sorted: both triangles.
@@ -29,6 +32,13 @@ pub fn sort_button<'a, M: Clone + 'a>(
         .padding(0)
         .style(style::header_button)
         .on_press(on_press)
+        .into()
+}
+
+/// What takes its place while the rows are being sorted, as large.
+pub fn busy_icon<'a, M: 'a>(size: f32, motion: Motion) -> Element<'a, M> {
+    container(anim::spinner(SPINNER, motion))
+        .center(size)
         .into()
 }
 

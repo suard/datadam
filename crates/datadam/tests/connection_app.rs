@@ -3,6 +3,7 @@
 //! lost or not saved. The worker does what the app asks, on a fake server.
 
 mod window;
+use window::{app_with, paste, query_done, settle, settle_task};
 
 use std::sync::Arc;
 
@@ -12,11 +13,14 @@ use datadam::app::{
 use datadam::ui::connection_dialog::{DialogMessage, TestState};
 use datadam::ui::row_editor::Status;
 use datadam::worker::{NoPassword, Response};
-use datadam_core::domain::{Cell, ColumnInfo, ColumnMeta, IndexInfo, ResultSet, TableStructure};
+use datadam_core::domain::AppConfig;
+use datadam_core::domain::{Cell, ColumnInfo, IndexInfo, ResultSet, TableStructure};
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, DriverKind};
-use datadam_core::error::{DbError, SecretError};
-use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryConfig, MemorySecrets};
+use datadam_core::error::{ConfigError, SecretError};
+use datadam_core::ports::{ConfigStore, Ports};
+use datadam_core::testing::{
+    FakeConnector, FakeDatabase, MemoryConfig, MemorySecrets, column_meta,
+};
 use iced::Task;
 use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::{Action as RuntimeAction, task};
@@ -53,7 +57,7 @@ fn setup_on(database: FakeDatabase) -> Setup {
         config.saved.lock().unwrap().upsert(c);
     }
     let connector = Arc::new(FakeConnector::to(database.clone()));
-    let mut app = App::new(Ports {
+    let mut app = app_with(Ports {
         connector: connector.clone(),
         secrets: secrets.clone(),
         config: config.clone(),
@@ -73,22 +77,11 @@ fn setup_on(database: FakeDatabase) -> Setup {
 impl Setup {
     /// Sends a message, and lets the worker and the app follow it to the end.
     async fn send(&mut self, message: Message) {
-        let task = self.app.update(message);
-        self.settle(task).await;
+        settle(&mut self.app, message).await;
     }
 
     async fn settle(&mut self, task: Task<Message>) {
-        let mut tasks = vec![task];
-        while let Some(task) = tasks.pop() {
-            let Some(mut actions) = task::into_stream(task) else {
-                continue;
-            };
-            while let Some(action) = actions.next().await {
-                if let RuntimeAction::Output(message) = action {
-                    tasks.push(self.app.update(message));
-                }
-            }
-        }
+        settle_task(&mut self.app, task).await;
     }
 
     /// Opens a SQL tab on a connection and runs `sql` in it.
@@ -207,11 +200,10 @@ async fn the_question_counts_the_transactions_of_all_its_tabs() {
 async fn a_first_write_that_still_runs_asks_too() {
     let mut s = setup();
     let tab = s.run(s.shop, "SELECT 1").await;
-    let paste = iced::widget::text_editor::Edit::Paste(Arc::new(format!("; {UPDATE}")));
-    let paste = iced::widget::text_editor::Action::Edit(paste);
+    let paste = paste(format!("; {UPDATE}"));
     s.send(Message::Editor(tab, paste)).await;
     // The server has not answered yet.
-    let _running = s.app.update(Message::Run { tab, script: true });
+    let _running = window::run_sql(&mut s.app, tab, true);
     assert!(!s.in_transaction(tab));
     s.delete().await;
     assert!(s.app.confirm_discard.is_some());
@@ -448,7 +440,7 @@ fn run_while_connecting(s: &mut Setup, sql: &str) -> (u64, Task<Message>) {
         sql: sql.into(),
     }));
     let tab = s.app.active_tab.unwrap();
-    let run = s.app.update(Message::Run { tab, script: true });
+    let run = window::run_sql(&mut s.app, tab, true);
     (tab, Task::batch([connecting, run]))
 }
 
@@ -497,7 +489,7 @@ async fn a_change_the_server_does_not_see_keeps_the_new_connection() {
     assert!(s.is_connected() && s.in_transaction(tab));
 }
 
-/// Disconnect does not stop a connect, so its answer can come during the next.
+/// The answer to a connect that was given up can come during the next.
 #[tokio::test]
 async fn the_answer_of_an_older_connect_is_not_taken_for_the_new_one() {
     let mut s = setup();
@@ -863,23 +855,11 @@ async fn a_row_that_cannot_be_fetched_during_another_question_says_so() {
     s.send(Message::Worker(Response::Structure(tab, Ok(structure))))
         .await;
     let rows = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "int".into(),
-            origin: None,
-        }],
-        rows: vec![vec![Cell::Text("1".into())]],
+        columns: vec![column_meta("id", "int")],
+        rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
-    s.send(Message::Worker(Response::QueryDone {
-        tab,
-        sql: String::new(),
-        result: Ok(vec![rows]),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }))
-    .await;
+    s.send(query_done(tab, "", Ok(vec![rows]))).await;
     s.send(Message::Do(Action::Disconnect(s.shop))).await;
     s.do_not_save(s.shop);
     s.lose(blog);
@@ -896,6 +876,8 @@ impl Setup {
     async fn answer_without(&mut self, sent: &ConnectionConfig, why: NoPassword) {
         self.send(Message::ConnectAnswered {
             sent: Box::new(sent.clone()),
+            // Of the first connect in the test.
+            attempt: 1,
             no_password: false,
             response: Response::NeedPassword(sent.id, why),
         })
@@ -1005,7 +987,7 @@ async fn waiting_sql_does_not_run_on_another_server_after_a_refusal() {
     }
 }
 
-/// Disconnect does not stop a connect, so there can be a newer one already.
+/// There can be a newer connection already when the answer comes.
 #[tokio::test]
 async fn a_late_loss_leaves_the_newer_connection_alone() {
     let mut s = setup();
@@ -1019,6 +1001,180 @@ async fn a_late_loss_leaves_the_newer_connection_alone() {
     assert_eq!(s.asked(), None);
     assert!(s.is_connected() && s.in_transaction(tab));
     assert_eq!(s.query_error(tab), None);
+}
+
+/// How an older connect can end, when its answer comes at last.
+#[derive(Debug, Clone, Copy)]
+enum Late {
+    Works,
+    Fails,
+    NeedsPassword,
+}
+
+impl Setup {
+    /// Shop is connected with its second connect, and the first one is still out. Gives
+    /// what that answers in the end. The settings are the same for both.
+    async fn with_an_older_connect(&mut self, late: Late) -> Vec<Message> {
+        let locked = SecretError::Unavailable("locked".into());
+        self.reading_fails(matches!(late, Late::NeedsPassword).then_some(locked));
+        if matches!(late, Late::Fails) {
+            self.connector.switch(None);
+        }
+        let first = self.app.update(Message::Do(Action::Connect(self.shop)));
+        let first = window::answers(first);
+        assert_eq!(first.len(), 1, "{first:?}");
+        self.reading_fails(None);
+        self.connector.switch(Some(self.database.clone()));
+        self.send(Message::Do(Action::Disconnect(self.shop))).await;
+        first
+    }
+
+    async fn tell(&mut self, answers: Vec<Message>) {
+        for answer in answers {
+            self.send(answer).await;
+        }
+    }
+
+    fn said(&self) -> (usize, usize) {
+        (self.app.log.len(), self.app.toasts.len())
+    }
+}
+
+const ALL_LATE: [Late; 3] = [Late::Works, Late::Fails, Late::NeedsPassword];
+
+#[tokio::test]
+async fn an_older_connect_leaves_the_newer_connection_alone() {
+    for late in ALL_LATE {
+        let mut s = setup();
+        let first = s.with_an_older_connect(late).await;
+        let tab = s.run(s.shop, UPDATE).await;
+        let said = s.said();
+        s.tell(first).await;
+        assert!(s.is_connected() && s.in_transaction(tab), "{late:?}");
+        assert_eq!(s.query_error(tab), None);
+        assert_eq!((s.asked(), s.said()), (None, said), "{late:?}");
+        // It is the newer one that is used, also by the worker.
+        let next = s.run(s.shop, "SELECT 2").await;
+        assert_eq!(s.query_error(next), None, "{late:?}");
+        assert!(s.sent("SELECT 2") && s.in_transaction(tab));
+    }
+}
+
+/// The SQL waits for the newer connect. The answer to the older one says nothing
+/// about it, and must not send it either.
+#[tokio::test]
+async fn an_older_connect_does_not_answer_for_the_one_that_is_out() {
+    for late in ALL_LATE {
+        let mut s = setup();
+        let first = s.with_an_older_connect(late).await;
+        let (tab, second) = run_while_connecting(&mut s, UPDATE);
+        let said = s.said();
+        s.tell(first).await;
+        assert!(
+            matches!(s.status(s.shop), ConnStatus::Connecting),
+            "{late:?}"
+        );
+        assert!(s.app.tab(tab).unwrap().kind.query().unwrap().running);
+        assert!(!s.sent(UPDATE), "{late:?}");
+        assert_eq!((s.asked(), s.said()), (None, said), "{late:?}");
+        s.settle(second).await;
+        assert!(s.is_connected() && s.in_transaction(tab), "{late:?}");
+        let ran = s.database.executed.lock().unwrap().clone();
+        assert_eq!(ran.iter().filter(|sql| *sql == UPDATE).count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_connect_that_was_given_up_changes_nothing() {
+    for late in ALL_LATE {
+        let mut s = setup();
+        let first = s.with_an_older_connect(late).await;
+        let said = s.said();
+        s.tell(first).await;
+        assert!(
+            matches!(s.status(s.shop), ConnStatus::Disconnected),
+            "{late:?}"
+        );
+        assert_eq!((s.asked(), s.said()), (None, said), "{late:?}");
+    }
+}
+
+/// Its settings changed, or another server answered, so the app refuses it. By then a
+/// Disconnect can be out already, that passed the connect on its way.
+#[tokio::test]
+async fn a_connection_that_is_refused_during_a_disconnect_does_not_stay_open() {
+    let mut s = setup();
+    let before = Arc::strong_count(&s.database);
+    let connect = Action::Connect(s.shop);
+    let connecting = s.app.update(Message::Do(connect));
+    let disconnecting = s.app.update(Message::Do(Action::Disconnect(s.shop)));
+    // The worker is done with it before the connection is there.
+    let disconnected = window::answers(disconnecting);
+    s.edit(&[DialogMessage::Host("db2.example".into())]).await;
+    s.save().await;
+    s.settle(connecting).await;
+    s.tell(disconnected).await;
+    assert_eq!(Arc::strong_count(&s.database), before, "still open");
+    assert!(matches!(s.status(s.shop), ConnStatus::Disconnected));
+}
+
+/// The question for a password is that of the last connect. A newer one that works
+/// ends it: what is typed there would connect again.
+#[tokio::test]
+async fn a_newer_connect_ends_the_question_of_an_older_one() {
+    let mut s = setup();
+    s.lose(s.shop);
+    s.connect(s.shop).await;
+    assert!(s.asked().is_some());
+    s.secrets.lost.lock().unwrap().clear();
+    s.connect(s.shop).await;
+    assert!(s.is_connected());
+    assert_eq!(s.asked(), None);
+}
+
+#[tokio::test]
+async fn a_disconnect_ends_the_question_for_a_password() {
+    let mut s = setup();
+    s.lose(s.shop);
+    // The run waits as well, and what connects then does not run it after all.
+    s.run(s.shop, UPDATE).await;
+    assert!(s.asked().is_some());
+    s.send(Message::Do(Action::Disconnect(s.shop))).await;
+    assert_eq!(s.asked(), None);
+    s.connect(s.shop).await;
+    s.answer("typed").await;
+    assert!(s.is_connected() && !s.sent(UPDATE));
+}
+
+/// What is typed would go to the other server, with the SQL that waits.
+#[tokio::test]
+async fn other_settings_end_the_question_for_a_password() {
+    let mut s = setup();
+    s.lose(s.shop);
+    let tab = s.run(s.shop, UPDATE).await;
+    s.edit(&[DialogMessage::Host("db2.example".into())]).await;
+    s.save().await;
+    assert_eq!(s.asked(), None);
+    assert!(s.query_error(tab).is_some());
+    s.connect(s.shop).await;
+    s.answer("typed").await;
+    assert!(s.is_connected() && !s.sent(UPDATE));
+}
+
+/// Something else that needs the connection waits for the password as well.
+#[tokio::test]
+async fn what_is_typed_as_a_password_stays_when_more_waits_for_it() {
+    let mut s = setup();
+    s.lose(s.shop);
+    let tab = s.run(s.shop, UPDATE).await;
+    s.send(Message::PromptInput("half".into())).await;
+    s.send(Message::Do(Action::RefreshDatabases(s.shop))).await;
+    let second = s.run(s.shop, "SELECT 2").await;
+    assert_eq!(s.asked(), Some((s.shop, "half")));
+    s.answer("typed").await;
+    assert!(s.is_connected() && s.in_transaction(tab));
+    assert!(s.sent("SELECT 2"));
+    assert_eq!(s.query_error(second), None);
 }
 
 /// The question of another connection comes while the form is scrolled down.
@@ -1079,7 +1235,7 @@ impl Setup {
 
     /// Datadam starts again: only what is stored is left.
     fn restart(&mut self) {
-        self.app = App::new(Ports {
+        self.app = app_with(Ports {
             connector: self.connector.clone(),
             secrets: self.secrets.clone(),
             config: self.config.clone(),
@@ -1500,27 +1656,16 @@ fn structure(key: &str) -> TableStructure {
 
 /// The row `id = 12, code = 7`.
 fn one_row() -> ResultSet {
-    let column = |name: &str| ColumnMeta {
-        name: name.into(),
-        type_name: "int".into(),
-        origin: None,
-    };
+    let column = |name: &str| column_meta(name, "int");
     ResultSet {
         columns: vec![column("id"), column("code")],
-        rows: vec![vec![Cell::Text("12".into()), Cell::Text("7".into())]],
+        rows: vec![vec![Cell::Text("12".into()), Cell::Text("7".into())]].into(),
         ..ResultSet::default()
     }
 }
 
 fn rows_answer(tab: u64, result: Result<Vec<ResultSet>, String>) -> Message {
-    Message::Worker(Response::QueryDone {
-        tab,
-        sql: String::new(),
-        result: result.map_err(DbError::Other),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    })
+    query_done(tab, "", result.map_err(Into::into))
 }
 
 /// Shop is on `test.example.com`, with the rows of a table in view.
@@ -1675,12 +1820,10 @@ async fn a_refresh_after_other_settings_reads_the_key_again() {
 }
 
 fn typed(tab: u64, text: &str) -> Message {
-    use iced::widget::text_editor::{Action, Edit};
-    let paste = Edit::Paste(Arc::new(text.into()));
     Message::Clause {
         tab,
         clause: Clause::Where,
-        edit: ClauseEdit::Do(Action::Edit(paste)),
+        edit: ClauseEdit::Do(paste(text)),
     }
 }
 
@@ -1721,7 +1864,7 @@ async fn an_export_of_a_table_leaves_what_is_half_typed() {
         asked.retain(|sql| sql != "CLOSE");
         asked
     };
-    let filter = |s: &Setup| s.app.data_tab(tab).unwrap().filter.text();
+    let filter = |s: &Setup| s.app.data_tab(tab).unwrap().filter.text().to_string();
     s.send(typed(tab, "id > 1")).await;
     s.send(Message::Limit(tab, "1".into())).await;
     s.refresh(tab).await;
@@ -1844,4 +1987,91 @@ async fn a_refresh_that_fails_leaves_the_rows_as_they_were() {
     s.refresh(tab).await;
     s.answer("typed").await;
     assert!(s.rows_can_change(tab).await);
+}
+
+// Saving the connections
+
+#[tokio::test]
+async fn saving_a_connection_does_not_write_in_update() {
+    let mut s = setup();
+    s.edit(&[DialogMessage::Name("Shop 2".into())]).await;
+    *s.config.saved.lock().unwrap() = AppConfig::default();
+    let task = s.app.update(Message::Dialog(DialogMessage::Save));
+    assert!(s.config.saved.lock().unwrap().connections.is_empty());
+    s.settle(task).await;
+    assert_eq!(s.saved().name, "Shop 2");
+}
+
+/// Connections that can't be written.
+struct Unwritable;
+
+impl ConfigStore for Unwritable {
+    fn load(&self) -> AppConfig {
+        AppConfig::default()
+    }
+
+    fn save(&self, _: &AppConfig) -> Result<(), ConfigError> {
+        Err(ConfigError::Write("disk full".into()))
+    }
+
+    fn location(&self) -> Option<String> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn a_failed_save_shows_a_toast() {
+    let mut s = setup();
+    s.app = app_with(Ports {
+        config: Arc::new(Unwritable),
+        ..datadam_core::testing::ports()
+    });
+    s.app.motion.enabled = false;
+    s.send(Message::Do(Action::NewConnection(DriverKind::MariaDb)))
+        .await;
+    s.send(Message::Dialog(DialogMessage::Host("db.example".into())))
+        .await;
+    s.save().await;
+    let toast = s.app.toasts.last().unwrap();
+    assert_eq!(toast.title, "Connections not saved");
+    assert_eq!(toast.body, "disk full");
+    assert_eq!(s.app.log.last().unwrap(), "Saving failed: disk full");
+    // It does not stop the quitting.
+    let task = s.app.update(Message::CloseRequested);
+    let mut actions = task::into_stream(task).expect("quitting");
+    assert!(matches!(
+        actions.next().await,
+        Some(RuntimeAction::Output(Message::Exit))
+    ));
+}
+
+#[tokio::test]
+async fn a_save_that_fails_while_quitting_waits_does_not_stop_it() {
+    let mut s = setup();
+    s.app = app_with(Ports {
+        config: Arc::new(Unwritable),
+        ..datadam_core::testing::ports()
+    });
+    s.app.motion.enabled = false;
+    s.send(Message::Do(Action::NewConnection(DriverKind::MariaDb)))
+        .await;
+    s.send(Message::Dialog(DialogMessage::Host("db.example".into())))
+        .await;
+    let save = s.app.update(Message::Dialog(DialogMessage::Save));
+    let quit = s.app.update(Message::CloseRequested);
+    if let Some(mut actions) = task::into_stream(quit) {
+        assert!(actions.next().await.is_none(), "not saved yet");
+    }
+
+    let mut actions = task::into_stream(save).expect("the save");
+    let Some(RuntimeAction::Output(failed)) = actions.next().await else {
+        panic!("no answer to the save");
+    };
+    let quit = s.app.update(failed);
+    assert_eq!(s.app.toasts.last().unwrap().title, "Connections not saved");
+    let mut actions = task::into_stream(quit).expect("quitting goes on");
+    assert!(matches!(
+        actions.next().await,
+        Some(RuntimeAction::Output(Message::Exit))
+    ));
 }

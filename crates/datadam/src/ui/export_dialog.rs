@@ -6,14 +6,12 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill, Length};
 
+use crate::ui::fill::{Editor, filling};
 use crate::ui::format::thousands;
 use crate::ui::style;
 use crate::worker::TabId;
-use datadam_core::domain::export::{Block, Format, Options, export};
+use datadam_core::domain::export::{self, Block, Format, Options, PREVIEW_ROWS};
 use datadam_core::domain::{Dialect, ResultSet};
-
-/// Lines of the preview.
-const PREVIEW_ROWS: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -46,7 +44,7 @@ pub struct ExportDialog {
     /// only valid while the tab still shows those rows.
     pub generation: u64,
     /// The first rows of the export, read-only: it can be selected and copied.
-    pub preview: text_editor::Content,
+    pub preview: Editor,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +55,8 @@ pub enum ExportMessage {
     Table(String),
     /// Selecting or scrolling in the preview (edits are ignored).
     Preview(text_editor::Action),
+    /// The rest of the preview can go in.
+    GoOnFilling(iced::advanced::widget::Id),
     Copy,
     Save,
     Cancel,
@@ -106,7 +106,7 @@ impl ExportDialog {
             part: None,
             from_before: None,
             generation: 0,
-            preview: text_editor::Content::new(),
+            preview: Editor::default(),
         };
         dialog.refresh_preview(rs);
         dialog
@@ -118,14 +118,10 @@ impl ExportDialog {
         self.refresh_preview(rs);
     }
 
-    /// The first rows only, so a big export stays fast.
+    /// The start only, so a big export stays fast.
     fn refresh_preview(&mut self, rs: &ResultSet) {
         let block = self.block();
-        let head = Block {
-            rows: block.rows.start..block.rows.end.min(block.rows.start + PREVIEW_ROWS),
-            cols: block.cols.clone(),
-        };
-        let mut preview = export(rs, &head, self.format, &self.options());
+        let mut preview = export::preview(rs, block, self.format, &self.options());
         if block.rows.len() > PREVIEW_ROWS {
             let more = block.rows.len() - PREVIEW_ROWS;
             preview.push_str(&if self.runs_again() {
@@ -136,7 +132,7 @@ impl ExportDialog {
                 format!("… {more} more rows")
             });
         }
-        self.preview = text_editor::Content::with_text(&preview);
+        self.preview = Editor::new(&preview);
     }
 
     /// It is of all rows, for which the query has to run again.
@@ -173,8 +169,13 @@ impl ExportDialog {
             ExportMessage::Header(h) => self.header = h,
             ExportMessage::Table(t) => self.table = t,
             ExportMessage::Preview(action) => {
-                if !action.is_edit() {
-                    self.preview.perform(action);
+                self.preview.look(action);
+                return ExportAction::None;
+            }
+            ExportMessage::GoOnFilling(id) => {
+                if self.preview.go_on(&id) {
+                    // It is at most 16 kB, so all of it can go in now.
+                    self.preview.finish();
                 }
                 return ExportAction::None;
             }
@@ -265,13 +266,15 @@ impl ExportDialog {
         }
 
         let block = self.block();
-        let preview = container(
+        let preview = container(filling(
             text_editor(&self.preview)
                 .on_action(ExportMessage::Preview)
                 .font(style::MONO)
                 .size(style::size::SMALL)
                 .height(Fill),
-        )
+            self.preview.fill(),
+            ExportMessage::GoOnFilling,
+        ))
         .height(Length::Fixed(220.0))
         .clip(true)
         .style(style::pane);
@@ -318,7 +321,9 @@ impl ExportDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::fill::AT_ONCE;
     use datadam_core::domain::{Cell, ColumnMeta};
+    use datadam_core::testing::with_off_ui;
 
     fn rs() -> ResultSet {
         ResultSet {
@@ -337,7 +342,8 @@ mod tests {
             rows: vec![
                 vec![Cell::Text("1".into()), Cell::Text("Ada".into())],
                 vec![Cell::Text("2".into()), Cell::Null],
-            ],
+            ]
+            .into(),
             truncated: false,
             affected_rows: 0,
             last_insert_id: None,
@@ -358,7 +364,9 @@ mod tests {
 
     fn copied(d: &mut ExportDialog) -> String {
         match d.update(ExportMessage::Copy, &rs()) {
-            ExportAction::Copy(_) => export(&rs(), d.block(), d.format, &d.options()),
+            ExportAction::Copy(_) => {
+                with_off_ui(|off| export::export(&rs(), d.block(), d.format, &d.options(), off))
+            }
             _ => panic!("expected a copy"),
         }
     }
@@ -394,17 +402,14 @@ mod tests {
     fn copy_returns_full_text() {
         let mut d = dialog(None);
         let rs = rs();
-        let expected = export(
-            &rs,
-            &Block::all(&rs),
-            Format::Csv,
-            &Options {
-                header: true,
-                null: "",
-                table: "`d`.`t`".into(),
-                dialect: Dialect::MySql,
-            },
-        );
+        let options = Options {
+            header: true,
+            null: "",
+            table: "`d`.`t`".into(),
+            dialect: Dialect::MySql,
+        };
+        let expected =
+            with_off_ui(|off| export::export(&rs, &Block::all(&rs), Format::Csv, &options, off));
         assert_eq!(copied(&mut d), expected);
     }
 
@@ -438,5 +443,28 @@ mod tests {
         assert_eq!(d.preview.text(), before);
         d.update(ExportMessage::Preview(Action::SelectAll), &rs());
         assert_eq!(d.preview.selection().as_deref(), Some(before.as_str()));
+    }
+    /// The first frame lays out only a small part of it.
+    #[test]
+    fn a_long_preview_goes_in_after_its_first_frame() {
+        let mut rs = rs();
+        let long = Cell::Text("é".repeat(200));
+        rs.rows = vec![vec![long.clone(), long]; 20].into();
+        let mut d = dialog(None);
+        d.all = Block::all(&rs);
+        d.refresh_preview(&rs);
+        assert!(d.preview.text().len() <= AT_ONCE);
+        d.update(ExportMessage::Preview(text_editor::Action::SelectAll), &rs);
+        assert_eq!(d.preview.selection(), None, "the rest goes to the cursor");
+        let id = d.preview.fill().unwrap().id().clone();
+        d.update(ExportMessage::GoOnFilling(id.clone()), &rs);
+        assert!(d.preview.text().len() > 8_000);
+        assert_eq!(d.preview.cursor().position.line, 0);
+        let whole = d.preview.text();
+        d.update(ExportMessage::GoOnFilling(id.clone()), &rs);
+        assert_eq!(d.preview.text(), whole, "nothing was left");
+        d.refresh_preview(&rs);
+        d.update(ExportMessage::GoOnFilling(id), &rs);
+        assert!(d.preview.text().len() <= AT_ONCE, "it was for another");
     }
 }

@@ -8,8 +8,9 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Length, Point, Vector};
 
 use crate::app::{App, Message};
-use crate::ui::{anim, focus, style};
+use crate::ui::{anim, focus, in_view, style};
 use datadam_core::domain::ConnId;
+use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::{Cell, ColumnMeta, PeekRow, RowKey};
 
 pub enum PeekState {
@@ -30,6 +31,16 @@ pub struct PeekEntry {
     pub table: String,
     pub key: RowKey,
     pub state: PeekState,
+    pub links: PeekLinks,
+}
+
+/// The foreign key of each column of the shown row. The app works them out when they
+/// changed, not for every frame: see `App::keep_peek_links`.
+#[derive(Default)]
+pub struct PeekLinks {
+    /// The connection and the changes of its keys that they were worked out from.
+    pub(crate) of: Option<(u64, u64)>,
+    pub(crate) links: Vec<Option<ColumnLink>>,
 }
 
 pub struct FkPeek {
@@ -40,6 +51,8 @@ pub struct FkPeek {
     pub stack: Vec<PeekEntry>,
     /// The rows gone back from; the last one is the next one forward.
     ahead: Vec<PeekEntry>,
+    /// How far the list of columns is scrolled.
+    pub(crate) scrolled: f32,
 }
 
 /// Request ids are unique for the whole run, so a late answer meant for an
@@ -60,6 +73,7 @@ impl FkPeek {
             at,
             stack: Vec::new(),
             ahead: Vec::new(),
+            scrolled: 0.0,
         };
         let id = peek.follow(database, table, key);
         (peek, id)
@@ -75,6 +89,7 @@ impl FkPeek {
             table,
             key,
             state: PeekState::Loading,
+            links: PeekLinks::default(),
         });
         id
     }
@@ -106,6 +121,7 @@ impl FkPeek {
             Ok(None) => PeekState::Missing,
             Err(e) => PeekState::Failed(e),
         };
+        entry.links = PeekLinks::default();
     }
 
     /// Rows still loading will never get an answer (the connection failed).
@@ -120,12 +136,17 @@ impl FkPeek {
     pub fn current(&self) -> &PeekEntry {
         self.stack.last().expect("a peek always shows a row")
     }
+
+    pub(crate) fn current_mut(&mut self) -> &mut PeekEntry {
+        self.stack.last_mut().expect("a peek always shows a row")
+    }
 }
 
 const WIDTH: f32 = 420.0;
 const MAX_HEIGHT: f32 = 480.0;
-/// Rough height of one column → value line, and the room for them.
-const ROW_HEIGHT: f32 = 22.0;
+/// The height of one column → value line, what is between two, and the room for them.
+const ROW_HEIGHT: f32 = style::size::BODY * 1.3;
+const SPACING: f32 = 6.0;
 const ROWS_FIT: f32 = 330.0;
 /// Longest value shown on one line; the rest is cut off with "…".
 const MAX_VALUE_CHARS: usize = 120;
@@ -168,8 +189,12 @@ pub fn view<'a>(app: &'a App, peek: &'a FkPeek) -> Element<'a, Message> {
         .into(),
         PeekState::Failed(e) => text(format!("✖ {e}")).style(style::error_text).into(),
         PeekState::Ready { columns, cells } => {
-            let links = app.links_for(peek.conn, columns);
-            let rows = columns.iter().zip(cells).enumerate().map(|(i, (c, cell))| {
+            let heights = std::iter::repeat_n(ROW_HEIGHT, columns.len());
+            let part = in_view::part(heights, SPACING, peek.scrolled, MAX_HEIGHT);
+            let (start, count) = (part.start, part.len());
+            let lines = columns.iter().zip(cells).enumerate();
+            let rows = lines.skip(start).take(count).map(|(i, (c, cell))| {
+                let links = &entry.links.links;
                 let followable = links
                     .get(i)
                     .and_then(Option::as_ref)
@@ -185,19 +210,28 @@ pub fn view<'a>(app: &'a App, peek: &'a FkPeek) -> Element<'a, Message> {
                         .clip(true),
                 ]
                 .spacing(10)
+                .height(ROW_HEIGHT)
                 .align_y(Alignment::Center)
                 .into()
             });
+            let step = ROW_HEIGHT + SPACING;
+            let on_scroll = in_view::OnScroll {
+                made_for: peek.scrolled,
+                tell: Box::new(Message::PeekScrolled),
+            };
+            let list = in_view::part_at(
+                columns.len() as f32 * step - SPACING,
+                start as f32 * step,
+                column(rows).spacing(SPACING).into(),
+                on_scroll,
+            );
             // A wide row scrolls within the window instead of pushing the
             // buttons out of it.
-            let fits = columns.len() as f32 * (ROW_HEIGHT + 6.0) <= ROWS_FIT;
-            scrollable(
-                column(rows)
-                    .spacing(6)
-                    .padding(iced::Padding::ZERO.right(12)),
-            )
-            .height(if fits { Length::Shrink } else { Length::Fill })
-            .into()
+            // Each counts for a little more than it is.
+            let fits = columns.len() as f32 * (22.0 + SPACING) <= ROWS_FIT;
+            scrollable(container(list).padding(iced::Padding::ZERO.right(12)))
+                .height(if fits { Length::Shrink } else { Length::Fill })
+                .into()
         }
     };
     let open_table = button(text("Open table").size(style::size::BODY))

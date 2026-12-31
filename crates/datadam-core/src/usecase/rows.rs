@@ -29,11 +29,7 @@ pub fn key_columns(structure: &TableStructure, rs: &ResultSet) -> Result<Vec<usi
                 .iter()
                 .position(|c| &c.name == name)
                 .ok_or_else(|| format!("Read-only: key column `{name}` is not in the result"))?;
-            if rs
-                .rows
-                .iter()
-                .any(|r| matches!(r.get(i), Some(Cell::Binary { .. })))
-            {
+            if rs.rows.has_binary(i) {
                 return Err(format!("Read-only: key column `{name}` is binary"));
             }
             Ok(i)
@@ -44,7 +40,7 @@ pub fn key_columns(structure: &TableStructure, rs: &ResultSet) -> Result<Vec<usi
 /// The primary key of row `row` of `rs`, given the key columns from
 /// [`key_columns`]. `None` when a key value is NULL or binary.
 pub fn row_key(rs: &ResultSet, keys: &[usize], row: usize) -> Option<RowKey> {
-    let cells = rs.rows.get(row)?;
+    let cells = rs.rows.row(row)?;
     keys.iter()
         .map(|&i| match cells.get(i)? {
             Cell::Text(v) => Some((rs.columns[i].name.clone(), v.clone())),
@@ -265,7 +261,8 @@ pub fn build_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{ColumnMeta, IndexInfo};
+    use crate::domain::{ColumnMeta, IndexInfo, Sort};
+    use crate::testing::with_off_ui;
 
     impl FieldSpec {
         // The MySQL tests from before there were dialects call this.
@@ -298,7 +295,7 @@ mod tests {
                     origin: None,
                 })
                 .collect(),
-            rows,
+            rows: rows.into(),
             ..ResultSet::default()
         }
     }
@@ -333,6 +330,31 @@ mod tests {
         s.indexes[0].name = "PRIMARY".into();
         s.indexes[0].primary = false;
         assert!(key_columns(&s, &rs).is_err());
+    }
+
+    #[test]
+    fn a_binary_key_far_down_is_found() {
+        let mut cells = vec![vec![text("Ada"), text("7")]; 5_000];
+        cells.push(vec![
+            text("Bob"),
+            Cell::Binary {
+                len: 1,
+                preview: "0xFF".into(),
+            },
+        ]);
+        let mut rs = result(&["name", "id"], cells);
+        let is_binary = |rs: &ResultSet| {
+            let found = key_columns(&structure(&["id"]), rs);
+            assert!(key_columns(&structure(&["name"]), rs).is_ok());
+            found.is_err_and(|e| e.contains("binary"))
+        };
+        assert!(is_binary(&rs));
+        let sort = Sort {
+            column: 1,
+            descending: false,
+        };
+        rs.rows = with_off_ui(|off| rs.rows.sorted(sort, off));
+        assert!(is_binary(&rs));
     }
 
     #[test]

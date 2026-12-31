@@ -321,19 +321,66 @@ pub fn ends_in_line_comment(dialect: Dialect, text: &str) -> bool {
 }
 
 fn tokenize_with_state(dialect: Dialect, text: &str) -> (Vec<Token>, LexState) {
-    match dialect {
-        Dialect::MySql => tokenize_mysql(text),
-        Dialect::Postgres => tokenize_postgres(text),
+    let mut lexer = Lexer::new(dialect, text);
+    let mut tokens = Vec::new();
+    for mut token in &mut lexer {
+        if token.kind == TokenKind::Word && is_keyword(dialect, &text[token.range.clone()]) {
+            token.kind = TokenKind::Keyword;
+        }
+        tokens.push(token);
+    }
+    (tokens, lexer.state)
+}
+
+/// Reads tokens one by one. A keyword comes as a [`TokenKind::Word`]: looking
+/// every word up takes longer than everything else.
+pub(crate) struct Lexer<'a> {
+    dialect: Dialect,
+    text: &'a str,
+    at: usize,
+    state: LexState,
+    /// A PostgreSQL `E'...'` string goes on in a next `'...'` when only
+    /// whitespace with a newline and `--` comments are in between.
+    after_escape_string: bool,
+    newline_since: bool,
+}
+
+impl Iterator for Lexer<'_> {
+    type Item = Token;
+
+    // Without `inline(always)` here, on `next_mysql` and on `next_postgres`, reading a
+    // long script takes twice as long.
+    #[inline(always)]
+    fn next(&mut self) -> Option<Token> {
+        (self.at < self.text.len()).then(|| match self.dialect {
+            Dialect::MySql => self.next_mysql(),
+            Dialect::Postgres => self.next_postgres(),
+        })
     }
 }
 
-fn tokenize_mysql(text: &str) -> (Vec<Token>, LexState) {
-    let bytes = text.as_bytes();
-    let mut tokens = Vec::new();
-    let mut end_state = LexState::Normal;
-    let mut i = 0;
+impl<'a> Lexer<'a> {
+    pub(crate) fn new(dialect: Dialect, text: &'a str) -> Self {
+        Self {
+            dialect,
+            text,
+            at: 0,
+            state: LexState::Normal,
+            after_escape_string: false,
+            newline_since: false,
+        }
+    }
 
-    while i < bytes.len() {
+    /// What the last token leaves open, once there are no more.
+    pub(crate) fn into_state(self) -> LexState {
+        self.state
+    }
+
+    #[inline(always)]
+    fn next_mysql(&mut self) -> Token {
+        let text = self.text;
+        let bytes = text.as_bytes();
+        let mut i = self.at;
         let start = i;
         let c = bytes[i];
         let next = bytes.get(i + 1).copied();
@@ -360,7 +407,7 @@ fn tokenize_mysql(text: &str) -> (Vec<Token>, LexState) {
                     Some(p) => i = i + 2 + p + 2,
                     None => {
                         i = text.len();
-                        end_state = LexState::BlockComment;
+                        self.state = LexState::BlockComment;
                     }
                 }
                 TokenKind::Comment
@@ -388,7 +435,7 @@ fn tokenize_mysql(text: &str) -> (Vec<Token>, LexState) {
                 }
                 i = i.min(bytes.len());
                 if !closed {
-                    end_state = LexState::Quoted(quote);
+                    self.state = LexState::Quoted(quote);
                 }
                 if quote == b'`' {
                     TokenKind::QuotedIdent
@@ -407,20 +454,10 @@ fn tokenize_mysql(text: &str) -> (Vec<Token>, LexState) {
                 TokenKind::Semicolon
             }
             c if c.is_ascii_alphabetic() || c == b'_' || c == b'@' || c >= 0x80 => {
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || bytes[i] == b'_'
-                        || bytes[i] == b'$'
-                        || bytes[i] == b'@'
-                        || bytes[i] >= 0x80)
-                {
+                while i < bytes.len() && IN_MYSQL_WORD[bytes[i] as usize] {
                     i += 1;
                 }
-                if is_keyword(Dialect::MySql, &text[start..i]) {
-                    TokenKind::Keyword
-                } else {
-                    TokenKind::Word
-                }
+                TokenKind::Word
             }
             _ => {
                 // A single (possibly multi-byte) character.
@@ -428,32 +465,25 @@ fn tokenize_mysql(text: &str) -> (Vec<Token>, LexState) {
                 TokenKind::Punct
             }
         };
-        tokens.push(Token {
+        self.at = i;
+        Token {
             kind,
             range: start..i,
-        });
+        }
     }
-    (tokens, end_state)
-}
 
-fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
-    let bytes = text.as_bytes();
-    let mut tokens = Vec::new();
-    let mut end_state = LexState::Normal;
-    // An `E'...'` string goes on in a next `'...'` when only whitespace with
-    // a newline and `--` comments are in between.
-    let mut after_escape_string = false;
-    let mut newline_since = false;
-    let mut i = 0;
-
-    while i < bytes.len() {
+    #[inline(always)]
+    fn next_postgres(&mut self) -> Token {
+        let text = self.text;
+        let bytes = text.as_bytes();
+        let mut i = self.at;
         let start = i;
         let c = bytes[i];
         let next = bytes.get(i + 1).copied();
         let kind = match c {
             b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => {
                 while i < bytes.len() && matches!(bytes[i], b' ' | b'\t'..=b'\r') {
-                    newline_since |= matches!(bytes[i], b'\r' | b'\n');
+                    self.newline_since |= matches!(bytes[i], b'\r' | b'\n');
                     i += 1;
                 }
                 TokenKind::Whitespace
@@ -467,16 +497,16 @@ fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
                 i = end;
                 match depth {
                     0 => {}
-                    1 => end_state = LexState::BlockComment,
-                    _ => end_state = LexState::NestedComment(depth),
+                    1 => self.state = LexState::BlockComment,
+                    _ => self.state = LexState::NestedComment(depth),
                 }
-                after_escape_string = false;
+                self.after_escape_string = false;
                 TokenKind::Comment
             }
             b'\'' | b'"' | b'e' | b'E' if c == b'\'' || c == b'"' || next == Some(b'\'') => {
                 let escapes = match c {
                     b'"' => false,
-                    b'\'' => after_escape_string && newline_since,
+                    b'\'' => self.after_escape_string && self.newline_since,
                     _ => true,
                 };
                 let quote = if c == b'"' { b'"' } else { b'\'' };
@@ -484,14 +514,14 @@ fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
                 let (end, closed) = quoted_end(bytes, open, quote, escapes);
                 i = end;
                 if !closed {
-                    end_state = if escapes {
+                    self.state = if escapes {
                         LexState::EscapeQuoted
                     } else {
                         LexState::Quoted(quote)
                     };
                 }
-                after_escape_string = escapes;
-                newline_since = false;
+                self.after_escape_string = escapes;
+                self.newline_since = false;
                 if quote == b'"' {
                     TokenKind::QuotedIdent
                 } else {
@@ -506,7 +536,7 @@ fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
                     Some(p) => i = body + p + delimiter.len(),
                     None => {
                         i = text.len();
-                        end_state = LexState::DollarQuoted(tag.to_string());
+                        self.state = LexState::DollarQuoted(tag.to_string());
                     }
                 }
                 TokenKind::String
@@ -520,16 +550,10 @@ fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
                 TokenKind::Semicolon
             }
             c if is_word_start(c) => {
-                while i < bytes.len()
-                    && (is_word_start(bytes[i]) || bytes[i].is_ascii_digit() || bytes[i] == b'$')
-                {
+                while i < bytes.len() && IN_POSTGRES_WORD[bytes[i] as usize] {
                     i += 1;
                 }
-                if is_keyword(Dialect::Postgres, &text[start..i]) {
-                    TokenKind::Keyword
-                } else {
-                    TokenKind::Word
-                }
+                TokenKind::Word
             }
             _ => {
                 // Always one byte: anything above ASCII is part of a word.
@@ -541,18 +565,36 @@ fn tokenize_postgres(text: &str) -> (Vec<Token>, LexState) {
             kind,
             TokenKind::Whitespace | TokenKind::Comment | TokenKind::String
         ) {
-            after_escape_string = false;
+            self.after_escape_string = false;
         }
-        tokens.push(Token {
+        self.at = i;
+        Token {
             kind,
             range: start..i,
-        });
+        }
     }
-    (tokens, end_state)
 }
 
+/// The bytes that a word can go on with. A table, as this is asked for most bytes
+/// of a script.
+const IN_MYSQL_WORD: [bool; 256] = {
+    let mut table = IN_POSTGRES_WORD;
+    table[b'@' as usize] = true;
+    table
+};
+const IN_POSTGRES_WORD: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < table.len() {
+        let byte = b as u8;
+        table[b] = is_word_start(byte) || byte.is_ascii_digit() || byte == b'$';
+        b += 1;
+    }
+    table
+};
+
 /// Whether PostgreSQL lets a word start with this byte.
-fn is_word_start(b: u8) -> bool {
+const fn is_word_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
 }
 
@@ -945,32 +987,19 @@ fn explained<'p, 'a>(parts: &'p [Part<'a>]) -> Option<Explain<'p, 'a>> {
     })
 }
 
-/// The statements in `sql` that may change something (see `is_write`).
-pub fn write_statements(dialect: Dialect, sql: &str) -> Vec<&str> {
-    split_statements(dialect, sql)
-        .into_iter()
-        .map(|r| &sql[r])
-        .filter(|s| is_write(dialect, s))
-        .collect()
-}
-
-/// The statements in `sql` that are an `UPDATE` or `DELETE` without a `WHERE`
-/// of their own, so they change or remove every row of their table. A `WHERE`
-/// inside parentheses (a subquery), a string, a quoted identifier or a comment
-/// does not count. `LIMIT` alone does not make a statement bounded.
+/// Whether a statement is an `UPDATE` or `DELETE` without a `WHERE` of its own, so
+/// it changes or removes every row of its table. A `WHERE` inside parentheses (a
+/// subquery), a string, a quoted identifier or a comment does not count. `LIMIT`
+/// alone does not make a statement bounded.
 ///
 /// In PostgreSQL a CTE can write as well, so every parenthesised `UPDATE` or
 /// `DELETE` needs a `WHERE` too. `EXPLAIN ANALYZE` runs what it explains; a
-/// plain `EXPLAIN` runs nothing and is never listed.
-pub fn unbounded_writes(dialect: Dialect, sql: &str) -> Vec<&str> {
-    split_statements(dialect, sql)
-        .into_iter()
-        .map(|r| &sql[r])
-        .filter(|s| match dialect {
-            Dialect::MySql => is_unbounded_write_mysql(s),
-            Dialect::Postgres => is_unbounded_write_postgres(s),
-        })
-        .collect()
+/// plain `EXPLAIN` runs nothing and never is one.
+pub fn is_unbounded_write(dialect: Dialect, statement: &str) -> bool {
+    match dialect {
+        Dialect::MySql => is_unbounded_write_mysql(statement),
+        Dialect::Postgres => is_unbounded_write_postgres(statement),
+    }
 }
 
 fn is_unbounded_write_postgres(statement: &str) -> bool {
@@ -981,22 +1010,39 @@ fn is_unbounded_write_postgres(statement: &str) -> bool {
         Some(_) => return false,
         None => &parts,
     };
-    let groups = (0..parts.len())
-        .filter(|&i| parts[i].is("("))
-        .map(|i| group(parts, i));
-    std::iter::once(parts).chain(groups).any(lacks_where)
+    by_parenthesis(parts).iter().any(|own| lacks_where(own))
 }
 
-/// Whether these parts are an `UPDATE` or `DELETE`, perhaps after a `WITH`,
-/// without a `WHERE` at their own depth.
-fn lacks_where(parts: &[Part<'_>]) -> bool {
-    let Some(first) = parts.first() else {
+/// The parts of the statement outside any parentheses, and those of each
+/// parenthesis without what is in the ones inside it. In one go: a statement can
+/// have many of them, also in each other.
+fn by_parenthesis<'p, 'a>(parts: &'p [Part<'a>]) -> Vec<Vec<&'p Part<'a>>> {
+    let mut all = vec![Vec::new()];
+    // The places in `all` of those around the next part.
+    let mut around = vec![0];
+    for part in parts {
+        if part.is(")") && around.len() > 1 {
+            around.pop();
+        }
+        all[around[around.len() - 1]].push(part);
+        if part.is("(") {
+            around.push(all.len());
+            all.push(Vec::new());
+        }
+    }
+    all
+}
+
+/// Whether these parts, all of one depth, are an `UPDATE` or `DELETE`, perhaps
+/// after a `WITH`, without a `WHERE`.
+fn lacks_where(own: &[&Part<'_>]) -> bool {
+    let Some(first) = own.first() else {
         return false;
     };
     if !first.is_any(&["UPDATE", "DELETE", "WITH"]) {
         return false;
     }
-    let own: Vec<&Part> = parts.iter().filter(|p| p.depth == first.depth).collect();
+    let last_set = own.iter().rposition(|p| p.is("SET"));
     // `insert`, `update` and `delete` can also name a CTE or a column, so a
     // verb only counts with what has to follow it.
     let verb = own.iter().enumerate().find(|(i, p)| {
@@ -1008,7 +1054,7 @@ fn lacks_where(parts: &[Part<'_>]) -> bool {
             || p.is("UPDATE")
                 && !next_is("AS")
                 && next.is_some_and(|n| n.is_word() || n.kind == TokenKind::QuotedIdent)
-                && own[*i..].iter().any(|p| p.is("SET"))
+                && last_set.is_some_and(|last| last > *i)
     });
     // After `AS` or a dot, `where` is a name.
     let has_where = own
@@ -1106,6 +1152,89 @@ pub fn cannot_commit(dialect: Dialect, sql: &str) -> bool {
             "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "MERGE"
         )
     })
+}
+
+/// Whether something of a script can be kept although it broke off, nobody knows
+/// where, and its session ended. `open` says that it began in a transaction. What
+/// is not certain counts as a yes.
+pub fn may_have_committed(server: DriverKind, script: &str, mut open: bool) -> bool {
+    let dialect = server.dialect();
+    // The server runs what is in such a comment.
+    if dialect == Dialect::MySql && (script.contains("/*!") || script.contains("/*M!")) {
+        return true;
+    }
+    for range in split_statements(dialect, script) {
+        let statement = &script[range];
+        let kept = match transaction_effect(dialect, statement) {
+            TxEffect::Commit | TxEffect::ImplicitCommit => true,
+            TxEffect::Begin => {
+                // In MySQL it commits the one that is open.
+                let kept = open && dialect == Dialect::MySql;
+                open = true;
+                kept
+            }
+            TxEffect::Rollback => {
+                open = false;
+                false
+            }
+            TxEffect::Standalone => !open,
+            // PostgreSQL refuses a COMMIT of a procedure in a transaction.
+            TxEffect::None if open => dialect == Dialect::MySql && !stays_in_transaction(statement),
+            TxEffect::None => {
+                !is_of_session(dialect, statement)
+                    && (is_write(dialect, statement) || !calls_only_known(server, statement))
+            }
+        };
+        if kept {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether MySQL and MariaDB surely commit nothing at this statement, which is no
+/// `COMMIT` or `ROLLBACK`.
+fn stays_in_transaction(statement: &str) -> bool {
+    const STAY: &[&str] = &[
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "REPLACE",
+        "DO",
+        "SAVEPOINT",
+        "RELEASE",
+        // To a savepoint.
+        "ROLLBACK",
+    ];
+    let words = top_level_words(Dialect::MySql, statement);
+    let word = |i: usize| words.get(i).map_or("", String::as_str);
+    match (word(0), word(1)) {
+        ("LOAD", "DATA" | "XML") | ("CREATE" | "DROP", "TEMPORARY") => true,
+        ("SET", _) => {
+            is_of_session(Dialect::MySql, statement)
+                && !configures_transactions(Dialect::MySql, statement)
+        }
+        (first, _) => STAY.contains(&first) || !is_write_mysql(statement),
+    }
+}
+
+/// Whether a statement only sets something for its session, which is gone.
+fn is_of_session(dialect: Dialect, statement: &str) -> bool {
+    const FOR_MORE: &[&str] = &[
+        "GLOBAL",
+        "PERSIST",
+        "PERSIST_ONLY",
+        "PASSWORD",
+        "STATEMENT",
+        "DEFAULT",
+    ];
+    let words = top_level_words(dialect, statement);
+    let for_more = |w: &String| {
+        let name = w.trim_start_matches('@');
+        FOR_MORE.contains(&name.split('.').next().unwrap_or(name))
+    };
+    words.first().is_some_and(|w| w == "SET")
+        && (dialect == Dialect::Postgres || !words.iter().any(for_more))
 }
 
 /// Whether the server may stop after the rows that are shown: `statement` is a
@@ -1242,16 +1371,15 @@ pub fn may_change_database(script: &str) -> bool {
         start.is_some_and(|start| start.eq_ignore_ascii_case(word))
             && !text[word.len()..].starts_with(is_part)
     };
-    let then_a_database = |i: usize| {
-        let after = &words[i + 1..];
-        after.iter().any(|(w, _)| w == "DATABASE" || w == "SCHEMA")
-    };
+    let last_database = words
+        .iter()
+        .rposition(|(w, _)| w == "DATABASE" || w == "SCHEMA");
     let may = |(i, (word, after)): (usize, &(String, &str))| match word.as_str() {
         // An index hint names no database.
         "USE" => !starts_with(after, "INDEX") && !starts_with(after, "KEY"),
         "EXECUTE" | "CALL" | "SQL_MODE" => true,
         // `CREATE OR REPLACE DATABASE` drops it first.
-        "DROP" | "REPLACE" => then_a_database(i),
+        "DROP" | "REPLACE" => last_database.is_some_and(|last| last > i),
         // A block instead of a transaction: it can call a procedure without
         // `CALL`.
         "BEGIN" => !after.is_empty() && !after.starts_with(';') && !starts_with(after, "WORK"),
@@ -1451,11 +1579,14 @@ mod tests {
     }
 
     fn write_statements(sql: &str) -> Vec<&str> {
-        super::write_statements(Dialect::MySql, sql)
+        let all = split_statements(sql).into_iter().map(|r| &sql[r]);
+        all.filter(|s| is_write(s)).collect()
     }
 
     fn unbounded_writes(sql: &str) -> Vec<&str> {
-        super::unbounded_writes(Dialect::MySql, sql)
+        let all = split_statements(sql).into_iter().map(|r| &sql[r]);
+        all.filter(|s| is_unbounded_write(Dialect::MySql, s))
+            .collect()
     }
 
     fn changes_data(sql: &str) -> bool {
@@ -1519,6 +1650,45 @@ mod tests {
         ] {
             assert!(!may_change_database(sql), "{sql:?}");
         }
+    }
+
+    /// Waits for `read` for so long that only a slow computer needs it, unless
+    /// each statement or parenthesis looks through all that follow it: then it
+    /// is minutes.
+    fn ends_in_time(what: &str, read: impl FnOnce() -> bool + Send + 'static) -> bool {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(read()));
+        let limit = std::time::Duration::from_secs(20);
+        wait.recv_timeout(limit)
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+    }
+
+    #[test]
+    fn a_long_script_is_read_once_for_a_change_of_database() {
+        for statement in ["REPLACE INTO t VALUES (1);", "DROP TABLE t;"] {
+            let script = statement.repeat(150_000);
+            let with_end = format!("{script} DROP SCHEMA s");
+            assert!(!ends_in_time(statement, move || may_change_database(
+                &script
+            )));
+            assert!(ends_in_time(statement, move || may_change_database(
+                &with_end
+            )));
+        }
+    }
+
+    #[test]
+    fn a_long_statement_is_read_once_for_a_where() {
+        for start in ["(", "(WITH a AS ", "(UPDATE t "] {
+            let statement = format!("SELECT {}", start.repeat(200_000));
+            ends_in_time(start, move || {
+                is_unbounded_write(Dialect::Postgres, &statement)
+            });
+        }
+        let updates = "UPDATE t ".repeat(200_000);
+        assert!(!ends_in_time("UPDATE", move || {
+            is_unbounded_write(Dialect::Postgres, &updates)
+        }));
     }
 
     #[test]
@@ -1713,6 +1883,79 @@ mod tests {
             "",
         ] {
             assert!(!changes_data(r), "{r}");
+        }
+    }
+
+    /// The rows of `true` are what the server can have kept.
+    #[test]
+    fn what_a_broken_script_can_have_kept() {
+        use DriverKind::{MariaDb, Postgres};
+        for (script, my, my_open, pg, pg_open) in [
+            ("INSERT INTO t VALUES (1)", true, false, true, false),
+            (
+                "UPDATE t SET a = 1; DELETE FROM t",
+                true,
+                false,
+                true,
+                false,
+            ),
+            ("SELECT 1", false, false, false, false),
+            ("SELECT * FROM t FOR UPDATE", false, false, false, false),
+            ("SELECT mine(1)", true, false, true, false),
+            ("SHOW TABLES", false, false, false, false),
+            ("CALL p()", true, true, true, false),
+            ("SELECT 1; call p()", true, true, true, false),
+            ("COMMIT", true, true, true, true),
+            ("UPDATE t SET a = 1; COMMIT", true, true, true, true),
+            ("ROLLBACK", false, false, false, false),
+            ("ROLLBACK; UPDATE t SET a = 1", true, true, true, true),
+            (
+                "SAVEPOINT a; UPDATE t SET a = 1; ROLLBACK TO a",
+                true,
+                false,
+                true,
+                false,
+            ),
+            ("BEGIN; UPDATE t SET a = 1", false, true, false, false),
+            ("CREATE TABLE t (a int)", true, true, true, false),
+            ("SET @a = 1", false, false, false, false),
+            ("SET autocommit = 1", false, true, false, false),
+        ] {
+            let kept = [
+                may_have_committed(MariaDb, script, false),
+                may_have_committed(MariaDb, script, true),
+                may_have_committed(Postgres, script, false),
+                may_have_committed(Postgres, script, true),
+            ];
+            assert_eq!(kept, [my, my_open, pg, pg_open], "{script}");
+        }
+        for script in [
+            "/*! CALL p() */",
+            "UPDATE t SET a = 1 /*! , b = 2 */",
+            "SET PASSWORD = 'x'",
+            "SET STATEMENT max_statement_time = 5 FOR CALL p()",
+            "SET @a = 1, autocommit = 1",
+            "BEGIN NOT ATOMIC COMMIT; END",
+            "IF 1 THEN CALL p(); END IF",
+            "EXECUTE IMMEDIATE 'COMMIT'",
+            "FLUSH TABLES",
+            "LOAD INDEX INTO CACHE t",
+            "INSTALL PLUGIN a SONAME 'b'",
+        ] {
+            assert!(may_have_committed(MariaDb, script, true), "{script}");
+        }
+        for script in [
+            "(SELECT 1) UNION (SELECT 2)",
+            "LOAD DATA INFILE 'a' INTO TABLE t",
+            "CREATE TEMPORARY TABLE t (a int)",
+            "WITH a AS (SELECT 1) SELECT * FROM a",
+            "DO sleep(1)",
+        ] {
+            assert!(!may_have_committed(MariaDb, script, true), "{script}");
+        }
+        for script in ["VACUUM t", "CREATE DATABASE a"] {
+            assert!(may_have_committed(Postgres, script, false), "{script}");
+            assert!(!may_have_committed(Postgres, script, true), "{script}");
         }
     }
 
@@ -2110,11 +2353,9 @@ mod postgres_tests {
 
     /// What the guards say about each statement of `sql`: (write, no WHERE).
     fn verdicts(sql: &str) -> Vec<(bool, bool)> {
-        let writes = write_statements(Postgres, sql);
-        let unbounded = unbounded_writes(Postgres, sql);
         statements(sql)
             .iter()
-            .map(|s| (writes.contains(s), unbounded.contains(s)))
+            .map(|s| (is_write(Postgres, s), is_unbounded_write(Postgres, s)))
             .collect()
     }
 

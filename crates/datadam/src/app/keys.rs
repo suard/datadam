@@ -9,7 +9,16 @@ pub(super) fn shortcut(
     status: event::Status,
     _window: window::Id,
 ) -> Option<Message> {
+    if ui::widgets::is_held_action(&event) {
+        return None;
+    }
     let (key, modifiers) = match event {
+        // Enter opens what is selected: once for each press.
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key::Named::Enter),
+            repeat: true,
+            ..
+        }) => return None,
         Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => (key, modifiers),
         Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
             return Some(Message::ModifiersChanged(m));
@@ -86,6 +95,7 @@ impl App {
             || self.confirm_run.is_some()
             || self.confirm_discard.is_some()
             || self.confirm_delete.is_some()
+            || self.finishing_export()
             || self.large_copy.is_some()
     }
 
@@ -204,99 +214,13 @@ impl App {
         }
     }
 
-    /// The navigator's items in the order it shows them: connections, the
-    /// databases of an expanded connection, the tables of an expanded
-    /// database. Lines that only say something (loading, errors) are not items.
-    pub fn navigator_nodes(&self) -> Vec<Node> {
-        let mut nodes = Vec::new();
-        for cfg in &self.config.connections {
-            let conn = Node::Conn(cfg.id);
-            let open = self.expanded.contains(&conn);
-            nodes.push(conn);
-            let Some(state) = self.conns.get(&cfg.id) else {
-                continue;
-            };
-            if !open || !matches!(state.status, ConnStatus::Connected(_)) {
-                continue;
-            }
-            let Load::Ready(dbs) = &state.databases else {
-                continue;
-            };
-            for db in dbs {
-                let node = Node::Db(cfg.id, db.clone());
-                let open = self.expanded.contains(&node);
-                nodes.push(node);
-                if let (true, Some(Load::Ready(tables))) = (open, state.tables.get(db)) {
-                    nodes.extend(
-                        tables
-                            .iter()
-                            .map(|t| Node::Table(cfg.id, db.clone(), t.name.clone())),
-                    );
-                }
-            }
-        }
-        nodes
-    }
-
-    /// An arrow or Enter in the navigator.
-    pub(super) fn navigator_key(&mut self, key: key::Named) -> Task<Message> {
-        let nodes = self.navigator_nodes();
-        if nodes.is_empty() {
-            return Task::none();
-        }
-        let at = self
-            .selected
-            .as_ref()
-            .and_then(|s| nodes.iter().position(|n| n == s));
-        let Some(at) = at else {
-            // Nothing (visible) selected: any key starts at the top.
-            self.select(nodes[0].clone());
-            return ui::navigator::reveal_selected();
-        };
-        let node = nodes[at].clone();
-        let parent = parent_of(&node);
-        let expandable = !matches!(node, Node::Table(..));
-        let open = self.expanded.contains(&node);
-        match key {
-            key::Named::ArrowUp => self.select(nodes[at.saturating_sub(1)].clone()),
-            key::Named::ArrowDown => self.select(nodes[(at + 1).min(nodes.len() - 1)].clone()),
-            key::Named::ArrowRight if expandable && !open => self.toggle(node),
-            key::Named::ArrowRight => {
-                // Into the first child, if it is shown.
-                if let Some(next) = nodes.get(at + 1)
-                    && parent_of(next).as_ref() == Some(&node)
-                {
-                    self.select(next.clone());
-                }
-            }
-            key::Named::ArrowLeft if expandable && open => self.toggle(node),
-            key::Named::ArrowLeft => {
-                if let Some(p) = parent {
-                    self.select(p);
-                }
-            }
-            key::Named::Enter => match node {
-                Node::Table(conn, database, table) => self.handle_action(Action::OpenData {
-                    conn,
-                    database,
-                    table,
-                }),
-                other => self.toggle(other),
-            },
-            _ => {}
-        }
-        // Rows can come or go (expanding), so look where it is after the view.
-        ui::navigator::reveal_selected()
-    }
-
     /// An arrow in the grid: moves the selected cell (Shift: only the focus
     /// of the block) and scrolls it into view.
     pub(super) fn grid_key(&mut self, key: key::Named, shift: bool) -> Task<Message> {
-        use crate::ui::results::{NUMBER_WIDTH, ROW_HEIGHT, column_widths};
+        use crate::ui::results::{NUMBER_WIDTH, ROW_HEIGHT};
         let Some(tab) = self.active_tab else {
             return Task::none();
         };
-        let font = self.grid_font();
         let Some(q) = self.active_query_mut() else {
             return Task::none();
         };
@@ -307,7 +231,6 @@ impl App {
         if rows == 0 || cols == 0 {
             return Task::none();
         }
-        let widths = column_widths(rs, font);
         let Some(sel) = q.selection else {
             if matches!(
                 key,
@@ -351,13 +274,12 @@ impl App {
         }
         let mut x = scroll.x;
         if scroll.width > 0.0 {
-            let left = NUMBER_WIDTH + widths[..focus.1].iter().sum::<f32>();
-            let right = left + widths[focus.1];
+            let (left, right) = q.columns().place(focus.1);
             // The row numbers stay in view at the left edge.
-            if left - NUMBER_WIDTH < x {
-                x = left - NUMBER_WIDTH;
-            } else if right > x + scroll.width {
-                x = right - scroll.width;
+            if left < x {
+                x = left;
+            } else if NUMBER_WIDTH + right > x + scroll.width {
+                x = NUMBER_WIDTH + right - scroll.width;
             }
         }
         if (x, y) == (scroll.x, scroll.y) {
@@ -431,5 +353,44 @@ mod tests {
         }
         assert!(matches!(press("c", free), Some(Message::CopySelection)));
         assert!(press("x", free).is_none() && press("v", used).is_none());
+    }
+    #[test]
+    fn a_held_key_goes_on_moving_and_does_nothing_else_again() {
+        use key::Named;
+        let held = |key: keyboard::Key, modifiers, repeat| {
+            let event = keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            };
+            let ignored = event::Status::Ignored;
+            shortcut(Event::Keyboard(event), ignored, window::Id::unique())
+        };
+        let none = keyboard::Modifiers::empty();
+        let command = keyboard::Modifiers::COMMAND;
+        for (key, modifiers) in [
+            (keyboard::Key::Character("a".into()), command),
+            (keyboard::Key::Character("c".into()), command),
+            (keyboard::Key::Named(Named::Escape), none),
+            (keyboard::Key::Named(Named::Enter), none),
+            (keyboard::Key::Named(Named::Enter), command),
+        ] {
+            assert!(held(key.clone(), modifiers, false).is_some(), "{key:?}");
+            assert!(held(key.clone(), modifiers, true).is_none(), "{key:?}");
+        }
+        for key in [
+            Named::Tab,
+            Named::ArrowUp,
+            Named::ArrowDown,
+            Named::ArrowLeft,
+            Named::ArrowRight,
+        ] {
+            let key = keyboard::Key::Named(key);
+            assert!(held(key.clone(), none, true).is_some(), "{key:?}");
+        }
     }
 }

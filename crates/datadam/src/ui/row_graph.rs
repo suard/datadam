@@ -464,12 +464,12 @@ impl Looks {
         cell: &Cell,
         room: f32,
     ) -> Element<'a, Message> {
-        let (shown, cut) = cell_text(cell, TEXT, style::SANS, |line| {
+        let (shown, cut) = cell_text(cell, TEXT, style::SANS, |line, _| {
             shorten(line, room, TEXT, style::SANS)
         });
         let menu = RelationsMessage::ValueMenu(block, part, n);
         let shown = mouse_area(shown).on_right_press(Message::Relations(self.tab, menu));
-        with_tip(shown, cut.then(|| hover_text(cell)))
+        with_tip(shown, cut.then(|| hover_text(cell).to_string()))
     }
 
     /// A row of a list: its first values, as many as fit.

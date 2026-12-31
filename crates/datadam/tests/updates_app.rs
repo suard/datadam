@@ -5,21 +5,28 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use datadam::app::updates::{UpdateMessage, before_start};
-use datadam::app::{Action, App, Menu, Message, OpenMenu, PendingDiscard, TabKind};
+use datadam::app::updates::UpdateMessage;
+use datadam::app::{Action, App, LoadedExport, Menu, Message, OpenMenu, PendingDiscard, TabKind};
 use datadam::version;
-use datadam::worker::Response;
+use datadam::worker::{Response, before_start};
+use datadam_core::domain::export::{Block, Format};
 use datadam_core::domain::{
-    Blocked, ConnectionConfig, DriverKind, Progress, Release, ServerInfo, UpdateSettings, Version,
+    Blocked, ConnectionConfig, Dialect, DriverKind, Progress, Release, ResultSet, ServerInfo,
+    UpdateSettings, Version,
 };
-use datadam_core::error::UpdateError;
+use datadam_core::error::{ExportError, UpdateError};
 use datadam_core::ports::{Installer, Ports, ReleaseSource};
-use datadam_core::testing::{FakeInstaller, FakeReleases, InstallerCall, MemorySettings};
+use datadam_core::testing::{
+    FakeInstaller, FakeReleases, InstallerCall, MemoryExports, MemorySettings, column_meta, csv,
+    script,
+};
+use datadam_core::usecase::export_all::ExportJob;
 use datadam_core::usecase::update::State;
 use iced::{Point, Task};
-use iced_test::futures::futures::StreamExt;
-use iced_test::runtime::{Action as RuntimeAction, task};
 use iced_test::selector::Candidate;
+
+mod window;
+use window::{add_connection, app_with, settle_task as settle};
 
 const NEW: &str = "99.0.0";
 
@@ -45,6 +52,7 @@ struct Setup {
     releases: Arc<FakeReleases>,
     installer: Arc<FakeInstaller>,
     settings: Arc<MemorySettings>,
+    exports: Arc<MemoryExports>,
 }
 
 /// An app that can update, with `release()` published. Without animations: a
@@ -55,13 +63,15 @@ fn setup_with(settings: UpdateSettings, blocked: Option<Blocked>) -> Setup {
     *installer.blocked.lock().unwrap() = blocked;
     let store = Arc::new(MemorySettings::default());
     store.saved.lock().unwrap().updates = settings;
+    let exports = Arc::new(MemoryExports::default());
     let ports = Ports {
+        exports: exports.clone(),
         releases: releases.clone(),
         installer: installer.clone(),
         settings: store.clone(),
         ..datadam_core::testing::ports()
     };
-    let mut app = App::new(ports.clone());
+    let mut app = app_with(ports.clone());
     app.motion.enabled = false;
     Setup {
         app,
@@ -69,6 +79,7 @@ fn setup_with(settings: UpdateSettings, blocked: Option<Blocked>) -> Setup {
         releases,
         installer,
         settings: store,
+        exports,
     }
 }
 
@@ -81,26 +92,6 @@ fn auto() -> UpdateSettings {
         auto_update: true,
         ..UpdateSettings::default()
     }
-}
-
-/// Lets the worker do the task, and the app follow its answers to the end.
-/// Returns whether the app quit.
-async fn settle(app: &mut App, task: Task<Message>) -> bool {
-    let mut quit = false;
-    let mut tasks = vec![task];
-    while let Some(task) = tasks.pop() {
-        let Some(mut actions) = task::into_stream(task) else {
-            continue;
-        };
-        while let Some(action) = actions.next().await {
-            match action {
-                RuntimeAction::Output(message) => tasks.push(app.update(message)),
-                RuntimeAction::Exit => quit = true,
-                _ => {}
-            }
-        }
-    }
-    quit
 }
 
 fn update(app: &mut App, message: UpdateMessage) -> Task<Message> {
@@ -197,14 +188,31 @@ fn installed() -> Setup {
     s
 }
 
+/// The new version is installed, and there is a SQL tab on a server.
+fn with_sql(sql: &str) -> (Setup, u64) {
+    let mut s = installed();
+    let c = ConnectionConfig::new(DriverKind::MariaDb);
+    let conn = c.id;
+    s.app.config.upsert(c);
+    let info = ServerInfo {
+        version: "11.4.5-MariaDB".into(),
+        flavor: DriverKind::MariaDb,
+    };
+    let _ = answer(&mut s.app, Response::Connected(conn, Ok(info)));
+    let _ = s.app.update(Message::Do(Action::OpenSql {
+        conn,
+        database: None,
+        sql: sql.into(),
+    }));
+    let tab = s.app.active_tab.unwrap();
+    (s, tab)
+}
+
 const WRITE: &str = "UPDATE t SET a = 1 WHERE id = 1";
 
 /// Connects and runs a write in a new SQL tab, which leaves a transaction open.
 fn open_transaction(app: &mut App) -> u64 {
-    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(app, DriverKind::MariaDb);
     let _ = answer(
         app,
         Response::Connected(
@@ -227,13 +235,13 @@ fn open_transaction(app: &mut App) -> u64 {
 
 /// Runs a write in this SQL tab, which leaves a transaction open.
 fn write_in(app: &mut App, tab: u64) {
-    let _ = app.update(Message::Run { tab, script: true });
+    let _ = window::run_sql(app, tab, true);
     let _ = answer(
         app,
         Response::QueryDone {
             tab,
-            sql: WRITE.into(),
-            result: Ok(vec![]),
+            sql: script(Dialect::MySql, WRITE),
+            result: Ok(vec![].into()),
             lost_session: false,
             in_transaction: Some(true),
             session_database: None,
@@ -464,6 +472,7 @@ fn later_hides_the_strip_and_a_check_brings_it_back() {
 /// Clicks at `at`, types a letter, lets the strip come, and types another.
 /// Returns whether each letter sent a message that `counts`. Widget state goes
 /// by position, so a strip that comes must not move what is around it.
+#[allow(clippy::disallowed_methods, reason = "a test waits for its renderer")]
 fn types_before_and_after_the_strip(
     app: &mut App,
     at: Point,
@@ -610,20 +619,16 @@ fn the_help_menu_checks_and_shows_the_version() {
     assert!(greyed_out(&s.app, CHECK));
 }
 
-#[test]
-fn the_help_menu_changes_the_settings() {
+#[tokio::test]
+async fn the_help_menu_changes_the_settings() {
     let mut s = setup();
     help(&mut s.app);
-    for message in click(&s.app, "Update automatically") {
-        let _ = s.app.update(message);
-    }
+    press(&mut s.app, "Update automatically").await;
     assert!(s.app.menu.is_none());
     assert_eq!(s.settings.saved.lock().unwrap().updates, auto());
     help(&mut s.app);
     assert!(is_checked(&s.app, "Update automatically"));
-    for message in click(&s.app, "Check automatically") {
-        let _ = s.app.update(message);
-    }
+    press(&mut s.app, "Check automatically").await;
     let saved = s.settings.saved.lock().unwrap().updates.clone();
     assert!(!saved.check_updates && saved.auto_update);
     help(&mut s.app);
@@ -657,7 +662,7 @@ fn a_blocked_copy_says_why_in_the_help_menu() {
 fn a_source_that_is_not_ready_blocks_too() {
     let releases = FakeReleases::default();
     *releases.blocked.lock().unwrap() = Some(Blocked::NoKey);
-    let app = App::new(Ports {
+    let app = app_with(Ports {
         releases: Arc::new(releases),
         installer: Arc::new(FakeInstaller::default()),
         ..datadam_core::testing::ports()
@@ -930,7 +935,7 @@ impl Installer for Broken {
 /// Without an answer the strip and the menu would wait forever.
 #[tokio::test]
 async fn every_job_is_answered_even_when_it_panics() {
-    let mut app = App::new(Ports {
+    let mut app = app_with(Ports {
         releases: Arc::new(Broken::default()),
         installer: Arc::new(Broken::default()),
         ..datadam_core::testing::ports()
@@ -1028,6 +1033,46 @@ fn a_transaction_opened_while_installing_is_asked_about() {
     assert!(s.app.updates.relaunching);
 }
 
+fn says_nothing_was_run(app: &App) -> bool {
+    app.toasts.iter().any(|t| t.title == "Nothing was run")
+}
+
+/// Once the new version starts, this one can be gone at any moment.
+#[test]
+fn nothing_starts_to_run_while_the_new_version_starts() {
+    let (mut s, tab) = with_sql("SELECT 1");
+    let early = s.app.update(Message::Run { tab, script: true });
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    assert!(s.app.updates.relaunching);
+    assert!(s.app.log.iter().any(|l| l.contains("Nothing was run")));
+    for answer in window::answers(early) {
+        assert!(window::answers(s.app.update(answer)).is_empty());
+    }
+    s.app.toasts.clear();
+    let _ = window::run_sql(&mut s.app, tab, true);
+    assert!(says_nothing_was_run(&s.app));
+    assert!(!s.app.tab(tab).unwrap().kind.is_busy());
+
+    // It did not start, so this one goes on.
+    let error = UpdateError::Install("No permission".into());
+    let _ = answer(&mut s.app, Response::UpdateRelaunched(Err(error)));
+    let _ = window::run_sql(&mut s.app, tab, true);
+    assert!(s.app.tab(tab).unwrap().kind.query().unwrap().running);
+}
+
+/// The question about the run was open already.
+#[test]
+fn a_run_that_is_agreed_to_while_the_new_version_starts_does_not_run() {
+    let (mut s, tab) = with_sql("DELETE FROM t");
+    let _ = window::run_sql(&mut s.app, tab, true);
+    assert!(s.app.confirm_run.is_some());
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    assert!(s.app.updates.relaunching);
+    let _ = s.app.update(Message::ConfirmRun);
+    assert!(!s.app.tab(tab).unwrap().kind.is_busy());
+    assert!(says_nothing_was_run(&s.app));
+}
+
 /// Agreeing to lose one transaction says nothing about the next one.
 #[test]
 fn a_new_transaction_in_a_tab_that_was_agreed_to_is_asked_about() {
@@ -1121,7 +1166,222 @@ async fn a_second_restart_click_does_not_start_two_copies() {
     assert_eq!(calls(&s), [InstallerCall::Relaunch]);
 }
 
+#[tokio::test]
+async fn a_restart_waits_for_a_save() {
+    let mut s = installed();
+    let save = update(&mut s.app, UpdateMessage::SetCheck(false));
+    let restart = update(&mut s.app, UpdateMessage::Restart);
+    assert!(!settle(&mut s.app, restart).await);
+    assert!(calls(&s).is_empty(), "the settings are not saved yet");
+    assert!(click(&s.app, "Restart now").is_empty());
+    assert!(settle(&mut s.app, save).await);
+    assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+    assert!(!s.settings.saved.lock().unwrap().updates.check_updates);
+}
+
+/// The user chose a file for a result.
+fn export(app: &mut App) -> Task<Message> {
+    let result = Arc::new(ResultSet::default());
+    app.update(Message::ExportLoadedTo(Some(Box::new(LoadedExport {
+        block: Block::all(&result),
+        result,
+        format: Format::Json,
+        options: csv(),
+        path: "t.json".into(),
+        stop: Arc::default(),
+    }))))
+}
+
+fn exported(s: &Setup) -> bool {
+    !s.exports.saved.lock().unwrap().is_empty()
+}
+
+const FINISHING: &str = "Finishing export…";
+
+#[tokio::test]
+async fn a_restart_waits_for_an_export() {
+    let mut s = installed();
+    let writing = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(calls(&s).is_empty() && shows(&s.app, FINISHING));
+    // Nor does another one start meanwhile.
+    let refused = export(&mut s.app);
+    settle(&mut s.app, refused).await;
+    assert!(!exported(&s));
+    assert!(settle(&mut s.app, writing).await);
+    assert!(exported(&s));
+    assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+}
+
+#[tokio::test]
+async fn a_failed_export_gives_up_the_restart() {
+    let mut s = installed();
+    *s.exports.error.lock().unwrap() = Some(ExportError("disk full".into()));
+    let writing = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(!settle(&mut s.app, writing).await);
+    assert!(calls(&s).is_empty() && !shows(&s.app, FINISHING));
+    assert_eq!(s.app.toasts.last().unwrap().title, "Export failed");
+    assert_strip(
+        &s.app,
+        "Datadam 99.0.0 is installed. Restart to use it.",
+        &["Restart now", "Later"],
+    );
+    assert!(press(&mut s.app, "Restart now").await);
+    assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+}
+
+/// The quit takes the place of the restart, and is then given up too.
+#[tokio::test]
+async fn a_failed_export_after_a_restart_and_a_quit_leaves_both_to_choose() {
+    let mut s = installed();
+    *s.exports.error.lock().unwrap() = Some(ExportError("disk full".into()));
+    let writing = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    let quit = s.app.update(Message::CloseRequested);
+    assert!(!settle(&mut s.app, quit).await);
+    assert!(!settle(&mut s.app, writing).await);
+    assert!(press(&mut s.app, "Restart now").await);
+    assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+}
+
+#[tokio::test]
+async fn restarting_anyway_does_not_wait_for_an_export() {
+    let mut s = installed();
+    let writing = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(press(&mut s.app, "Quit anyway").await);
+    assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+    assert!(!settle(&mut s.app, writing).await);
+    assert!(!exported(&s));
+}
+
+/// This version stays, so exports are waited for as before.
+#[tokio::test]
+async fn a_restart_that_fails_after_all_leaves_exports_as_they_were() {
+    let mut s = installed();
+    let error = UpdateError::Install("No permission".into());
+    *s.installer.failing.lock().unwrap() = Some((InstallerCall::Relaunch, error));
+    let stopped = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(!press(&mut s.app, "Quit anyway").await);
+    s.app.toasts.clear();
+    assert!(!settle(&mut s.app, stopped).await);
+    assert!(s.app.toasts.is_empty(), "it was stopped by the user");
+
+    let writing = export(&mut s.app);
+    let quit = s.app.update(Message::CloseRequested);
+    assert!(!settle(&mut s.app, quit).await);
+    assert!(shows(&s.app, FINISHING));
+    assert!(settle(&mut s.app, writing).await);
+    assert!(exported(&s));
+}
+
+/// Also when this version stayed by the time its answer comes.
+#[tokio::test]
+async fn an_export_of_all_rows_that_was_stopped_stays_stopped() {
+    let (mut s, tab) = with_sql("SELECT 1");
+    let _ = window::run_sql(&mut s.app, tab, true);
+    let cut = ResultSet {
+        columns: vec![column_meta("id", "INT")],
+        truncated: true,
+        ..ResultSet::default()
+    };
+    let done = Response::QueryDone {
+        tab,
+        sql: script(Dialect::MySql, "SELECT 1"),
+        result: Ok(vec![cut].into()),
+        lost_session: false,
+        in_transaction: Some(false),
+        session_database: None,
+    };
+    let _ = answer(&mut s.app, done);
+    let error = UpdateError::Install("No permission".into());
+    *s.installer.failing.lock().unwrap() = Some((InstallerCall::Relaunch, error));
+    // The worker is not connected, so it fails.
+    let stopped = s.app.update(Message::ExportTo {
+        tab,
+        job: Some(Box::new(ExportJob {
+            sql: script(Dialect::MySql, "SELECT 1"),
+            database: None,
+            format: Format::Csv,
+            options: csv(),
+            path: Some("t.csv".into()),
+            line_break: true,
+            written: Default::default(),
+            stop: Default::default(),
+        })),
+    });
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(!press(&mut s.app, "Quit anyway").await);
+    s.app.toasts.clear();
+    assert!(!settle(&mut s.app, stopped).await);
+    assert!(s.app.toasts.is_empty(), "it was stopped by the user");
+    let last = s.app.log.last().unwrap();
+    assert!(last.starts_with("Export failed: "), "{last}");
+}
+
+/// A restart that waits, and then a quit that would lose a transaction.
+#[tokio::test]
+async fn the_question_to_quit_is_above_the_waiting() {
+    let mut s = installed();
+    let tab = open_transaction(&mut s.app);
+    let _ = s.app.update(Message::EndTransaction { tab, commit: true });
+    commit(&mut s.app, tab);
+    let _writing = export(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    // A script that still ran left it open.
+    write_in(&mut s.app, tab);
+    let _ = s.app.update(Message::CloseRequested);
+    assert_eq!(s.app.confirm_discard, Some(PendingDiscard::Quit));
+    let cancel = click(&s.app, "Cancel");
+    assert!(matches!(cancel[..], [Message::CancelDiscard]), "{cancel:?}");
+    let _ = s.app.update(Message::Escape);
+    assert_eq!(s.app.confirm_discard, None);
+    assert!(shows(&s.app, FINISHING));
+}
+
+/// Quitting while a restart waits for a save quits, and starts nothing.
+#[tokio::test]
+async fn quitting_takes_the_place_of_a_restart_that_waits() {
+    let mut s = installed();
+    let save = update(&mut s.app, UpdateMessage::SetCheck(false));
+    let restart = update(&mut s.app, UpdateMessage::Restart);
+    let quit = s.app.update(Message::CloseRequested);
+    assert!(!settle(&mut s.app, restart).await);
+    assert!(!settle(&mut s.app, quit).await);
+    assert!(settle(&mut s.app, save).await);
+    assert!(calls(&s).is_empty());
+}
+
+/// The restart was asked for first, but by now this Datadam only quits.
+#[tokio::test]
+async fn no_new_version_is_started_once_quitting() {
+    let mut s = staged();
+    let _install = update(&mut s.app, UpdateMessage::Restart);
+    let quit = s.app.update(Message::CloseRequested);
+    assert!(settle(&mut s.app, quit).await);
+    let task = answer(&mut s.app, Response::UpdateInstalled(Ok(new_version())));
+    assert!(!settle(&mut s.app, task).await);
+    assert!(calls(&s).is_empty(), "{:?}", calls(&s));
+}
+
+#[tokio::test]
+async fn a_new_version_that_starts_while_quitting_does_not_quit_twice() {
+    let mut s = installed();
+    let _relaunch = update(&mut s.app, UpdateMessage::Restart);
+    let quit = s.app.update(Message::CloseRequested);
+    let task = answer(&mut s.app, Response::UpdateRelaunched(Ok(())));
+    assert!(!settle(&mut s.app, task).await);
+    assert!(settle(&mut s.app, quit).await);
+}
+
 // Before the window opens
+
+/// What `before_start` tells the app.
+fn first_message(ports: &Ports) -> Option<UpdateMessage> {
+    before_start(ports).map(UpdateMessage::from)
+}
 
 /// `before_start` with a staged version.
 fn started_with_staged(failing: Option<InstallerCall>) -> (Option<UpdateMessage>, Setup) {
@@ -1129,14 +1389,14 @@ fn started_with_staged(failing: Option<InstallerCall>) -> (Option<UpdateMessage>
     *s.installer.staged.lock().unwrap() = Some(new_version());
     *s.installer.failing.lock().unwrap() =
         failing.map(|call| (call, UpdateError::Install("No permission".into())));
-    (before_start(&s.ports), s)
+    (first_message(&s.ports), s)
 }
 
 #[test]
 fn a_normal_start_opens_the_window() {
     let s = setup();
     assert!(matches!(
-        before_start(&s.ports),
+        first_message(&s.ports),
         Some(UpdateMessage::Started)
     ));
     assert!(calls(&s).is_empty());
@@ -1171,7 +1431,7 @@ fn a_panic_at_the_start_does_not_stop_datadam_from_opening() {
         staged: Some(new_version()),
         installs: false,
     });
-    let first = before_start(&s.ports).expect("this version goes on");
+    let first = first_message(&s.ports).expect("this version goes on");
     assert!(matches!(first, UpdateMessage::StartFailed(_)));
     let _ = update(&mut s.app, first);
     let toast = s.app.toasts.last().unwrap();
@@ -1182,7 +1442,7 @@ fn a_panic_at_the_start_does_not_stop_datadam_from_opening() {
         staged: Some(new_version()),
         installs: true,
     });
-    let first = before_start(&s.ports).expect("this version goes on");
+    let first = first_message(&s.ports).expect("this version goes on");
     assert!(matches!(first, UpdateMessage::NotRelaunched(..)));
 }
 

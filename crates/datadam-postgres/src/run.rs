@@ -189,13 +189,29 @@ async fn run_one(
 }
 
 /// Runs a single statement as it is.
-pub async fn run_statement(
+async fn run_statement(
     client: &PgClient,
     statement: &str,
     max_rows: usize,
     text: Text,
     first: Option<&FirstRows>,
 ) -> Result<ResultSet, DbError> {
+    let (set, rows) = read_statement(client, statement, max_rows, text, first).await?;
+    Ok(ResultSet {
+        rows: rows.into(),
+        ..set
+    })
+}
+
+/// Runs a single statement as it is. Its rows come beside the result, for who
+/// goes on with them.
+pub async fn read_statement(
+    client: &PgClient,
+    statement: &str,
+    max_rows: usize,
+    text: Text,
+    first: Option<&FirstRows>,
+) -> Result<(ResultSet, Vec<Vec<Cell>>), DbError> {
     let start = Instant::now();
     client.restore_read_only().await?;
     let prepared = client.driver().prepare(statement).await.map_err(db_error)?;
@@ -215,6 +231,7 @@ pub async fn run_statement(
             .collect(),
         ..ResultSet::default()
     };
+    let mut rows = Vec::new();
     let limited = limited(statement, max_rows).filter(|_| set.has_rows());
     let sent = limited.as_deref().unwrap_or(statement);
     let failed = |e| match limited {
@@ -225,10 +242,10 @@ pub async fn run_statement(
     let mut messages = pin!(messages.map_err(failed)?);
     while let Some(message) = messages.next().await {
         match message.map_err(failed)? {
-            SimpleQueryMessage::Row(row) if set.rows.len() < max_rows => {
-                set.rows.push(cells(&row, &shapes, text));
+            SimpleQueryMessage::Row(row) if rows.len() < max_rows => {
+                rows.push(cells(&row, &shapes, text));
                 if let Some(first) = first {
-                    first.offer(start, &set.columns, &set.rows);
+                    first.offer(start, &set.columns, &rows);
                 }
             }
             SimpleQueryMessage::Row(_) => set.truncated = true,
@@ -241,7 +258,7 @@ pub async fn run_statement(
         set.affected_rows = 0;
     }
     set.elapsed = start.elapsed();
-    Ok(set)
+    Ok((set, rows))
 }
 
 /// Something changes in a read-only transaction.
@@ -316,30 +333,34 @@ async fn read_parts(
     let prepared = client.driver().prepare(statement).await.map_err(db_error)?;
     let columns = prepared.columns();
     let shapes: Vec<Shape> = columns.iter().map(|c| Shape::of(c.type_())).collect();
-    let mut part = ResultSet {
-        columns: columns
-            .iter()
-            .map(|c| ColumnMeta {
-                name: c.name().into(),
-                type_name: type_name(c.type_()),
-                origin: None,
-            })
-            .collect(),
-        ..ResultSet::default()
+    let columns: Vec<ColumnMeta> = columns
+        .iter()
+        .map(|c| ColumnMeta {
+            name: c.name().into(),
+            type_name: type_name(c.type_()),
+            origin: None,
+        })
+        .collect();
+    let mut send = |rows: Vec<Vec<Cell>>| {
+        let part = ResultSet {
+            columns: columns.clone(),
+            rows: rows.into(),
+            ..ResultSet::default()
+        };
+        sink.rows(&part).map_err(|e| DbError::Other(e.to_string()))
     };
+    let mut rows = Vec::new();
     let messages = client.driver().simple_query_raw(statement).await;
     let mut messages = pin!(messages.map_err(db_error)?);
     while let Some(message) = messages.next().await {
         if let SimpleQueryMessage::Row(row) = message.map_err(db_error)? {
-            part.rows.push(cells(&row, &shapes, Text::Whole));
-            if part.rows.len() == PART {
-                sink.rows(&part)
-                    .map_err(|e| DbError::Other(e.to_string()))?;
-                part.rows.clear();
+            rows.push(cells(&row, &shapes, Text::Whole));
+            if rows.len() == PART {
+                send(std::mem::take(&mut rows))?;
             }
         }
     }
-    sink.rows(&part).map_err(|e| DbError::Other(e.to_string()))
+    send(rows)
 }
 
 fn cells(row: &SimpleQueryRow, shapes: &[Shape], text: Text) -> Vec<Cell> {

@@ -271,9 +271,11 @@ is somewhere else, and `--uninstall` to remove both files again.
 
 ```bash
 cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo check --workspace   # as users get it: the other two also build what is only for tests
 ```
 
-GitHub runs the format check, clippy and these tests on Linux at every push (`ci.yml`); the tests that
+GitHub runs the format check and all of these on Linux at every push (`ci.yml`); the tests that
 need macOS run there at each release (`release.yml`), except the two that are skipped without
 `DATADAM_TEST_UPDATE`: a whole update (see below) and starting the app again after one.
 
@@ -289,6 +291,8 @@ DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql 
 DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test idle_session_app
 # What a second run must not do, in the app: also with the two PostgreSQL variables below.
 DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test run_again_app
+# What the app says of a change when the connection breaks: with the same variables.
+DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test unknown_outcome_app
 # That the server stops too when an export is stopped: with the same variables.
 DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test stop_export_app
 # One test needs a second server, and a first one with a socket path that is free on your computer
@@ -422,6 +426,7 @@ crates/
 │       │                ReleaseSource, Installer
 │       ├── error.rs     DbError, SecretError, ConfigError, UpdateError
 │       └── testing.rs   in-memory fakes of the ports (feature test-support)
+├── datadam-worker/      owns the ports, does the app's I/O and long jobs on results off the UI thread; no UI
 ├── datadam-mysql/       Database + Connector for MySQL/MariaDB (mysql_async)
 ├── datadam-postgres/    Database + Connector for PostgreSQL (tokio-postgres)
 ├── datadam-infra/       SecretStore (OS keychain, and on macOS a file
@@ -433,12 +438,11 @@ crates/
         ├── main.rs      picks the adapters and starts the application
         ├── app/         UI state, Message and App::update, one module per topic
         │                (grid, query, data, connections, peek, row_graph, …)
-        ├── worker.rs    runs port calls as async tasks, off the UI thread
         └── ui/          layout, navigator, tabs, result grid, dialogs, styles
 ```
 
-Dependencies point inward: the adapters and the app know the core; the core
-knows only its own traits. `datadam-core`'s `Cargo.toml` has no iced, driver,
+Dependencies point inward: the adapters, the worker and the app know the core;
+the core knows only its own traits. `datadam-core`'s `Cargo.toml` has no iced, driver,
 keychain or file-system crate, so such an import does not compile.
 
 - **UI**: [iced](https://github.com/iced-rs/iced) (Elm architecture). The view is a pure
@@ -446,9 +450,11 @@ keychain or file-system crate, so such an import does not compile.
   handles, calling a use case for any rule. iced has no menus or context menus, so they
   are drawn as an overlay (`stack` + `pin`) at the cursor position recorded by
   `ui::widgets`.
-- **Worker**: `Worker::run` turns a `Request` into a future; the app runs it as an iced
-  `Task` on the tokio runtime and gets a `Response` back as `Message::Worker`. If a
-  connection is not open yet, `App::dispatch` connects first and queues the request.
+- **Worker**: `datadam-worker` owns the ports. `Worker::run` turns a `Request` into a
+  future; the app runs it as an iced `Task` on the tokio runtime and gets a `Response`
+  back as `Message::Worker`, or as `Message::Answered` with a number when a tab waits for
+  it: an answer that comes too late is not shown. If a connection is not open yet, `App::dispatch` connects
+  first and queues the request.
 - **Drivers**: everything goes through the `Database` and `Connector` ports. Adding a
   database (SQLite, …) means: a new adapter crate implementing both, a variant in
   `DriverKind`, its SQL in a `Dialect` (quoting, tokenizer, guards, transactions), and a

@@ -7,7 +7,7 @@ use super::*;
 const LARGE: u64 = 100_000;
 
 /// A copy that the user is asked about, in `App::large_copy`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LargeCopy {
     pub tab: TabId,
     /// About how many rows the table has, as the server estimates.
@@ -15,7 +15,7 @@ pub struct LargeCopy {
     /// It is of the rows that match WHERE: at most that many.
     pub filtered: bool,
     /// The query that gives them, and nothing else.
-    sql: String,
+    sql: Arc<Script>,
     /// It was asked for in the export dialog, which stays open meanwhile.
     from_dialog: bool,
 }
@@ -59,7 +59,7 @@ impl App {
         };
         let query = self.tab(asked.tab).and_then(|t| t.kind.query());
         let ran = query.and_then(|q| q.ran.as_ref());
-        if ran.is_none_or(|ran| ran.sql != asked.sql)
+        if ran.is_none_or(|ran| !Arc::ptr_eq(&ran.sql, &asked.sql))
             || (asked.from_dialog && self.export_dialog.is_none())
         {
             self.large_copy = None;
