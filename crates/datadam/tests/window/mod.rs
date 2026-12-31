@@ -99,7 +99,11 @@ pub struct Window {
     pub focus_in_view: Option<f32>,
     /// What Ctrl+V pastes.
     pub clipboard: Option<String>,
+    /// Sees every message before the app gets it, also the answers.
+    pub watch: Option<Watch>,
 }
+
+pub type Watch = Box<dyn FnMut(&Message)>;
 
 struct Clipboard(Option<String>);
 
@@ -125,6 +129,7 @@ impl Window {
             tasks: Vec::new(),
             focus_in_view: None,
             clipboard: None,
+            watch: None,
         };
         // The app knows the size of its window from the first frame on.
         window.move_to(Point::ORIGIN);
@@ -152,16 +157,24 @@ impl Window {
             self.cache = ui.into_cache();
             for message in messages {
                 self.sent.push(message.clone());
-                self.tasks.push(self.app.update(message));
+                let task = self.handle(message);
+                self.tasks.push(task);
             }
         }
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
+        if let Some(watch) = &mut self.watch {
+            watch(&message);
+        }
+        self.app.update(message)
     }
 
     /// Handles a message, and does everything the app wants to have done after
     /// it, such as moving the focus.
     pub async fn update(&mut self, message: Message) {
         self.tasks.clear();
-        let task = self.app.update(message);
+        let task = self.handle(message);
         self.finish(task).await;
     }
 
@@ -174,7 +187,7 @@ impl Window {
             };
             while let Some(action) = actions.next().await {
                 match action {
-                    Action::Output(message) => tasks.push(self.app.update(message)),
+                    Action::Output(message) => tasks.push(self.handle(message)),
                     Action::Widget(operation) => self.operate(operation),
                     _ => {}
                 }
@@ -193,7 +206,7 @@ impl Window {
         if !went_on {
             for message in answers(Task::batch(std::mem::take(&mut self.tasks))) {
                 went_on |= fills(&message);
-                self.tasks.push(self.app.update(message));
+                self.tell(message);
             }
         }
         went_on
@@ -206,7 +219,8 @@ impl Window {
 
     /// Handles a message, and leaves for later what follows from it.
     pub fn tell(&mut self, message: Message) {
-        self.tasks.push(self.app.update(message));
+        let task = self.handle(message);
+        self.tasks.push(task);
     }
 
     pub fn operate(&mut self, operation: Box<dyn Operation>) {
