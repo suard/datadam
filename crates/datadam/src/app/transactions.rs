@@ -141,6 +141,15 @@ impl App {
         self.toast(ToastKind::Error, what, format!("{label}: {body}"));
     }
 
+    /// Whether the server can have kept something of the run that is going on in a
+    /// tab, when its session ends now.
+    pub(super) fn may_be_done(&self, tab: TabId, script: &Script) -> bool {
+        self.tab(tab).is_some_and(|t| match &t.kind {
+            TabKind::Sql(s) => script.may_have_committed(self.server(t.conn), s.tx.open || s.began),
+            _ => false,
+        })
+    }
+
     /// Follows a finished run of a SQL tab in its transaction state: whether its
     /// session was lost, and whether a transaction is open on it.
     pub(super) fn follow_transaction(
@@ -151,6 +160,7 @@ impl App {
         lost: bool,
         in_transaction: Option<bool>,
     ) {
+        let maybe_done = lost && self.may_be_done(tab, script);
         let Some(t) = self.tab(tab) else {
             return;
         };
@@ -175,7 +185,7 @@ impl App {
         };
         self.reload_changed_names(tab);
         // The connection broke, or something went wrong in Datadam.
-        if lost && was_open && script.commits() {
+        if maybe_done && was_open {
             self.maybe_not_committed(&label, "");
         } else if lost && was_open {
             self.log(format!(
@@ -224,6 +234,13 @@ impl App {
     /// The connection's sessions are gone, and their transactions with them.
     pub(super) fn end_transactions_of(&mut self, conn: ConnId) {
         self.sessions_ended.insert(conn, self.last_number);
+        let committing = |t: &&Tab| matches!(&t.kind, TabKind::Sql(s) if s.ending == Some(true));
+        let tabs = self.tabs.iter().filter(|t| t.conn == conn);
+        let labels: Vec<_> = tabs.filter(committing).map(|t| self.tab_label(t)).collect();
+        for label in labels {
+            // A server that does not answer any more never says more.
+            self.maybe_not_committed(&label, "");
+        }
         for t in self.tabs.iter_mut().filter(|t| t.conn == conn) {
             self.waiting.remove(&(Wait::Ending, t.id));
             if let TabKind::Sql(s) = &mut t.kind {

@@ -78,8 +78,8 @@ pub struct Failure {
     pub lines: Vec<Vec<Piece>>,
     /// Why it can never run again for more of its rows, when it was asked to.
     pub only_once: Option<OnlyOnce>,
-    /// The connection broke: what was run can have been done.
-    pub unreachable: bool,
+    /// The server did not say how it ended: what was run can have been done.
+    pub no_answer: bool,
 }
 
 impl Failure {
@@ -88,7 +88,7 @@ impl Failure {
         let known = Self::unexplained(sql.clone(), error.clone());
         Self {
             only_once: known.only_once,
-            unreachable: known.unreachable,
+            no_answer: known.no_answer,
             ..Self::new(sql, error.into(), off)
         }
     }
@@ -100,7 +100,7 @@ impl Failure {
                 DbError::OnlyOnce(why) => Some(why.clone()),
                 _ => None,
             },
-            unreachable: matches!(error, DbError::Unreachable(_)),
+            no_answer: matches!(error, DbError::Unreachable(_)),
             ..Self::plain(sql, error.into())
         }
     }
@@ -114,7 +114,7 @@ impl Failure {
         Self {
             lines: lines.unwrap_or_default(),
             only_once: None,
-            unreachable: false,
+            no_answer: false,
             sql,
             said,
             explained,
@@ -133,10 +133,23 @@ impl Failure {
             },
             lines: Vec::new(),
             only_once: None,
-            unreachable: false,
+            no_answer: false,
             sql,
             said,
         }
+    }
+
+    /// The server can have done it, and did not say so: that is not the same as a query
+    /// that failed.
+    pub fn unknown(sql: Arc<Script>, why: &str) -> Self {
+        let text = format!(
+            "It is not known whether this was done. Look at the data before you run it again. \
+             ({why})"
+        );
+        let mut failure = Self::plain(sql, text.as_str().into());
+        failure.explained.title = MAYBE_NOT_DONE;
+        failure.no_answer = true;
+        failure
     }
 
     /// All that the server said, for the log and to copy.
@@ -237,6 +250,7 @@ const NOT_ALLOWED: &str = "Not allowed";
 const READ_ONLY: &str = "Read only";
 const STOPPED: &str = "Stopped";
 const FAILED: &str = "The query failed";
+pub const MAYBE_NOT_DONE: &str = "Maybe not done";
 
 fn mysql_title(code: &str) -> &'static str {
     match code {

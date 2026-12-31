@@ -5,6 +5,7 @@
 use super::*;
 use crate::ui::format::thousands;
 use datadam_core::domain::RowEdit;
+use datadam_core::domain::failure::MAYBE_NOT_DONE;
 use datadam_core::error::DbError;
 use datadam_core::usecase::stop::STOPPED;
 
@@ -232,6 +233,13 @@ impl App {
             }
             Err(EditError::Unknown(e)) => {
                 let (title, text) = maybe_edited(deletes, &e);
+                // "Added a row" is too much when that is not known.
+                let what = match edit {
+                    RowEdit::Insert { .. } => "A new row".into(),
+                    RowEdit::Update { key, .. } | RowEdit::Delete { key, .. } => {
+                        format!("Row {}", key.label())
+                    }
+                };
                 self.tell_late(ToastKind::Error, title, label, &format!("{what}. {text}"));
             }
         }
@@ -298,7 +306,8 @@ fn what_became(
     let script = one_line(sql.text(), 60);
     let simple = sql.cannot_commit();
     // Only this session could commit it.
-    let not_committed = simple && (sent.tx.open || sent.began);
+    let open = sent.tx.open || sent.began;
+    let not_committed = open && !sql.may_have_committed(sent.server, open);
     // MySQL and MariaDB can have autocommit off, and tables without
     // transactions keep a part of what failed.
     let on_its_own = simple && !not_committed && sent.server.dialect() == Dialect::Postgres;
@@ -321,19 +330,19 @@ fn what_became(
             }
         }
         Err(failure) => {
+            let title = match failure.no_answer && !not_committed {
+                true => MAYBE_NOT_DONE,
+                false => "An earlier run failed",
+            };
             let kept = if not_committed {
                 NOT_COMMITTED
-            } else if on_its_own && !failure.unreachable {
+            } else if on_its_own && !failure.no_answer {
                 "Nothing of it was kept."
             } else {
                 UNSURE
             };
             let said = sentence(&failure.said.to_string());
-            (
-                ToastKind::Error,
-                "An earlier run failed",
-                format!("{script}. {said} {kept}"),
-            )
+            (ToastKind::Error, title, format!("{script}. {said} {kept}"))
         }
     }
 }

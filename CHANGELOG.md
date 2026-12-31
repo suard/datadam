@@ -40,6 +40,14 @@ Also better:
 Still slow: one line of 60 kB or more in the SQL editor, in a value or in WHERE and ORDER BY, and typing in 5 MB of SQL.
 
 Thanks to Tim Fennis for every improvement marked with that name.
+## 0.7.1
+
+Datadam no longer says that a change failed when nobody knows.
+
+- When the connection breaks while a row is saved, added or deleted, Datadam says that it is not known whether that was done, and to look at the table first. It used to say that it failed, so you could add a row twice. (with Tim Fennis)
+- The same goes for Commit. Datadam used to say that the transaction was rolled back. (with Tim Fennis)
+- And for SQL that can be kept when the connection breaks: a change without an open transaction, a script that commits and, in MySQL and MariaDB, a CALL.
+- When you disconnect during such a change, Datadam says at once that it is not known.
 
 ## 0.7.0
 

@@ -1168,7 +1168,10 @@ async fn handle(req: Request, env: Env) -> Response {
                 }),
                 Err(e) => {
                     let e = say_closed(e, not_on_new.filter(|_| again));
-                    Err(jobs::explain(sql.clone(), e).await)
+                    let mut failure = jobs::explain(sql.clone(), e).await;
+                    // Nor is it known after a panic.
+                    failure.no_answer = unreachable != Some(false);
+                    Err(failure)
                 }
             };
             // Asked last: explaining takes a while, and the connection can
@@ -3172,6 +3175,7 @@ mod tests {
             assert_eq!(result.is_err(), in_run, "{probe}");
             if let Err(failure) = result {
                 assert_eq!(failure.said.message, WRONG);
+                assert!(failure.no_answer, "it can have been done");
             }
             assert!(lost_session, "{in_run} {probe}");
             assert_eq!(in_transaction, Some(false));

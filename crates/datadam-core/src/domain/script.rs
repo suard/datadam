@@ -22,6 +22,8 @@ pub struct Script {
     can_read_again: [bool; DriverKind::ALL.len()],
     may_change_database: bool,
     cannot_commit: bool,
+    /// Without and with an open transaction.
+    may_have_committed: [[bool; 2]; DriverKind::ALL.len()],
     /// Whether none of the statements does more than read, on each server.
     only_reads: [bool; DriverKind::ALL.len()],
     /// The same query without its limit, when it is one for the rows of a table.
@@ -44,8 +46,6 @@ pub(crate) struct TxSummary {
     pub implicit_commit: Option<usize>,
     /// It has a `COMMIT` or `ROLLBACK`.
     pub ends_one: bool,
-    /// It has a statement that commits, implicitly or not.
-    pub commits: bool,
 }
 
 /// A transaction after a script that ran in full.
@@ -80,7 +80,6 @@ impl TxSummary {
             followed: [false, true].map(|open| Followed::of(dialect, statements, open)),
             implicit_commit: effect(|e| e == TxEffect::ImplicitCommit),
             ends_one: effect(|e| matches!(e, TxEffect::Commit | TxEffect::Rollback)).is_some(),
-            commits: effect(|e| matches!(e, TxEffect::Commit | TxEffect::ImplicitCommit)).is_some(),
         }
     }
 
@@ -179,6 +178,11 @@ impl Script {
             can_read_again: DriverKind::ALL.map(|server| sql::can_read_again(server, sql)),
             may_change_database: sql::may_change_database(sql),
             cannot_commit: sql::cannot_commit(dialect, sql),
+            // Only asked for a server of this dialect; for another it is not known.
+            may_have_committed: DriverKind::ALL.map(|server| {
+                let other = server.dialect() != dialect;
+                [false, true].map(|open| other || sql::may_have_committed(server, sql, open))
+            }),
             only_reads,
             all_rows: None,
         }
@@ -208,6 +212,7 @@ impl Script {
             can_read_again: [false; DriverKind::ALL.len()],
             may_change_database: false,
             cannot_commit: false,
+            may_have_committed: [[false; 2]; DriverKind::ALL.len()],
             only_reads: [false; DriverKind::ALL.len()],
             all_rows: None,
         })
@@ -256,9 +261,11 @@ impl Script {
         all.any(|(s, again)| *s == server && again)
     }
 
-    /// Whether it has a statement that commits, implicitly or not.
-    pub fn commits(&self) -> bool {
-        self.transaction().commits
+    /// Whether something of it can be kept when it broke off, nobody knows where:
+    /// see [`sql::may_have_committed`]. `open` says that it began in a transaction.
+    pub fn may_have_committed(&self, server: DriverKind, open: bool) -> bool {
+        let mut all = DriverKind::ALL.iter().zip(self.may_have_committed);
+        all.any(|(s, kept)| *s == server && kept[usize::from(open)])
     }
 
     pub(crate) fn transaction(&self) -> &TxSummary {

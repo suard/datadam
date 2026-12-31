@@ -402,7 +402,8 @@ impl App {
         if let Some(tab) = maybe_deleted {
             let (title, text) = maybe_edited(true, err);
             self.log_in(tab, &format!("{title}: {text}"));
-            self.toast(ToastKind::Error, title, text);
+            let label = self.tab(tab).map_or(String::new(), |t| self.tab_label(t));
+            self.toast(ToastKind::Error, title, format!("{label}: {text}"));
         }
     }
 
@@ -411,6 +412,15 @@ impl App {
         self.fail_runs(conn, err);
         self.forget_loads(Some(conn), err);
         let sql = Script::empty(self.dialect(conn));
+        let maybe_done = |t: &&Tab| {
+            let ran = t.kind.query().filter(|q| q.running);
+            let ran = ran.and_then(|q| q.ran.as_ref());
+            // What was not sent yet is known.
+            self.waiting.contains_key(&(Wait::Rows, t.id))
+                && ran.is_some_and(|ran| self.may_be_done(t.id, &ran.sql))
+        };
+        let on_conn = self.tabs.iter().filter(|t| t.conn == conn);
+        let maybe_done: HashSet<TabId> = on_conn.filter(maybe_done).map(|t| t.id).collect();
         for tab in self.tabs.iter_mut().filter(|t| t.conn == conn) {
             if let TabKind::Data(d) = &mut tab.kind {
                 d.structure.fail_loading(err);
@@ -425,7 +435,10 @@ impl App {
                     if !matches!(doing, Doing::Run | Doing::Load | Doing::Reload { .. }) {
                         query.set_results(Results::default());
                     }
-                    query.error = Some(Failure::plain(sql.clone(), err.into()));
+                    query.error = Some(match maybe_done.contains(&tab.id) {
+                        true => Failure::unknown(sql.clone(), err),
+                        false => Failure::plain(sql.clone(), err.into()),
+                    });
                 }
                 TabKind::Structure(s) => {
                     s.structure.fail_loading(err);

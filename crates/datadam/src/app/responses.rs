@@ -5,6 +5,7 @@ use super::shell::log_line;
 use super::*;
 use crate::ui::format::thousands;
 use datadam_core::domain::RowEdit;
+use datadam_core::domain::failure::MAYBE_NOT_DONE;
 
 impl App {
     /// Whether the app would read SQL in another dialect than the server that
@@ -515,6 +516,11 @@ impl App {
                 in_transaction,
                 session_database,
             } => {
+                let maybe_done = lost_session && self.may_be_done(tab, &sql);
+                let result = result.map_err(|failure| match maybe_done && failure.no_answer {
+                    true => Box::new(Failure::unknown(sql.clone(), &failure.said.to_string())),
+                    false => failure,
+                });
                 self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
                 self.query_done(tab, &sql, result, session_database);
             }
@@ -624,13 +630,23 @@ impl App {
                 )
             }
             Err(failure) => {
-                let line = format!("[{label}] {}", failure.full_text());
-                let summary = failure.summary();
+                let unknown = failure.explained.title == MAYBE_NOT_DONE;
+                let (line, title, summary) = match unknown {
+                    true => {
+                        let text = failure.explained.text.clone();
+                        let line = format!("[{label}] {MAYBE_NOT_DONE}: {text}");
+                        (line, MAYBE_NOT_DONE, text)
+                    }
+                    false => {
+                        let line = format!("[{label}] {}", failure.full_text());
+                        (line, "Failed", failure.summary())
+                    }
+                };
                 query.error = Some(*failure);
                 query.set_results(Results::default());
                 (
                     log_line("", &line, ""),
-                    (ToastKind::Error, format!("Failed: {label}"), summary),
+                    (ToastKind::Error, format!("{title}: {label}"), summary),
                 )
             }
         };
