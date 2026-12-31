@@ -11,7 +11,6 @@ use datadam::app::{Action, DbChoice, Message};
 use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::ports::{Connector, Database, Ports};
 use datadam_mysql::MySqlConnector;
-use iced::widget::text_editor::{Action as Edit, Edit as Change};
 use window::{Window, app_with};
 
 const DELETE: &str = "DELETE FROM klant WHERE id = 12";
@@ -100,8 +99,7 @@ impl Live {
     /// Runs `sql`, and says yes to a question.
     async fn run(&mut self, sql: &str) {
         let tab = self.tab;
-        let paste = Edit::Edit(Change::Paste(Arc::new(sql.to_string())));
-        for edit in [Edit::SelectAll, paste] {
+        for edit in window::retype(sql) {
             self.window.update(Message::Editor(tab, edit)).await;
         }
         let run = Message::Run { tab, script: true };

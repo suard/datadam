@@ -12,14 +12,13 @@ use datadam::ui::fk_peek::{FkPeek, PeekState};
 use datadam::ui::style;
 use datadam::ui::text_width::text_width;
 use datadam::worker::{Response, Results};
-use datadam_core::domain::export::{Block, Format, Options};
+use datadam_core::domain::export::{Block, Format};
 use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnId, ConnectionConfig, Dialect, DriverKind,
-    ForeignKey, IndexInfo, ResultSet, RowKey, ServerError, ServerInfo, Sort, TableInfo, TableKind,
-    TableStructure,
+    Cell, ColumnInfo, ColumnOrigin, ConnId, Dialect, DriverKind, ForeignKey, IndexInfo, ResultSet,
+    RowKey, ServerError, ServerInfo, Sort, TableInfo, TableKind, TableStructure,
 };
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase, cells_read, script};
+use datadam_core::testing::{FakeConnector, FakeDatabase, cells_read, column_meta, csv, script};
 use datadam_core::usecase::export_all::ExportJob;
 use iced::keyboard::key::Named;
 use iced::widget::Id;
@@ -30,7 +29,7 @@ use iced_test::runtime::{Action as Effect, task};
 use iced_test::selector::Candidate;
 use std::sync::Arc;
 use std::time::Instant;
-use window::{Window, app_with, wait_for};
+use window::{Window, add_connection, app_with, connected, query_done, wait_for};
 
 const ROW_HEIGHT: f32 = 24.0;
 /// That of a column with a short name and short values.
@@ -41,16 +40,7 @@ const NUMBER_WIDTH: f32 = 52.0;
 fn window() -> (Window, ConnId, u64) {
     let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
-    let info = ServerInfo {
-        version: "8.4".into(),
-        flavor: DriverKind::MySql,
-    };
-    let _ = app.update(Message::Worker(Response::Connected(conn, Ok(info))));
+    let conn = connected(&mut app, DriverKind::MySql);
     let _ = app.update(Message::Do(Action::OpenSql {
         conn,
         database: None,
@@ -95,29 +85,12 @@ fn at(window: &mut Window, label: &str) -> Rectangle {
 // --- The grid -------------------------------------------------------------
 
 fn finish(window: &mut Window, tab: u64, result: Result<Vec<ResultSet>, ServerError>) {
-    use datadam_core::testing::failure;
-    let sql = script(Dialect::MySql, "SELECT 1");
-    let result = match result {
-        Ok(sets) => Ok(sets.into()),
-        Err(e) => Err(failure(&sql, e)),
-    };
-    let _ = window.app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql,
-        result,
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let _ = window.app.update(query_done(tab, "SELECT 1", result));
 }
 
 /// Column 7 is called "n7", and has "r3c7" in row 3.
 fn set(rows: usize, columns: usize) -> ResultSet {
-    let column = |i| ColumnMeta {
-        name: format!("n{i}"),
-        type_name: "VAR_STRING".into(),
-        origin: None,
-    };
+    let column = |i| column_meta(&format!("n{i}"), "VAR_STRING");
     let row = |r| -> Vec<Cell> {
         let cell = |c| Cell::Text(format!("r{r}c{c}"));
         (0..columns).map(cell).collect()
@@ -761,10 +734,7 @@ fn the_tables_of_another_connection_start_at_the_top() {
     window.app.expanded.clear();
     frame(&mut window);
 
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.password = "secret".into();
-    let other = c.id;
-    window.app.config.upsert(c);
+    let other = add_connection(&mut window.app, DriverKind::MySql);
     let info = ServerInfo {
         version: "8.4".into(),
         flavor: DriverKind::MySql,
@@ -1224,16 +1194,7 @@ fn peeked(app: &App) -> usize {
     app.fk_peek.as_ref().map_or(0, |peek| peek.stack.len())
 }
 
-fn csv() -> Options {
-    Options {
-        dialect: Dialect::MySql,
-        header: true,
-        table: "t".into(),
-        null: "",
-    }
-}
-
-fn query_done(tab: u64, sets: Vec<ResultSet>, goes_on: bool) -> Response {
+fn answer(tab: u64, sets: Vec<ResultSet>, goes_on: bool) -> Response {
     let mut results = Results::from(sets);
     results.goes_on = goes_on;
     Response::QueryDone {
@@ -1308,7 +1269,7 @@ const ON_RESULTS: &[Step] = &[
         "a result",
         |s| {
             let sets = vec![s.result.clone(), s.result.clone()];
-            Message::Worker(query_done(s.tab, sets, false))
+            Message::Worker(answer(s.tab, sets, false))
         },
         Some(|app, tab| query(app, tab).results.len() == 2),
     ),
@@ -1525,7 +1486,7 @@ const ON_A_TABLE: &[Step] = &[
     ),
     (
         "the same rows",
-        |s| Message::Worker(query_done(s.tab, vec![s.result.clone()], true)),
+        |s| Message::Worker(answer(s.tab, vec![s.result.clone()], true)),
         Some(|app, tab| !query(app, tab).running),
     ),
     (
@@ -1535,7 +1496,7 @@ const ON_A_TABLE: &[Step] = &[
     ),
     (
         "other rows",
-        |s| Message::Worker(query_done(s.tab, vec![s.result.clone()], false)),
+        |s| Message::Worker(answer(s.tab, vec![s.result.clone()], false)),
         Some(|app, tab| !query(app, tab).running),
     ),
     (
@@ -1545,7 +1506,7 @@ const ON_A_TABLE: &[Step] = &[
     ),
     (
         "the sorted rows",
-        |s| Message::Worker(query_done(s.tab, vec![s.result.clone()], false)),
+        |s| Message::Worker(answer(s.tab, vec![s.result.clone()], false)),
         Some(|app, tab| !query(app, tab).running),
     ),
     (
@@ -1699,10 +1660,7 @@ fn served(result: &ResultSet) -> (Window, u64) {
         ..datadam_core::testing::ports()
     });
     app.motion.enabled = false;
-    let mut config = ConnectionConfig::new(DriverKind::MySql);
-    config.password = "secret".into();
-    let conn = config.id;
-    app.config.upsert(config);
+    let conn = add_connection(&mut app, DriverKind::MySql);
     let mut window = Window::new(app, (1200.0, 700.0));
     window.tell(Message::Do(Action::OpenSql {
         conn,

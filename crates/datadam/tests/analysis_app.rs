@@ -7,17 +7,14 @@ use std::time::Duration;
 use datadam::app::{Action, App, DbChoice, Message, PendingDiscard, SqlTab, TabKind};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::worker::Response;
-use datadam_core::domain::{
-    Cell, ColumnMeta, ConnId, ConnectionConfig, ConnectionMode, DriverKind, ResultSet,
-};
+use datadam_core::domain::{Cell, ConnId, ConnectionMode, DriverKind, ResultSet};
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase};
+use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta};
 use datadam_core::usecase::transaction::CommitMode;
 use iced::Task;
-use iced::widget::text_editor;
 
 mod window;
-use window::{answers, app_with, run};
+use window::{add_connection, answers, app_with, logged, retype, settle, settle_task};
 
 const WRITE: &str = "UPDATE t SET a = 1 WHERE id = 1";
 const EVERY_ROW: &str = "DELETE FROM t";
@@ -37,11 +34,7 @@ impl Desk {
     async fn new(sql: &str) -> Self {
         let mut server = FakeDatabase::default();
         server.result = ResultSet {
-            columns: vec![ColumnMeta {
-                name: "id".into(),
-                type_name: "INT".into(),
-                origin: None,
-            }],
+            columns: vec![column_meta("id", "INT")],
             rows: vec![vec![Cell::Text("1".into())]].into(),
             truncated: true,
             ..ResultSet::default()
@@ -53,11 +46,7 @@ impl Desk {
             ..datadam_core::testing::ports()
         });
         app.motion.enabled = false;
-        let mut cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        cfg.name = "Shop".into();
-        cfg.password = "secret".into();
-        let conn = cfg.id;
-        app.config.upsert(cfg);
+        let conn = add_connection(&mut app, DriverKind::MariaDb);
         let mut desk = Self {
             app,
             conn,
@@ -92,17 +81,7 @@ impl Desk {
     }
 
     async fn send(&mut self, message: Message) {
-        let task = self.app.update(message);
-        self.settle(task).await;
-    }
-
-    async fn settle(&mut self, task: Task<Message>) {
-        let mut tasks = vec![task];
-        while let Some(task) = tasks.pop() {
-            for message in run(task).await.messages {
-                tasks.push(self.app.update(message));
-            }
-        }
+        settle(&mut self.app, message).await;
     }
 
     /// Clicks Run in `tab`. The answer of the worker is on its way.
@@ -119,10 +98,7 @@ impl Desk {
     }
 
     fn type_sql(&mut self, sql: &str) {
-        for action in [
-            text_editor::Action::SelectAll,
-            text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(sql.into()))),
-        ] {
+        for action in retype(sql) {
             let _ = self.app.update(Message::Editor(self.tab, action));
         }
     }
@@ -180,7 +156,7 @@ impl Desk {
         let error = self.error();
         assert!(error.contains("The settings of Shop changed"), "{error}");
         assert!(error.contains("Nothing was run"), "{error}");
-        assert!(self.logged(error) == 1, "{:?}", self.app.log);
+        assert!(logged(&self.app, error) == 1, "{:?}", self.app.log);
         let toasts = &self.app.toasts;
         assert!(toasts.iter().any(|t| t.title == "Nothing was run"));
     }
@@ -192,11 +168,6 @@ impl Desk {
         assert_eq!(asked.writes, [WRITE]);
         self.send(Message::ConfirmRun).await;
         assert_eq!(self.executed(), [BEGIN, WRITE]);
-    }
-
-    /// How many lines of the log have this in them.
-    fn logged(&self, text: &str) -> usize {
-        self.app.log.iter().filter(|l| l.contains(text)).count()
     }
 }
 
@@ -263,7 +234,7 @@ async fn read_only_on_a_connected_server_runs_nothing_either() {
     let answer = desk.click();
     let saved = desk.change(vec![DialogMessage::Mode(ConnectionMode::ReadOnly)]);
     desk.send(answer).await;
-    desk.settle(saved).await;
+    settle_task(&mut desk.app, saved).await;
     desk.assert_settings_changed(1);
 }
 
@@ -322,10 +293,10 @@ async fn a_disconnect_during_the_analysis_runs_nothing() {
     let mut desk = Desk::connected(WRITE).await;
     let answer = desk.click();
     let disconnect = desk.app.update(Message::Do(Action::Disconnect(desk.conn)));
-    assert_eq!(desk.logged("Nothing was run"), 1);
+    assert_eq!(logged(&desk.app, "Nothing was run"), 1);
     // Before the server is gone, and after it.
     desk.send(answer.clone()).await;
-    desk.settle(disconnect).await;
+    settle_task(&mut desk.app, disconnect).await;
     desk.send(answer).await;
     assert_eq!(desk.connects(), 1, "does not connect again");
     assert!(!desk.app.conns[&desk.conn].is_connected());
@@ -497,7 +468,7 @@ async fn quitting_during_the_analysis_runs_nothing() {
     let mut desk = Desk::connected(WRITE).await;
     let answer = desk.click();
     let _closing = desk.app.update(Message::CloseRequested);
-    assert_eq!(desk.logged("Nothing was run"), 1);
+    assert_eq!(logged(&desk.app, "Nothing was run"), 1);
     desk.send(answer).await;
     desk.assert_nothing_ran();
     let tab = desk.tab;
@@ -525,7 +496,7 @@ async fn a_connection_that_closes_during_the_analysis_fails_the_run() {
     let mut desk = Desk::connected(WRITE).await;
     let disconnect = desk.app.update(Message::Do(Action::Disconnect(desk.conn)));
     let answer = desk.click();
-    desk.settle(disconnect).await;
+    settle_task(&mut desk.app, disconnect).await;
     assert!(desk.error().contains("connect again"), "{}", desk.error());
     desk.send(answer).await;
     desk.assert_nothing_ran();
@@ -574,7 +545,7 @@ async fn another_server_during_the_analysis_runs_nothing() {
             let answer = desk.click();
             let saved = desk.change(vec![change]);
             desk.send(answer).await;
-            desk.settle(saved).await;
+            settle_task(&mut desk.app, saved).await;
             desk.assert_settings_changed(usize::from(connected));
         }
     }

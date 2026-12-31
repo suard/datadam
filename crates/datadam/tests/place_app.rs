@@ -18,9 +18,9 @@ use datadam_core::domain::{
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase, failure, script};
+use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta, failure, script};
 use iced::{Event, Rectangle, Size, Theme, mouse};
-use window::{Window, app_with};
+use window::{Window, app_with, query_done, retype};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const SMALLEST: (f32, f32) = (800.0, 500.0);
@@ -74,16 +74,7 @@ fn open_sql(app: &mut App, conn: ConnId, database: Option<&str>, sql: &str) -> u
 }
 
 fn answer(app: &mut App, tab: u64, result: Result<Vec<ResultSet>, String>) {
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: script(Dialect::MySql, "SELECT 1"),
-        result: result
-            .map(Into::into)
-            .map_err(|e| failure(&script(Dialect::MySql, ""), e)),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let _ = app.update(query_done(tab, "SELECT 1", result.map_err(Into::into)));
 }
 
 /// A tab with the row `id = 12` of a table with this many columns.
@@ -110,11 +101,7 @@ fn open_rows(app: &mut App, conn: ConnId, database: &str, table: &str, columns: 
         extra: String::new(),
         comment: String::new(),
     };
-    let meta = |i| ColumnMeta {
-        name: name(i),
-        type_name: "INT".into(),
-        origin: None,
-    };
+    let meta = |i| column_meta(&name(i), "INT");
     let structure = TableStructure {
         columns: (0..columns).map(info).collect(),
         indexes: vec![IndexInfo {
@@ -1163,12 +1150,9 @@ impl Live {
     }
 
     async fn type_sql(&mut self, sql: &str) {
-        let tab = self.tab;
-        let all = iced::widget::text_editor::Action::SelectAll;
-        self.window.update(Message::Editor(tab, all)).await;
-        let edit = iced::widget::text_editor::Edit::Paste(Arc::new(sql.to_string()));
-        let edit = iced::widget::text_editor::Action::Edit(edit);
-        self.window.update(Message::Editor(tab, edit)).await;
+        for edit in retype(sql) {
+            self.window.update(Message::Editor(self.tab, edit)).await;
+        }
     }
 
     fn running(&self) -> bool {
@@ -1569,11 +1553,7 @@ fn old_rows_have_a_refresh_button_in_reach() {
 
 fn one_row() -> ResultSet {
     ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None,
-        }],
+        columns: vec![column_meta("id", "INT")],
         rows: vec![vec![Cell::Text("12".into())]].into(),
         ..ResultSet::default()
     }

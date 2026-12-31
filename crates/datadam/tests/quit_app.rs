@@ -9,25 +9,21 @@ use datadam::app::{
 };
 use datadam::platform::Logout;
 use datadam::worker::Response;
-use datadam_core::domain::export::{Block, Format, Options};
-use datadam_core::domain::{
-    Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet, ServerInfo,
-};
+use datadam_core::domain::export::{Block, Format};
+use datadam_core::domain::{Cell, Dialect, DriverKind, ResultSet};
 use datadam_core::error::DbError;
 use datadam_core::error::ExportError;
 use datadam_core::ports::Ports;
 use datadam_core::testing::{
     FakeConnector, FakeDatabase, FakeInstaller, FakeReleases, InstallerCall, MemoryExports,
-    MemorySettings, script,
+    MemorySettings, column_meta, csv, script,
 };
 use datadam_core::usecase::export_all::ExportJob;
 use iced::Task;
 use iced::keyboard::key::Named;
-use iced_test::futures::futures::StreamExt;
-use iced_test::runtime::{Action as RuntimeAction, task};
 
 mod window;
-use window::{Window, app_with};
+use window::{Window, app_with, connected, settle, settle_task};
 
 /// Of a window of 1280 by 800: where the question is.
 const MIDDLE: iced::Point = iced::Point::new(640.0, 400.0);
@@ -44,11 +40,7 @@ struct Setup {
 /// The first rows of a result that has more.
 fn two_rows() -> ResultSet {
     ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None,
-        }],
+        columns: vec![column_meta("id", "INT")],
         rows: vec![vec![Cell::Text("2".into())], vec![Cell::Text("1".into())]].into(),
         truncated: true,
         ..ResultSet::default()
@@ -72,14 +64,7 @@ fn setup() -> Setup {
         ..datadam_core::testing::ports()
     });
     app.motion.enabled = false;
-    let connection = ConnectionConfig::new(DriverKind::MariaDb);
-    let conn = connection.id;
-    app.config.upsert(connection);
-    let info = ServerInfo {
-        version: "11.4.5-MariaDB".into(),
-        flavor: DriverKind::MariaDb,
-    };
-    let _ = app.update(Message::Worker(Response::Connected(conn, Ok(info))));
+    let conn = connected(&mut app, DriverKind::MariaDb);
     let _ = app.update(Message::Do(Action::OpenSql {
         conn,
         database: None,
@@ -135,26 +120,11 @@ impl Setup {
 
     /// Returns whether the app quit by itself.
     async fn send(&mut self, message: Message) -> bool {
-        let task = self.app.update(message);
-        self.settle(task).await
+        settle(&mut self.app, message).await
     }
 
     async fn settle(&mut self, task: Task<Message>) -> bool {
-        let mut quit = false;
-        let mut tasks = vec![task];
-        while let Some(task) = tasks.pop() {
-            let Some(mut actions) = task::into_stream(task) else {
-                continue;
-            };
-            while let Some(action) = actions.next().await {
-                match action {
-                    RuntimeAction::Output(message) => tasks.push(self.app.update(message)),
-                    RuntimeAction::Exit => quit = true,
-                    _ => {}
-                }
-            }
-        }
-        quit
+        settle_task(&mut self.app, task).await
     }
 
     fn click(&mut self, label: &str) -> Vec<Message> {
@@ -384,15 +354,6 @@ async fn the_question_to_quit_is_above_an_open_submenu() {
 const SELECT: &str = "SELECT id FROM t";
 const FINISHING: &str = "Finishing export…";
 const SAVED: &str = "id\n2\n1\n";
-
-fn csv() -> Options {
-    Options {
-        header: true,
-        null: "",
-        table: String::new(),
-        dialect: Dialect::MySql,
-    }
-}
 
 /// The user chose a file for loaded rows.
 fn export_loaded() -> Message {

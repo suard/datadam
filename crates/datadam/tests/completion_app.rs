@@ -15,7 +15,7 @@ use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::widget::text_editor;
 use iced::{Event, Point, Theme, mouse};
 use iced_test::simulator::typewrite;
-use window::{Window, app_with};
+use window::{Window, add_connection, app_with};
 
 struct Desk {
     window: Window,
@@ -72,11 +72,7 @@ impl Desk {
     fn without_names(driver: DriverKind, sql: &str) -> Self {
         let mut app = app_with(datadam_core::testing::ports());
         app.motion.enabled = false;
-        let mut c = ConnectionConfig::new(driver);
-        c.name = "Shop".into();
-        c.password = "secret".into();
-        let conn = c.id;
-        app.config.upsert(c);
+        let conn = add_connection(&mut app, driver);
         let _ = app.update(Message::Do(Action::OpenSql {
             conn,
             database: Some("shop".into()),
@@ -557,8 +553,7 @@ fn it_goes_when_the_caret_does() {
 #[test]
 fn it_does_not_open_for_what_is_pasted_or_in_a_string() {
     let mut desk = Desk::new("SELECT * FROM orders WHERE ");
-    let paste = text_editor::Edit::Paste(Arc::new("cu".to_string()));
-    desk.editor(text_editor::Action::Edit(paste));
+    desk.editor(window::paste("cu"));
     assert!(!desk.is_open());
     let mut desk = Desk::new("SELECT '");
     desk.types("cu");

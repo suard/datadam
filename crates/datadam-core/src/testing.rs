@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
+use crate::domain::export::Options;
 use crate::domain::failure::Failure;
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
-    AppConfig, Blocked, Cell, ConnId, ConnectionConfig, Dialect, DriverKind, FirstRows, ForeignKey,
-    FoundSettings, OffUi, PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey,
-    Schema, Script, ServerError, ServerInfo, Settings, TableColumn, TableInfo, TableProps,
-    TableRelations, TableStructure, Version, off_ui,
+    AppConfig, Blocked, Cell, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, FirstRows,
+    ForeignKey, FoundSettings, OffUi, PeekRow, Progress, ReferringRows, Release, ResultSet,
+    RowEdit, RowKey, Schema, Script, ServerError, ServerInfo, Settings, TableColumn, TableInfo,
+    TableProps, TableRelations, TableStructure, Version, off_ui,
 };
 use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
 use crate::ports::{
@@ -69,6 +70,25 @@ pub fn failure_of(sql: &Arc<Script>, error: DbError) -> Box<Failure> {
 /// SQL as the worker reads it.
 pub fn script(dialect: Dialect, sql: &str) -> Arc<Script> {
     Arc::new(with_off_ui(|off| Script::analyse(dialect, sql, off)))
+}
+
+/// A column that comes from no table.
+pub fn column_meta(name: &str, type_name: &str) -> ColumnMeta {
+    ColumnMeta {
+        name: name.into(),
+        type_name: type_name.into(),
+        origin: None,
+    }
+}
+
+/// CSV with a header.
+pub fn csv() -> Options {
+    Options {
+        header: true,
+        null: "",
+        table: String::new(),
+        dialect: Dialect::MySql,
+    }
 }
 
 /// Fakes for every port: no saved connections, no saved passwords, no server

@@ -7,12 +7,12 @@ use datadam::app::{Action, Message, grid_body_id, grid_header_id};
 use datadam::ui::style;
 use datadam::ui::text_width::measure;
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet};
-use datadam_core::testing::script;
+use datadam_core::domain::{Cell, Dialect, DriverKind, ResultSet};
+use datadam_core::testing::{column_meta, script};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::{Point, Rectangle, Size, Theme};
 use iced_test::selector::Candidate;
-use window::{Window, app_with, wait_for};
+use window::{Window, add_connection, app_with, wait_for};
 
 /// Wide enough for the row numbers.
 const NUMBER_WIDTH: f32 = 52.0;
@@ -22,21 +22,16 @@ const PADDING: f32 = 6.0;
 fn window(columns: &[(&str, &str)], rows: Vec<Vec<Cell>>) -> (Window, u64) {
     let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(&mut app, DriverKind::MySql);
     let _ = app.update(Message::Do(Action::OpenSql {
         conn,
         database: None,
         sql: "SELECT 1".into(),
     }));
     let tab = app.active_tab.unwrap();
-    let columns = columns.iter().map(|(name, type_name)| ColumnMeta {
-        name: (*name).into(),
-        type_name: (*type_name).into(),
-        origin: None,
-    });
+    let columns = columns
+        .iter()
+        .map(|(name, type_name)| column_meta(name, type_name));
     let result = ResultSet {
         columns: columns.collect(),
         rows: rows.into(),

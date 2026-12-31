@@ -9,17 +9,14 @@ use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::row_editor::Status;
 use datadam::worker::{DriverConnector, Response};
 use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ColumnOrigin, ConnId, ConnectionConfig, Dialect, DriverKind,
-    IndexInfo, ResultSet, TableStructure,
+    Cell, ColumnInfo, ConnId, DriverKind, IndexInfo, ResultSet, TableStructure,
 };
 use datadam_core::ports::{Database, Ports};
-use datadam_core::testing::{FakeConnector, FakeDatabase, script};
+use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta};
 use iced::Task;
-use iced_test::futures::futures::StreamExt;
-use iced_test::runtime::{Action as RuntimeAction, task};
 
 mod window;
-use window::app_with;
+use window::{add_connection, app_with, query_done, settle_task as settle};
 
 struct Servers {
     mysql: Arc<FakeDatabase>,
@@ -39,27 +36,8 @@ fn app() -> (App, ConnId, Servers) {
         }),
         ..datadam_core::testing::ports()
     });
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let id = c.id;
-    app.config.upsert(c);
+    let id = add_connection(&mut app, DriverKind::MySql);
     (app, id, servers)
-}
-
-/// Lets the worker do the task, and the app follow its answers to the end.
-async fn settle(app: &mut App, task: Task<Message>) {
-    let mut tasks = vec![task];
-    while let Some(task) = tasks.pop() {
-        let Some(mut actions) = task::into_stream(task) else {
-            continue;
-        };
-        while let Some(action) = actions.next().await {
-            if let RuntimeAction::Output(message) = action {
-                tasks.push(app.update(message));
-            }
-        }
-    }
 }
 
 fn open_sql(app: &mut App, conn: ConnId, sql: &str) -> (u64, Task<Message>) {
@@ -256,22 +234,11 @@ fn loaded_data_tab(app: &mut App, conn: ConnId) -> u64 {
     };
     let _ = app.update(Message::Worker(Response::Structure(tab, Ok(structure))));
     let rows = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None::<ColumnOrigin>,
-        }],
+        columns: vec![column_meta("id", "INT")],
         rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: script(Dialect::MySql, "SELECT"),
-        result: Ok(vec![rows].into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let _ = app.update(query_done(tab, "SELECT", Ok(vec![rows])));
     assert!(app.rows_editable(tab).is_ok());
     tab
 }

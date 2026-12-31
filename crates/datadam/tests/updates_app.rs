@@ -9,25 +9,24 @@ use datadam::app::updates::UpdateMessage;
 use datadam::app::{Action, App, LoadedExport, Menu, Message, OpenMenu, PendingDiscard, TabKind};
 use datadam::version;
 use datadam::worker::{Response, before_start};
-use datadam_core::domain::export::{Block, Format, Options};
+use datadam_core::domain::export::{Block, Format};
 use datadam_core::domain::{
-    Blocked, ColumnMeta, ConnectionConfig, Dialect, DriverKind, Progress, Release, ResultSet,
-    ServerInfo, UpdateSettings, Version,
+    Blocked, ConnectionConfig, Dialect, DriverKind, Progress, Release, ResultSet, ServerInfo,
+    UpdateSettings, Version,
 };
 use datadam_core::error::{ExportError, UpdateError};
 use datadam_core::ports::{Installer, Ports, ReleaseSource};
 use datadam_core::testing::{
-    FakeInstaller, FakeReleases, InstallerCall, MemoryExports, MemorySettings, script,
+    FakeInstaller, FakeReleases, InstallerCall, MemoryExports, MemorySettings, column_meta, csv,
+    script,
 };
 use datadam_core::usecase::export_all::ExportJob;
 use datadam_core::usecase::update::State;
 use iced::{Point, Task};
-use iced_test::futures::futures::StreamExt;
-use iced_test::runtime::{Action as RuntimeAction, task};
 use iced_test::selector::Candidate;
 
 mod window;
-use window::app_with;
+use window::{add_connection, app_with, settle_task as settle};
 
 const NEW: &str = "99.0.0";
 
@@ -93,26 +92,6 @@ fn auto() -> UpdateSettings {
         auto_update: true,
         ..UpdateSettings::default()
     }
-}
-
-/// Lets the worker do the task, and the app follow its answers to the end.
-/// Returns whether the app quit.
-async fn settle(app: &mut App, task: Task<Message>) -> bool {
-    let mut quit = false;
-    let mut tasks = vec![task];
-    while let Some(task) = tasks.pop() {
-        let Some(mut actions) = task::into_stream(task) else {
-            continue;
-        };
-        while let Some(action) = actions.next().await {
-            match action {
-                RuntimeAction::Output(message) => tasks.push(app.update(message)),
-                RuntimeAction::Exit => quit = true,
-                _ => {}
-            }
-        }
-    }
-    quit
 }
 
 fn update(app: &mut App, message: UpdateMessage) -> Task<Message> {
@@ -233,10 +212,7 @@ const WRITE: &str = "UPDATE t SET a = 1 WHERE id = 1";
 
 /// Connects and runs a write in a new SQL tab, which leaves a transaction open.
 fn open_transaction(app: &mut App) -> u64 {
-    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(app, DriverKind::MariaDb);
     let _ = answer(
         app,
         Response::Connected(
@@ -1210,12 +1186,7 @@ fn export(app: &mut App) -> Task<Message> {
         block: Block::all(&result),
         result,
         format: Format::Json,
-        options: Options {
-            header: true,
-            null: "",
-            table: String::new(),
-            dialect: Dialect::MySql,
-        },
+        options: csv(),
         path: "t.json".into(),
     }))))
 }
@@ -1311,11 +1282,7 @@ async fn an_export_of_all_rows_that_was_stopped_stays_stopped() {
     let (mut s, tab) = with_sql("SELECT 1");
     let _ = window::run_sql(&mut s.app, tab, true);
     let cut = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None,
-        }],
+        columns: vec![column_meta("id", "INT")],
         truncated: true,
         ..ResultSet::default()
     };
@@ -1337,12 +1304,7 @@ async fn an_export_of_all_rows_that_was_stopped_stays_stopped() {
             sql: script(Dialect::MySql, "SELECT 1"),
             database: None,
             format: Format::Csv,
-            options: Options {
-                header: true,
-                null: "",
-                table: String::new(),
-                dialect: Dialect::MySql,
-            },
+            options: csv(),
             path: Some("t.csv".into()),
             line_break: true,
             written: Default::default(),

@@ -4,21 +4,18 @@ mod window;
 
 use datadam::app::{Action, Message, TabKind};
 use datadam::ui::fill::PER_UPDATE;
-use datadam_core::domain::{ConnectionConfig, DriverKind};
+use datadam_core::domain::DriverKind;
 use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::widget::text_editor::{self, Edit};
 use iced::{Event, Point};
-use window::{Window, app_with};
+use window::{Window, add_connection, app_with};
 
 const SQL: &str = "SELECT 1";
 
 /// A SQL tab with [`SQL`], and the caret at its end.
 fn desk() -> (Window, u64) {
     let mut app = app_with(datadam_core::testing::ports());
-    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(&mut app, DriverKind::MariaDb);
     let _ = app.update(Message::Do(Action::OpenSql {
         conn,
         database: None,

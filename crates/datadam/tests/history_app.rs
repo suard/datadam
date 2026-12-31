@@ -2,30 +2,15 @@
 
 use datadam::app::{Action, App, Clause, ClauseEdit, Message, TabKind};
 use datadam::worker::Response;
-use datadam_core::domain::{
-    Cell, ColumnMeta, ColumnOrigin, Dialect, ForeignKey, ResultSet, ServerInfo,
-};
-use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
-use datadam_core::testing::script;
-use iced::widget::text_editor;
+use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet};
+use datadam_core::domain::{ConnId, DriverKind};
 
 mod window;
-use window::app_with;
+use window::{app_with, connected, query_done, retype};
 
 fn app() -> (App, ConnId) {
     let mut app = app_with(datadam_core::testing::ports());
-    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let id = c.id;
-    app.config.upsert(c);
-    let _ = app.update(Message::Worker(Response::Connected(
-        id,
-        Ok(ServerInfo {
-            version: "11.4.5-MariaDB".into(),
-            flavor: DriverKind::MariaDb,
-        }),
-    )));
+    let id = connected(&mut app, DriverKind::MariaDb);
     (app, id)
 }
 
@@ -50,32 +35,22 @@ fn load(app: &mut App, tab: u64) {
             column: "customer_id".into(),
         }),
     };
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        session_database: None,
+    let _ = app.update(query_done(
         tab,
-        sql: script(Dialect::MySql, "SELECT"),
-        result: Ok(vec![ResultSet {
+        "SELECT",
+        Ok(vec![ResultSet {
             columns: vec![column],
             rows: vec![vec![Cell::Text("7".into())]].into(),
             truncated: false,
             affected_rows: 0,
             last_insert_id: None,
             elapsed: std::time::Duration::ZERO,
-        }]
-        .into()),
-        lost_session: false,
-        in_transaction: None,
-    }));
+        }]),
+    ));
 }
 
 fn filter_on(app: &mut App, tab: u64, filter: &str) {
-    for action in [
-        text_editor::Action::SelectAll,
-        text_editor::Action::Edit(match filter {
-            "" => text_editor::Edit::Delete,
-            _ => text_editor::Edit::Paste(std::sync::Arc::new(filter.into())),
-        }),
-    ] {
+    for action in retype(filter) {
         let _ = app.update(Message::Clause {
             tab,
             clause: Clause::Where,

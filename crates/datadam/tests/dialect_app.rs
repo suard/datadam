@@ -8,10 +8,10 @@ use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet
 use datadam_core::domain::{ColumnInfo, IndexInfo, TableStructure};
 use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind};
 use datadam_core::ports::Database;
-use datadam_core::testing::{FakeDatabase, script};
+use datadam_core::testing::FakeDatabase;
 
 mod window;
-use window::app_with;
+use window::{app_with, query_done};
 
 /// An app connected to a PostgreSQL server, database `shop_db`.
 fn app() -> (App, ConnId) {
@@ -47,19 +47,15 @@ fn orders_tab(app: &mut App, id: ConnId) -> u64 {
             column: n.into(),
         }),
     };
-    let _ = app.update(Message::Worker(Response::QueryDone {
+    let _ = app.update(query_done(
         tab,
-        sql: script(Dialect::MySql, ""),
-        result: Ok(vec![ResultSet {
+        "",
+        Ok(vec![ResultSet {
             columns: vec![col("id"), col("customer")],
             rows: vec![vec![Cell::Text("1".into()), Cell::Text(r"O'B\".into())]].into(),
             ..ResultSet::default()
-        }]
-        .into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+        }]),
+    ));
     tab
 }
 

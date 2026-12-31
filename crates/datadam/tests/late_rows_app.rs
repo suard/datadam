@@ -10,19 +10,17 @@ use datadam::app::{
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::row_editor::{RowEditorMessage, Status};
 use datadam::worker::Response;
-use datadam_core::domain::export::{Block, Format, Options};
+use datadam_core::domain::export::{Block, Format};
 use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, IndexInfo,
-    ResultSet, RowEdit, TableStructure,
+    Cell, ColumnInfo, ConnId, DriverKind, IndexInfo, ResultSet, RowEdit, TableStructure,
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase, with_off_ui};
+use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta, csv, with_off_ui};
 use iced::Task;
-use iced::widget::text_editor::{Action as Edits, Edit};
 
 mod window;
-use window::{answers, app_with, run};
+use window::{add_connection, answers, app_with, logged, paste, settle, settle_task};
 
 /// A server with one row in its table, with this `id`.
 fn server(id: &str) -> Arc<FakeDatabase> {
@@ -52,11 +50,7 @@ fn server(id: &str) -> Arc<FakeDatabase> {
 
 fn row(id: &str) -> ResultSet {
     ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None,
-        }],
+        columns: vec![column_meta("id", "INT")],
         rows: vec![vec![Cell::Text(id.into())]].into(),
         ..ResultSet::default()
     }
@@ -80,11 +74,7 @@ impl Desk {
             ..datadam_core::testing::ports()
         });
         app.motion.enabled = false;
-        let mut cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        cfg.name = "Shop".into();
-        cfg.password = "secret".into();
-        let conn = cfg.id;
-        app.config.upsert(cfg);
+        let conn = add_connection(&mut app, DriverKind::MariaDb);
         let mut desk = Self {
             app,
             conn,
@@ -107,17 +97,7 @@ impl Desk {
     }
 
     async fn send(&mut self, message: Message) {
-        let task = self.app.update(message);
-        self.settle(task).await;
-    }
-
-    async fn settle(&mut self, task: Task<Message>) {
-        let mut tasks = vec![task];
-        while let Some(task) = tasks.pop() {
-            for message in run(task).await.messages {
-                tasks.push(self.app.update(message));
-            }
-        }
+        settle(&mut self.app, message).await;
     }
 
     async fn tell(&mut self, answers: Vec<Message>) {
@@ -153,7 +133,7 @@ impl Desk {
         let _ = self.app.update(Message::Clause {
             tab: self.tab,
             clause,
-            edit: ClauseEdit::Do(Edits::Edit(Edit::Paste(Arc::new(text.into())))),
+            edit: ClauseEdit::Do(paste(text)),
         });
     }
 
@@ -244,10 +224,6 @@ impl Desk {
         self.old.executed.lock().unwrap().len()
     }
 
-    fn logged(&self, text: &str) -> usize {
-        self.app.log.iter().filter(|l| l.contains(text)).count()
-    }
-
     /// The load that waited is gone, and the tab says that its rows are not
     /// those of the filter.
     fn assert_did_not_load(&self, connects: usize) {
@@ -266,7 +242,7 @@ async fn a_load_that_waits_does_not_connect_again_after_a_disconnect() {
     desk.disconnect().await;
     desk.tell(late).await;
     desk.assert_did_not_load(1);
-    assert_eq!(desk.logged("Nothing was loaded"), 1);
+    assert_eq!(logged(&desk.app, "Nothing was loaded"), 1);
     assert_eq!(desk.data().from_before(), Some(FromBefore::NotApplied));
 }
 
@@ -277,10 +253,10 @@ async fn a_load_asked_for_while_the_connection_closes_does_not_connect_again() {
     let late = desk.slow_load();
     let disconnect = desk.app.update(Message::Do(Action::Disconnect(desk.conn)));
     desk.asks_again();
-    desk.settle(disconnect).await;
+    settle_task(&mut desk.app, disconnect).await;
     desk.tell(late).await;
     desk.assert_did_not_load(1);
-    assert_eq!(desk.logged("Nothing was loaded"), 1);
+    assert_eq!(logged(&desk.app, "Nothing was loaded"), 1);
 }
 
 #[tokio::test]
@@ -324,12 +300,7 @@ async fn a_load_that_waits_does_not_start_while_quitting() {
             block: Block::all(&result),
             result,
             format: Format::Csv,
-            options: Options {
-                header: true,
-                null: "",
-                table: String::new(),
-                dialect: Dialect::MySql,
-            },
+            options: csv(),
             path: "t.csv".into(),
         };
         let export = desk
@@ -347,7 +318,7 @@ async fn a_load_that_waits_does_not_start_while_quitting() {
         desk.tell(late).await;
         assert_eq!(desk.asked(), 1, "{asks_first}");
         assert!(!desk.data().query.running);
-        assert_eq!(desk.logged("Nothing was loaded"), 1);
+        assert_eq!(logged(&desk.app, "Nothing was loaded"), 1);
         drop(export);
     }
 }
@@ -363,7 +334,7 @@ async fn a_late_answer_does_not_replace_newer_rows() {
     assert!(!desk.data().query.running);
     desk.connector.switch(Some(server("new")));
     let refresh = desk.refresh();
-    desk.settle(refresh).await;
+    settle_task(&mut desk.app, refresh).await;
     assert_eq!(desk.shown(), "new");
     desk.tell(late).await;
     assert_eq!(desk.shown(), "new");
@@ -438,9 +409,9 @@ async fn a_load_that_waits_for_a_password_ends_with_the_connection() {
     let _ = desk.app.update(Message::Worker(failed));
     let refresh = desk.refresh();
     assert!(desk.app.password_prompt.is_some());
-    desk.settle(refresh).await;
+    settle_task(&mut desk.app, refresh).await;
     assert!(desk.data().query.running);
-    desk.settle(disconnect).await;
+    settle_task(&mut desk.app, disconnect).await;
     assert!(!desk.data().query.running, "nobody will answer it");
 }
 
@@ -469,7 +440,7 @@ async fn a_late_answer_to_a_save_is_not_for_the_next_dialog() {
         let title = if fails { "Saving failed" } else { "Saved" };
         assert_eq!(toast.title, title);
         assert_eq!(toast.body.contains("duplicate id"), fails);
-        assert_eq!(desk.logged("duplicate id"), usize::from(fails));
+        assert_eq!(logged(&desk.app, "duplicate id"), usize::from(fails));
         assert_eq!(desk.asked(), usize::from(!fails));
 
         // Its own answer does close it.
@@ -489,7 +460,7 @@ async fn a_save_that_waited_for_a_connection_is_not_from_the_next_dialog() {
     desk.send(Message::RowEditor(RowEditorMessage::Cancel))
         .await;
     desk.new_row("6").await;
-    desk.settle(connecting).await;
+    settle_task(&mut desk.app, connecting).await;
     assert!(desk.app.conns[&desk.conn].is_connected());
     assert_eq!(desk.edits(), 0);
     assert!(!desk.app.toasts.iter().any(|t| t.title == "Saved"));
@@ -512,8 +483,8 @@ async fn a_row_that_is_saved_again_after_cancel_is_added_once() {
             .await;
         desk.new_row("5").await;
         let again = desk.waiting_save();
-        desk.settle(connecting).await;
-        desk.settle(again).await;
+        settle_task(&mut desk.app, connecting).await;
+        settle_task(&mut desk.app, again).await;
         assert_eq!(desk.edits(), usize::from(connects));
         if connects {
             assert!(desk.app.row_editor.is_none());
@@ -543,7 +514,7 @@ async fn a_change_that_waits_for_a_connection_ends_with_its_tab() {
         assert!(desk.app.tab(desk.tab).is_none());
         assert!(desk.app.row_editor.is_none(), "deletes: {deletes}");
         assert_eq!(desk.question(), (false, false), "deletes: {deletes}");
-        desk.settle(connecting).await;
+        settle_task(&mut desk.app, connecting).await;
         assert!(desk.app.conns[&desk.conn].is_connected());
         assert_eq!(desk.edits(), 0, "deletes: {deletes}");
     }
@@ -709,7 +680,7 @@ async fn a_change_with_an_unknown_end_says_so() {
     );
     assert!(error.contains("before you save it again"), "{error}");
     assert!(error.contains("broken pipe"), "{error}");
-    assert_eq!(desk.logged("not known whether the row was saved"), 1);
+    assert_eq!(logged(&desk.app, "not known whether the row was saved"), 1);
     desk.send(Message::Escape).await;
 
     desk.ask_to_delete();
@@ -733,7 +704,7 @@ async fn a_delete_that_waits_for_a_connection_can_be_cancelled() {
     let connecting = desk.app.update(Message::ConfirmDelete);
     desk.send(Message::CancelDelete).await;
     assert_eq!(desk.question(), (false, false));
-    desk.settle(connecting).await;
+    settle_task(&mut desk.app, connecting).await;
     assert!(desk.app.conns[&desk.conn].is_connected());
     assert_eq!(desk.edits(), 0);
 }
@@ -749,7 +720,7 @@ async fn rows_from_before_a_late_save_say_so() {
     desk.tell(late).await;
     assert_eq!(desk.data().from_before(), Some(FromBefore::Changed));
     let refresh = desk.refresh();
-    desk.settle(refresh).await;
+    settle_task(&mut desk.app, refresh).await;
     assert_eq!(desk.data().from_before(), None);
 }
 
@@ -767,7 +738,7 @@ impl Desk {
         let paste = Message::Clause {
             tab: self.tab,
             clause,
-            edit: ClauseEdit::Do(Edits::Edit(Edit::Paste(Arc::new(text)))),
+            edit: ClauseEdit::Do(paste(text)),
         };
         let mut line = answers(self.app.update(paste));
         // The names for the suggestions are asked for as well.
@@ -793,7 +764,7 @@ async fn enter_during_a_long_paste_loads_once_it_is_there() {
     let paste = Message::Clause {
         tab: desk.tab,
         clause: Clause::OrderBy,
-        edit: ClauseEdit::Do(Edits::Edit(Edit::Paste(Arc::new(long_filter("id"))))),
+        edit: ClauseEdit::Do(paste(long_filter("id"))),
     };
     desk.send(paste).await;
     assert_eq!(desk.asked(), 1);
@@ -883,7 +854,7 @@ async fn enter_during_a_paste_does_not_connect_again() {
         assert_eq!(desk.connects(), connects, "{after:?}");
         assert_eq!((desk.asked(), new.executed.lock().unwrap().len()), (0, 0));
         assert!(!desk.data().query.running);
-        assert_eq!(desk.logged("Nothing was loaded"), 1, "{after:?}");
+        assert_eq!(logged(&desk.app, "Nothing was loaded"), 1, "{after:?}");
         // The text is there, for the next Enter.
         assert!(desk.data().filter.text().ends_with("OR id = 5"));
     }

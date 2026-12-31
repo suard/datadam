@@ -3,23 +3,18 @@
 
 mod window;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use datadam::app::{
     Action, Clause, ClauseEdit, DataTab, Load, Menu, Message, TabKind, grid_body_id,
 };
 use datadam::worker::{Response, TabId};
-use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ConnectionConfig, Dialect, DriverKind, IndexInfo, ResultSet,
-    TableStructure,
-};
-use datadam_core::testing::{failure, script};
+use datadam_core::domain::{Cell, ColumnInfo, DriverKind, IndexInfo, ResultSet, TableStructure};
+use datadam_core::testing::column_meta;
 use iced::advanced::widget::operation::scrollable::AbsoluteOffset;
 use iced::widget::operation;
-use iced::widget::text_editor::{self, Edit};
 use iced::{Point, Rectangle, Size, Theme};
-use window::{Window, app_with, wait_for};
+use window::{Window, add_connection, app_with, paste, query_done, wait_for};
 
 const WORKING: &str = "Running query…";
 const COLUMNS: usize = 12;
@@ -29,10 +24,7 @@ const ROWS: usize = 100;
 fn window() -> (Window, TabId) {
     let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = true;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(&mut app, DriverKind::MySql);
     let _ = app.update(Message::Do(Action::OpenData {
         conn,
         database: "shop".into(),
@@ -77,11 +69,7 @@ fn rows(value: &str) -> ResultSet {
 
 /// The same, with fewer of them.
 fn first_rows(value: &str, rows: usize, columns: usize) -> ResultSet {
-    let column = |i: usize| ColumnMeta {
-        name: format!("column {i}"),
-        type_name: "text".into(),
-        origin: None,
-    };
+    let column = |i: usize| column_meta(&format!("column {i}"), "text");
     let row = |r: usize| {
         (0..columns)
             .map(|c| Cell::Text(format!("{value} value {r} {c}")))
@@ -95,17 +83,8 @@ fn first_rows(value: &str, rows: usize, columns: usize) -> ResultSet {
 }
 
 fn answer(tab: TabId, result: Result<ResultSet, String>) -> Message {
-    let sql = script(Dialect::MySql, "SELECT * FROM orders");
-    Message::Worker(Response::QueryDone {
-        tab,
-        result: result
-            .map(|rs| vec![rs].into())
-            .map_err(|e| failure(&sql, e)),
-        sql,
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    })
+    let result = result.map(|rs| vec![rs]).map_err(Into::into);
+    query_done(tab, "SELECT * FROM orders", result)
 }
 
 fn wait(window: &mut Window, ms: u64) {
@@ -289,11 +268,10 @@ fn a_refresh_keeps_the_rows_and_the_place() {
 }
 
 fn typed(tab: TabId, clause: Clause, text: &str) -> Message {
-    let paste = Edit::Paste(Arc::new(text.into()));
     Message::Clause {
         tab,
         clause,
-        edit: ClauseEdit::Do(text_editor::Action::Edit(paste)),
+        edit: ClauseEdit::Do(paste(text)),
     }
 }
 

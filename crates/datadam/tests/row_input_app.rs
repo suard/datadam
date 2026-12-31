@@ -7,18 +7,18 @@ use datadam::ui::date_picker::PickerMessage;
 use datadam::ui::row_editor::{Mode, RowEditor, RowEditorMessage, Status};
 use datadam::worker::Response;
 use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ConnectionConfig, Dialect, DriverKind, EditValue, IndexInfo,
-    ResultSet, RowEdit, RowKey, TableStructure,
+    Cell, ColumnInfo, Dialect, DriverKind, EditValue, IndexInfo, ResultSet, RowEdit, RowKey,
+    TableStructure,
 };
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase, script};
+use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta};
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::text_editor;
 use iced::{Event, Point, Rectangle, Task, mouse};
 
 mod window;
-use window::{Window, answers, app_with, wait_for};
+use window::{Window, add_connection, answers, app_with, query_done, wait_for};
 
 fn column(name: &str, column_type: &str) -> ColumnInfo {
     ColumnInfo {
@@ -265,20 +265,13 @@ fn window_on_a_server(rows: &[[&str; 2]]) -> (Window, u64) {
         connector: Arc::new(FakeConnector::to(server)),
         ..datadam_core::testing::ports()
     });
-    let mut config = ConnectionConfig::new(DriverKind::MySql);
-    config.password = "secret".into();
-    let conn = config.id;
-    app.config.upsert(config);
-    let mut tasks = vec![app.update(Message::Do(Action::OpenData {
+    let conn = add_connection(&mut app, DriverKind::MySql);
+    let open = Message::Do(Action::OpenData {
         conn,
         database: "shop".into(),
         table: "orders".into(),
-    }))];
-    while let Some(task) = tasks.pop() {
-        for message in answers(task) {
-            tasks.push(app.update(message));
-        }
-    }
+    });
+    wait_for(window::settle(&mut app, open));
     let tab = app.active_tab.expect("a tab");
     let structure = TableStructure {
         columns: vec![column("id", "int"), column("name", "varchar(9)")],
@@ -292,25 +285,14 @@ fn window_on_a_server(rows: &[[&str; 2]]) -> (Window, u64) {
         ddl: String::new(),
     };
     let _ = app.update(Message::Worker(Response::Structure(tab, Ok(structure))));
-    let meta = |name: &str| ColumnMeta {
-        name: name.into(),
-        type_name: "INT".into(),
-        origin: None,
-    };
+    let meta = |name: &str| column_meta(name, "INT");
     let rows: Vec<_> = rows.iter().map(|r| r.map(text).to_vec()).collect();
     let rows = ResultSet {
         columns: vec![meta("id"), meta("name")],
         rows: rows.into(),
         ..ResultSet::default()
     };
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: script(Dialect::MySql, "SELECT 1"),
-        result: Ok(vec![rows].into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let _ = app.update(query_done(tab, "SELECT 1", Ok(vec![rows])));
     (Window::new(app, (1280.0, 800.0)), tab)
 }
 

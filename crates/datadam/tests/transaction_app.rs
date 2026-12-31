@@ -13,7 +13,7 @@ use datadam_core::testing::{FakeConnector, FakeDatabase, failure, script};
 use datadam_core::usecase::transaction::CommitMode;
 
 mod window;
-use window::app_with;
+use window::{app_with, query_done};
 
 /// A connected app in `mode` with a SQL tab holding `sql`.
 fn sql_tab_with_mode(sql: &str, mode: ConnectionMode) -> (App, u64) {
@@ -58,24 +58,14 @@ fn conn(app: &App, tab: u64) -> u64 {
 /// Runs the whole editor and feeds back a successful result for `sql`.
 fn run_ok(app: &mut App, tab: u64, sql: &str) {
     let _ = window::run_sql(app, tab, true);
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: script(Dialect::MySql, sql),
-        result: Ok(vec![].into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let _ = app.update(query_done(tab, sql, Ok(vec![])));
 }
 
 /// Replaces the editor's text, as typing would.
 fn set_editor(app: &mut App, tab: u64, text: &str) {
-    use iced::widget::text_editor::{Action, Edit};
-    let _ = app.update(Message::Editor(tab, Action::SelectAll));
-    let _ = app.update(Message::Editor(
-        tab,
-        Action::Edit(Edit::Paste(std::sync::Arc::new(text.to_string()))),
-    ));
+    for edit in window::retype(text) {
+        let _ = app.update(Message::Editor(tab, edit));
+    }
 }
 
 /// A tab whose last run opened a transaction with one write.
@@ -97,14 +87,11 @@ fn a_write_in_manual_mode_opens_a_transaction() {
     let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
     let _ = window::run_sql(&mut app, tab, true);
     assert!(sql(&app, tab).began, "asks the worker to begin first");
-    let _ = app.update(Message::Worker(Response::QueryDone {
+    let _ = app.update(query_done(
         tab,
-        sql: script(Dialect::MySql, "UPDATE t SET a = 1 WHERE id = 1"),
-        result: Ok(vec![].into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+        "UPDATE t SET a = 1 WHERE id = 1",
+        Ok(vec![]),
+    ));
     let s = sql(&app, tab);
     assert!(s.tx.open);
     assert_eq!(s.tx.statements, 1);

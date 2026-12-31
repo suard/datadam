@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use datadam::app::{Action, Message, TabKind};
 use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet};
-use datadam_core::testing::script;
+use datadam_core::domain::{Cell, Dialect, DriverKind, ResultSet};
+use datadam_core::testing::{column_meta, script};
 use iced::{Color, Point, Rectangle, Size, Theme, Vector};
-use window::{Window, app_with};
+use window::{Window, add_connection, app_with};
 
 const LONG: &str = "a_very_long_column_name_that_does_not_fit_in_the_widest_column_of_the_grid";
 /// What a cell keeps free at its left and right.
@@ -20,21 +20,14 @@ const BUTTON: Size = Size::new(24.0, 24.0);
 fn window() -> (Window, u64) {
     let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(&mut app, DriverKind::MySql);
     let _ = app.update(Message::Do(Action::OpenSql {
         conn,
         database: None,
         sql: "SELECT 1".into(),
     }));
     let tab = app.active_tab.unwrap();
-    let column = |name: &str| ColumnMeta {
-        name: name.into(),
-        type_name: "int".into(),
-        origin: None,
-    };
+    let column = |name: &str| column_meta(name, "int");
     let result = ResultSet {
         columns: ["first", LONG, "last"].map(column).into(),
         rows: vec![vec![Cell::Text("1".into()); 3]; 3].into(),

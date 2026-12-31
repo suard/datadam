@@ -4,13 +4,15 @@
 #![allow(dead_code)]
 
 use datadam::app::{App, Message};
-use datadam::worker::{Start, Worker};
-use datadam_core::ports::Ports;
-use datadam_core::testing::cells_read;
+use datadam::worker::{Response, Start, Worker};
+use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind, ResultSet, ServerError};
+use datadam_core::ports::{Database, Ports};
+use datadam_core::testing::{FakeDatabase, cells_read, failure, script};
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::operation::{Outcome, black_box};
 use iced::advanced::widget::{Id, Operation};
 use iced::keyboard::key::Named;
+use iced::widget::text_editor::{self, Edit};
 use iced::{Event, Point, Rectangle, Size, Task, mouse, window};
 use iced_test::core::clipboard;
 use iced_test::futures::futures::StreamExt;
@@ -18,6 +20,7 @@ use iced_test::futures::futures::executor::block_on;
 use iced_test::runtime::user_interface::{Cache, UserInterface};
 use iced_test::runtime::{Action, clipboard as clipboard_task, task};
 use iced_test::selector::{Candidate, Selector};
+use std::sync::Arc;
 
 /// How many cells one `update` may read, for a result of any size.
 const MOST_CELLS: usize = 5_000;
@@ -26,6 +29,41 @@ const MOST_CELLS: usize = 5_000;
 pub fn app_with(ports: Ports) -> App {
     let start = Start::load(&ports);
     App::new(Worker::new(ports), start)
+}
+
+/// Saves a connection with a password, called "Shop".
+pub fn add_connection(app: &mut App, driver: DriverKind) -> ConnId {
+    let mut connection = ConnectionConfig::new(driver);
+    connection.name = "Shop".into();
+    connection.password = "secret".into();
+    let id = connection.id;
+    app.config.upsert(connection);
+    id
+}
+
+/// The same, and a server answered.
+pub fn connected(app: &mut App, driver: DriverKind) -> ConnId {
+    let id = add_connection(app, driver);
+    let info = FakeDatabase::with_flavor(driver).server_info().clone();
+    let _ = app.update(Message::Worker(Response::Connected(id, Ok(info))));
+    id
+}
+
+/// The answer to a run of `sql` on MySQL. It does not say whether a transaction is open.
+pub fn query_done(tab: u64, sql: &str, result: Result<Vec<ResultSet>, ServerError>) -> Message {
+    let sql = script(Dialect::MySql, sql);
+    let result = match result {
+        Ok(sets) => Ok(sets.into()),
+        Err(said) => Err(failure(&sql, said)),
+    };
+    Message::Worker(Response::QueryDone {
+        tab,
+        sql,
+        result,
+        lost_session: false,
+        in_transaction: None,
+        session_database: None,
+    })
 }
 
 /// What a task did, besides what a [`Window`] does for it.
@@ -37,6 +75,7 @@ pub struct Done {
     pub copied: Vec<String>,
     /// How many operations on widgets there were, such as scrolling.
     pub operations: usize,
+    pub quit: bool,
 }
 
 /// Runs a task to its end, without a window.
@@ -50,6 +89,7 @@ pub async fn run(task: Task<Message>) -> Done {
                     done.copied.push(contents);
                 }
                 Action::Widget(_) => done.operations += 1,
+                Action::Exit => done.quit = true,
                 _ => {}
             }
         }
@@ -58,13 +98,40 @@ pub async fn run(task: Task<Message>) -> Done {
 }
 
 /// Has the app handle a message and all that follows from it, without a window.
-pub async fn settle(app: &mut App, message: Message) {
-    let mut tasks = vec![app.update(message)];
+/// Says whether it quit.
+pub async fn settle(app: &mut App, message: Message) -> bool {
+    let task = app.update(message);
+    settle_task(app, task).await
+}
+
+/// The same for what follows from an earlier message.
+pub async fn settle_task(app: &mut App, task: Task<Message>) -> bool {
+    let mut quit = false;
+    let mut tasks = vec![task];
     while let Some(task) = tasks.pop() {
-        for message in run(task).await.messages {
-            tasks.push(app.update(message));
-        }
+        let done = run(task).await;
+        quit |= done.quit;
+        tasks.extend(done.messages.into_iter().map(|m| app.update(m)));
     }
+    quit
+}
+
+/// How many lines of the log have this in them.
+pub fn logged(app: &App, text: &str) -> usize {
+    app.log.iter().filter(|line| line.contains(text)).count()
+}
+
+pub fn paste(text: impl Into<String>) -> text_editor::Action {
+    text_editor::Action::Edit(Edit::Paste(Arc::new(text.into())))
+}
+
+/// Puts this in an editor in place of what is there.
+pub fn retype(text: &str) -> [text_editor::Action; 2] {
+    let edit = match text {
+        "" => text_editor::Action::Edit(Edit::Delete),
+        _ => paste(text),
+    };
+    [text_editor::Action::SelectAll, edit]
 }
 
 /// Has the app run the SQL of a tab, until the worker has read it. The task is
@@ -201,8 +268,7 @@ impl Window {
     pub fn go_on_filling(&mut self) -> bool {
         let fills = |m: &Message| matches!(m, Message::GoOnFilling(..));
         let before = self.sent.len();
-        let redraw = window::Event::RedrawRequested(std::time::Instant::now());
-        self.send(vec![Event::Window(redraw)]);
+        self.redraw();
         let mut went_on = self.sent[before..].iter().any(fills);
         if !went_on {
             for message in answers(Task::batch(std::mem::take(&mut self.tasks))) {

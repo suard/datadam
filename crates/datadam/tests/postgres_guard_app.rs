@@ -9,14 +9,13 @@ use datadam::app::{
 };
 use datadam::worker::Response;
 use datadam_core::domain::{
-    Cell, ColumnMeta, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, ResultSet,
-    TableStructure,
+    Cell, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, ResultSet, TableStructure,
 };
 use datadam_core::ports::Database;
-use datadam_core::testing::{FakeDatabase, script};
+use datadam_core::testing::{FakeDatabase, column_meta, script};
 use datadam_core::usecase::transaction::Transaction;
 use iced::{Point, Rectangle, Size};
-use window::{Window, app_with};
+use window::{Window, add_connection, app_with};
 
 /// An app connected to PostgreSQL in `mode`, with a SQL tab holding `sql`.
 fn sql_app(mode: ConnectionMode, sql: &str) -> (App, ConnId, u64) {
@@ -166,11 +165,7 @@ fn select_in_sql_editor_quotes_the_table() {
 fn an_export_of_a_query_quotes_its_made_up_table() {
     let (mut app, _, tab) = sql_app(ConnectionMode::Normal, "SELECT 1");
     let result = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "a".into(),
-            type_name: "int4".into(),
-            origin: None,
-        }],
+        columns: vec![column_meta("a", "int4")],
         rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
@@ -208,11 +203,7 @@ fn the_ddl_view_colours_what_postgres_reads() {
 fn ddl_view(kind: DriverKind, ddl: &str) -> App {
     let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(kind);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let id = c.id;
-    app.config.upsert(c);
+    let id = add_connection(&mut app, kind);
     let _ = app.update(Message::Do(Action::OpenStructure {
         conn: id,
         database: "shop".into(),

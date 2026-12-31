@@ -15,7 +15,7 @@ use datadam_core::domain::{
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase};
+use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta};
 use datadam_core::usecase::row_graph::{Block, BlockId, Content, Part, Rect, Side};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, Task, window as iced_window};
@@ -36,11 +36,7 @@ fn cells(values: &str) -> Vec<Cell> {
 }
 
 fn columns(names: &str) -> Vec<ColumnMeta> {
-    let column = |name: &str| ColumnMeta {
-        name: name.into(),
-        type_name: "INT".into(),
-        origin: None,
-    };
+    let column = |name: &str| column_meta(name, "INT");
     names.split('|').map(column).collect()
 }
 

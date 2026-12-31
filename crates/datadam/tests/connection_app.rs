@@ -3,7 +3,7 @@
 //! lost or not saved. The worker does what the app asks, on a fake server.
 
 mod window;
-use window::app_with;
+use window::{app_with, paste, query_done, settle, settle_task};
 
 use std::sync::Arc;
 
@@ -14,14 +14,12 @@ use datadam::ui::connection_dialog::{DialogMessage, TestState};
 use datadam::ui::row_editor::Status;
 use datadam::worker::{NoPassword, Response};
 use datadam_core::domain::AppConfig;
-use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, Dialect, IndexInfo, ResultSet, TableStructure,
-};
+use datadam_core::domain::{Cell, ColumnInfo, IndexInfo, ResultSet, TableStructure};
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::error::{ConfigError, SecretError};
 use datadam_core::ports::{ConfigStore, Ports};
 use datadam_core::testing::{
-    FakeConnector, FakeDatabase, MemoryConfig, MemorySecrets, failure, script,
+    FakeConnector, FakeDatabase, MemoryConfig, MemorySecrets, column_meta,
 };
 use iced::Task;
 use iced_test::futures::futures::StreamExt;
@@ -79,22 +77,11 @@ fn setup_on(database: FakeDatabase) -> Setup {
 impl Setup {
     /// Sends a message, and lets the worker and the app follow it to the end.
     async fn send(&mut self, message: Message) {
-        let task = self.app.update(message);
-        self.settle(task).await;
+        settle(&mut self.app, message).await;
     }
 
     async fn settle(&mut self, task: Task<Message>) {
-        let mut tasks = vec![task];
-        while let Some(task) = tasks.pop() {
-            let Some(mut actions) = task::into_stream(task) else {
-                continue;
-            };
-            while let Some(action) = actions.next().await {
-                if let RuntimeAction::Output(message) = action {
-                    tasks.push(self.app.update(message));
-                }
-            }
-        }
+        settle_task(&mut self.app, task).await;
     }
 
     /// Opens a SQL tab on a connection and runs `sql` in it.
@@ -213,8 +200,7 @@ async fn the_question_counts_the_transactions_of_all_its_tabs() {
 async fn a_first_write_that_still_runs_asks_too() {
     let mut s = setup();
     let tab = s.run(s.shop, "SELECT 1").await;
-    let paste = iced::widget::text_editor::Edit::Paste(Arc::new(format!("; {UPDATE}")));
-    let paste = iced::widget::text_editor::Action::Edit(paste);
+    let paste = paste(format!("; {UPDATE}"));
     s.send(Message::Editor(tab, paste)).await;
     // The server has not answered yet.
     let _running = window::run_sql(&mut s.app, tab, true);
@@ -869,23 +855,11 @@ async fn a_row_that_cannot_be_fetched_during_another_question_says_so() {
     s.send(Message::Worker(Response::Structure(tab, Ok(structure))))
         .await;
     let rows = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "int".into(),
-            origin: None,
-        }],
+        columns: vec![column_meta("id", "int")],
         rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
-    s.send(Message::Worker(Response::QueryDone {
-        tab,
-        sql: script(Dialect::MySql, ""),
-        result: Ok(vec![rows].into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }))
-    .await;
+    s.send(query_done(tab, "", Ok(vec![rows]))).await;
     s.send(Message::Do(Action::Disconnect(s.shop))).await;
     s.do_not_save(s.shop);
     s.lose(blog);
@@ -1682,11 +1656,7 @@ fn structure(key: &str) -> TableStructure {
 
 /// The row `id = 12, code = 7`.
 fn one_row() -> ResultSet {
-    let column = |name: &str| ColumnMeta {
-        name: name.into(),
-        type_name: "int".into(),
-        origin: None,
-    };
+    let column = |name: &str| column_meta(name, "int");
     ResultSet {
         columns: vec![column("id"), column("code")],
         rows: vec![vec![Cell::Text("12".into()), Cell::Text("7".into())]].into(),
@@ -1695,16 +1665,7 @@ fn one_row() -> ResultSet {
 }
 
 fn rows_answer(tab: u64, result: Result<Vec<ResultSet>, String>) -> Message {
-    Message::Worker(Response::QueryDone {
-        tab,
-        sql: script(Dialect::MySql, ""),
-        result: result
-            .map(Into::into)
-            .map_err(|e| failure(&script(Dialect::MySql, ""), e)),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    })
+    query_done(tab, "", result.map_err(Into::into))
 }
 
 /// Shop is on `test.example.com`, with the rows of a table in view.
@@ -1859,12 +1820,10 @@ async fn a_refresh_after_other_settings_reads_the_key_again() {
 }
 
 fn typed(tab: u64, text: &str) -> Message {
-    use iced::widget::text_editor::{Action, Edit};
-    let paste = Edit::Paste(Arc::new(text.into()));
     Message::Clause {
         tab,
         clause: Clause::Where,
-        edit: ClauseEdit::Do(Action::Edit(paste)),
+        edit: ClauseEdit::Do(paste(text)),
     }
 }
 

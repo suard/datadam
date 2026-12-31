@@ -8,16 +8,15 @@ use datadam::app::{Action, ActivePane, Clause, ClauseEdit, DataTab, Message, Tab
 use datadam::ui::clause_input::clause_id;
 use datadam::worker::Response;
 use datadam_core::domain::{
-    Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet, RowKey, Schema, ServerInfo,
-    TableColumn, TableInfo, TableKind,
+    Cell, DriverKind, ResultSet, RowKey, Schema, TableColumn, TableInfo, TableKind,
 };
-use datadam_core::testing::script;
+use datadam_core::testing::column_meta;
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers, key};
 use iced::widget::text_editor::{Action as Edits, Edit};
 use iced::{Event, Point, Rectangle, Theme, mouse};
 use iced_test::selector::Candidate;
-use window::{Window, answers, app_with, wait_for};
+use window::{Window, answers, app_with, connected, query_done, wait_for};
 
 const LONG: &str = "aaaa = 1 AND bbbb = 2 AND cccc = 3 AND dddd = 4 AND eeee = 5 AND ffff = 6 AND \
                     gggg = 7 AND hhhh = 8 AND iiii = 9 AND jjjj = 10 AND kkkk = 11 AND llll = 12";
@@ -29,17 +28,7 @@ fn window() -> Window {
 fn window_on(driver: DriverKind) -> Window {
     let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(driver);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
-    let _ = app.update(Message::Worker(Response::Connected(
-        conn,
-        Ok(ServerInfo {
-            version: "8".into(),
-            flavor: driver,
-        }),
-    )));
+    let conn = connected(&mut app, driver);
     let _ = app.update(Message::Do(Action::OpenData {
         conn,
         database: "shop".into(),
@@ -54,23 +43,15 @@ const QUERY: &str = "SELECT * FROM `shop`.`orders` LIMIT 200";
 
 fn load(window: &mut Window) {
     let tab = window.app.active_tab.unwrap();
-    let _ = window.app.update(Message::Worker(Response::QueryDone {
+    let _ = window.app.update(query_done(
         tab,
-        sql: script(Dialect::MySql, QUERY),
-        result: Ok(vec![ResultSet {
-            columns: vec![ColumnMeta {
-                name: "id".into(),
-                type_name: "INT".into(),
-                origin: None,
-            }],
+        QUERY,
+        Ok(vec![ResultSet {
+            columns: vec![column_meta("id", "INT")],
             rows: vec![vec![Cell::Text("7".into())]; 3].into(),
             ..ResultSet::default()
-        }]
-        .into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+        }]),
+    ));
 }
 
 fn data(window: &Window) -> &DataTab {
@@ -112,7 +93,7 @@ fn paste(window: &mut Window, clause: Clause, text: &str) {
     let _ = window.app.update(Message::Clause {
         tab,
         clause,
-        edit: ClauseEdit::Do(Edits::Edit(Edit::Paste(Arc::new(text.into())))),
+        edit: ClauseEdit::Do(window::paste(text)),
     });
 }
 
@@ -324,7 +305,7 @@ fn pasted(window: &Window, clause: Clause, text: &str) -> Message {
     Message::Clause {
         tab: window.app.active_tab.unwrap(),
         clause,
-        edit: ClauseEdit::Do(Edits::Edit(Edit::Paste(Arc::new(text.into())))),
+        edit: ClauseEdit::Do(window::paste(text)),
     }
 }
 

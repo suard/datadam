@@ -10,12 +10,12 @@ use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::fk_peek::FkPeek;
 use datadam::ui::row_editor::{Mode, RowEditor, RowEditorMessage, Status};
 use datadam::worker::{NoPassword, Response};
-use datadam_core::domain::{Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey};
+use datadam_core::domain::{Cell, ColumnInfo, ResultSet, RowKey};
 use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind};
-use datadam_core::testing::script;
+use datadam_core::testing::{column_meta, script};
 use iced::{Event, Point, keyboard};
 use iced_test::simulator::typewrite;
-use window::{Window, app_with};
+use window::{Window, app_with, query_done};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 
@@ -48,22 +48,11 @@ fn app() -> (App, ConnId, u64) {
     }));
     let tab = app.active_tab.unwrap();
     let rows = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None,
-        }],
+        columns: vec![column_meta("id", "INT")],
         rows: vec![vec![Cell::Text("1".into())]].into(),
         ..ResultSet::default()
     };
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: script(Dialect::MySql, "SELECT 1"),
-        result: Ok(vec![rows].into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let _ = app.update(query_done(tab, "SELECT 1", Ok(vec![rows])));
     (app, conn, tab)
 }
 

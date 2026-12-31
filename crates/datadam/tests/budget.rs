@@ -16,21 +16,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use datadam::app::{
-    Action, App, Clause, ClauseEdit, Doing, LoadedExport, Message, Node, StructureView, TabKind,
+    Action, Clause, ClauseEdit, Doing, LoadedExport, Message, Node, StructureView, TabKind,
     grid_body_id,
 };
 use datadam::ui::export_dialog::ExportMessage;
 use datadam::ui::fk_peek::FkPeek;
 use datadam::ui::row_editor::{Mode, RowEditor, RowEditorMessage};
 use datadam::worker::Response;
-use datadam_core::domain::export::{Block, Format, Options};
+use datadam_core::domain::export::{Block, Format};
 use datadam_core::domain::{
-    Bin, Cell, ColumnInfo, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, ResultSet,
-    RowKey, Rows, Schema, Script, ServerError, ServerInfo, Sort, TableColumn, TableInfo, TableKind,
-    TableStructure,
+    Bin, Cell, ColumnInfo, ColumnMeta, ConnId, Dialect, DriverKind, ResultSet, RowKey, Rows,
+    Schema, Script, ServerError, Sort, TableColumn, TableInfo, TableKind, TableStructure,
 };
-use datadam_core::ports::Ports;
-use datadam_core::testing::{failure, script, with_off_ui};
+use datadam_core::testing::{column_meta, csv, failure, script, with_off_ui};
 use iced::keyboard::key::Named;
 use iced::widget::Id;
 use iced::widget::operation::{self, AbsoluteOffset};
@@ -38,7 +36,7 @@ use iced::widget::text_editor::{Action as Edits, Edit, Motion};
 use iced::{Event, Point, Task, mouse};
 use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::{Action as Effect, task};
-use window::{Window, app_with, wait_for};
+use window::{Window, app_with, connected, paste, query_done, wait_for};
 
 const LIMIT: Duration = Duration::from_millis(4);
 const SMALL: (f32, f32) = (1280.0, 800.0);
@@ -192,25 +190,11 @@ fn text(value: impl Into<String>) -> Cell {
     Cell::Text(value.into())
 }
 
-fn app_on(ports: Ports) -> (App, ConnId) {
-    let mut app = app_with(ports);
-    app.motion.enabled = false;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
-    (app, conn)
-}
-
 /// A window with an SQL tab on a connection.
 fn new_window(size: (f32, f32), sql: &str) -> (Window, ConnId, u64) {
-    let (mut app, conn) = app_on(datadam_core::testing::ports());
-    let info = ServerInfo {
-        version: "8.4".into(),
-        flavor: DriverKind::MySql,
-    };
-    let _ = app.update(Message::Worker(Response::Connected(conn, Ok(info))));
+    let mut app = app_with(datadam_core::testing::ports());
+    app.motion.enabled = false;
+    let conn = connected(&mut app, DriverKind::MySql);
     let _ = app.update(open_sql(conn, sql));
     let tab = app.active_tab.unwrap();
     let mut window = Window::new(app, size);
@@ -227,11 +211,7 @@ fn open_sql(conn: ConnId, sql: &str) -> Message {
 }
 
 fn meta(i: usize) -> ColumnMeta {
-    ColumnMeta {
-        name: format!("column_{i}"),
-        type_name: "VAR_STRING".into(),
-        origin: None,
-    }
+    column_meta(&format!("column_{i}"), "VAR_STRING")
 }
 
 /// As the worker gives it.
@@ -247,22 +227,11 @@ fn set(rows: usize, columns: usize, cell: impl Fn(usize, usize) -> String) -> Re
 }
 
 fn done(tab: u64, set: &ResultSet) -> Message {
-    Message::Worker(Response::QueryDone {
-        tab,
-        sql: script(Dialect::MySql, "SELECT 1"),
-        result: Ok(vec![set.clone()].into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    })
+    query_done(tab, "SELECT 1", Ok(vec![set.clone()]))
 }
 
 fn editor(tab: u64, action: Edits) -> Message {
     Message::Editor(tab, action)
-}
-
-fn paste(text: &str) -> Edits {
-    Edits::Edit(Edit::Paste(Arc::new(text.into())))
 }
 
 fn letter(c: char) -> Edits {
@@ -431,12 +400,7 @@ fn many_rows(budget: &mut Budget) {
             block: Block::all(&result),
             result,
             format: Format::Csv,
-            options: Options {
-                dialect: Dialect::MySql,
-                header: true,
-                table: "t".into(),
-                null: "",
-            },
+            options: csv(),
             path: "/nowhere/t.csv".into(),
         };
         only_update(window, Message::ExportLoadedTo(Some(Box::new(export))))
@@ -604,7 +568,7 @@ fn much_sql(budget: &mut Budget) {
         let mut last = None;
         let pastes = fifteen(|| {
             let (mut window, _, tab) = new_window(SMALL, "");
-            let took = send(&mut window, editor(tab, paste(&text)));
+            let took = send(&mut window, editor(tab, paste(text.as_str())));
             last = Some((window, tab));
             took
         });
@@ -623,7 +587,7 @@ fn much_sql(budget: &mut Budget) {
         });
         budget.all(&name("redo of that"), &redos);
         let pastes = fifteen(|| {
-            let took = send(window, editor(*tab, paste(&sql(MB / 16))));
+            let took = send(window, editor(*tab, paste(sql(MB / 16))));
             send(window, undo(false));
             took
         });
@@ -919,7 +883,7 @@ fn a_filter(budget: &mut Budget) {
         }));
         let tab = window.app.active_tab.unwrap();
         send(&mut window, done(tab, &small));
-        let took = send(&mut window, edit(tab, paste(&text)));
+        let took = send(&mut window, edit(tab, paste(text.as_str())));
         last = Some((window, tab));
         took
     });
@@ -933,17 +897,9 @@ fn a_filter(budget: &mut Budget) {
 fn long_log(budget: &mut Budget) {
     for (what, c) in [("", "words "), (", not ascii", "wörds ")] {
         let (mut window, _, tab) = new_window(SMALL, "SELECT 1");
-        let read = script(Dialect::MySql, "SELECT 1");
         for i in 0..500 {
             let said = ServerError::from(format!("{i} {}", c.repeat(400)).as_str());
-            let _ = window.app.update(Message::Worker(Response::QueryDone {
-                tab,
-                sql: read.clone(),
-                result: Err(failure(&read, said)),
-                lost_session: false,
-                in_transaction: None,
-                session_database: None,
-            }));
+            let _ = window.app.update(query_done(tab, "SELECT 1", Err(said)));
         }
         window.app.toasts.clear();
         follow(&mut window, Vec::new());

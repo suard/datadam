@@ -7,53 +7,38 @@ use std::time::Instant;
 use datadam::app::{Action, App, Menu, Message, TabKind};
 use datadam::ui::export_dialog::{ExportMessage, Scope};
 use datadam::worker::Response;
-use datadam_core::domain::export::{Format, Options};
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet};
+use datadam_core::domain::export::Format;
+use datadam_core::domain::{Cell, Dialect, DriverKind, ResultSet};
 use datadam_core::error::DbError;
-use datadam_core::ports::{Database, Ports};
-use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryExports, script};
+use datadam_core::ports::Ports;
+use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryExports, column_meta, csv, script};
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use iced::Task;
 
 mod window;
-use window::{Window, app_with, run};
+use window::{Window, add_connection, app_with, connected, query_done, run};
 
 /// An app with an SQL tab that shows two rows.
 fn app() -> (App, u64) {
     let mut app = app_with(datadam_core::testing::ports());
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.password = "secret".into();
-    let id = c.id;
-    app.config.upsert(c);
-    let info = FakeDatabase::with_flavor(DriverKind::MySql)
-        .server_info()
-        .clone();
-    let _ = app.update(Message::Worker(Response::Connected(id, Ok(info))));
+    let id = connected(&mut app, DriverKind::MySql);
     let _ = app.update(Message::Do(Action::OpenSql {
         conn: id,
         database: None,
         sql: String::new(),
     }));
     let tab = app.active_tab.unwrap();
-    let col = |n: &str| ColumnMeta {
-        name: n.into(),
-        type_name: "text".into(),
-        origin: None,
-    };
+    let col = |n: &str| column_meta(n, "text");
     let text = |s: &str| Cell::Text(s.into());
-    let _ = app.update(Message::Worker(Response::QueryDone {
+    let _ = app.update(query_done(
         tab,
-        sql: script(Dialect::MySql, ""),
-        result: Ok(vec![ResultSet {
+        "",
+        Ok(vec![ResultSet {
             columns: vec![col("id"), col("name")],
             rows: vec![vec![text("2"), Cell::Null], vec![text("1"), text("a\tb")]].into(),
             ..ResultSet::default()
-        }]
-        .into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+        }]),
+    ));
     app.toasts.clear();
     (app, tab)
 }
@@ -227,11 +212,7 @@ const SELECT: &str = "SELECT id FROM t";
 async fn partly_loaded(exports: MemoryExports) -> (App, u64, Arc<Mutex<bool>>) {
     let mut db = FakeDatabase::default();
     db.result = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None,
-        }],
+        columns: vec![column_meta("id", "INT")],
         rows: vec![vec![Cell::Text("1".into())], vec![Cell::Text("2".into())]].into(),
         truncated: true,
         ..ResultSet::default()
@@ -242,10 +223,7 @@ async fn partly_loaded(exports: MemoryExports) -> (App, u64, Arc<Mutex<bool>>) {
         exports: Arc::new(exports),
         ..datadam_core::testing::ports()
     });
-    let mut cfg = ConnectionConfig::new(DriverKind::MariaDb);
-    cfg.password = "secret".into();
-    let conn = cfg.id;
-    app.config.upsert(cfg);
+    let conn = add_connection(&mut app, DriverKind::MariaDb);
     let mut window = Window::new(app, (800.0, 600.0));
     let open = Action::OpenSql {
         conn,
@@ -339,12 +317,7 @@ async fn an_export_to_a_file_cancels_no_copy() {
         sql: script(Dialect::MySql, SELECT),
         database: None,
         format: Format::Csv,
-        options: Options {
-            header: true,
-            null: "",
-            table: String::new(),
-            dialect: Dialect::MySql,
-        },
+        options: csv(),
         path: Some(path.clone()),
         line_break: true,
         written: Arc::default(),
@@ -372,11 +345,7 @@ fn first_rows(sql: &str) -> (App, u64) {
     let tab = app.active_tab.unwrap();
     drop(window::run_sql(&mut app, tab, true));
     let set = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None,
-        }],
+        columns: vec![column_meta("id", "INT")],
         rows: (0..1000)
             .map(|n| vec![Cell::Text(n.to_string())])
             .collect::<Vec<_>>()
@@ -384,14 +353,7 @@ fn first_rows(sql: &str) -> (App, u64) {
         truncated: true,
         ..ResultSet::default()
     };
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: script(Dialect::MySql, sql),
-        result: Ok(vec![set; sql.split(';').count()].into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let _ = app.update(query_done(tab, sql, Ok(vec![set; sql.split(';').count()])));
     app.toasts.clear();
     (app, tab)
 }

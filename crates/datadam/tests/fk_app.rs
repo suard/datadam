@@ -4,26 +4,19 @@
 use datadam::app::{Action, App, Message};
 use datadam::ui::fk_peek::PeekState;
 use datadam::worker::Response;
-use datadam_core::domain::{
-    Cell, ColumnMeta, ColumnOrigin, Dialect, ForeignKey, ResultSet, ServerInfo,
-};
-use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind};
-use datadam_core::testing::script;
+use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet, ServerInfo};
+use datadam_core::domain::{ConnId, DriverKind};
+use datadam_core::testing::column_meta;
 
 mod window;
-use window::app_with;
+use window::{add_connection, app_with, query_done};
 
 fn app() -> App {
     app_with(datadam_core::testing::ports())
 }
 
 fn add_conn(app: &mut App) -> ConnId {
-    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let id = c.id;
-    app.config.upsert(c);
-    id
+    add_connection(app, DriverKind::MariaDb)
 }
 
 fn connected(app: &mut App, id: ConnId) {
@@ -53,22 +46,18 @@ fn orders_tab(app: &mut App, id: ConnId) -> u64 {
             column: n.into(),
         }),
     };
-    let _ = app.update(Message::Worker(Response::QueryDone {
+    let _ = app.update(query_done(
         tab,
-        sql: script(Dialect::MySql, "SELECT * FROM `shop`.`orders`"),
-        result: Ok(vec![ResultSet {
+        "SELECT * FROM `shop`.`orders`",
+        Ok(vec![ResultSet {
             columns: vec![col("id"), col("customer_id")],
             rows: vec![vec![Cell::Text("1".into()), Cell::Text("7".into())]].into(),
             truncated: false,
             affected_rows: 0,
             last_insert_id: None,
             elapsed: std::time::Duration::ZERO,
-        }]
-        .into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+        }]),
+    ));
     tab
 }
 
@@ -160,11 +149,7 @@ fn open_table_stays_visible_for_a_wide_row() {
     });
     let peek = app.fk_peek.as_ref().unwrap().current().id;
     let columns = (0..40)
-        .map(|i| ColumnMeta {
-            name: format!("c{i}"),
-            type_name: "INT".into(),
-            origin: None,
-        })
+        .map(|i| column_meta(&format!("c{i}"), "INT"))
         .collect();
     let cells = (0..40).map(|i| Cell::Text(i.to_string())).collect();
     let _ = app.update(Message::Worker(Response::Referenced(

@@ -1,40 +1,23 @@
 //! A key that is held down: it goes on moving and editing, but does an action
 //! only once.
 
-use std::sync::Arc;
-
 use datadam::app::{Action, Message, TabKind};
 use datadam::ui::date_picker::PickerMessage;
 use datadam::ui::row_editor::{Mode, RowEditor, RowEditorMessage, Status};
 use datadam::worker::Response;
-use datadam_core::domain::{
-    Cell, ColumnInfo, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet, ServerInfo,
-};
-use datadam_core::testing::script;
+use datadam_core::domain::{Cell, ColumnInfo, ConnectionConfig, Dialect, DriverKind, ResultSet};
+use datadam_core::testing::column_meta;
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers, key};
-use iced::widget::text_editor::{Action as Edits, Edit};
+use iced::widget::text_editor::Action as Edits;
 use iced::{Event, Point};
 
 mod window;
-use window::{Window, app_with};
-
-fn connection(app: &mut datadam::app::App) -> datadam_core::domain::ConnId {
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
-    let info = ServerInfo {
-        version: "8".into(),
-        flavor: DriverKind::MySql,
-    };
-    let _ = app.update(Message::Worker(Response::Connected(conn, Ok(info))));
-    conn
-}
+use window::{Window, app_with, connected, paste, query_done};
 
 fn sql_window(sql: &str) -> (Window, u64) {
     let mut app = app_with(datadam_core::testing::ports());
-    let conn = connection(&mut app);
+    let conn = connected(&mut app, DriverKind::MySql);
     let _ = app.update(Message::Do(Action::OpenSql {
         conn,
         database: None,
@@ -48,31 +31,23 @@ fn sql_window(sql: &str) -> (Window, u64) {
 
 fn data_window() -> (Window, u64) {
     let mut app = app_with(datadam_core::testing::ports());
-    let conn = connection(&mut app);
+    let conn = connected(&mut app, DriverKind::MySql);
     let _ = app.update(Message::Do(Action::OpenData {
         conn,
         database: "shop".into(),
         table: "orders".into(),
     }));
     let tab = app.active_tab.unwrap();
-    let column = ColumnMeta {
-        name: "id".into(),
-        type_name: "INT".into(),
-        origin: None,
-    };
-    let _ = app.update(Message::Worker(Response::QueryDone {
+    let column = column_meta("id", "INT");
+    let _ = app.update(query_done(
         tab,
-        sql: script(Dialect::MySql, "SELECT * FROM `shop`.`orders` LIMIT 200"),
-        result: Ok(vec![ResultSet {
+        "SELECT * FROM `shop`.`orders` LIMIT 200",
+        Ok(vec![ResultSet {
             columns: vec![column],
             rows: vec![vec![Cell::Text("7".into())]; 3].into(),
             ..ResultSet::default()
-        }]
-        .into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+        }]),
+    ));
     (Window::new(app, (1300.0, 700.0)), tab)
 }
 
@@ -208,11 +183,10 @@ fn holding_enter_in_a_field_loads_the_rows_once() {
                 Some("9"),
             );
         } else {
-            let paste = Edits::Edit(Edit::Paste(Arc::new("id = 1".into())));
             window.tell(Message::Clause {
                 tab,
                 clause: datadam::app::Clause::Where,
-                edit: datadam::app::ClauseEdit::Do(paste),
+                edit: datadam::app::ClauseEdit::Do(paste("id = 1")),
             });
         }
         let before = window.sent.len();

@@ -7,20 +7,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use datadam::app::{Action, App, Message, QueryState, TabKind};
-use datadam::worker::Response;
-use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet};
+use datadam_core::domain::{Cell, DriverKind, ResultSet};
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase, script};
-use window::{Window, app_with};
+use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta};
+use window::{Window, add_connection, app_with, query_done};
 
 /// A part of a result, with these numbers.
 fn part(numbers: impl Iterator<Item = u32>) -> ResultSet {
     ResultSet {
-        columns: vec![ColumnMeta {
-            name: "id".into(),
-            type_name: "INT".into(),
-            origin: None,
-        }],
+        columns: vec![column_meta("id", "INT")],
         rows: numbers
             .map(|n| vec![Cell::Text(n.to_string())])
             .collect::<Vec<_>>()
@@ -46,10 +41,7 @@ async fn more_rows_are_compared_with_those_in_view() {
             connector: Arc::new(FakeConnector::to(Arc::new(db))),
             ..datadam_core::testing::ports()
         });
-        let mut cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        cfg.password = "secret".into();
-        let conn = cfg.id;
-        app.config.upsert(cfg);
+        let conn = add_connection(&mut app, DriverKind::MariaDb);
         let mut window = Window::new(app, (800.0, 600.0));
         let open = Action::OpenSql {
             conn,
@@ -61,14 +53,11 @@ async fn more_rows_are_compared_with_those_in_view() {
         window.update(Message::Run { tab, script: false }).await;
 
         // The first 1,000, of which one is selected.
-        let page = Message::Worker(Response::QueryDone {
+        let page = query_done(
             tab,
-            sql: script(Dialect::MySql, "SELECT id FROM t"),
-            result: Ok(vec![part(first..first + 1_000)].into()),
-            lost_session: false,
-            in_transaction: None,
-            session_database: None,
-        });
+            "SELECT id FROM t",
+            Ok(vec![part(first..first + 1_000)]),
+        );
         window.update(page).await;
         let cell = Message::CellPress {
             tab,

@@ -2,22 +2,18 @@
 
 mod window;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use datadam::app::{Action, Clause, ClauseEdit, DataTab, Message};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::export_dialog::ExportMessage;
 use datadam::worker::{Response, TabId};
-use datadam_core::domain::{
-    Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet, Rows,
-};
-use datadam_core::testing::{failure, script};
+use datadam_core::domain::{Cell, DriverKind, ResultSet, Rows};
+use datadam_core::testing::column_meta;
 use iced::keyboard::key::Named;
 use iced::widget::pane_grid::{Node, ResizeEvent};
-use iced::widget::text_editor::{self, Edit};
 use iced::{Rectangle, Size, Theme};
-use window::{Window, app_with};
+use window::{Window, add_connection, app_with, query_done, retype};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const SMALLEST: (f32, f32) = (800.0, 500.0);
@@ -31,11 +27,7 @@ const NOTES: [&str; 4] = [LOADING, PRESS, FIELD, LIMIT];
 fn window(size: (f32, f32)) -> (Window, TabId) {
     let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = true;
-    let mut c = ConnectionConfig::new(DriverKind::MySql);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
+    let conn = add_connection(&mut app, DriverKind::MySql);
     let _ = app.update(open(conn, "orders"));
     let tab = app.active_tab.unwrap();
     let mut window = Window::new(app, size);
@@ -53,11 +45,7 @@ fn open(conn: u64, table: &str) -> Message {
 }
 
 fn rows(value: &str) -> ResultSet {
-    let column = |i: usize| ColumnMeta {
-        name: format!("column {i}"),
-        type_name: "text".into(),
-        origin: None,
-    };
+    let column = |i: usize| column_meta(&format!("column {i}"), "text");
     let row = |r: usize| {
         let cell = |c| Cell::Text(format!("{value} {r} {c}"));
         (0..3).map(cell).collect()
@@ -70,17 +58,9 @@ fn rows(value: &str) -> ResultSet {
 }
 
 fn answer(window: &mut Window, tab: TabId, result: Result<ResultSet, String>) {
-    let sql = script(Dialect::MySql, "SELECT * FROM orders");
-    let _ = window.app.update(Message::Worker(Response::QueryDone {
-        tab,
-        result: result
-            .map(|rs| vec![rs].into())
-            .map_err(|e| failure(&sql, e)),
-        sql,
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let result = result.map(|rs| vec![rs]).map_err(Into::into);
+    let answer = query_done(tab, "SELECT * FROM orders", result);
+    let _ = window.app.update(answer);
 }
 
 fn data(window: &Window, tab: TabId) -> &DataTab {
@@ -93,14 +73,7 @@ fn write(tab: TabId, clause: Clause, text: &str) -> [Message; 2] {
         clause,
         edit: ClauseEdit::Do(action),
     };
-    let paste = Edit::Paste(Arc::new(text.into()));
-    [
-        edit(text_editor::Action::SelectAll),
-        edit(match text {
-            "" => text_editor::Action::Edit(Edit::Delete),
-            _ => text_editor::Action::Edit(paste),
-        }),
-    ]
+    retype(text).map(edit)
 }
 
 fn update(window: &mut Window, messages: impl IntoIterator<Item = Message>) {

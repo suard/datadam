@@ -7,44 +7,26 @@ use datadam::app::{
 };
 use datadam::ui::highlight::COLOURED;
 use datadam::worker::Response;
-use datadam_core::domain::{
-    Cell, ColumnMeta, Dialect, ResultSet, ServerInfo, TableInfo, TableKind,
-};
-use datadam_core::domain::{ConnId, ConnectionConfig, DriverKind, TableStructure};
-use datadam_core::testing::script;
+use datadam_core::domain::{Cell, ResultSet, TableInfo, TableKind};
+use datadam_core::domain::{ConnId, DriverKind, TableStructure};
+use datadam_core::testing::column_meta;
 use iced::keyboard::key::Named;
 use iced::widget::text_editor::{self, Edit, Motion};
 use iced::{Point, Rectangle, Size};
 
 mod window;
-use window::{Window, app_with};
+use window::{Window, add_connection, app_with, query_done};
 
 fn app() -> App {
     app_with(datadam_core::testing::ports())
 }
 
 fn connected(app: &mut App) -> ConnId {
-    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
-    c.name = "Shop".into();
-    c.password = "secret".into();
-    let id = c.id;
-    app.config.upsert(c);
-    let _ = app.update(Message::Worker(Response::Connected(
-        id,
-        Ok(ServerInfo {
-            version: "11.4.5-MariaDB".into(),
-            flavor: DriverKind::MariaDb,
-        }),
-    )));
-    id
+    window::connected(app, DriverKind::MariaDb)
 }
 
 fn result(rows: usize) -> ResultSet {
-    let col = |n: &str| ColumnMeta {
-        name: n.into(),
-        type_name: "INT".into(),
-        origin: None,
-    };
+    let col = |n: &str| column_meta(n, "INT");
     ResultSet {
         columns: vec![col("a"), col("b")],
         rows: (0..rows)
@@ -59,14 +41,7 @@ fn result(rows: usize) -> ResultSet {
 }
 
 fn finish(app: &mut App, tab: u64, rs: ResultSet) {
-    let _ = app.update(Message::Worker(Response::QueryDone {
-        tab,
-        sql: script(Dialect::MySql, "SELECT 1"),
-        result: Ok(vec![rs].into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+    let _ = app.update(query_done(tab, "SELECT 1", Ok(vec![rs])));
 }
 
 /// A connected app with a SQL tab showing `rows` rows of two columns.
@@ -359,10 +334,7 @@ fn enter_on_a_database_toggles_it() {
 #[test]
 fn a_connecting_connection_has_no_child_nodes() {
     let mut app = app();
-    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
-    c.password = "secret".into();
-    let id = c.id;
-    app.config.upsert(c);
+    let id = add_connection(&mut app, DriverKind::MariaDb);
     let _ = app.update(Message::Toggle(Node::Conn(id)));
     assert_eq!(app.navigator_nodes(), vec![Node::Conn(id)]);
 }
@@ -402,11 +374,7 @@ fn the_header_row_reports_its_scroll() {
     // Wider than the window, so there is something to scroll.
     let mut wide = result(1);
     wide.columns = (0..40)
-        .map(|i| ColumnMeta {
-            name: format!("column_{i}"),
-            type_name: "INT".into(),
-            origin: None,
-        })
+        .map(|i| column_meta(&format!("column_{i}"), "INT"))
         .collect();
     wide.rows = vec![(0..40).map(|_| Cell::Text("x".into())).collect()].into();
     finish(&mut app, tab, wide);
@@ -450,8 +418,7 @@ fn act(window: &mut Window, tab: u64, action: text_editor::Action) {
 }
 
 fn paste(window: &mut Window, tab: u64, text: &str) {
-    let edit = Edit::Paste(std::sync::Arc::new(text.into()));
-    act(window, tab, text_editor::Action::Edit(edit));
+    act(window, tab, window::paste(text));
 }
 
 fn text(window: &Window, tab: u64) -> String {
@@ -506,7 +473,7 @@ fn keys_wait_for_a_large_paste() {
         for action in [
             text_editor::Action::Edit(Edit::Insert('x')),
             text_editor::Action::Edit(Edit::Backspace),
-            text_editor::Action::Edit(Edit::Paste(std::sync::Arc::new("y".into()))),
+            window::paste("y"),
             text_editor::Action::Move(Motion::DocumentStart),
             text_editor::Action::SelectAll,
             text_editor::Action::Click(Point::ORIGIN),

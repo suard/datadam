@@ -3,14 +3,12 @@
 
 use datadam::app::{Action, App, Menu, Message, QueryState};
 use datadam::worker::Response;
-use datadam_core::domain::{
-    Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet, ServerInfo, Sort,
-};
-use datadam_core::testing::script;
+use datadam_core::domain::{Cell, DriverKind, ResultSet, Sort};
+use datadam_core::testing::column_meta;
 use iced::Point;
 
 mod window;
-use window::{Done, app_with, run};
+use window::{Done, app_with, connected, query_done, run};
 
 const UP: Sort = Sort {
     column: 0,
@@ -26,14 +24,7 @@ impl Desk {
     /// A SQL tab that shows a result.
     fn new() -> Self {
         let mut app = app_with(datadam_core::testing::ports());
-        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        let conn = cfg.id;
-        app.config.upsert(cfg);
-        let info = ServerInfo {
-            version: "11.4.5-MariaDB".into(),
-            flavor: DriverKind::MariaDb,
-        };
-        let _ = app.update(Message::Worker(Response::Connected(conn, Ok(info))));
+        let conn = connected(&mut app, DriverKind::MariaDb);
         let _ = app.update(Message::Do(Action::OpenSql {
             conn,
             database: None,
@@ -47,25 +38,16 @@ impl Desk {
 
     /// The tab gets another result: rows of two letters, one in each column.
     fn result(&mut self, rows: &[&str]) {
-        let column = |name: &str| ColumnMeta {
-            name: name.into(),
-            type_name: "text".into(),
-            origin: None,
-        };
+        let column = |name: &str| column_meta(name, "text");
         let row = |row: &&str| row.chars().map(|c| Cell::Text(c.into())).collect();
         let set = ResultSet {
             columns: vec![column("x"), column("y")],
             rows: rows.iter().map(row).collect::<Vec<Vec<_>>>().into(),
             ..ResultSet::default()
         };
-        let _ = self.app.update(Message::Worker(Response::QueryDone {
-            tab: self.tab,
-            sql: script(Dialect::MySql, "SELECT 1"),
-            result: Ok(vec![set].into()),
-            lost_session: false,
-            in_transaction: None,
-            session_database: None,
-        }));
+        let _ = self
+            .app
+            .update(query_done(self.tab, "SELECT 1", Ok(vec![set])));
     }
 
     /// Clicks the header of a column. The answer of the worker, if it was asked

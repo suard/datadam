@@ -8,28 +8,25 @@ use std::task::Poll;
 
 use datadam::app::{Action, App, Message, TabKind};
 use datadam::worker::Response;
-use datadam_core::domain::export::{Format, Options};
-use datadam_core::domain::{
-    Cell, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, ResultSet,
-};
+use datadam_core::domain::export::Format;
+use datadam_core::domain::{Cell, ConnId, DriverKind, ResultSet};
 use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase, Held, HeldEnd, MemoryExports};
+use datadam_core::testing::{
+    FakeConnector, FakeDatabase, Held, HeldEnd, MemoryExports, column_meta, csv,
+};
 use datadam_core::usecase::export_all::ExportJob;
 use iced::Task;
-use iced::widget::text_editor::{Action as Edit, Edit as Change};
 
 mod window;
-use window::{Done, answers, app_with, run, run_sql};
+use window::{
+    Done, add_connection, answers, app_with, logged, retype, run, run_sql, settle, settle_task,
+};
 
 fn server(value: &str) -> Arc<FakeDatabase> {
     let mut server = FakeDatabase::default();
     server.result = ResultSet {
-        columns: vec![ColumnMeta {
-            name: "name".into(),
-            type_name: "TEXT".into(),
-            origin: None,
-        }],
+        columns: vec![column_meta("name", "TEXT")],
         rows: vec![vec![Cell::Text(value.into())]].into(),
         // For an export of all of them.
         truncated: true,
@@ -60,11 +57,7 @@ impl Desk {
             ..datadam_core::testing::ports()
         });
         app.motion.enabled = false;
-        let mut cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        cfg.name = "Shop".into();
-        cfg.password = "secret".into();
-        let conn = cfg.id;
-        app.config.upsert(cfg);
+        let conn = add_connection(&mut app, DriverKind::MariaDb);
         let mut connecting = app.update(Message::Do(Action::OpenSql {
             conn,
             database: None,
@@ -80,24 +73,14 @@ impl Desk {
             exports,
         };
         if connected {
-            desk.settle(connecting).await;
+            settle_task(&mut desk.app, connecting).await;
             connecting = Task::none();
         }
         (desk, connecting)
     }
 
     async fn send(&mut self, message: Message) {
-        let task = self.app.update(message);
-        self.settle(task).await;
-    }
-
-    async fn settle(&mut self, task: Task<Message>) {
-        let mut tasks = vec![task];
-        while let Some(task) = tasks.pop() {
-            for message in run(task).await.messages {
-                tasks.push(self.app.update(message));
-            }
-        }
+        settle(&mut self.app, message).await;
     }
 
     async fn tell(&mut self, answers: Vec<Message>) {
@@ -121,12 +104,7 @@ impl Desk {
             sql: ran.sql.clone(),
             database: None,
             format: Format::Csv,
-            options: Options {
-                header: true,
-                null: "",
-                table: String::new(),
-                dialect: Dialect::MySql,
-            },
+            options: csv(),
             path: path.map(Into::into),
             line_break: true,
             written: Arc::default(),
@@ -168,10 +146,6 @@ impl Desk {
             other => panic!("a text: {other:?}"),
         }
     }
-
-    fn logged(&self, what: &str) -> usize {
-        self.app.log.iter().filter(|l| l.contains(what)).count()
-    }
 }
 
 #[tokio::test]
@@ -185,7 +159,7 @@ async fn a_late_answer_does_not_end_a_newer_run() {
     assert!(desk.is_running(), "it still waits for the new server");
     assert_ne!(desk.shown().as_deref(), Some("old"));
     // It did run, so that is told.
-    assert_eq!(desk.logged("An earlier run ended after all"), 1);
+    assert_eq!(logged(&desk.app, "An earlier run ended after all"), 1);
     desk.tell(own).await;
     assert!(!desk.is_running());
     assert_eq!(desk.shown().as_deref(), Some("new"));
@@ -250,8 +224,7 @@ impl Slow {
 
 impl Desk {
     async fn write(&mut self, sql: &str) {
-        let paste = Edit::Edit(Change::Paste(Arc::new(sql.to_string())));
-        for edit in [Edit::SelectAll, paste] {
+        for edit in retype(sql) {
             self.send(Message::Editor(self.tab, edit)).await;
         }
     }
@@ -259,7 +232,7 @@ impl Desk {
     async fn run(&mut self, sql: &str) {
         self.write(sql).await;
         let task = run_sql(&mut self.app, self.tab, true);
-        self.settle(task).await;
+        settle_task(&mut self.app, task).await;
         assert!(!self.is_running());
     }
 
@@ -316,7 +289,7 @@ async fn a_run_that_ends_late_leaves_the_new_transaction_open() {
             "{end:?}"
         );
         let rollback = desk.end_transaction(false);
-        desk.settle(rollback).await;
+        settle_task(&mut desk.app, rollback).await;
         assert_eq!(ran(&new).last().unwrap(), "ROLLBACK");
         assert_eq!(desk.transaction(), (false, 0));
     }
@@ -357,7 +330,11 @@ async fn an_ending_that_is_late_leaves_the_new_transaction_open() {
             assert_eq!(desk.transaction(), (true, 1), "{what}");
             assert_eq!(desk.app.toasts.len(), 0, "{what}");
             let named = if commit { "commit" } else { "rollback" };
-            assert_eq!(desk.logged(&format!("An earlier {named} ")), 1, "{what}");
+            assert_eq!(
+                logged(&desk.app, &format!("An earlier {named} ")),
+                1,
+                "{what}"
+            );
 
             desk.tell(own).await;
             assert_eq!(desk.transaction(), (false, 0), "{what}");
@@ -409,7 +386,7 @@ async fn a_late_export_does_not_end_a_newer_run() {
         let own = desk.slow_run();
         desk.tell(late).await;
         assert!(desk.is_running(), "{path:?}");
-        assert_eq!(desk.logged("to t.csv"), usize::from(path.is_some()));
+        assert_eq!(logged(&desk.app, "to t.csv"), usize::from(path.is_some()));
         assert_eq!(
             desk.exports.saved.lock().unwrap().len(),
             usize::from(path.is_some())
@@ -431,8 +408,8 @@ async fn sql_that_waits_for_a_connection_is_not_sent_while_quitting() {
     assert!(desk.is_running());
     let saving = desk.app.update(Message::ToggleMonoGrid);
     let _ = desk.app.update(Message::CloseRequested);
-    desk.settle(connecting).await;
-    desk.settle(running).await;
+    settle_task(&mut desk.app, connecting).await;
+    settle_task(&mut desk.app, running).await;
     assert_eq!(*desk.old.executed.lock().unwrap(), Vec::<String>::new());
     assert!(!desk.is_running());
     let error = desk.query().error_text().expect("says why");

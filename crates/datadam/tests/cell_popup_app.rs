@@ -4,28 +4,16 @@ mod window;
 
 use datadam::app::{Action, Message};
 use datadam::worker::Response;
-use datadam_core::domain::{
-    Cell, ColumnMeta, ColumnOrigin, ConnectionConfig, Dialect, DriverKind, ForeignKey, ResultSet,
-    ServerInfo,
-};
-use datadam_core::testing::script;
+use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, DriverKind, ForeignKey, ResultSet};
 use iced::{Event, Theme, mouse};
-use window::{Window, app_with};
+use window::{Window, app_with, connected, query_done};
 
 /// `shop.orders` in the monospaced font, with these values in `ids`.
 fn window(values: &[&str], linked: bool) -> Window {
     let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     app.mono_grid = true;
-    let mut c = ConnectionConfig::new(DriverKind::MariaDb);
-    c.password = "secret".into();
-    let conn = c.id;
-    app.config.upsert(c);
-    let info = ServerInfo {
-        version: "11.4.5-MariaDB".into(),
-        flavor: DriverKind::MariaDb,
-    };
-    let _ = app.update(Message::Worker(Response::Connected(conn, Ok(info))));
+    let conn = connected(&mut app, DriverKind::MariaDb);
     let _ = app.update(Message::Do(Action::OpenData {
         conn,
         database: "shop".into(),
@@ -50,14 +38,11 @@ fn window(values: &[&str], linked: bool) -> Window {
             .into(),
         ..ResultSet::default()
     };
-    let _ = app.update(Message::Worker(Response::QueryDone {
+    let _ = app.update(query_done(
         tab,
-        sql: script(Dialect::MySql, "SELECT * FROM `shop`.`orders`"),
-        result: Ok(vec![result].into()),
-        lost_session: false,
-        in_transaction: None,
-        session_database: None,
-    }));
+        "SELECT * FROM `shop`.`orders`",
+        Ok(vec![result]),
+    ));
     if linked {
         let key = ForeignKey {
             name: "fk_ids".into(),

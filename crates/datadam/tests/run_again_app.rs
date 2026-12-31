@@ -16,8 +16,7 @@ use datadam_core::error::DbError;
 use datadam_core::ports::{CHANGES_SOMETHING, Connector, Database, Ports};
 use datadam_mysql::MySqlConnector;
 use datadam_postgres::PgConnector;
-use iced::widget::text_editor::{Action as Edit, Edit as Change};
-use window::{Window, app_with, run, run_sql};
+use window::{Window, app_with, retype, run, run_sql};
 
 const ROWS: usize = 3000;
 
@@ -173,8 +172,7 @@ impl Live {
     }
 
     async fn write(&mut self, sql: &str) {
-        let paste = Edit::Edit(Change::Paste(Arc::new(sql.to_string())));
-        for edit in [Edit::SelectAll, paste] {
+        for edit in retype(sql) {
             self.window.update(Message::Editor(self.tab, edit)).await;
         }
     }
