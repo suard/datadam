@@ -232,7 +232,9 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 their licences and sources against `deny.toml`. `crates.yml` does it at every push and every day.
 When it fails on a vulnerability: `cargo update -p <crate>`. Is there no repaired version that fits,
 then find out whether Datadam uses the part that is wrong, and add an exception with that reason and
-a date to look again. It does not see `vendor/`: see [vendor/README.md](vendor/README.md).
+a date to look again. When it fails on a licence or a source: look first at the crate, what its
+licence asks and where it comes from, and only then change `deny.toml`. It does not see `vendor/`:
+see [vendor/README.md](vendor/README.md).
 
 ## Testing
 
