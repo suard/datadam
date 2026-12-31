@@ -302,6 +302,21 @@ fn a_tab_has_the_database_only_when_that_tells_tables_apart() {
         shown,
         ["shop.klant", "⚙ shop.klant", "orders", "live.klant"]
     );
+
+    // And for two tables of which the names look the same once they are cut.
+    let long = "customer_transactions_history_of_the_year";
+    let (mut app, test) = with(MySql, "Test", Normal);
+    open_rows(&mut app, test, "prod", &format!("{long}_2025"), 2);
+    let (mut app, shown) = titles(app);
+    assert!(shown[0].starts_with("customer_tr"), "{shown:?}");
+    assert!(shown[0].ends_with('…'), "{shown:?}");
+    open_rows(&mut app, test, "test", &format!("{long}_2026"), 2);
+    let (mut app, shown) = titles(app);
+    assert!(shown[0].starts_with("prod.customer_tr"), "{shown:?}");
+    assert!(shown[1].starts_with("test.customer_tr"), "{shown:?}");
+    open_structure(&mut app, test, "old", &format!("{long}_2024"));
+    let (_, shown) = titles(app);
+    assert!(shown[2].starts_with("⚙ old.customer_tr"), "{shown:?}");
 }
 
 #[test]

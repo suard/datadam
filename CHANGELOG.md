@@ -6,7 +6,7 @@ shows it as plain text, so Markdown such as `**bold**` or a link appears as you 
 
 ## 0.8.1
 
-- A tab shows only the name of its table. The database is in front again when a table with the same name is open from another database. The bar above the tab always shows both. (by Tim Fennis)
+- A tab shows only the name of its table. The database is in front again when a table that looks the same there is open from another database. The bar above the tab always shows both. (by Tim Fennis)
 - All buttons have the same rounded corners. (by Tim Fennis)
 
 ## 0.8.0

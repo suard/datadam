@@ -115,24 +115,38 @@ impl App {
     }
 
     /// The title of a tab in the tab bar: a table has its database only when a
-    /// table with the same name is open from another one.
+    /// table from another one is open that would have the same title. That can
+    /// be another table too, as a long name is cut.
     fn bar_title<'a>(&self, tab: &'a Tab) -> Cow<'a, str> {
         let Some((database, table)) = tab.kind.table() else {
             return Cow::Borrowed(&tab.title);
         };
-        let elsewhere = |(d, t): (&str, &str)| t == table && d != database;
+        let sign = match &tab.kind {
+            TabKind::Structure(_) => "⚙ ",
+            _ => "",
+        };
+        let bare = format!("{sign}{table}");
+        let (shown, cut) = shorten(
+            &one_line(&bare),
+            TITLE_WIDTH,
+            style::size::BODY,
+            style::SANS,
+        );
+        // What is left of the name of the table, when it is cut.
+        let start = shown.strip_prefix(sign).and_then(|s| s.strip_suffix('…'));
+        let start = start.filter(|_| cut);
+        let looks_the_same = |(d, t): (&str, &str)| {
+            d != database && (t == table || start.is_some_and(|s| one_line(t).starts_with(s)))
+        };
         if self
             .tabs
             .iter()
             .filter_map(|t| t.kind.table())
-            .any(elsewhere)
+            .any(looks_the_same)
         {
             return Cow::Borrowed(&tab.title);
         }
-        match &tab.kind {
-            TabKind::Structure(_) => Cow::Owned(format!("⚙ {table}")),
-            _ => Cow::Borrowed(table),
-        }
+        Cow::Owned(bare)
     }
 
     /// A tab outside the tab bar, where there can be tabs of several
