@@ -270,7 +270,7 @@ pub enum Response {
         conn: ConnId,
         tab: TabId,
         edit: RowEdit,
-        result: Result<u64, String>,
+        result: Result<u64, DbError>,
     },
     UpdateChecked(Result<Release, UpdateError>),
     UpdatePrepared(Result<(), UpdateError>),
@@ -316,6 +316,14 @@ struct TabSession {
 struct Sessions {
     open: HashMap<TabId, TabSession>,
     closed: HashSet<TabId>,
+}
+
+impl Sessions {
+    /// The sessions of these tabs, which have none any more.
+    fn take(&mut self, which: impl Fn(TabId, ConnId) -> bool) -> Vec<Arc<dyn Session>> {
+        let taken = self.open.extract_if(|tab, s| which(*tab, s.conn));
+        taken.map(|(_, s)| s.session).collect()
+    }
 }
 
 type SessionMap = Arc<Mutex<Sessions>>;
@@ -605,19 +613,11 @@ async fn session_database(
 /// Closes and forgets the sessions `which` picks, all at the same time: a
 /// server that does not answer costs one time limit, not one for each.
 async fn close_sessions(sessions: &SessionMap, which: impl Fn(TabId, ConnId) -> bool) {
-    let closing: Vec<Arc<dyn Session>> = {
-        let mut map = sessions.lock().unwrap();
-        let tabs: Vec<TabId> = map
-            .open
-            .iter()
-            .filter(|(t, s)| which(**t, s.conn))
-            .map(|(t, _)| *t)
-            .collect();
-        tabs.iter()
-            .filter_map(|t| map.open.remove(t))
-            .map(|t| t.session)
-            .collect()
-    };
+    let closing = sessions.lock().unwrap().take(which);
+    close_all(closing).await;
+}
+
+async fn close_all(closing: Vec<Arc<dyn Session>>) {
     let closing = closing
         .iter()
         .map(|s| tokio::time::timeout(CLOSE_TIMEOUT, s.close()));
@@ -761,7 +761,15 @@ async fn handle(req: Request, env: Env) -> Response {
             };
             let result = connector.connect(&cfg).await.map_err(err).map(|c| {
                 let info = c.server_info().clone();
+                // A tab never goes on in a session of the one it replaces. In
+                // the order of `session`, which can be opening one.
+                let mut open = sessions.lock().unwrap();
                 conns.lock().unwrap().insert(cfg.id, c);
+                let older = open.take(|_, conn| conn == cfg.id);
+                drop(open);
+                if !older.is_empty() {
+                    tokio::spawn(close_all(older));
+                }
                 info
             });
             Response::Connected(cfg.id, result)
@@ -1082,8 +1090,8 @@ async fn handle(req: Request, env: Env) -> Response {
         }
         Request::ApplyEdit { conn, tab, edit } => {
             let result = match get(&conns, conn) {
-                Ok(c) => c.apply_edit(&edit).await.map_err(err),
-                Err(e) => Err(e),
+                Ok(c) => c.apply_edit(&edit).await,
+                Err(e) => Err(DbError::Other(e)),
             };
             Response::EditDone {
                 conn,
@@ -1508,6 +1516,25 @@ mod tests {
         assert_eq!(second.executed.lock().unwrap().len(), 0);
         let did = first.executed.lock().unwrap().join(", ");
         assert!(!did.contains("DELETE"), "{did}");
+    }
+
+    /// Whatever the app thinks: no Disconnect came before the second Connect.
+    #[tokio::test]
+    async fn a_connect_closes_the_sessions_of_the_connection_it_replaces() {
+        let (worker, mut cfg, first, second) = on_two_servers("nothing").await;
+        worker.run(execute(cfg.id, 1, "UPDATE a", true)).await;
+        first.close_hangs.store(true, Ordering::SeqCst);
+        cfg.host = "second".into();
+        let start = std::time::Instant::now();
+        connect(&worker, &cfg).await;
+        assert!(
+            start.elapsed() < CLOSE_TIMEOUT,
+            "it waits for the older one"
+        );
+        worker.run(execute(cfg.id, 1, "UPDATE b", false)).await;
+        assert_eq!(second.executed.lock().unwrap()[..], ["UPDATE b"]);
+        let did = first.executed.lock().unwrap().clone();
+        assert!(!did.contains(&"UPDATE b".to_string()), "{did:?}");
     }
 
     #[tokio::test]

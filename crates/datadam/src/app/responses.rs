@@ -175,6 +175,44 @@ impl App {
         Task::none()
     }
 
+    /// A connection is closed, with all that ran on it or was asked of it.
+    pub(super) fn disconnected(&mut self, id: ConnId) {
+        for tab in self.tabs.iter_mut().filter(|t| t.conn == id) {
+            if let TabKind::Data(d) = &mut tab.kind {
+                d.loads.again = None;
+                if d.query.running && matches!(d.query.doing, Doing::Reload { .. }) {
+                    // What was asked for does not come: the fields say more
+                    // than the rows.
+                    d.loads.asked = d.loads.shown.clone();
+                }
+            }
+            // The rows in view stay.
+            if let Some(q) = tab.kind.query_mut()
+                && q.running
+                && matches!(
+                    q.doing,
+                    Doing::Reload { .. } | Doing::More | Doing::Export(_)
+                )
+            {
+                q.running = false;
+                q.doing = Doing::Run;
+            }
+        }
+        self.fail_waiting(id, "The connection was closed; connect again");
+        self.end_transactions_of(id);
+        let name = self.conn_name(id);
+        self.log(format!("Disconnected from {name}"));
+        self.toast(ToastKind::Info, "Disconnected", name);
+        let state = self.conns.entry(id).or_default();
+        *state = ConnState {
+            round: state.round + 1,
+            ..ConnState::default()
+        };
+        self.expanded.retain(|n| match n {
+            Node::Conn(c) | Node::Db(c, _) | Node::Table(c, ..) => *c != id,
+        });
+    }
+
     fn refuse_dialect(&mut self, id: ConnId, info: &ServerInfo) {
         let name = self.conn_name(id);
         let set_to = self.config.get(id).map_or("", |c| c.driver.label());
@@ -324,29 +362,8 @@ impl App {
                 self.transaction_ended(tab, commit, result, in_transaction, lost_session);
             }
             Response::SessionClosed(_) => {}
-            Response::Disconnected(id) => {
-                // A refused connection: what was asked of it while it closed
-                // is still queued.
-                if matches!(
-                    self.conns.get(&id).map(|c| &c.status),
-                    Some(ConnStatus::Connecting)
-                ) {
-                    self.fail_waiting(id, "The connection was closed; connect again");
-                }
-                self.fail_row_lookups(id, "Disconnected");
-                self.end_transactions_of(id);
-                let name = self.conn_name(id);
-                self.log(format!("Disconnected from {name}"));
-                self.toast(ToastKind::Info, "Disconnected", name);
-                let state = self.conns.entry(id).or_default();
-                *state = ConnState {
-                    round: state.round + 1,
-                    ..ConnState::default()
-                };
-                self.expanded.retain(|n| match n {
-                    Node::Conn(c) | Node::Db(c, _) | Node::Table(c, ..) => *c != id,
-                });
-            }
+            // A connection that was refused, which kept a newer one away.
+            Response::Disconnected(id) => self.disconnected(id),
             Response::TestResult(result) => {
                 if let Some(dialog) = &mut self.dialog {
                     dialog.tested_at = Some(self.motion.now);
@@ -470,7 +487,7 @@ impl App {
                 result,
             } => {
                 let label = self.edit_label(conn, &edit);
-                self.edit_done(&label, tab, &edit, result);
+                self.edit_done(&label, tab, &edit, result.map_err(|e| e.to_string()));
             }
             Response::Exported {
                 tab,

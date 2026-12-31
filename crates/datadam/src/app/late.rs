@@ -1,16 +1,17 @@
 //! Which answers count. What a tab asks for gets a number, which comes back
-//! with the answer. When no connection comes, all that was asked over the last
-//! one is given up: the answer can still come, but it is no longer waited for.
+//! with the answer. After a Disconnect, or when no connection comes, all that
+//! was asked is given up: the answer can still come, but nobody waits for it.
 
 use super::*;
 use crate::ui::format::thousands;
 use datadam_core::domain::RowEdit;
-use datadam_core::domain::sql::TxEffect;
 use datadam_core::error::DbError;
 use datadam_core::usecase::stop::STOPPED;
+use std::ops::Range;
 
 /// Goes with every notification about such an answer.
 const LATE: &str = "The tab did not wait for this answer any more.";
+const NOT_COMMITTED: &str = "Its transaction was not committed.";
 const UNSURE: &str = "It can have been done, in whole or in part: look on the server.";
 
 /// What a tab waits for: one of each at a time.
@@ -35,9 +36,6 @@ pub struct Sent {
     number: u64,
     wait: Wait,
     tab: TabId,
-    conn: ConnId,
-    /// [`App::settings_number`] at that moment.
-    settings: u64,
     /// The names of the tab or the table and of the connection: both can be
     /// gone, or be something else, by the time of the answer.
     label: String,
@@ -79,8 +77,6 @@ impl App {
             number: self.asked,
             wait,
             tab,
-            conn,
-            settings: self.settings_number(conn),
             label,
             server: self.server(conn),
             tx,
@@ -118,136 +114,157 @@ impl App {
         let there = self.tab(sent.tab).is_some();
         match response {
             Response::EditDone { edit, result, .. } => {
+                let result = result.map_err(|e| match e {
+                    DbError::Unreachable(e) if !waited => format!("{} {UNSURE}", sentence(&e)),
+                    e => e.to_string(),
+                });
                 if waited {
                     self.edit_done(&sent.label, sent.tab, &edit, result);
                 } else {
-                    self.late_edit(&sent.label, &edit, result);
+                    self.late_edit(&sent, &edit, result);
                 }
             }
             Response::QueryDone { sql, result, .. } if !(waited && there) => {
                 self.late_run(&sent, &sql, result);
             }
-            Response::TransactionEnded {
-                commit,
-                result,
-                lost_session,
-                ..
-            } if !(waited && there) => {
-                self.late_ending(&sent.label, commit, result, lost_session);
+            Response::TransactionEnded { commit, result, .. } if !(waited && there) => {
+                self.late_ending(&sent, commit, result);
             }
-            Response::Exported { result, .. } if !waited => self.late_export(&sent.label, result),
-            // A data tab needs the structure of the server its rows are from.
-            Response::Structure(tab, _)
-                if self.data_tab(tab).is_some()
-                    && sent.settings != self.settings_number(sent.conn) => {}
+            Response::Exported { result, .. } if !waited => self.late_export(&sent, result),
             _ if !waited => {}
             response => return self.on_response(response),
         }
         Task::none()
     }
 
-    fn tell_late(&mut self, kind: ToastKind, title: &str, label: &str, what: &str) {
+    fn tell_late(&mut self, kind: ToastKind, title: &str, sent: &Sent, what: &str) {
+        let label = &sent.label;
         self.log(format!("[{label}] {title}: {what} {LATE}"));
         self.toast(kind, title, format!("{label}: {what} {LATE}"));
     }
 
     /// Its session was closed, and a transaction that was open with it.
     fn late_run(&mut self, sent: &Sent, sql: &str, result: Result<Vec<ResultSet>, DbError>) {
-        let dialect = sent.server.dialect();
-        let statements: Vec<&str> = sql::split_statements(dialect, sql)
-            .into_iter()
-            .map(|range| &sql[range])
-            .collect();
-        let only_reads = |s: &&str| sql::can_read_again(sent.server, s);
-        if sent.reads || statements.iter().all(only_reads) {
+        let reads = |r: Range<usize>| sql::can_read_again(sent.server, &sql[r]);
+        let mut statements = sql::split_statements(sent.server.dialect(), sql).into_iter();
+        if sent.reads || statements.all(reads) {
             if self.tab(sent.tab).is_some() {
                 let label = &sent.label;
                 self.log(format!("[{label}] The rows are not shown. {LATE}"));
             }
             return;
         }
-        let mut tx = sent.tx.clone();
-        tx.after_run(RunOutcome {
-            dialect,
-            began: sent.began,
-            script: sql,
-            ok: result.is_ok(),
-            in_transaction: None,
-        });
-        let script = one_line(sql, 60);
-        match result {
-            Ok(_) if tx.open => {
-                let what = format!("{script}. Its transaction was not committed.");
-                let title = "An earlier run was rolled back";
-                self.tell_late(ToastKind::Error, title, &sent.label, &what);
-            }
-            Ok(sets) => {
-                let affected: u64 = sets.iter().map(|s| s.affected_rows).sum();
-                let what = format!("{script}. {} row(s) affected.", thousands(affected));
-                let title = "An earlier run was done";
-                self.tell_late(ToastKind::Success, title, &sent.label, &what);
-            }
-            Err(e) => {
-                let ends = |s: &&str| sql::transaction_effect(dialect, s) != TxEffect::None;
-                let all_or_nothing = tx.open && !statements.iter().any(ends);
-                let refused = statements.len() == 1 && !matches!(e, DbError::Unreachable(_));
-                let what = if all_or_nothing || refused {
-                    format!("{script}. {e}. Nothing of it was kept.")
-                } else {
-                    format!("{script}. {e}. {UNSURE}")
-                };
-                let title = "An earlier run failed";
-                self.tell_late(ToastKind::Error, title, &sent.label, &what);
-            }
-        }
+        let (kind, title, what) = what_became(sent, sql, &result);
+        self.tell_late(kind, title, sent, &what);
     }
 
-    fn late_ending(&mut self, label: &str, commit: bool, result: Result<(), String>, lost: bool) {
+    fn late_ending(&mut self, sent: &Sent, commit: bool, result: Result<(), String>) {
         let (done, failed) = match commit {
             true => ("Committed", "Commit failed"),
             false => ("Rolled back", "Rollback failed"),
         };
         match result {
-            Ok(()) => self.tell_late(ToastKind::Success, done, label, "An earlier transaction."),
-            Err(e) if commit && lost => {
-                self.tell_late(ToastKind::Error, failed, label, &format!("{e}. {UNSURE}"));
+            Ok(()) => self.tell_late(ToastKind::Success, done, sent, "An earlier transaction."),
+            Err(e) => {
+                let unsure = if commit { UNSURE } else { "" };
+                let what = format!("{} {unsure}", sentence(&e));
+                self.tell_late(ToastKind::Error, failed, sent, what.trim_end());
             }
-            Err(e) => self.tell_late(ToastKind::Error, failed, label, &format!("{e}.")),
         }
     }
 
-    fn late_edit(&mut self, label: &str, edit: &RowEdit, result: Result<u64, String>) {
+    fn late_edit(&mut self, sent: &Sent, edit: &RowEdit, result: Result<u64, String>) {
         let what = edit.describe();
         match result {
-            Ok(_) => self.tell_late(ToastKind::Success, "Saved", label, &format!("{what}.")),
+            Ok(_) => self.tell_late(ToastKind::Success, "Saved", sent, &format!("{what}.")),
             Err(e) => {
                 let title = match edit {
                     RowEdit::Delete { .. } => "Delete failed",
                     _ => "Saving failed",
                 };
-                self.tell_late(ToastKind::Error, title, label, &format!("{what}. {e}."));
+                let what = format!("{what}. {}", sentence(&e));
+                self.tell_late(ToastKind::Error, title, sent, &what);
             }
         }
     }
 
     /// One that was stopped was told already. Another was finishing then.
-    fn late_export(&mut self, label: &str, result: Result<Exported, DbError>) {
+    fn late_export(&mut self, sent: &Sent, result: Result<Exported, DbError>) {
         match result {
             Err(DbError::Other(e)) if e == STOPPED => {}
-            Err(e) => self.tell_late(ToastKind::Error, "Export failed", label, &format!("{e}.")),
+            Err(e) => self.tell_late(
+                ToastKind::Error,
+                "Export failed",
+                sent,
+                &sentence(&e.to_string()),
+            ),
             Ok(Exported { rows, path, .. }) => {
                 let rows = thousands(rows);
                 match path {
                     Some(path) => {
                         let what = format!("{rows} row(s) · {}.", path.display());
-                        self.tell_late(ToastKind::Success, "Exported", label, &what);
+                        self.tell_late(ToastKind::Success, "Exported", sent, &what);
                     }
                     None => {
                         let what = format!("{rows} row(s).");
-                        self.tell_late(ToastKind::Info, "Not on the clipboard", label, &what);
+                        self.tell_late(ToastKind::Info, "Not on the clipboard", sent, &what);
                     }
                 }
             }
+        }
+    }
+}
+
+fn sentence(text: &str) -> String {
+    format!("{}.", text.trim_end_matches('.'))
+}
+
+/// What became of a run that is not only reading and whose session is closed.
+/// "Done" and "rolled back" only when that is certain.
+fn what_became(
+    sent: &Sent,
+    sql: &str,
+    result: &Result<Vec<ResultSet>, DbError>,
+) -> (ToastKind, &'static str, String) {
+    let dialect = sent.server.dialect();
+    let script = one_line(sql, 60);
+    let simple = sql::cannot_commit(dialect, sql);
+    // Only this session could commit it.
+    let not_committed = simple && (sent.tx.open || sent.began);
+    // MySQL and MariaDB can have autocommit off, and tables without
+    // transactions keep a part of what failed.
+    let on_its_own = simple && !not_committed && dialect == Dialect::Postgres;
+    match result {
+        Ok(_) if not_committed => (
+            ToastKind::Error,
+            "An earlier run was rolled back",
+            format!("{script}. {NOT_COMMITTED}"),
+        ),
+        Ok(sets) => {
+            let affected: u64 = sets.iter().map(|s| s.affected_rows).sum();
+            let what = format!("{script}. {} row(s) affected.", thousands(affected));
+            match on_its_own {
+                true => (ToastKind::Success, "An earlier run was done", what),
+                false => (
+                    ToastKind::Info,
+                    "An earlier run ended",
+                    format!("{what} {UNSURE}"),
+                ),
+            }
+        }
+        Err(e) => {
+            let kept = if not_committed {
+                NOT_COMMITTED
+            } else if on_its_own && !matches!(e, DbError::Unreachable(_)) {
+                "Nothing of it was kept."
+            } else {
+                UNSURE
+            };
+            (
+                ToastKind::Error,
+                "An earlier run failed",
+                format!("{script}. {} {kept}", sentence(&e.to_string())),
+            )
         }
     }
 }

@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use datadam::app::{Action, App, Clause, ClauseEdit, ConnStatus, Load, Message, TabKind};
 use datadam::ui::connection_dialog::DialogMessage;
@@ -12,6 +13,7 @@ use datadam::worker::{Response, TabId};
 use datadam_core::domain::{
     ColumnInfo, ConnId, ConnectionConfig, DriverKind, IndexInfo, TableStructure,
 };
+use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase};
 use iced::Task;
@@ -20,10 +22,11 @@ use iced::widget::text_editor::{self, Edit};
 use iced_test::runtime::{Action as Effect, task};
 
 /// The hosts that answer. Any other one refuses.
-const HOSTS: [&str; 2] = ["first", "second"];
+const HOSTS: [&str; 3] = ["first", "second", "third"];
 
 struct Late {
     app: App,
+    servers: HashMap<String, Arc<FakeDatabase>>,
     conn: ConnId,
     /// Answers that are still on their way, the oldest first.
     held: Vec<Message>,
@@ -34,7 +37,7 @@ struct Late {
 
 impl Late {
     async fn new() -> Self {
-        let databases: HashMap<_, _> = HOSTS
+        let databases: HashMap<String, _> = HOSTS
             .map(|host| {
                 let mut database = FakeDatabase::default();
                 database.echo = Some(host.into());
@@ -43,7 +46,7 @@ impl Late {
             })
             .into();
         let mut app = App::new(Ports {
-            connector: Arc::new(FakeConnector::to_hosts(databases)),
+            connector: Arc::new(FakeConnector::to_hosts(databases.clone())),
             ..datadam_core::testing::ports()
         });
         app.motion.enabled = false;
@@ -55,6 +58,7 @@ impl Late {
         app.config.upsert(c);
         Self {
             app,
+            servers: databases,
             conn,
             held: Vec::new(),
             told: Vec::new(),
@@ -275,7 +279,8 @@ async fn an_answer_to_a_load_that_was_given_up_shows_nothing() {
         l.load(tab).await;
         let late = l.keep();
         l.give_up().await;
-        assert!(l.error(tab).is_some() && !l.busy(tab));
+        let noted = |l: &Late| l.app.data_tab(tab).unwrap().from_before().is_some();
+        assert!(!l.busy(tab) && noted(&l));
 
         if host == "second" {
             l.host(host).await;
@@ -288,8 +293,8 @@ async fn an_answer_to_a_load_that_was_given_up_shows_nothing() {
         let newer = l.keep();
         l.deliver(late).await;
         assert!(l.busy(tab), "{host} {older}: the newer one still runs");
-        assert_eq!(l.in_view(tab), None, "{host} {older}");
-        assert_eq!(l.error(tab), None, "{host} {older}");
+        assert_eq!(l.in_view(tab), row("first", ALL), "{host} {older}");
+        assert!(noted(&l), "{host} {older}");
 
         l.deliver(newer).await;
         l.answer_all().await;
@@ -317,8 +322,10 @@ async fn a_late_answer_does_not_replace_what_is_in_view() {
         }
         let late = l.keep();
         l.give_up().await;
-        let failed = l.error(tab).map(String::from);
-        assert!(failed.is_some());
+        let shown = |l: &Late| (l.error(tab).map(String::from), l.in_view(tab));
+        let before = shown(&l);
+        assert_eq!(before.0.is_some(), sql);
+        assert_eq!(before.1.is_some(), !sql);
         if again {
             l.host("second").await;
             if sql {
@@ -336,7 +343,7 @@ async fn a_late_answer_does_not_replace_what_is_in_view() {
             let expected = if sql { "SELECT 2" } else { NEW };
             assert_eq!(l.in_view(tab), row("second", expected));
         } else {
-            assert_eq!(l.error(tab), failed.as_deref());
+            assert_eq!(shown(&l), before);
         }
     }
 }
@@ -357,28 +364,34 @@ async fn sql_tab(auto: bool) -> (Late, TabId) {
 /// The user must be able to know whether it was done.
 #[tokio::test]
 async fn a_late_answer_to_a_write_is_told() {
-    for (auto, sql, title) in [
-        (
-            true,
-            "UPDATE a SET b = 1 WHERE c = 1",
-            "An earlier run was done",
-        ),
-        (
-            false,
-            "UPDATE a SET b = 1 WHERE c = 1",
-            "An earlier run was rolled back",
-        ),
+    let plain = "UPDATE a SET b = 1 WHERE c = 1";
+    let (ended, back, failed) = (
+        "An earlier run ended",
+        "An earlier run was rolled back",
+        "An earlier run failed",
+    );
+    let (unsure, not_committed) = ("look on the server", "was not committed");
+    for (auto, sql, title, says) in [
+        // The server can have autocommit off.
+        (true, plain, ended, unsure),
+        (false, plain, back, not_committed),
         (
             false,
             "UPDATE a SET b = 1 WHERE c = 1; COMMIT",
-            "An earlier run was done",
+            ended,
+            unsure,
         ),
+        // It can commit.
+        (false, "CALL p(1)", ended, unsure),
+        (true, "CALL no_such(1)", failed, unsure),
+        (true, "UPDATE a SET b = 1 WHERE no_such = 1", failed, unsure),
         (
-            true,
+            false,
             "UPDATE a SET b = 1 WHERE no_such = 1",
-            "An earlier run failed",
+            failed,
+            not_committed,
         ),
-        (true, "SELECT schrijf(1)", "An earlier run was done"),
+        (true, "SELECT schrijf(1)", ended, unsure),
     ] {
         for closed in [false, true] {
             let (mut l, tab) = sql_tab(auto).await;
@@ -396,7 +409,7 @@ async fn a_late_answer_to_a_write_is_told() {
             let told = l.told(title);
             assert_eq!(told.len(), 1, "{sql} {closed}: {:?}", l.told);
             assert!(
-                told[0].contains(sql) && told[0].contains("Shop"),
+                [sql, "Shop", says].iter().all(|w| told[0].contains(w)),
                 "{told:?}"
             );
             let logged = l.app.log.iter().filter(|line| line.contains(title));
@@ -415,6 +428,156 @@ async fn a_late_answer_to_a_write_is_told() {
     let before = l.told.len();
     l.deliver(late).await;
     assert_eq!(l.told.len(), before, "{:?}", l.told);
+}
+
+/// The user agreed to a Disconnect. The tab is free at once.
+#[tokio::test]
+async fn a_disconnect_ends_the_wait_for_every_run() {
+    let update = "UPDATE a SET b = 1 WHERE c = 1";
+    for (auto, before, sql, title) in [
+        (false, None, update, "An earlier run was rolled back: "),
+        (
+            false,
+            Some(update),
+            update,
+            "An earlier run was rolled back: ",
+        ),
+        (true, None, update, "An earlier run ended: "),
+        (true, None, "CALL no_such(1)", "An earlier run failed: "),
+        (false, Some(update), "SELECT 1", ""),
+    ] {
+        for newer in [false, true] {
+            let (mut l, tab) = sql_tab(auto).await;
+            if let Some(before) = before {
+                l.run(tab, before).await;
+                l.answer_all().await;
+            }
+            l.run(tab, sql).await;
+            let late = l.keep();
+            l.disconnect().await;
+            assert!(!l.busy(tab), "{sql}");
+            assert!(!l.app.conns[&l.conn].is_connected());
+            if newer {
+                l.connect().await;
+                l.answer_all().await;
+                l.run(tab, "UPDATE a SET b = 2 WHERE c = 2").await;
+                assert!(l.busy(tab));
+            }
+            l.told.clear();
+            l.deliver(late).await;
+            assert_eq!(l.busy(tab), newer, "{sql}");
+            assert_eq!(l.told.len(), usize::from(!title.is_empty()), "{:?}", l.told);
+            assert!(l.told.iter().all(|t| t.starts_with(title)), "{:?}", l.told);
+            l.answer_all().await;
+            if newer {
+                let second = row("first", "UPDATE a SET b = 2 WHERE c = 2");
+                assert_eq!(l.in_view(tab), second);
+                assert_eq!(l.told("Done: ").len(), 1);
+            }
+        }
+    }
+}
+
+/// Rows stay in view then, and say from when they are. So it is for the rows
+/// that are being copied.
+#[tokio::test]
+async fn rows_keep_their_note_after_a_disconnect() {
+    for copies in [false, true] {
+        let (mut l, tab) = table_with_key().await;
+        let before = l.in_view(tab);
+        assert!(before.is_some());
+        if copies {
+            l.send(Message::CopyResult(tab)).await;
+        } else {
+            l.filter(tab, "id = 2").await;
+            l.load(tab).await;
+        }
+        assert!(l.busy(tab));
+        let late = l.keep();
+        l.disconnect().await;
+        let noted = |l: &Late| l.app.data_tab(tab).unwrap().from_before().is_some();
+        for late in [vec![], late] {
+            l.deliver(late).await;
+            assert!(!l.busy(tab));
+            assert_eq!(l.in_view(tab), before);
+            assert_eq!(noted(&l), !copies);
+        }
+    }
+}
+
+/// Closing takes a while on the first server, and the user goes on to the
+/// second and the third one. Nothing of the first says anything about those.
+#[tokio::test]
+async fn a_late_end_of_an_older_connection_leaves_the_newer_one_alone() {
+    let (mut l, tab) = sql_tab(false).await;
+    l.run(tab, "SELECT 1").await;
+    l.answer_all().await;
+    l.servers["first"].close_hangs.store(true, Ordering::SeqCst);
+    let closing = l.app.update(Message::Do(Action::Disconnect(l.conn)));
+    let mut closing = task::into_stream(closing).unwrap();
+
+    // In the meantime.
+    for (host, sql) in [
+        ("second", "UPDATE a SET b = 1 WHERE id = 1"),
+        ("third", "UPDATE a SET b = 1 WHERE id = 2"),
+    ] {
+        l.host(host).await;
+        l.connect().await;
+        l.answer_all().await;
+        l.run(tab, sql).await;
+        l.answer_all().await;
+        assert_eq!(l.in_view(tab), row(host, sql));
+        if host == "second" {
+            while let Some(effect) = closing.next().await {
+                if let Effect::Output(message) = effect {
+                    l.send(message).await;
+                }
+            }
+            assert!(l.app.conns[&l.conn].is_connected());
+            let TabKind::Sql(s) = &l.app.tab(tab).unwrap().kind else {
+                panic!("no SQL tab");
+            };
+            assert!(s.tx.open);
+        }
+    }
+    let did = |host: &str| l.servers[host].executed.lock().unwrap().join("; ");
+    assert!(!did("second").contains("id = 2"), "{}", did("second"));
+    assert!(did("third").contains("id = 2"), "{}", did("third"));
+}
+
+/// The server can have done it before it was gone.
+#[tokio::test]
+async fn a_late_save_without_an_answer_of_the_server_is_not_certain() {
+    for (error, certain) in [
+        (DbError::Unreachable("gone".into()), false),
+        (DbError::Other("no such value".into()), true),
+    ] {
+        for given_up in [false, true] {
+            let (mut l, tab) = table_with_key().await;
+            l.send(Message::Do(Action::AddRow(tab))).await;
+            l.send(Message::RowEditor(RowEditorMessage::Line(0, "new".into())))
+                .await;
+            l.send(Message::RowEditor(RowEditorMessage::Save)).await;
+            let mut late = l.keep();
+            let Some(Message::Answered {
+                response: Response::EditDone { result, .. },
+                ..
+            }) = late.first_mut()
+            else {
+                panic!("another answer");
+            };
+            *result = Err(error.clone());
+            if given_up {
+                l.give_up().await;
+            } else {
+                l.disconnect().await;
+            }
+            l.deliver(late).await;
+            let said = l.told("Saving failed");
+            assert_eq!(said.len(), 1, "{:?}", l.told);
+            assert_eq!(!said[0].contains("look on the server"), certain, "{said:?}");
+        }
+    }
 }
 
 /// The transaction of the newer session is another one.
@@ -574,7 +737,7 @@ async fn an_answer_to_a_save_leaves_the_editor_of_another_row_open() {
                 ..
             }) = saved.first_mut()
         {
-            *result = Err("no such value".into());
+            *result = Err(DbError::Other("no such value".into()));
         }
         l.send(Message::RowEditor(RowEditorMessage::Cancel)).await;
         l.send(Message::Do(Action::AddRow(tab))).await;
@@ -638,7 +801,7 @@ async fn a_structure_of_the_older_server_is_not_used() {
         l.answer_all().await;
         l.deliver(late).await;
         let ready = matches!(l.app.data_tab(tab).unwrap().structure, Load::Ready(_));
-        assert_eq!(ready, host == HOSTS[0], "{host}");
+        assert!(!ready, "{host}");
         l.load(tab).await;
         l.answer_all().await;
         assert!(l.app.can_change_rows(tab), "{host}");
