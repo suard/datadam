@@ -794,6 +794,23 @@ async fn it_asks_the_server_for_nothing() {
     assert!(server.executed.lock().unwrap().is_empty());
 }
 
+/// As macOS sends Cmd+F: with an "f" as its text. With Ctrl there is none.
+fn cmd_f(repeat: bool) -> Event {
+    let mut event = ctrl_f();
+    if let Event::Keyboard(keyboard::Event::KeyPressed {
+        physical_key,
+        text,
+        repeat: again,
+        ..
+    }) = &mut event
+    {
+        *physical_key = keyboard::key::Physical::Code(keyboard::key::Code::KeyF);
+        *text = Some("f".into());
+        *again = repeat;
+    }
+    event
+}
+
 fn ctrl_f() -> Event {
     let key = keyboard::Key::Character("f".into());
     Event::Keyboard(keyboard::Event::KeyPressed {
@@ -840,6 +857,22 @@ fn ctrl_f_goes_to_the_field_only_from_the_navigator() {
     window.app.dialog = None;
     wait_for(window.update(Message::FocusNavigatorFilter));
     assert!(has_focus(&mut window));
+}
+
+/// The field has the focus when the key repeats, or is pressed again.
+#[test]
+fn cmd_f_on_a_mac_types_no_f_in_the_field() {
+    let (app, _) = opened();
+    let mut window = Window::new(app, SIZE);
+    let command = |m| Event::Keyboard(keyboard::Event::ModifiersChanged(m));
+    window.send(vec![command(Modifiers::COMMAND), cmd_f(false)]);
+    wait_for(window.update(Message::FocusNavigatorFilter));
+    window.send(vec![cmd_f(true), cmd_f(true), cmd_f(false)]);
+    assert_eq!(window.app.nav_filter, "");
+    window.send(vec![command(Modifiers::empty())]);
+    // It has the focus, and an "f" alone is text.
+    type_text(&mut window, "f");
+    assert_eq!(window.app.nav_filter, "f");
 }
 
 /// Those get the keys, although the navigator counts as active without rows.

@@ -20,6 +20,7 @@ use crate::app::{Action, App, ConnState, ConnStatus, Load, Menu, Message, Node};
 use crate::app::{NodeRef, ROW, RowKind, TreeRow};
 use crate::ui::anim::{self, Dot};
 use crate::ui::driver_icon::animal;
+use crate::ui::focus;
 use crate::ui::icon::{Icon, icon};
 use crate::ui::place::one_line;
 use crate::ui::row_light::row_light;
@@ -95,6 +96,8 @@ fn filter(app: &App) -> Element<'_, Message> {
         let nothing = text("No loaded table matches").size(style::size::SMALL);
         container(nothing.style(style::weak_text)).padding([0.0, LEFT])
     });
+    // It has the focus when the key repeats.
+    let field = focus::without_shortcut(field, 'f');
     column![field].push(nothing).spacing(4).into()
 }
 

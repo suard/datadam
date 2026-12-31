@@ -36,6 +36,8 @@ enum Role<'a, Message> {
     },
     /// Sends this for a paste that no field inside it used.
     Paste(Message),
+    /// Keeps Ctrl or Cmd with this letter from the field inside it.
+    Without(char),
     /// Keeps key presses from what is below it.
     Trap,
 }
@@ -255,6 +257,15 @@ pub fn on_paste<'a, Message: Clone + 'a>(
     message: Message,
 ) -> Element<'a, Message> {
     Element::new(keys(content, Role::Paste(message)))
+}
+
+/// Ctrl or Cmd with `letter` does not reach the field: on macOS that has a text,
+/// which iced's field would add. The app's own shortcuts see it, as not used.
+pub fn without_shortcut<'a, Message: Clone + 'a>(
+    field: impl Into<Element<'a, Message>>,
+    letter: char,
+) -> Element<'a, Message> {
+    Element::new(keys(field, Role::Without(letter)))
 }
 
 #[derive(Default)]
@@ -661,6 +672,22 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
                 _ => {}
             }
         }
+        if let (
+            Role::Without(letter),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                ..
+            }),
+        ) = (&self.role, event)
+            && key.to_latin(*physical_key) == Some(*letter)
+            && modifiers.command()
+            // AltGr is Ctrl+Alt on Windows, and types a letter.
+            && !modifiers.alt()
+        {
+            return;
+        }
         let was_captured = shell.is_event_captured();
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -773,7 +800,7 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
         let held = *repeat && matches!(key, Named::Enter | Named::Space);
 
         match &self.role {
-            Role::Trap | Role::Paste(_) => return,
+            Role::Trap | Role::Paste(_) | Role::Without(_) => return,
             Role::Stop { on_key, .. } => {
                 let state = tree.state.downcast_mut::<State>();
                 if !state.focused {
