@@ -165,26 +165,38 @@ impl App {
         let stopped = stop.load(Ordering::Relaxed);
         match response {
             Response::ExportedLoaded(result) => self.exported_loaded(result, stopped),
-            Response::Exported {
-                tab,
-                sql,
-                copy,
-                result,
-                lost_session,
-                in_transaction,
-            } => {
-                let overtaken = run.is_some_and(|run| self.is_overtaken(run));
-                let session =
-                    run.and_then(|run| self.session_news(run, lost_session, in_transaction));
-                self.follow_transaction(tab, &sql, result.is_ok(), session);
-                if !overtaken {
-                    self.export_ended(tab, &result);
-                }
-                self.exported(copy, result, stopped);
-            }
+            Response::Exported { .. } => self.whole_export_answered(run, stopped, response),
             other => self.handle_response(other),
         }
         self.go_on_leaving()
+    }
+
+    /// The answer to an export or a copy of all rows of a query. When the tab began
+    /// something else since, that goes on.
+    pub(super) fn whole_export_answered(
+        &mut self,
+        run: Option<SentRun>,
+        stopped: bool,
+        response: Response,
+    ) {
+        let Response::Exported {
+            tab,
+            sql,
+            copy,
+            result,
+            lost_session,
+            in_transaction,
+        } = response
+        else {
+            return;
+        };
+        let overtaken = run.is_some_and(|run| self.is_overtaken(run));
+        let session = self.session_news(run, lost_session, in_transaction);
+        self.follow_transaction(tab, &sql, result.is_ok(), session);
+        if !overtaken {
+            self.export_ended(tab, &result);
+        }
+        self.exported(copy, result, stopped);
     }
 
     /// One that was stopped by the user and failed is only in the log. One that
@@ -435,7 +447,7 @@ impl App {
     }
 
     /// The tab is done with an export of all its rows, and did not begin anything else.
-    pub(super) fn export_ended(&mut self, tab: TabId, result: &Result<Exported, DbError>) {
+    fn export_ended(&mut self, tab: TabId, result: &Result<Exported, DbError>) {
         if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
             q.running = false;
             q.doing = Doing::Run;
@@ -446,12 +458,7 @@ impl App {
     }
 
     /// The answer to [`Self::export_all`]; `copy` is `None` for a file.
-    pub(super) fn exported(
-        &mut self,
-        copy: Option<u64>,
-        result: Result<Exported, DbError>,
-        stopped: bool,
-    ) {
+    fn exported(&mut self, copy: Option<u64>, result: Result<Exported, DbError>, stopped: bool) {
         if copy.is_none() {
             self.exports.ended();
         }

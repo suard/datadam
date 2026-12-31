@@ -238,23 +238,22 @@ impl App {
     }
 
     pub(super) fn handle_response(&mut self, resp: Response) {
-        self.handle_answer(resp, true);
-    }
-
-    /// Whether the sessions there were when something was sent are still those.
-    pub(super) fn is_current(&self, run: SentRun) -> bool {
-        self.sessions_of(run.sessions.0) == run.sessions && !self.is_overtaken(run)
+        self.handle_answer(resp, None);
     }
 
     /// What an answer says of its session, as far as that still holds: whether it was
     /// lost, and whether a transaction is open on it. That the session which the tab
-    /// has now was lost always counts, whatever the tab began since.
+    /// has now was lost always counts, whatever the tab began since. Without a `run` all
+    /// of it holds.
     pub(super) fn session_news(
         &self,
-        run: SentRun,
+        run: Option<SentRun>,
         lost: bool,
         in_transaction: Option<bool>,
     ) -> Option<(bool, Option<bool>)> {
+        let Some(run) = run else {
+            return Some((lost, in_transaction));
+        };
         let same_session = self.sessions_of(run.sessions.0) == run.sessions;
         let counts = same_session && (lost || !self.is_overtaken(run));
         counts.then_some((lost, in_transaction))
@@ -281,7 +280,7 @@ impl App {
         } else if self.is_overtaken(run) {
             self.overtaken(run, resp);
         } else {
-            self.handle_answer(resp, self.is_current(run));
+            self.handle_answer(resp, Some(run));
         }
         self.go_on_leaving()
     }
@@ -299,7 +298,7 @@ impl App {
                 in_transaction,
                 ..
             } => {
-                let session = self.session_news(run, lost_session, in_transaction);
+                let session = self.session_news(Some(run), lost_session, in_transaction);
                 self.follow_transaction(tab, &sql, result.is_ok(), session);
                 let how = match &result {
                     Ok(results) => {
@@ -311,24 +310,12 @@ impl App {
                 self.log_in(tab, &how);
                 self.worker.free(result);
             }
-            Response::Exported {
-                sql,
-                copy,
-                result,
-                lost_session,
-                in_transaction,
-                ..
-            } => {
-                let session = self.session_news(run, lost_session, in_transaction);
-                self.follow_transaction(tab, &sql, result.is_ok(), session);
-                self.exported(copy, result, false);
-            }
-            other => self.handle_response(other),
+            other => self.handle_answer(other, Some(run)),
         }
     }
 
-    /// `current`: what the answer says of a session still holds.
-    fn handle_answer(&mut self, resp: Response, current: bool) {
+    /// `run`: what was known when the answer was asked for on the session of a tab.
+    fn handle_answer(&mut self, resp: Response, run: Option<SentRun>) {
         match resp {
             Response::UpdateChecked(result) => self.update_checked(result),
             Response::UpdatePrepared(result) => self.update_prepared(result),
@@ -598,19 +585,7 @@ impl App {
             Response::Analysed { tab, number, found } => self.analysed(tab, number, found),
             // Those of a file come through `export_answered`.
             Response::ExportedLoaded(result) => self.exported_loaded(result, false),
-            Response::Exported {
-                tab,
-                sql,
-                copy,
-                result,
-                lost_session,
-                in_transaction,
-            } => {
-                let session = current.then_some((lost_session, in_transaction));
-                self.follow_transaction(tab, &sql, result.is_ok(), session);
-                self.export_ended(tab, &result);
-                self.exported(copy, result, false);
-            }
+            Response::Exported { .. } => self.whole_export_answered(run, false, resp),
             Response::Sorted {
                 tab,
                 generation,
@@ -636,9 +611,14 @@ impl App {
                 in_transaction,
                 session_database,
             } => {
-                let session = current.then_some((lost_session, in_transaction));
+                let session = self.session_news(run, lost_session, in_transaction);
                 self.follow_transaction(tab, &sql, result.is_ok(), session);
-                self.query_done(tab, &sql, result, session_database.filter(|_| current));
+                self.query_done(
+                    tab,
+                    &sql,
+                    result,
+                    session_database.filter(|_| session.is_some()),
+                );
             }
         }
     }
