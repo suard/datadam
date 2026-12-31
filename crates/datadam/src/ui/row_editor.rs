@@ -86,7 +86,7 @@ pub struct RowEditor {
 
 #[derive(Debug, Clone)]
 pub enum RowEditorMessage {
-    /// The list of fields is now at this height.
+    /// The view of the fields starts at this height now.
     Scrolled(f32),
     /// This field has the focus.
     Focused(usize),
@@ -124,8 +124,6 @@ const FIELDS_FIT: f32 = 360.0;
 const AROUND_FIELDS: f32 = 370.0;
 /// The most that is in view of the fields, in a dialog of the greatest height.
 const FIELDS_MOST: f32 = 480.0;
-/// How much of the fields above and below what is in view is there too.
-const BEYOND: f32 = 60.0;
 const SPACING: f32 = 10.0;
 /// The most large values that go into their fields at the same time.
 const AT_A_TIME: usize = 8;
@@ -295,21 +293,12 @@ impl RowEditor {
     /// The fields that are in view or about to be, in order. The one with the focus
     /// is there too, and those that text goes into: that needs their layout.
     fn built(&self) -> Vec<usize> {
-        let all: f32 = self.heights.iter().map(|h| h.get() + SPACING).sum();
-        // More can have fitted when it was scrolled.
-        let from = self.scrolled.min(all - FIELDS_MOST).max(0.0);
-        let seen = from - BEYOND..from + FIELDS_MOST + BEYOND;
-        let mut end = 0.0;
-        let mut built = Vec::new();
-        for (i, (field, height)) in self.fields.iter().zip(&self.heights).enumerate() {
-            let start = end;
-            end += height.get() + SPACING;
-            let in_view = end > seen.start && start < seen.end;
-            if in_view || self.focused == Some(i) || field.fill.is_some() {
-                built.push(i);
-            }
-        }
-        built
+        let heights = self.heights.iter().map(std::cell::Cell::get);
+        let seen = in_view::part(heights, SPACING, self.scrolled, FIELDS_MOST);
+        let is_built = |i: &usize| {
+            seen.contains(i) || self.focused == Some(*i) || self.fields[*i].fill.is_some()
+        };
+        (0..self.fields.len()).filter(is_built).collect()
     }
 
     /// Makes the editors of the fields that are in view now.
@@ -703,7 +692,6 @@ impl RowEditor {
             // preview and buttons leave; otherwise it is as tall as it is.
             _ => {
                 scrollable(container(self.fields_in_view()).padding(iced::Padding::ZERO.right(14)))
-                    .on_scroll(|viewport| RowEditorMessage::Scrolled(viewport.absolute_offset().y))
                     .height(if self.fields_height() > fit {
                         Length::Fill
                     } else {
@@ -844,11 +832,17 @@ impl RowEditor {
                 let field = &self.fields[i];
                 field.laid_out.set(field.editor.is_some());
             }),
-            focused: self.focused,
-            on_focus: Box::new(RowEditorMessage::Focused),
+            focus: Some(in_view::Focus {
+                last: self.focused,
+                tell: Box::new(RowEditorMessage::Focused),
+            }),
+        };
+        let on_scroll = in_view::OnScroll {
+            made_for: self.scrolled,
+            tell: Box::new(RowEditorMessage::Scrolled),
         };
         let field = |i| (i, self.field_view(i, filling == Some(i)));
-        in_view::measured(list, self.built().into_iter().map(field))
+        in_view::measured(list, on_scroll, self.built().into_iter().map(field))
     }
 
     /// `fills`: text goes into this field now.

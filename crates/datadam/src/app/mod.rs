@@ -35,6 +35,7 @@ use iced::{Element, Event, Point, Subscription, Task, Theme, event, window};
 use crate::platform::Logout;
 use crate::ui;
 use crate::ui::anim::Motion;
+use crate::ui::column_list::ColumnList;
 use crate::ui::connection_dialog::{
     ConnectionDialog, DialogAction, DialogMessage, SavedDialog, TestState, name_input_id,
 };
@@ -566,6 +567,7 @@ impl App {
             Message::GridScrolled(tab, viewport) => self.grid_scrolled(tab, viewport),
             Message::NavigatorScrolled(viewport) => self.navigator_scrolled(viewport),
             Message::LogScrolled(from_end) => self.log_scrolled(from_end),
+            Message::StructureScrolled(tab, y) => self.structure_scrolled(tab, y),
             Message::Dialog(msg) => self.dialog_message(msg),
             Message::Relations(tab, msg) => self.relations_message(tab, msg),
             Message::Update(msg) => self.update_message(msg),

@@ -53,6 +53,13 @@ impl App {
         Task::none()
     }
 
+    pub(super) fn structure_scrolled(&mut self, tab: TabId, y: f32) -> Task<Message> {
+        if let Some(TabKind::Structure(s)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+            s.scrolled = y;
+        }
+        Task::none()
+    }
+
     pub(super) fn set_structure_view(&mut self, tab: TabId, view: StructureView) -> Task<Message> {
         let now = self.motion.now;
         if let Some(Tab {

@@ -4,6 +4,7 @@
 //! mouse that is over an item would go to the next one.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use iced::advanced::widget::operation::Focusable;
 use iced::advanced::widget::{Id, Operation, Tree, tree};
@@ -46,15 +47,75 @@ pub struct Measured<'a, Message> {
     pub height: Box<dyn Fn(usize) -> f32 + 'a>,
     /// An item was laid out, and is this high.
     pub on_layout: Box<dyn Fn(usize, f32) + 'a>,
-    /// The last item that had the focus. Another one that gets it is told, so that
-    /// it can stay in the list: without its widgets the focus is gone.
-    pub focused: Option<usize>,
-    pub on_focus: Box<dyn Fn(usize) -> Message + 'a>,
+    pub focus: Option<Focus<'a, Message>>,
+}
+
+/// Which item has the focus. Another one that gets it is told, so that it can stay
+/// in the list: without its widgets the focus is gone.
+pub struct Focus<'a, Message> {
+    pub last: Option<usize>,
+    pub tell: Box<dyn Fn(usize) -> Message + 'a>,
+}
+
+/// Where the view starts, from the start of the list. The list tells when that is
+/// another place than the one it was made for, also when nobody scrolled: iced keeps
+/// how far a list was scrolled for another one that comes in its place.
+pub struct OnScroll<'a, Message> {
+    pub made_for: f32,
+    pub tell: Box<dyn Fn(f32) -> Message + 'a>,
+}
+
+/// How much more is made than what is in view, at both ends.
+const BEYOND: f32 = 60.0;
+
+/// Which items to make: those in view, and a little around it. `most` is the greatest
+/// height that the view can have.
+pub fn part(
+    heights: impl Iterator<Item = f32> + Clone,
+    spacing: f32,
+    scrolled: f32,
+    most: f32,
+) -> Range<usize> {
+    let all: f32 = heights.clone().map(|height| height + spacing).sum();
+    // The list can be shorter than when it was scrolled.
+    let from = scrolled.min(all - most).max(0.0);
+    let mut end = 0.0;
+    let mut part = 0..0;
+    for (i, height) in heights.enumerate() {
+        if end >= from + most + BEYOND {
+            break;
+        }
+        end += height + spacing;
+        if end <= from - BEYOND {
+            part.start = i + 1;
+        }
+        part.end = i + 1;
+    }
+    part
+}
+
+/// A part of a list, which starts at this height in it. All of the list is `height`
+/// high.
+pub fn part_at<'a, Message: 'a>(
+    height: f32,
+    at: f32,
+    part: Element<'a, Message>,
+    on_scroll: OnScroll<'a, Message>,
+) -> Element<'a, Message> {
+    let item = Item {
+        key: 0,
+        at,
+        content: part,
+    };
+    let mut list = in_view(Axis::Down, height, [item]);
+    list.on_scroll = Some(on_scroll);
+    Element::new(list)
 }
 
 /// Items below each other, each where the ones before it end.
 pub fn measured<'a, Message: 'a>(
     list: Measured<'a, Message>,
+    on_scroll: OnScroll<'a, Message>,
     items: impl IntoIterator<Item = (usize, Element<'a, Message>)>,
 ) -> Element<'a, Message> {
     let items = items.into_iter().map(|(i, content)| Item {
@@ -64,6 +125,7 @@ pub fn measured<'a, Message: 'a>(
     });
     let mut items = in_view(Axis::Down, 0.0, items);
     items.measured = Some(list);
+    items.on_scroll = Some(on_scroll);
     Element::new(items)
 }
 
@@ -76,6 +138,7 @@ fn in_view<'a, Message: 'a>(
         axis,
         length,
         measured: None,
+        on_scroll: None,
         keys: Vec::new(),
         places: Vec::new(),
         contents: Vec::new(),
@@ -100,6 +163,7 @@ struct InView<'a, Message> {
     length: f32,
     /// Instead of the `length` and the `places`.
     measured: Option<Measured<'a, Message>>,
+    on_scroll: Option<OnScroll<'a, Message>>,
     keys: Vec<u64>,
     places: Vec<f32>,
     contents: Vec<Element<'a, Message>>,
@@ -143,7 +207,8 @@ impl<Message> InView<'_, Message> {
         renderer: &iced::Renderer,
         shell: &mut Shell<'_, Message>,
     ) {
-        let Some(list) = &self.measured else { return };
+        let focus = self.measured.as_ref().and_then(|list| list.focus.as_ref());
+        let Some(told) = focus else { return };
         let items = self.contents.iter_mut().zip(&mut tree.children);
         for ((key, (content, tree)), layout) in self.keys.iter().zip(items).zip(layout.children()) {
             let mut focus = HasFocus(false);
@@ -151,8 +216,8 @@ impl<Message> InView<'_, Message> {
                 .as_widget_mut()
                 .operate(tree, layout, renderer, &mut focus);
             if focus.0 {
-                if list.focused != Some(*key as usize) {
-                    shell.publish((list.on_focus)(*key as usize));
+                if told.last != Some(*key as usize) {
+                    shell.publish((told.tell)(*key as usize));
                 }
                 return;
             }
@@ -286,6 +351,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for InView<'_, Messag
             Event::Mouse(_) | Event::Touch(_) | Event::Keyboard(_)
         ) {
             self.tell_focus(tree, layout, renderer, shell);
+        }
+        if let Some(on_scroll) = &self.on_scroll {
+            let from = (viewport.y - layout.bounds().y).max(0.0);
+            if (from - on_scroll.made_for).abs() > 0.5 {
+                shell.publish((on_scroll.tell)(from));
+            }
         }
     }
 

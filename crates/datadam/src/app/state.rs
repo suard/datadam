@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicU64;
 use iced::Font;
 
 use super::*;
+use crate::ui::column_list::ColumnList;
 use crate::ui::results::{Columns, ROW_HEIGHT};
 
 #[derive(Default)]
@@ -747,6 +748,10 @@ pub struct StructureTab {
     pub database: String,
     pub table: String,
     pub structure: Load<TableStructure>,
+    /// Where each column of the structure is in the list of them.
+    pub(crate) columns: ColumnList,
+    /// How far that list is scrolled.
+    pub(crate) scrolled: f32,
     pub props: Load<TableProps>,
     pub count: CountState,
     pub view: StructureView,

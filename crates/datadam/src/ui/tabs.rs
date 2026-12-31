@@ -32,8 +32,8 @@ use crate::ui::results::{ROW_HEIGHT, result_grid};
 use crate::ui::text_width::{shorten_middle, text_width};
 use crate::ui::{completion, format, row_graph, style};
 use crate::worker::TabId;
-use datadam_core::domain::{ColumnInfo, IndexInfo, Sort, TableKind};
 use datadam_core::domain::{ConnId, ConnectionMode, Dialect, DriverKind};
+use datadam_core::domain::{IndexInfo, Sort, TableKind};
 use datadam_core::usecase::transaction::CommitMode;
 
 /// With more results than this, not every one has a button.
@@ -970,33 +970,8 @@ fn structure_tab<'a>(
 
     let body: Element<'_, Message> = match t.view {
         StructureView::Columns => {
-            let columns = [
-                table::column(header("Column"), |c: &ColumnInfo| {
-                    text(&c.name).font(style::BOLD)
-                }),
-                table::column(header("Type"), |c: &ColumnInfo| {
-                    text(&c.column_type).font(style::MONO)
-                }),
-                table::column(header("Null"), |c: &ColumnInfo| {
-                    text(if c.nullable { "YES" } else { "NO" })
-                }),
-                table::column(header("Key"), |c: &ColumnInfo| text(&c.key)),
-                table::column(header("Default"), |c: &ColumnInfo| match &c.default {
-                    Some(d) => text(d),
-                    None => text("NULL").font(style::ITALIC).style(style::weak_text),
-                }),
-                table::column(header("Extra"), |c: &ColumnInfo| text(&c.extra)),
-                table::column(header("Comment"), |c: &ColumnInfo| {
-                    text(&c.comment).style(style::weak_text)
-                }),
-            ];
-            scrollable(table(columns, &s.columns).padding_x(10).padding_y(5))
-                .direction(scrollable::Direction::Both {
-                    vertical: scrollable::Scrollbar::default(),
-                    horizontal: scrollable::Scrollbar::default(),
-                })
-                .height(Fill)
-                .into()
+            let most = app.pointer.bounds().height;
+            t.columns.view(id, &s.columns, t.scrolled, most)
         }
         StructureView::Indexes => {
             let columns = [

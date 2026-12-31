@@ -3,7 +3,9 @@
 
 mod window;
 
-use datadam::app::{Action, App, GridSelection, Menu, Message, Node, QueryState, grid_body_id};
+use datadam::app::{
+    Action, App, GridSelection, Menu, Message, Node, QueryState, StructureView, grid_body_id,
+};
 use datadam::ui::style;
 use datadam::ui::text_width::text_width;
 use datadam::worker::Response;
@@ -17,6 +19,7 @@ use iced::keyboard::key::Named;
 use iced::widget::Id;
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::{Event, Point, Rectangle, Size, Task, Theme, mouse};
+use iced_test::selector::Candidate;
 use window::{Window, app_with, wait_for};
 
 const ROW_HEIGHT: f32 = 24.0;
@@ -940,5 +943,128 @@ fn the_log_is_never_empty_after_a_new_width() {
             let high: f32 = lines.iter().filter(|b| b.y > log.y).map(|b| b.height).sum();
             assert!(high > 50.0, "{width}: {high}");
         }
+    }
+}
+
+// --- The Structure tab ------------------------------------------------------
+
+/// Column 7 is called "n7". Its comment has two lines, as that of every tenth.
+fn structure(columns: usize) -> TableStructure {
+    let column = |i: usize| ColumnInfo {
+        name: format!("n{i}"),
+        column_type: "int".into(),
+        nullable: true,
+        key: String::new(),
+        default: None,
+        extra: String::new(),
+        comment: if i % 10 == 7 { "one\ntwo" } else { "one" }.into(),
+    };
+    TableStructure {
+        columns: (0..columns).map(column).collect(),
+        indexes: Vec::new(),
+        ddl: "CREATE TABLE orders".into(),
+    }
+}
+
+fn open_structure(window: &mut Window, conn: ConnId, table: &str, columns: usize) -> u64 {
+    let _ = window.app.update(Message::Do(Action::OpenStructure {
+        conn,
+        database: "shop".into(),
+        table: table.into(),
+    }));
+    let tab = window.app.active_tab.unwrap();
+    let answer = Response::Structure(tab, Ok(structure(columns)));
+    let _ = window.app.update(Message::Worker(answer));
+    frame(window);
+    tab
+}
+
+/// The places of the names that are in view, which have none missing between them.
+fn names_in_view(window: &mut Window) -> Vec<(usize, Rectangle)> {
+    let mut names: Vec<(usize, Rectangle)> = Vec::new();
+    window.select(|candidate: Candidate<'_>| {
+        if let Candidate::Text {
+            content,
+            visible_bounds: Some(place),
+            ..
+        } = candidate
+            && let Some(i) = content.strip_prefix('n').and_then(|n| n.parse().ok())
+        {
+            names.push((i, place));
+        }
+        None
+    });
+    assert!(names.len() > 10, "{names:?}");
+    let next = |pair: &[(usize, Rectangle)]| pair[0].0 + 1 == pair[1].0;
+    assert!(names.windows(2).all(next), "{names:?}");
+    names
+}
+
+#[test]
+fn the_structure_tab_draws_the_same_for_any_number_of_columns() {
+    let drawn = |columns: usize| {
+        let (mut window, conn, _) = window();
+        open_structure(&mut window, conn, "orders", columns);
+        window.move_to(Point::new(600.0, 300.0));
+        [0.0, 1_000.0, 1.0e6].map(|y| {
+            wheel(&mut window, 0.0, y);
+            window.texts().len()
+        })
+    };
+    assert_eq!(drawn(200), drawn(1_000));
+}
+
+#[test]
+fn the_structure_tab_scrolls_through_all_columns() {
+    let (mut window, conn, _) = window();
+    open_structure(&mut window, conn, "orders", 1_000);
+    window.move_to(Point::new(600.0, 300.0));
+    let top = at(&mut window, "Column").y;
+    assert_eq!(names_in_view(&mut window)[0].0, 0);
+    let mut before = names_in_view(&mut window);
+    for y in [100.0, 20.0, 130.0, -50.0, 5_000.0, 9_000.0, -300.0] {
+        wheel(&mut window, 0.0, y);
+        let now = names_in_view(&mut window);
+        // What was in view before moved by as much as the wheel.
+        for (i, place) in &before {
+            if let Some((_, then)) = now.iter().find(|(j, _)| i == j) {
+                let cut = place.y.min(then.y) < top + 5.0;
+                assert!((place.y - y - then.y).abs() < 1.5 || cut, "{y} {i}");
+            }
+        }
+        // They reach from the top to the end of the list.
+        let (first, last) = (now[0].1, now[now.len() - 1].1);
+        assert!(
+            first.y < top + 60.0 && last.y > 540.0,
+            "{y}: {first:?} {last:?}"
+        );
+        before = now;
+    }
+    wheel(&mut window, 0.0, 1.0e6);
+    assert_eq!(names_in_view(&mut window).last().unwrap().0, 999);
+    wheel(&mut window, 0.0, -1.0e6);
+    assert_eq!(names_in_view(&mut window)[0].0, 0);
+    assert_eq!(at(&mut window, "Column").y, top);
+}
+
+/// The list can start in the middle: iced keeps how far the last one was scrolled.
+#[test]
+fn the_structure_of_another_table_is_never_empty() {
+    let (mut window, conn, _) = window();
+    let first = open_structure(&mut window, conn, "orders", 1_000);
+    let second = open_structure(&mut window, conn, "customers", 500);
+    window.move_to(Point::new(600.0, 300.0));
+    wheel(&mut window, 0.0, 9_000.0);
+    names_in_view(&mut window);
+    for tab in [first, second, first] {
+        window.tell(Message::Do(Action::ActivateTab(tab)));
+        frame(&mut window);
+        names_in_view(&mut window);
+        for view in [StructureView::Ddl, StructureView::Columns] {
+            window.tell(Message::StructureView(tab, view));
+            frame(&mut window);
+        }
+        names_in_view(&mut window);
+        wheel(&mut window, 0.0, 4_000.0);
     }
 }

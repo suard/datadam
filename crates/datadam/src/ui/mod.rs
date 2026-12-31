@@ -4,6 +4,7 @@ pub mod anim;
 pub mod below;
 pub mod caret_popup;
 pub mod clause_input;
+pub(crate) mod column_list;
 pub mod completion;
 pub mod connection_dialog;
 pub mod date_picker;

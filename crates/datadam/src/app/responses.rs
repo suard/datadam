@@ -486,6 +486,7 @@ impl App {
                             old = Some(std::mem::replace(&mut s.ddl, ddl));
                             s.ddl_fill = fill;
                             s.ddl_colours = Colours::of_new(&v.ddl);
+                            s.columns = ColumnList::new(&v.columns);
                             Load::Ready(v)
                         }
                         Err(e) => {

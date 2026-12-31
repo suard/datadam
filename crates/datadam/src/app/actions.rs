@@ -117,6 +117,8 @@ impl App {
                         database: database.clone(),
                         table: table.clone(),
                         structure: Load::Loading,
+                        columns: ColumnList::default(),
+                        scrolled: 0.0,
                         props: Load::Loading,
                         count: CountState::Idle,
                         view: StructureView::Columns,

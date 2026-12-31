@@ -213,6 +213,8 @@ pub enum Message {
     NavigatorScrolled(scrollable::Viewport),
     /// How far the log is from its end.
     LogScrolled(f32),
+    /// The view of the columns of a table starts at this height now.
+    StructureScrolled(TabId, f32),
     /// The header row of a grid was scrolled (horizontal offset).
     GridHeaderScrolled(TabId, f32),
     Dialog(DialogMessage),
