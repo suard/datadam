@@ -54,7 +54,7 @@ pub(super) fn maybe_edited(deletes: bool, why: &str) -> (&'static str, String) {
         false => ("Maybe not saved", "saved", "save"),
     };
     let text = format!(
-        "It is not known whether the row was {done}. Look at the table before you {again} it \
+        "It is not known whether the row was {done}. Refresh the table before you {again} it \
          again. ({why})"
     );
     (title, text)
