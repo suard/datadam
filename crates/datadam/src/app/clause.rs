@@ -1,7 +1,6 @@
 //! The text of a `WHERE` or `ORDER BY` field: one line in a text editor, for
 //! the colours, with undo and redo.
 
-use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -24,10 +23,10 @@ pub enum ClauseEdit {
 }
 
 pub struct ClauseText {
+    /// Never left with a part of the text: iced lays out a line as a whole, so in pieces
+    /// a long one would only take longer.
     content: Editor,
     history: EditHistory,
-    /// Until the text changes.
-    measured: Cell<Option<Measured>>,
     /// The paste that the worker reads. Until it is there, nothing can be edited
     /// and the field is not asked for its rows.
     reading: Option<Reading>,
@@ -37,16 +36,6 @@ struct Reading {
     number: u64,
     /// The user asked for the rows already: they are loaded when it is there.
     load: bool,
-}
-
-/// The text of a field, measured.
-#[derive(Clone, Copy)]
-struct Measured {
-    /// Where the caret was then, in bytes, and how wide the text before it is.
-    /// Not an `f32`: over many steps the rounding would add up.
-    caret: usize,
-    before: f64,
-    all: f64,
 }
 
 /// What came of an edit.
@@ -64,22 +53,13 @@ pub(super) enum Edited {
 
 impl ClauseText {
     pub fn new(text: &str) -> Self {
-        let content = Editor::new(text);
-        let mut new = Self {
+        let mut content = Editor::new(text);
+        content.finish();
+        Self {
             content,
             history: EditHistory::new(text.into()),
-            measured: Cell::default(),
             reading: None,
-        };
-        new.complete();
-        new
-    }
-
-    /// For after every change of the text. Puts the rest of a long text in at once:
-    /// iced lays out a line as a whole, so in pieces it would only take longer.
-    fn complete(&mut self) {
-        self.measured.take();
-        self.content.finish();
+        }
     }
 
     /// What was in the editor before the whole text was put in anew.
@@ -109,40 +89,17 @@ impl ClauseText {
     /// Where the caret is in the text, and how wide the text is, in the size and
     /// font of the field.
     pub fn widths(&self) -> (f32, f32) {
-        let width = |s: &str| f64::from(text_width(s, style::size::BODY, style::MONO));
-        let (text, caret) = (self.text(), self.caret());
-        let measured = match self.measured.get() {
-            Some(old) => {
-                // From the nearest place that is known.
-                let known = [(0, 0.0), (old.caret, old.before), (text.len(), old.all)];
-                let nearest = known.into_iter().min_by_key(|(at, _)| at.abs_diff(caret));
-                let (at, before) = nearest.unwrap_or_default();
-                let before = if at <= caret {
-                    before + width(&text[at..caret])
-                } else {
-                    before - width(&text[caret..at])
-                };
-                Measured {
-                    caret,
-                    before,
-                    ..old
-                }
-            }
-            None => {
-                let before = width(&text[..caret]);
-                let all = before + width(&text[caret..]);
-                Measured { caret, before, all }
-            }
-        };
-        self.measured.set(Some(measured));
-        (measured.before as f32, measured.all as f32)
+        let width = |s: &str| text_width(s, style::size::BODY, style::MONO);
+        let (before, after) = self.text().split_at(self.caret());
+        let before = width(before);
+        (before, before + width(after))
     }
 
     /// Puts a suggestion in the place of the word it is for.
     pub(super) fn insert(&mut self, word: Range<usize>, with: &str, caret: usize) {
         self.reading = None;
         self.history.insert(&mut self.content, word, with, caret);
-        self.complete();
+        self.content.finish();
     }
 
     /// Puts another text in its place, as one step that can be undone.
@@ -190,7 +147,7 @@ impl ClauseText {
         if !line.is_empty() {
             let paste = Action::Edit(Edit::Paste(Arc::new(line)));
             self.history.perform(&mut self.content, paste);
-            self.complete();
+            self.content.finish();
         }
     }
 
@@ -218,7 +175,7 @@ impl ClauseText {
                 }
             }
         }
-        self.complete();
+        self.content.finish();
         Edited::Done
     }
 
@@ -235,93 +192,30 @@ impl ClauseText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::text_width::LOOKED_UP;
     use iced::widget::text_editor::Motion;
 
-    /// The field asks for it at every layout, and a filter can be long.
     #[test]
-    fn the_text_is_measured_only_after_a_change() {
-        let mut field = ClauseText::new("id = 1");
-        let measured = |field: &ClauseText| {
-            let before = LOOKED_UP.get();
-            let widths = field.widths();
-            (LOOKED_UP.get() - before > 0, widths)
-        };
-        let (first, (caret, all)) = measured(&field);
-        assert!(first && caret == 0.0);
-        assert_eq!(measured(&field), (false, (caret, all)));
-
-        let changes = [
-            ClauseEdit::Do(Action::Move(Motion::End)),
-            ClauseEdit::Do(Action::Edit(Edit::Insert('2'))),
-            ClauseEdit::Undo,
-            ClauseEdit::Redo,
-        ];
-        let texts = ["id = 1", "id = 12", "id = 1", "id = 12"];
-        for (change, text) in changes.into_iter().zip(texts) {
-            // The end of the text is known, so a move to it is not measured.
-            let changes = !matches!(change, ClauseEdit::Do(Action::Move(_)));
-            field.edit(Dialect::MySql, change);
-            let wide = text_width(text, style::size::BODY, style::MONO);
-            assert_eq!(measured(&field), (changes, (wide, wide)), "{text}");
-            assert!(!measured(&field).0);
-        }
-        field.set("id = 11111");
-        assert!(measured(&field).0);
-    }
-
-    /// Every arrow key moves the caret, and nothing else.
-    #[test]
-    fn a_step_of_the_caret_measures_only_that_step() {
-        let long = "id = 1 OR ".repeat(1000);
-        let mut field = ClauseText::new(&long);
-        let measured = |field: &ClauseText| {
-            let before = LOOKED_UP.get();
-            let widths = field.widths();
-            (LOOKED_UP.get() - before, widths)
-        };
+    fn the_widths_are_those_of_the_text_and_of_what_is_before_the_caret() {
+        let text = "id = 'é' OR ".repeat(100);
+        let mut field = ClauseText::new(&text);
         let wide = |s: &str| text_width(s, style::size::BODY, style::MONO);
-        let (all, (start, total)) = measured(&field);
-        assert_eq!((all, start), (long.len(), 0.0));
         let near = |a: f32, b: f32| (a - b).abs() < 0.1;
-        assert!(near(total, wide(&long)));
-
-        let len = long.len();
-        for (action, caret, most) in [
-            (Action::Move(Motion::Right), 1, 1),
-            (Action::Select(Motion::Right), 2, 1),
-            (Action::Move(Motion::Left), 1, 1),
-            (Action::Move(Motion::WordRight), 2, 1),
-            (Action::Move(Motion::End), len, 0),
-            (Action::Move(Motion::Left), len - 1, 1),
-            (Action::SelectAll, len, 1),
-            (Action::Scroll { lines: 1 }, len, 0),
-            (Action::Move(Motion::Home), 0, 0),
+        for (action, caret) in [
+            (Action::Move(Motion::Right), 1),
+            (Action::Select(Motion::Right), 2),
+            (Action::Move(Motion::End), text.len()),
+            (Action::Move(Motion::Left), text.len() - 1),
+            (Action::SelectAll, text.len()),
+            (Action::Move(Motion::Home), 0),
         ] {
             let what = format!("{action:?}");
             field.edit(Dialect::MySql, ClauseEdit::Do(action));
             assert_eq!(field.caret(), caret, "{what}");
-            let (looked_up, widths) = measured(&field);
-            assert!(looked_up <= most, "{what}: {looked_up}");
-            assert!(near(widths.0, wide(&long[..caret])), "{what}: {widths:?}");
-            assert_eq!(widths.1, total, "{what}");
+            let (before, all) = field.widths();
+            assert!(near(before, wide(&text[..caret])), "{what}: {before}");
+            assert!(near(all, wide(&text)), "{what}: {all}");
         }
-    }
-
-    /// Rounding does not add up over many steps.
-    #[test]
-    fn the_caret_is_in_its_place_after_many_steps() {
-        let long = "id = 1 OR ".repeat(10_000);
-        let mut field = ClauseText::new(&long);
-        field.widths();
-        field.edit(Dialect::MySql, ClauseEdit::Do(Action::Move(Motion::End)));
-        for _ in 0..1000 {
-            let left = ClauseEdit::Do(Action::Move(Motion::Left));
-            field.edit(Dialect::MySql, left);
-            field.widths();
-        }
-        let before = &long[..long.len() - 1000];
-        let before = text_width(before, style::size::BODY, style::MONO);
-        assert!((field.widths().0 - before).abs() < 0.5);
+        field.set("id = 11");
+        assert_eq!(field.widths(), (wide("id = 11"), wide("id = 11")));
     }
 }
