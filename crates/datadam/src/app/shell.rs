@@ -339,6 +339,13 @@ impl App {
         self.log_cut(log_line("", msg.as_ref(), ""));
     }
 
+    /// Logs a line about a tab, with its name before it. Nothing when it is closed.
+    pub(super) fn log_in(&mut self, tab: TabId, what: &str) {
+        if let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) {
+            self.log(format!("[{label}] {what}"));
+        }
+    }
+
     /// Logs what [`log_line`] made.
     pub(super) fn log_cut(&mut self, line: String) {
         self.log_at = Some(self.motion.now);

@@ -72,16 +72,19 @@ const SESSION_CLOSED: &str = "The session that these rows came from was closed, 
                               loaded. Run the query again.";
 
 impl App {
+    pub(super) fn sql_mut(&mut self, tab: TabId) -> Option<&mut SqlTab> {
+        match &mut self.tab_mut(tab)?.kind {
+            TabKind::Sql(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub(super) fn editor_action(
         &mut self,
         tab: TabId,
         action: text_editor::Action,
     ) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Sql(s),
-            ..
-        }) = self.tab_mut(tab)
-        {
+        if let Some(s) = self.sql_mut(tab) {
             if s.is_filling() {
                 // The next piece goes in where the cursor is, so that stays there.
                 if matches!(action, text_editor::Action::Scroll { .. }) {
@@ -99,7 +102,7 @@ impl App {
 
     /// After an edit in the SQL editor: `fill` is what is not in there yet.
     pub(super) fn edited(&mut self, tab: TabId, fill: Option<Fill>) {
-        if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+        if let Some(s) = self.sql_mut(tab) {
             s.fill = fill.map(Box::new);
             if let Some(old) = s.history.old.take() {
                 self.worker.free(old);
@@ -134,7 +137,7 @@ impl App {
     pub(super) fn go_on_filling(&mut self, target: FillTarget, id: &Id) -> Task<Message> {
         match target {
             FillTarget::Sql(tab) => {
-                if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind)
+                if let Some(s) = self.sql_mut(tab)
                     && let Some(fill) = &mut s.fill
                 {
                     if fill.id() != id {
@@ -146,7 +149,7 @@ impl App {
                 }
             }
             FillTarget::Ddl(tab) => {
-                if let Some(TabKind::Structure(s)) = self.tab_mut(tab).map(|t| &mut t.kind)
+                if let Some(s) = self.structure_mut(tab)
                     && let Some(fill) = &mut s.ddl_fill
                 {
                     if fill.id() != id {
@@ -167,11 +170,7 @@ impl App {
     }
 
     pub(super) fn undo_edit(&mut self, tab: TabId, redo: bool) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Sql(s),
-            ..
-        }) = self.tab_mut(tab)
-        {
+        if let Some(s) = self.sql_mut(tab) {
             if s.is_filling() {
                 return Task::none();
             }
@@ -187,11 +186,7 @@ impl App {
     }
 
     pub(super) fn set_database(&mut self, tab: TabId, choice: DbChoice) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Sql(s),
-            ..
-        }) = self.tab_mut(tab)
-        {
+        if let Some(s) = self.sql_mut(tab) {
             s.database = choice.0;
         }
         self.completion = None;
@@ -212,11 +207,7 @@ impl App {
     }
 
     pub(super) fn resize_split(&mut self, tab: TabId, e: pane_grid::ResizeEvent) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Sql(s),
-            ..
-        }) = self.tab_mut(tab)
-        {
+        if let Some(s) = self.sql_mut(tab) {
             s.split.resize(e.split, e.ratio);
         }
         Task::none()
@@ -238,7 +229,7 @@ impl App {
         }
         self.analyses += 1;
         let (number, since) = (self.analyses, self.motion.now);
-        let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+        let Some(s) = self.sql_mut(tab) else {
             return Task::none();
         };
         let pick = pick(&s.editor, script);
@@ -271,7 +262,7 @@ impl App {
 
     /// The answer to what [`Self::run_sql`] asked.
     pub(super) fn analysed(&mut self, tab: TabId, number: u64, found: Result<Analysis, String>) {
-        let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+        let Some(s) = self.sql_mut(tab) else {
             return;
         };
         let Some(asked) = s.analysing.as_mut().filter(|a| a.number == number) else {
@@ -295,9 +286,7 @@ impl App {
     /// all of them. For when the user knows: it is only in the log.
     pub(super) fn forget_runs(&mut self, conn: Option<ConnId>, why: &str) {
         for tab in self.take_runs(conn) {
-            let label = self.tab(tab).map(|t| self.tab_label(t));
-            let label = label.unwrap_or_default();
-            self.log(format!("[{label}] Nothing was run: {why}"));
+            self.log_in(tab, &format!("Nothing was run: {why}"));
         }
     }
 
@@ -312,8 +301,7 @@ impl App {
                 query.running = false;
                 query.error = Some(Failure::plain(sql.clone(), why.into()));
             }
-            let label = self.tab(tab).map(|t| self.tab_label(t));
-            self.log(format!("[{}] {why}", label.unwrap_or_default()));
+            self.log_in(tab, why);
         }
         !tabs.is_empty()
     }
@@ -358,7 +346,7 @@ impl App {
         if password || discards || (decisions.asks_in(mode) && self.modal_open()) {
             return;
         }
-        let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+        let Some(s) = self.sql_mut(tab) else {
             return;
         };
         let Some(Analysing {
@@ -444,7 +432,7 @@ impl App {
             None => self.elsewhere_on_new_session(tab),
         };
         let settings = self.settings_number(conn);
-        let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+        let Some(s) = self.sql_mut(tab) else {
             return;
         };
         if s.query.running || s.ending.is_some() {

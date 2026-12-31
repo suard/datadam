@@ -103,6 +103,7 @@ use updates::{UpdateMessage, Updates};
 pub use clause::{Clause, ClauseEdit, ClauseText};
 pub use completion::{CompletionMessage, OpenCompletion, TypedIn};
 pub use connections::password_prompt_id;
+use data::is_edit;
 pub use data::{loaded_before, outdated_reason};
 pub(crate) use edit_history::EditHistory;
 pub use grid::{grid_body_id, grid_header_id};

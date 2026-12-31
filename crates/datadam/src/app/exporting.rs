@@ -120,10 +120,7 @@ impl App {
                 }
                 let ask = ask_file(&file_name, export.format);
                 Task::perform(ask, move |path| {
-                    let export = path.map(|path| LoadedExport {
-                        path,
-                        ..export.clone()
-                    });
+                    let export = path.map(|path| LoadedExport { path, ..export });
                     Message::ExportLoadedTo(export.map(Box::new))
                 })
             }
@@ -151,7 +148,7 @@ impl App {
             stop: stop.clone(),
         });
         Task::perform(answer, move |response| Message::ExportAnswered {
-            stop: stop.clone(),
+            stop,
             run: None,
             response,
         })
@@ -375,7 +372,7 @@ impl App {
             job: path.map(|path| {
                 Box::new(ExportJob {
                     path: Some(path),
-                    ..job.clone()
+                    ..job
                 })
             }),
         })
@@ -431,7 +428,7 @@ impl App {
         let run = Some(self.sent_run(conn, tab));
         let answer = self.worker.run(request);
         Task::perform(answer, move |response| Message::ExportAnswered {
-            stop: stop.clone(),
+            stop,
             run,
             response,
         })

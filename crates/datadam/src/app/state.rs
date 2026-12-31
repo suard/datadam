@@ -17,6 +17,23 @@ pub enum Load<T> {
     Failed(String),
 }
 
+impl<T> Load<T> {
+    pub(super) fn fail_loading(&mut self, why: &str) {
+        if matches!(self, Load::Loading) {
+            *self = Load::Failed(why.into());
+        }
+    }
+}
+
+impl<T> From<Result<T, String>> for Load<T> {
+    fn from(result: Result<T, String>) -> Self {
+        match result {
+            Ok(v) => Load::Ready(v),
+            Err(e) => Load::Failed(e),
+        }
+    }
+}
+
 #[derive(Default)]
 pub enum ConnStatus {
     #[default]
@@ -239,12 +256,8 @@ pub(super) fn next_sort(current: Option<Sort>, column: usize) -> Option<Sort> {
 
 impl QueryState {
     pub(super) fn start(&mut self) {
-        self.running = true;
-        self.number += 1;
-        self.started = Some(Instant::now());
+        self.start_beside(Doing::Run);
         self.error = None;
-        self.first = None;
-        self.doing = Doing::Run;
         self.clear_sort();
     }
 
@@ -305,17 +318,16 @@ impl QueryState {
         let Some(set) = set.and_then(|first| first.take()) else {
             return false;
         };
-        if matches!(self.doing, Doing::Rest) {
-            // More of the same rows.
-            let selection = self.selection;
-            self.set_results(vec![set].into());
-            self.selection = selection;
-        } else {
+        // More of the same rows.
+        let more = matches!(self.doing, Doing::Rest);
+        let selection = self.selection.filter(|_| more);
+        if !more {
             self.selected = 0;
             self.scroll = GridScroll::default();
             self.finished = Some(now);
-            self.set_results(vec![set].into());
         }
+        self.set_results(vec![set].into());
+        self.selection = selection;
         self.doing = Doing::Rest;
         true
     }
@@ -403,8 +415,7 @@ impl QueryState {
     }
 
     pub fn selected_result(&self) -> Option<&Arc<ResultSet>> {
-        self.results
-            .get(self.selected.min(self.results.len().saturating_sub(1)))
+        self.results.get(self.selected_index())
     }
 }
 

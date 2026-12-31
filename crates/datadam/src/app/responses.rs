@@ -301,20 +301,14 @@ impl App {
             } => {
                 let session = self.session_news(run, lost_session, in_transaction);
                 self.follow_transaction(tab, &sql, result.is_ok(), session);
-                if let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) {
-                    self.log(match &result {
-                        Ok(results) => {
-                            let n = results.sets.len();
-                            format!(
-                                "[{label}] An earlier run ended after all: \
-                                 {n} statement(s) executed"
-                            )
-                        }
-                        Err(failure) => {
-                            format!("[{label}] An earlier run failed: {}", failure.summary())
-                        }
-                    });
-                }
+                let how = match &result {
+                    Ok(results) => {
+                        let n = results.sets.len();
+                        format!("An earlier run ended after all: {n} statement(s) executed")
+                    }
+                    Err(failure) => format!("An earlier run failed: {}", failure.summary()),
+                };
+                self.log_in(tab, &how);
                 self.worker.free(result);
             }
             Response::Exported {
@@ -513,10 +507,7 @@ impl App {
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.databases_loaded = Some(now);
-                state.set_databases(match result {
-                    Ok(v) => Load::Ready(v),
-                    Err(e) => Load::Failed(e),
-                });
+                state.set_databases(result.into());
                 self.refresh_completion(id);
             }
             Response::Tables(id, db, result) => {
@@ -532,28 +523,15 @@ impl App {
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.tables_loaded.insert(db.clone(), now);
-                state.tables.insert(
-                    db,
-                    match result {
-                        Ok(v) => Load::Ready(v),
-                        Err(e) => Load::Failed(e),
-                    },
-                );
+                state.tables.insert(db, result.into());
             }
             Response::TableProps(tab, result) => {
-                if let Some(t) = self.tab_mut(tab)
-                    && let TabKind::Structure(s) = &mut t.kind
-                {
-                    s.props = match result {
-                        Ok(p) => Load::Ready(*p),
-                        Err(e) => Load::Failed(e),
-                    };
+                if let Some(s) = self.structure_mut(tab) {
+                    s.props = result.map(|p| *p).into();
                 }
             }
             Response::RowCount(tab, result) => {
-                if let Some(t) = self.tab_mut(tab)
-                    && let TabKind::Structure(s) = &mut t.kind
-                {
+                if let Some(s) = self.structure_mut(tab) {
                     s.count = match result {
                         Ok(rows) => CountState::Done {
                             rows,
@@ -570,34 +548,29 @@ impl App {
                 let label = self.tab(tab).map(|t| self.tab_label(t));
                 let mut failed = None;
                 let mut old = None;
-                if let Some(t) = self.tab_mut(tab)
-                    && let TabKind::Data(d) = &mut t.kind
-                {
-                    d.structure = match result {
-                        Ok(v) => Load::Ready(v),
-                        Err(e) => Load::Failed(e),
-                    };
-                    return;
-                }
-                if let Some(t) = self.tab_mut(tab)
-                    && let TabKind::Structure(s) = &mut t.kind
-                {
-                    t.unseen = !active;
-                    s.loaded = Some(now);
-                    s.structure = match result {
-                        Ok(v) => {
-                            let (ddl, fill) = filled(&v.ddl);
-                            old = Some(std::mem::replace(&mut s.ddl, ddl));
-                            s.ddl_fill = fill;
-                            s.ddl_colours = Colours::of_new(&v.ddl);
-                            s.columns = ColumnList::new(&v.columns);
-                            Load::Ready(v)
+                if let Some(t) = self.tab_mut(tab) {
+                    match &mut t.kind {
+                        TabKind::Data(d) => {
+                            d.structure = result.into();
+                            return;
                         }
-                        Err(e) => {
-                            failed = Some(e.clone());
-                            Load::Failed(e)
+                        TabKind::Structure(s) => {
+                            t.unseen = !active;
+                            s.loaded = Some(now);
+                            match &result {
+                                Ok(v) => {
+                                    let (ddl, fill) = filled(&v.ddl);
+                                    old = Some(std::mem::replace(&mut s.ddl, ddl));
+                                    s.ddl_fill = fill;
+                                    s.ddl_colours = Colours::of_new(&v.ddl);
+                                    s.columns = ColumnList::new(&v.columns);
+                                }
+                                Err(e) => failed = Some(e.clone()),
+                            }
+                            s.structure = result.into();
                         }
-                    };
+                        _ => {}
+                    }
                 }
                 if let Some(old) = old {
                     self.worker.free(old);

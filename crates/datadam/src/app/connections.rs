@@ -178,16 +178,14 @@ impl App {
     /// Queues a request for the worker; it runs when `update` returns.
     pub(super) fn send(&mut self, req: Request) {
         // What is only known now goes with the answer.
-        let task = match &req {
+        let answered: Box<dyn FnOnce(Response) -> Message + Send> = match &req {
             Request::LoadStructure { conn, .. } => {
                 let conn = *conn;
                 let asked_with = self.settings_number(conn);
-                Task::perform(self.worker.run(req), move |response| {
-                    Message::StructureAnswered {
-                        conn,
-                        asked_with,
-                        response,
-                    }
+                Box::new(move |response| Message::StructureAnswered {
+                    conn,
+                    asked_with,
+                    response,
                 })
             }
             // A load or a run that is not the last one of its tab does not wait for
@@ -195,40 +193,28 @@ impl App {
             Request::SelectTable { tab, .. } => {
                 let tab = *tab;
                 let number = self.query_number(tab);
-                Task::perform(self.worker.run(req), move |response| {
-                    Message::RowsAnswered {
-                        tab,
-                        number,
-                        response,
-                    }
+                Box::new(move |response| Message::RowsAnswered {
+                    tab,
+                    number,
+                    response,
                 })
             }
             Request::ApplyEdit { conn, edit, .. } => {
                 let label = self.edit_label(*conn, edit);
-                Task::perform(self.worker.run(req), move |response| {
-                    Message::EditAnswered {
-                        label: label.clone(),
-                        response,
-                    }
-                })
+                Box::new(move |response| Message::EditAnswered { label, response })
             }
             Request::Execute { conn, tab, .. } | Request::ExportAll { conn, tab, .. } => {
                 let run = self.sent_run(*conn, *tab);
-                Task::perform(self.worker.run(req), move |response| Message::RunAnswered {
-                    run,
-                    response,
-                })
+                Box::new(move |response| Message::RunAnswered { run, response })
             }
             Request::EndTransaction { tab, .. } if let Some(t) = self.tab(*tab) => {
                 let run = self.sent_run(t.conn, *tab);
-                Task::perform(self.worker.run(req), move |response| Message::RunAnswered {
-                    run,
-                    response,
-                })
+                Box::new(move |response| Message::RunAnswered { run, response })
             }
-            _ => Task::perform(self.worker.run(req), Message::Worker),
+            _ => Box::new(Message::Worker),
         };
-        self.tasks.push(task);
+        let answer = self.worker.run(req);
+        self.tasks.push(Task::perform(answer, answered));
     }
 
     /// Disconnects. What still has to be read before it runs does not run any
@@ -345,7 +331,7 @@ impl App {
         });
         self.tasks.push(Task::perform(answer, move |response| {
             Message::ConnectAnswered {
-                sent: sent.clone(),
+                sent,
                 attempt,
                 no_password,
                 response,
@@ -414,7 +400,7 @@ impl App {
         self.tasks.push(Task::perform(answer, move |response| {
             Message::PasswordAnswered {
                 number,
-                name: name.clone(),
+                name,
                 response,
             }
         }));
@@ -451,11 +437,7 @@ impl App {
 
     fn fail_row_edits(&mut self, conn: ConnId, pending: &[Request], err: &str) {
         let now = self.motion.now;
-        let waited = |change: u64| {
-            let is_it =
-                |r: &Request| matches!(r, Request::ApplyEdit { number, .. } if *number == change);
-            pending.iter().any(is_it)
-        };
+        let waited = |change: u64| pending.iter().any(|r| is_edit(r, change));
         if self.deleting && waited(self.delete_number) {
             self.confirm_delete = None;
             self.deleting = false;
@@ -478,10 +460,8 @@ impl App {
         self.forget_loads(Some(conn), err);
         let sql = Script::empty(self.dialect(conn));
         for tab in self.tabs.iter_mut().filter(|t| t.conn == conn) {
-            if let TabKind::Data(d) = &mut tab.kind
-                && matches!(d.structure, Load::Loading)
-            {
-                d.structure = Load::Failed(err.to_string());
+            if let TabKind::Data(d) = &mut tab.kind {
+                d.structure.fail_loading(err);
             }
             match &mut tab.kind {
                 TabKind::Sql(SqlTab { query, .. }) | TabKind::Data(DataTab { query, .. })
@@ -496,12 +476,8 @@ impl App {
                     query.error = Some(Failure::plain(sql.clone(), err.into()));
                 }
                 TabKind::Structure(s) => {
-                    if matches!(s.structure, Load::Loading) {
-                        s.structure = Load::Failed(err.to_string());
-                    }
-                    if matches!(s.props, Load::Loading) {
-                        s.props = Load::Failed(err.to_string());
-                    }
+                    s.structure.fail_loading(err);
+                    s.props.fail_loading(err);
                     if s.count == CountState::Counting {
                         s.count = CountState::Failed(err.to_string());
                     }

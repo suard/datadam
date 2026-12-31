@@ -55,7 +55,7 @@ impl App {
     }
 
     pub(super) fn toggle_commit_mode(&mut self, tab: TabId) -> Task<Message> {
-        if let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind)
+        if let Some(s) = self.sql_mut(tab)
             && !s.tx.open
             && !s.query.running
             && !s.is_analysing()
@@ -69,7 +69,7 @@ impl App {
     }
 
     pub(super) fn end_transaction(&mut self, tab: TabId, commit: bool) -> Task<Message> {
-        let Some(TabKind::Sql(s)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+        let Some(s) = self.sql_mut(tab) else {
             return Task::none();
         };
         // What was asked to run before this belongs in the transaction.
@@ -94,10 +94,7 @@ impl App {
         let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
             return;
         };
-        let Some(t) = self.tab_mut(tab) else {
-            return;
-        };
-        let TabKind::Sql(s) = &mut t.kind else {
+        let Some(s) = self.sql_mut(tab) else {
             return;
         };
         s.ending = None;
@@ -143,14 +140,12 @@ impl App {
         commit: bool,
         result: Result<(), String>,
     ) {
-        let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
-            return;
-        };
         let what = if commit { "commit" } else { "rollback" };
-        self.log(match result {
-            Ok(()) => format!("[{label}] An earlier {what} was done after all"),
-            Err(e) => format!("[{label}] An earlier {what} failed: {e}"),
-        });
+        let how = match result {
+            Ok(()) => format!("An earlier {what} was done after all"),
+            Err(e) => format!("An earlier {what} failed: {e}"),
+        };
+        self.log_in(tab, &how);
     }
 
     /// Follows a finished run of a SQL tab in its transaction state. `session`
@@ -167,10 +162,7 @@ impl App {
             return;
         };
         let label = self.tab_label(t);
-        let Some(t) = self.tab_mut(tab) else {
-            return;
-        };
-        let TabKind::Sql(s) = &mut t.kind else {
+        let Some(s) = self.sql_mut(tab) else {
             return;
         };
         s.tables_changed |= script.changes_tables();

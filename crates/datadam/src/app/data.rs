@@ -16,6 +16,11 @@ pub fn outdated_reason(name: &str) -> String {
     format!("{}; refresh first", loaded_before(name))
 }
 
+/// Whether a request is the change of a row with this number.
+pub(super) fn is_edit(request: &Request, change: u64) -> bool {
+    matches!(request, Request::ApplyEdit { number, .. } if *number == change)
+}
+
 impl App {
     pub(super) fn edit_clause(
         &mut self,
@@ -26,11 +31,7 @@ impl App {
         let Some(dialect) = self.tab(tab).map(|t| self.dialect(t.conn)) else {
             return Task::none();
         };
-        let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
-        else {
+        let Some(d) = self.data_mut(tab) else {
             return Task::none();
         };
         let typed = match &edit {
@@ -55,7 +56,7 @@ impl App {
             Edited::Long { before, text } => {
                 self.pastes += 1;
                 let number = self.pastes;
-                if let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+                if let Some(d) = self.data_mut(tab) {
                     d.change(clause, |text| text.read(number));
                 }
                 self.send(Request::OneLine {
@@ -79,7 +80,7 @@ impl App {
         number: u64,
         line: Result<Option<String>, String>,
     ) {
-        let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind) else {
+        let Some(d) = self.data_mut(tab) else {
             return;
         };
         let refused = matches!(line, Ok(None));
@@ -119,7 +120,7 @@ impl App {
     }
 
     pub(super) fn free_old_clauses(&mut self, tab: TabId) {
-        if let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+        if let Some(d) = self.data_mut(tab) {
             let old = [d.filter.take_old(), d.order_by.take_old()];
             for old in old.into_iter().flatten() {
                 self.worker.free(old);
@@ -128,11 +129,7 @@ impl App {
     }
 
     pub(super) fn set_limit(&mut self, tab: TabId, v: String) -> Task<Message> {
-        if let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
-        {
+        if let Some(d) = self.data_mut(tab) {
             d.limit = digits(v);
         }
         Task::none()
@@ -238,10 +235,8 @@ impl App {
 
     /// Forgets a change of a row that still waits for a connection.
     fn drop_waiting_edit(&mut self, change: u64) {
-        let is_it =
-            |r: &Request| matches!(r, Request::ApplyEdit { number, .. } if *number == change);
         for state in self.conns.values_mut() {
-            state.pending.retain(|r| !is_it(r));
+            state.pending.retain(|r| !is_edit(r, change));
         }
     }
 
@@ -342,7 +337,7 @@ impl App {
     /// load is running, it waits for that one, and while the worker reads a long
     /// paste for a field, for that.
     pub(super) fn reload_data(&mut self, tab: TabId) {
-        if let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind)
+        if let Some(d) = self.data_mut(tab)
             && (d.filter.is_reading() || d.order_by.is_reading())
         {
             d.filter.load_when_read();
@@ -357,11 +352,7 @@ impl App {
         if self.completion.as_ref().is_some_and(|c| c.at.tab == tab) {
             self.completion = None;
         }
-        let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
-        else {
+        let Some(d) = self.data_mut(tab) else {
             return;
         };
         let said_before = d.from_before().is_some();
@@ -393,7 +384,7 @@ impl App {
         }
         if open && !self.is_leaving() {
             self.refresh_rows(tab);
-        } else if let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+        } else if let Some(d) = self.data_mut(tab) {
             d.loads.changed_since = true;
         }
     }
@@ -412,9 +403,7 @@ impl App {
             })
             .collect();
         for &tab in &tabs {
-            let label = self.tab(tab).map(|t| self.tab_label(t));
-            let label = label.unwrap_or_default();
-            self.log(format!("[{label}] Nothing was loaded: {why}"));
+            self.log_in(tab, &format!("Nothing was loaded: {why}"));
         }
         !tabs.is_empty()
     }
@@ -442,10 +431,7 @@ impl App {
             self.forget_loads(None, ABOUT_TO_CLOSE);
             return;
         }
-        if let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
+        if let Some(d) = self.data_mut(tab)
             && let Some(asked) = d.loads.again.take()
         {
             // While it waited the tab said so.
@@ -462,11 +448,7 @@ impl App {
         };
         let mode = self.mode(conn);
         let settings = self.settings_number(conn);
-        let Some(Tab {
-            kind: TabKind::Data(d),
-            ..
-        }) = self.tab_mut(tab)
-        else {
+        let Some(d) = self.data_mut(tab) else {
             return;
         };
         if d.query.running {
@@ -523,7 +505,13 @@ impl App {
         self.on_response(response)
     }
 
-    /// Text for the context menu of a result cell: (value, row as TSV).
+    pub(super) fn data_mut(&mut self, tab: TabId) -> Option<&mut DataTab> {
+        match &mut self.tab_mut(tab)?.kind {
+            TabKind::Data(d) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn data_tab(&self, tab: TabId) -> Option<&DataTab> {
         match &self.tab(tab)?.kind {
             TabKind::Data(d) => Some(d),

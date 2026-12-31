@@ -3,6 +3,13 @@
 use super::*;
 
 impl App {
+    pub(super) fn structure_mut(&mut self, tab: TabId) -> Option<&mut StructureTab> {
+        match &mut self.tab_mut(tab)?.kind {
+            TabKind::Structure(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub(super) fn count_rows(&mut self, tab: TabId) -> Task<Message> {
         let Some(t) = self.tab_mut(tab) else {
             return Task::none();
@@ -42,10 +49,7 @@ impl App {
     pub(super) fn ddl_action(&mut self, tab: TabId, action: text_editor::Action) -> Task<Message> {
         // Read-only: allow selecting and copying, but no edits.
         if !action.is_edit()
-            && let Some(Tab {
-                kind: TabKind::Structure(s),
-                ..
-            }) = self.tab_mut(tab)
+            && let Some(s) = self.structure_mut(tab)
             && (s.ddl_fill.is_none() || matches!(action, text_editor::Action::Scroll { .. }))
         {
             s.ddl.perform(action);
@@ -54,7 +58,7 @@ impl App {
     }
 
     pub(super) fn structure_scrolled(&mut self, tab: TabId, y: f32) -> Task<Message> {
-        if let Some(TabKind::Structure(s)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+        if let Some(s) = self.structure_mut(tab) {
             s.scrolled = y;
         }
         Task::none()
@@ -62,11 +66,7 @@ impl App {
 
     pub(super) fn set_structure_view(&mut self, tab: TabId, view: StructureView) -> Task<Message> {
         let now = self.motion.now;
-        if let Some(Tab {
-            kind: TabKind::Structure(s),
-            ..
-        }) = self.tab_mut(tab)
-        {
+        if let Some(s) = self.structure_mut(tab) {
             s.view = view;
             s.loaded = Some(now);
         }
