@@ -194,6 +194,8 @@ pub struct FakeConnector {
     database: Mutex<Option<Arc<FakeDatabase>>>,
     /// The config of each connect, password included.
     pub connects: Mutex<Vec<ConnectionConfig>>,
+    /// While set, connecting panics.
+    pub panics: AtomicBool,
 }
 
 impl FakeConnector {
@@ -201,6 +203,7 @@ impl FakeConnector {
         Self {
             database: Mutex::default(),
             connects: Mutex::default(),
+            panics: AtomicBool::default(),
         }
     }
 
@@ -208,6 +211,7 @@ impl FakeConnector {
         Self {
             database: Mutex::new(Some(database)),
             connects: Mutex::default(),
+            panics: AtomicBool::default(),
         }
     }
 
@@ -221,6 +225,7 @@ impl FakeConnector {
 impl Connector for FakeConnector {
     async fn connect(&self, cfg: &ConnectionConfig) -> Result<Arc<dyn Database>, DbError> {
         self.connects.lock().unwrap().push(cfg.clone());
+        assert!(!self.panics.load(Ordering::SeqCst), "on purpose");
         match self.database.lock().unwrap().clone() {
             Some(db) => Ok(db),
             None => Err(DbError::Unreachable("No server in tests".into())),
@@ -281,6 +286,8 @@ pub struct FakeDatabase {
     pub edits: AtomicUsize,
     /// How often the connection itself was closed.
     pub closed: AtomicUsize,
+    /// While set, every question panics, and all that is run on a session.
+    pub panics: Arc<AtomicBool>,
     /// While set, `in_transaction` panics, as a bug in a driver would.
     pub probe_panics: Arc<AtomicBool>,
     /// While set, closing a session panics.
@@ -336,6 +343,7 @@ impl FakeDatabase {
             close_hangs: Arc::default(),
             edits: AtomicUsize::default(),
             closed: AtomicUsize::default(),
+            panics: Arc::default(),
             probe_panics: Arc::default(),
             close_panics: Arc::default(),
             relations: Arc::default(),
@@ -346,7 +354,12 @@ impl FakeDatabase {
         }
     }
 
+    fn panic_if(&self) {
+        assert!(!self.panics.load(Ordering::SeqCst), "on purpose");
+    }
+
     fn log_lookup(&self, wanted: &str, time_limit: Option<Duration>) {
+        self.panic_if();
         let mut lookups = self.lookups.lock().unwrap();
         lookups.push((wanted.into(), time_limit));
     }
@@ -359,10 +372,12 @@ impl Database for FakeDatabase {
     }
 
     async fn list_databases(&self) -> Result<Vec<String>, DbError> {
+        self.panic_if();
         Ok(Vec::new())
     }
 
     async fn list_tables(&self, _database: &str) -> Result<Vec<TableInfo>, DbError> {
+        self.panic_if();
         let schema = self.schema.lock().unwrap();
         let tables = schema.tables.iter().map(|t| TableInfo {
             name: t.name.clone(),
@@ -375,6 +390,7 @@ impl Database for FakeDatabase {
     }
 
     async fn columns(&self, _database: &str) -> Result<Vec<TableColumn>, DbError> {
+        self.panic_if();
         let schema = self.schema.lock().unwrap();
         Ok(schema
             .tables
@@ -388,6 +404,7 @@ impl Database for FakeDatabase {
         _database: &str,
         _table: &str,
     ) -> Result<TableStructure, DbError> {
+        self.panic_if();
         Ok(self.structure.lock().unwrap().clone())
     }
 
@@ -397,6 +414,7 @@ impl Database for FakeDatabase {
         _database: Option<&str>,
         _max_rows: usize,
     ) -> Result<Vec<ResultSet>, DbError> {
+        self.panic_if();
         self.executed.lock().unwrap().push(sql.into());
         Ok(vec![self.result.clone()])
     }
@@ -425,6 +443,7 @@ impl Database for FakeDatabase {
         _table: &str,
         _key: &RowKey,
     ) -> Result<Vec<Cell>, DbError> {
+        self.panic_if();
         Err(DbError::NotFound("No rows in tests".into()))
     }
 
@@ -443,14 +462,17 @@ impl Database for FakeDatabase {
     }
 
     async fn table_properties(&self, _database: &str, _table: &str) -> Result<TableProps, DbError> {
+        self.panic_if();
         Ok(TableProps::default())
     }
 
     async fn count_rows(&self, _database: &str, _table: &str) -> Result<u64, DbError> {
+        self.panic_if();
         Ok(self.result.rows.len() as u64)
     }
 
     async fn foreign_keys(&self, _database: &str) -> Result<Vec<ForeignKey>, DbError> {
+        self.panic_if();
         Ok(self.schema.lock().unwrap().foreign_keys.clone())
     }
 
@@ -514,6 +536,7 @@ impl Database for FakeDatabase {
             current_database: self.current_database.clone(),
             database_questions: self.database_questions.clone(),
             close_hangs: self.close_hangs.clone(),
+            panics: self.panics.clone(),
             probe_panics: self.probe_panics.clone(),
             close_panics: self.close_panics.clone(),
         }))
@@ -531,6 +554,7 @@ struct FakeSession {
     current_database: Arc<Mutex<Result<Option<String>, DbError>>>,
     database_questions: Arc<Mutex<usize>>,
     close_hangs: Arc<AtomicBool>,
+    panics: Arc<AtomicBool>,
     probe_panics: Arc<AtomicBool>,
     close_panics: Arc<AtomicBool>,
 }
@@ -543,6 +567,8 @@ async fn hang_if(hangs: &AtomicBool) {
 
 impl FakeSession {
     fn log(&self, sql: &str) -> Result<(), DbError> {
+        let panics = self.panics.load(Ordering::SeqCst) && sql != "CLOSE";
+        assert!(!panics, "on purpose");
         if let Some(e) = self.error.lock().unwrap().take() {
             return Err(e);
         }

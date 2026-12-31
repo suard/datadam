@@ -580,11 +580,13 @@ impl Worker {
     }
 }
 
-/// Runs a blocking keychain call off the async runtime's threads.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f)
-        .await
-        .expect("keychain task panicked")
+/// Runs a blocking keychain call off the async runtime's threads. The app waits for
+/// an answer, also when the call panics.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, SecretError> + Send + 'static,
+) -> Result<T, SecretError> {
+    let done = tokio::task::spawn_blocking(f).await;
+    done.unwrap_or_else(|_| Err(SecretError::Other(PANICKED.into())))
 }
 
 /// Runs a blocking update call that changes the app on disk or starts it:
@@ -833,6 +835,12 @@ async fn close_connection(conn: &dyn Database) {
     caught(tokio::time::timeout(CLOSE_TIMEOUT, conn.close())).await;
 }
 
+/// Asks a driver something. When it panics, that is the error.
+async fn asked<T>(question: impl Future<Output = Result<T, DbError>>) -> Result<T, DbError> {
+    let answer = AssertUnwindSafe(question).catch_unwind().await;
+    answer.unwrap_or_else(|_| Err(DbError::Other(PANICKED.into())))
+}
+
 /// Waits for something of which only the end counts, also when that is a panic.
 async fn caught(what: impl Future) {
     let _ = AssertUnwindSafe(what).catch_unwind().await;
@@ -848,7 +856,7 @@ async fn row_lookup(db: Result<Arc<dyn Database>, String>, lookup: &Lookup) -> A
     match &lookup.wanted {
         Wanted::Relations { database, table } => Answer::Relations(match db {
             Ok(db) => {
-                let found = db.table_relations(database, table, limit_of_time).await;
+                let found = asked(db.table_relations(database, table, limit_of_time)).await;
                 found.map_err(failed)
             }
             Err(e) => Err(e),
@@ -860,7 +868,7 @@ async fn row_lookup(db: Result<Arc<dyn Database>, String>, lookup: &Lookup) -> A
         } => Answer::Row(match db {
             Ok(db) => {
                 let limit = Some(limit_of_time);
-                let found = db.fetch_referenced(database, table, key, limit).await;
+                let found = asked(db.fetch_referenced(database, table, key, limit)).await;
                 found.map_err(failed)
             }
             Err(e) => Err(e),
@@ -872,9 +880,8 @@ async fn row_lookup(db: Result<Arc<dyn Database>, String>, lookup: &Lookup) -> A
             limit,
         } => Answer::Referring(match db {
             Ok(db) => {
-                let found = db
-                    .fetch_referring(database, table, key, *limit, limit_of_time)
-                    .await;
+                let found =
+                    asked(db.fetch_referring(database, table, key, *limit, limit_of_time)).await;
                 found.map_err(failed)
             }
             Err(e) => Err(e),
@@ -882,19 +889,28 @@ async fn row_lookup(db: Result<Arc<dyn Database>, String>, lookup: &Lookup) -> A
     }
 }
 
-/// Whether the session was lost in a run that ended with the server
-/// `unreachable`, which closes it, and whether a transaction is open on it now.
-async fn after_run(sessions: &SessionMap, tab: TabId, unreachable: bool) -> (bool, Option<bool>) {
+/// Whether the session was lost in a run that ended with the server `unreachable`,
+/// which closes it, and whether a transaction is open on it now. A session that
+/// panicked, in the run (`None`) or here, may be halfway through something: that is
+/// closed too.
+async fn after_run(
+    sessions: &SessionMap,
+    tab: TabId,
+    unreachable: Option<bool>,
+) -> (bool, Option<bool>) {
     let is_open = || sessions.lock().unwrap().open.contains_key(&tab);
-    if unreachable && is_open() {
-        close_sessions(sessions, |t, _| t == tab).await;
-        return (true, Some(false));
+    if unreachable == Some(false) {
+        let asked = AssertUnwindSafe(transaction_state(sessions, tab)).catch_unwind();
+        match asked.await {
+            Ok(None) if !is_open() => return (false, Some(false)),
+            Ok(state) => return (false, state),
+            Err(_) => {}
+        }
     }
-    let in_transaction = match transaction_state(sessions, tab).await {
-        None if !is_open() => Some(false),
-        state => state,
-    };
-    (false, in_transaction)
+    let lost = is_open();
+    // Forgotten before it is closed, which may panic as well.
+    caught(close_sessions(sessions, |t, _| t == tab)).await;
+    (lost, Some(false))
 }
 
 /// A session that is lost while its query runs again gives the same reason as
@@ -989,7 +1005,7 @@ async fn handle(req: Request, env: Env) -> Response {
                 Ok(cfg) => cfg,
                 Err(e) => return Response::NeedPassword(id, e),
             };
-            let db = match connector.connect(&cfg).await {
+            let db = match asked(connector.connect(&cfg)).await {
                 Ok(db) => db,
                 Err(e) => return Response::Connected(id, Err(err(e))),
             };
@@ -1011,10 +1027,10 @@ async fn handle(req: Request, env: Env) -> Response {
                     return Response::TestResult(Err(format!("{e}; type the password to test")));
                 }
             };
-            let result = match connector.connect(&cfg).await {
+            let result = match asked(connector.connect(&cfg)).await {
                 Ok(c) => {
                     let info = c.server_info().clone();
-                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, c.close()).await;
+                    close_connection(&*c).await;
                     Ok(info)
                 }
                 Err(e) => Err(err(e)),
@@ -1022,26 +1038,28 @@ async fn handle(req: Request, env: Env) -> Response {
             Response::TestResult(result)
         }
         Request::SavePassword(id, password) => {
-            blocking(move || match password {
+            let said = |e: SecretError| e.to_string();
+            match password {
                 Some(p) => {
-                    Response::PasswordSaved(id, secrets.set(id, &p).map_err(|e| e.to_string()))
+                    let saved = blocking(move || secrets.set(id, &p)).await;
+                    Response::PasswordSaved(id, saved.map_err(said))
                 }
                 None => {
-                    Response::PasswordRemoved(id, secrets.delete(id).map_err(|e| e.to_string()))
+                    let removed = blocking(move || secrets.delete(id)).await;
+                    Response::PasswordRemoved(id, removed.map_err(said))
                 }
-            })
-            .await
+            }
         }
         Request::ListDatabases(id) => {
             let result = match conns.get(id) {
-                Ok(c) => c.list_databases().await.map_err(err),
+                Ok(c) => asked(c.list_databases()).await.map_err(err),
                 Err(e) => Err(e),
             };
             Response::Databases(id, result)
         }
         Request::ListTables { conn, database } => {
             let result = match conns.get(conn) {
-                Ok(c) => c.list_tables(&database).await.map_err(err),
+                Ok(c) => asked(c.list_tables(&database)).await.map_err(err),
                 Err(e) => Err(e),
             };
             Response::Tables(conn, database, result)
@@ -1053,7 +1071,9 @@ async fn handle(req: Request, env: Env) -> Response {
             table,
         } => {
             let result = match conns.get(conn) {
-                Ok(c) => c.table_structure(&database, &table).await.map_err(err),
+                Ok(c) => asked(c.table_structure(&database, &table))
+                    .await
+                    .map_err(err),
                 Err(e) => Err(e),
             };
             Response::Structure(tab, result)
@@ -1065,8 +1085,7 @@ async fn handle(req: Request, env: Env) -> Response {
             table,
         } => {
             let result = match conns.get(conn) {
-                Ok(c) => c
-                    .table_properties(&database, &table)
+                Ok(c) => asked(c.table_properties(&database, &table))
                     .await
                     .map(Box::new)
                     .map_err(err),
@@ -1081,7 +1100,7 @@ async fn handle(req: Request, env: Env) -> Response {
             table,
         } => {
             let result = match conns.get(conn) {
-                Ok(c) => c.count_rows(&database, &table).await.map_err(err),
+                Ok(c) => asked(c.count_rows(&database, &table)).await.map_err(err),
                 Err(e) => Err(e),
             };
             Response::RowCount(tab, result)
@@ -1109,7 +1128,7 @@ async fn handle(req: Request, env: Env) -> Response {
             after,
         } => {
             first.free_on(&bin);
-            let result = async {
+            let run = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new.clone()).await?;
                 let (text, database) = (sql.text(), database.as_deref());
                 let sets = if again {
@@ -1121,9 +1140,11 @@ async fn handle(req: Request, env: Env) -> Response {
                     s.run(text, database, max_rows, &first).await?
                 };
                 Ok(Results::from(for_app(sets, &bin)))
-            }
-            .await;
-            let (ok, unreachable) = (result.is_ok(), unreachable(&result));
+            };
+            let run = AssertUnwindSafe(run).catch_unwind().await.ok();
+            let unreachable = run.as_ref().map(unreachable);
+            let result = run.unwrap_or_else(|| Err(DbError::Other(PANICKED.into())));
+            let ok = result.is_ok();
             let result = match result {
                 Ok(results) => Ok(match after {
                     Some(old) => jobs::follow(old, results).await,
@@ -1137,22 +1158,22 @@ async fn handle(req: Request, env: Env) -> Response {
             // Asked last: explaining takes a while, and the connection can
             // close meanwhile.
             let (lost_session, in_transaction) = after_run(&sessions, tab, unreachable).await;
-            let session_database = session_database(
+            let where_now = session_database(
                 &conns,
                 &sessions,
                 (conn, tab),
                 database.as_deref(),
                 &sql,
                 ok,
-            )
-            .await;
+            );
+            let where_now = AssertUnwindSafe(where_now).catch_unwind().await;
             Response::QueryDone {
                 tab,
                 sql,
                 result,
                 lost_session,
                 in_transaction,
-                session_database,
+                session_database: where_now.unwrap_or(Some(SessionDatabase::Unknown)),
             }
         }
         Request::Sort {
@@ -1217,28 +1238,11 @@ async fn handle(req: Request, env: Env) -> Response {
                 export_all(&*s, &*exports, &job).await
             };
             // The app counts the exports that are out, also for quitting: there
-            // is an answer also when the driver panics, here or about the
-            // session afterwards.
-            let result = AssertUnwindSafe(export).catch_unwind().await.ok();
-            let open = sessions.lock().unwrap().open.contains_key(&tab);
-            let after = match &result {
-                Some(result) => {
-                    let after = after_run(&sessions, tab, unreachable(result));
-                    AssertUnwindSafe(after).catch_unwind().await.ok()
-                }
-                None => None,
-            };
-            let (lost_session, in_transaction) = match after {
-                Some(after) => after,
-                None => {
-                    // Its session may be halfway through reading. It is
-                    // forgotten before it is closed, which may panic too.
-                    let close = close_sessions(&sessions, |t, _| t == tab);
-                    let _ = AssertUnwindSafe(close).catch_unwind().await;
-                    (open, Some(false))
-                }
-            };
-            let result = result.unwrap_or_else(|| Err(DbError::Other(PANICKED.into())));
+            // is an answer also when the driver panics.
+            let export = AssertUnwindSafe(export).catch_unwind().await.ok();
+            let unreachable = export.as_ref().map(unreachable);
+            let result = export.unwrap_or_else(|| Err(DbError::Other(PANICKED.into())));
+            let (lost_session, in_transaction) = after_run(&sessions, tab, unreachable).await;
             Response::Exported {
                 tab,
                 sql: job.sql,
@@ -1255,21 +1259,19 @@ async fn handle(req: Request, env: Env) -> Response {
                 .open
                 .get(&tab)
                 .map(|t| t.session.clone());
-            let result = match &s {
-                Some(s) if commit => s.commit().await,
-                Some(s) => s.rollback().await,
-                None => Err(DbError::Other(
-                    "No open transaction: the tab has no session".into(),
-                )),
+            let end = async {
+                match &s {
+                    Some(s) if commit => s.commit().await,
+                    Some(s) => s.rollback().await,
+                    None => Err(DbError::Other(
+                        "No open transaction: the tab has no session".into(),
+                    )),
+                }
             };
-            let lost_session = matches!(result, Err(DbError::Unreachable(_)));
-            if lost_session {
-                close_sessions(&sessions, |t, _| t == tab).await;
-            }
-            let in_transaction = match transaction_state(&sessions, tab).await {
-                None if !sessions.lock().unwrap().open.contains_key(&tab) => Some(false),
-                state => state,
-            };
+            let end = AssertUnwindSafe(end).catch_unwind().await.ok();
+            let unreachable = end.as_ref().map(unreachable);
+            let result = end.unwrap_or_else(|| Err(DbError::Other(PANICKED.into())));
+            let (lost_session, in_transaction) = after_run(&sessions, tab, unreachable).await;
             Response::TransactionEnded {
                 tab,
                 commit,
@@ -1280,7 +1282,7 @@ async fn handle(req: Request, env: Env) -> Response {
         }
         Request::CloseSession(tab) => {
             sessions.lock().unwrap().closed.insert(tab);
-            close_sessions(&sessions, |t, _| t == tab).await;
+            caught(close_sessions(&sessions, |t, _| t == tab)).await;
             Response::SessionClosed(tab)
         }
         Request::SelectTable {
@@ -1300,7 +1302,7 @@ async fn handle(req: Request, env: Env) -> Response {
                     let (sql, allowed) = jobs::read_table_select(dialect, sql, mode).await;
                     let result = match allowed {
                         Ok(()) => {
-                            let sets = c.execute(sql.text(), None, limit).await;
+                            let sets = asked(c.execute(sql.text(), None, limit)).await;
                             sets.map(|sets| Results::from(for_app(sets, &bin)))
                         }
                         Err(e) => Err(DbError::Other(e)),
@@ -1331,7 +1333,9 @@ async fn handle(req: Request, env: Env) -> Response {
             key,
         } => {
             let result = match conns.get(conn) {
-                Ok(c) => c.fetch_row(&database, &table, &key).await.map_err(err),
+                Ok(c) => asked(c.fetch_row(&database, &table, &key))
+                    .await
+                    .map_err(err),
                 Err(e) => Err(e),
             };
             Response::RowFetched { number, result }
@@ -1342,7 +1346,7 @@ async fn handle(req: Request, env: Env) -> Response {
             database,
         } => {
             let result = match conns.get(conn) {
-                Ok(c) => c.foreign_keys(&database).await.map_err(err),
+                Ok(c) => asked(c.foreign_keys(&database)).await.map_err(err),
                 Err(e) => Err(e),
             };
             Response::ForeignKeys {
@@ -1358,7 +1362,7 @@ async fn handle(req: Request, env: Env) -> Response {
             database,
         } => {
             let result = match conns.get(conn) {
-                Ok(c) => load_schema(&*c, &database, &bin).await.map_err(err),
+                Ok(c) => asked(load_schema(&*c, &database, &bin)).await.map_err(err),
                 Err(e) => Err(e),
             };
             Response::SchemaLoaded {
@@ -1376,8 +1380,7 @@ async fn handle(req: Request, env: Env) -> Response {
             key,
         } => {
             let result = match conns.get(conn) {
-                Ok(c) => c
-                    .fetch_referenced(&database, &table, &key, None)
+                Ok(c) => asked(c.fetch_referenced(&database, &table, &key, None))
                     .await
                     .map_err(err),
                 Err(e) => Err(e),
@@ -1426,6 +1429,7 @@ mod tests {
         FakeConnector, FakeDatabase, FakeInstaller, MemoryExports, MemorySecrets, cells_read,
         script,
     };
+    use datadam_core::usecase::row_graph::RowGraph;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::Poll;
@@ -2761,5 +2765,253 @@ mod tests {
         let (change, _) = edit_while_disconnecting(&db).await;
         db.edit_waits.store(false, Ordering::SeqCst);
         assert_eq!(edited(change.await.unwrap()), Ok(1));
+    }
+
+    const WRONG: &str = "Something went wrong in Datadam";
+
+    /// A keychain that panics.
+    struct NoKeychain;
+
+    impl SecretStore for NoKeychain {
+        fn get(&self, _: ConnId) -> Result<Option<String>, SecretError> {
+            panic!("on purpose")
+        }
+        fn set(&self, _: ConnId, _: &str) -> Result<(), SecretError> {
+            panic!("on purpose")
+        }
+        fn delete(&self, _: ConnId) -> Result<(), SecretError> {
+            panic!("on purpose")
+        }
+    }
+
+    /// What asks for something waits for the answer, for good if none comes.
+    #[tokio::test]
+    async fn a_keychain_that_panics_gives_an_answer() {
+        let worker = Worker::new(Ports {
+            secrets: Arc::new(NoKeychain),
+            ..ports()
+        });
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        let answer = worker.run(connect_with(&cfg, true, 1)).await;
+        assert!(
+            matches!(&answer, Response::NeedPassword(_, why) if why.to_string().contains(WRONG)),
+            "{answer:?}"
+        );
+        let answer = worker
+            .run(Request::TestConnection {
+                cfg,
+                from_keychain: true,
+            })
+            .await;
+        assert!(matches!(answer, Response::TestResult(Err(e)) if e.contains(WRONG)));
+        let answer = worker.run(Request::SavePassword(1, Some("x".into()))).await;
+        assert!(matches!(answer, Response::PasswordSaved(1, Err(e)) if e.contains(WRONG)));
+        let answer = worker.run(Request::SavePassword(1, None)).await;
+        assert!(matches!(answer, Response::PasswordRemoved(1, Err(e)) if e.contains(WRONG)));
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_panics_gives_an_answer() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, connector, _) = worker(&db);
+        connector.panics.store(true, Ordering::SeqCst);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        let answer = worker.run(connect_with(&cfg, false, next_attempt())).await;
+        assert!(matches!(answer, Response::Connected(_, Err(e)) if e == WRONG));
+        let answer = worker
+            .run(Request::TestConnection {
+                cfg,
+                from_keychain: false,
+            })
+            .await;
+        assert!(matches!(answer, Response::TestResult(Err(e)) if e == WRONG));
+    }
+
+    /// Its session may be halfway through something, so it is closed.
+    #[tokio::test]
+    async fn a_run_that_panics_gives_an_answer_and_loses_its_session() {
+        for (in_run, probe) in [(true, false), (false, true), (true, true)] {
+            let db = Arc::new(FakeDatabase::default());
+            let (worker, _, _) = worker(&db);
+            let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+            connect(&worker, &cfg).await;
+            worker.run(execute(cfg.id, 1, "BEGIN", false)).await;
+            db.panics.store(in_run, Ordering::SeqCst);
+            db.probe_panics.store(probe, Ordering::SeqCst);
+            let Response::QueryDone {
+                result,
+                lost_session,
+                in_transaction,
+                session_database,
+                ..
+            } = worker.run(execute(cfg.id, 1, "SELECT 1", false)).await
+            else {
+                panic!("another answer");
+            };
+            assert_eq!(result.is_err(), in_run, "{probe}");
+            if let Err(failure) = result {
+                assert_eq!(failure.said.message, WRONG);
+            }
+            assert!(lost_session, "{in_run} {probe}");
+            assert_eq!(in_transaction, Some(false));
+            assert_eq!(session_database, Some(SessionDatabase::FromSettings));
+            assert_eq!(executed(&db).last().unwrap(), "CLOSE");
+            // The next run gets a new one.
+            db.panics.store(false, Ordering::SeqCst);
+            db.probe_panics.store(false, Ordering::SeqCst);
+            let next = worker.run(execute(cfg.id, 1, "SELECT 2", false)).await;
+            assert!(matches!(next, Response::QueryDone { result: Ok(_), .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_transaction_that_panics_gives_an_answer() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        worker.run(execute(cfg.id, 1, "BEGIN", false)).await;
+        db.panics.store(true, Ordering::SeqCst);
+        let end = Request::EndTransaction {
+            tab: 1,
+            commit: true,
+        };
+        let Response::TransactionEnded {
+            result,
+            in_transaction,
+            lost_session,
+            ..
+        } = worker.run(end).await
+        else {
+            panic!("another answer");
+        };
+        assert_eq!(result, Err(WRONG.into()));
+        assert_eq!((in_transaction, lost_session), (Some(false), true));
+        db.close_panics.store(true, Ordering::SeqCst);
+        db.panics.store(false, Ordering::SeqCst);
+        worker.run(execute(cfg.id, 2, "SELECT 1", false)).await;
+        let answer = worker.run(Request::CloseSession(2)).await;
+        assert!(matches!(answer, Response::SessionClosed(2)));
+    }
+
+    /// Everything else that a window waits for.
+    #[tokio::test]
+    async fn a_question_that_panics_gives_an_answer() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        db.panics.store(true, Ordering::SeqCst);
+        let conn = cfg.id;
+        let (tab, number, round) = (1, 1, 1);
+        let names = || ("shop".to_string(), "orders".to_string());
+        let key = RowKey(vec![("id".into(), "1".into())]);
+
+        let (database, table) = names();
+        let select = Request::SelectTable {
+            conn,
+            tab,
+            database,
+            table,
+            filter: String::new(),
+            order_by: String::new(),
+            limit: 10,
+            mode: ConnectionMode::Normal,
+        };
+        let answer = worker.run(select).await;
+        assert!(
+            matches!(&answer, Response::QueryDone { result: Err(e), .. } if e.said.message == WRONG),
+            "{answer:?}"
+        );
+
+        let (database, table) = names();
+        let fetch = Request::FetchRow {
+            conn,
+            number,
+            database,
+            table,
+            key: key.clone(),
+        };
+        let answer = worker.run(fetch).await;
+        assert!(matches!(answer, Response::RowFetched { result: Err(e), .. } if e == WRONG));
+
+        let answer = worker.run(Request::ListDatabases(conn)).await;
+        assert!(matches!(answer, Response::Databases(_, Err(e)) if e == WRONG));
+        let (database, table) = names();
+        let list = Request::ListTables { conn, database };
+        let answer = worker.run(list).await;
+        assert!(matches!(answer, Response::Tables(_, _, Err(e)) if e == WRONG));
+        let database = names().0;
+        let structure = Request::LoadStructure {
+            conn,
+            tab,
+            database,
+            table,
+        };
+        let answer = worker.run(structure).await;
+        assert!(matches!(answer, Response::Structure(_, Err(e)) if e == WRONG));
+        let (database, table) = names();
+        let props = Request::TableProps {
+            conn,
+            tab,
+            database,
+            table,
+        };
+        let answer = worker.run(props).await;
+        assert!(matches!(answer, Response::TableProps(_, Err(e)) if e == WRONG));
+        let (database, table) = names();
+        let count = Request::CountRows {
+            conn,
+            tab,
+            database,
+            table,
+        };
+        let answer = worker.run(count).await;
+        assert!(matches!(answer, Response::RowCount(_, Err(e)) if e == WRONG));
+        let database = names().0;
+        let keys = Request::ForeignKeys {
+            conn,
+            round,
+            database,
+        };
+        let answer = worker.run(keys).await;
+        assert!(matches!(answer, Response::ForeignKeys { result: Err(e), .. } if e == WRONG));
+        let database = names().0;
+        let schema = Request::LoadSchema {
+            conn,
+            round,
+            database,
+        };
+        let answer = worker.run(schema).await;
+        assert!(matches!(answer, Response::SchemaLoaded { result: Err(e), .. } if e == WRONG));
+        let (database, table) = names();
+        let referenced = Request::FetchReferenced {
+            conn,
+            peek: 1,
+            database,
+            table,
+            key,
+        };
+        let answer = worker.run(referenced).await;
+        assert!(matches!(answer, Response::Referenced(_, Err(e)) if e == WRONG));
+        let (database, table) = names();
+        let mut graph = RowGraph::open(database, table, Vec::new(), Vec::new());
+        let lookup = Request::RowLookup {
+            conn,
+            tab,
+            round,
+            lookup: graph.next_lookups().remove(0),
+        };
+        let answer = worker.run(lookup).await;
+        assert!(
+            matches!(
+                &answer,
+                Response::RowLookup {
+                    answer: Answer::Relations(Err(LookupError::Failed(e))),
+                    ..
+                } if e == WRONG
+            ),
+            "{answer:?}"
+        );
     }
 }
