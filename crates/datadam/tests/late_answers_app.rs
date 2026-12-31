@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use datadam::app::{Action, App, Clause, ClauseEdit, ConnStatus, Load, Message, TabKind};
 use datadam::ui::connection_dialog::DialogMessage;
-use datadam::ui::row_editor::Status;
-use datadam::worker::TabId;
+use datadam::ui::row_editor::{RowEditorMessage, Status};
+use datadam::worker::{Response, TabId};
 use datadam_core::domain::{
     ColumnInfo, ConnId, ConnectionConfig, DriverKind, IndexInfo, TableStructure,
 };
@@ -551,6 +551,44 @@ async fn a_late_row_does_not_come_in_the_editor_of_another() {
     }
 }
 
+/// The first one was closed while it saved.
+#[tokio::test]
+async fn an_answer_to_a_save_leaves_the_editor_of_another_row_open() {
+    for value in ["new", "no_such"] {
+        let (mut l, tab) = table_with_key().await;
+        l.send(Message::Do(Action::AddRow(tab))).await;
+        for message in [
+            RowEditorMessage::Line(0, value.into()),
+            RowEditorMessage::Save,
+        ] {
+            l.send(Message::RowEditor(message)).await;
+        }
+        assert!(matches!(
+            l.app.row_editor.as_ref().unwrap().status,
+            Status::Saving
+        ));
+        let mut saved = l.keep();
+        if value == "no_such"
+            && let Some(Message::Answered {
+                response: Response::EditDone { result, .. },
+                ..
+            }) = saved.first_mut()
+        {
+            *result = Err("no such value".into());
+        }
+        l.send(Message::RowEditor(RowEditorMessage::Cancel)).await;
+        l.send(Message::Do(Action::AddRow(tab))).await;
+        l.deliver(saved).await;
+        let editor = l.app.row_editor.as_ref().expect("closed");
+        assert!(matches!(editor.status, Status::Ready), "{value}");
+        let title = match value {
+            "new" => "Saved: ",
+            _ => "Saving failed: ",
+        };
+        assert_eq!(l.told(title).len(), 1, "{:?}", l.told);
+    }
+}
+
 #[tokio::test]
 async fn a_late_delete_is_told_and_does_not_end_a_newer_one() {
     let (mut l, tab) = table_with_key().await;
@@ -578,6 +616,35 @@ async fn a_late_delete_is_told_and_does_not_end_a_newer_one() {
     assert_eq!(l.told("Saved: ").len(), 2);
 }
 
+/// Rows are changed by the key in it, so it has to be of the same server.
+#[tokio::test]
+async fn a_structure_of_the_older_server_is_not_used() {
+    for host in HOSTS {
+        let mut l = Late::new().await;
+        let tab = l.open_table().await;
+        // Connecting comes first, and then the questions of the tab.
+        while l.held.len() == 1 {
+            let next = l.held.remove(0);
+            l.send(next).await;
+        }
+        let of_structure = |m: &Message| format!("{m:?}").contains("response: Structure(");
+        let (late, others) = l.keep().into_iter().partition(of_structure);
+        l.held = others;
+        assert_eq!(Vec::len(&late), 1);
+        l.answer_all().await;
+        l.disconnect().await;
+        l.host(host).await;
+        l.connect().await;
+        l.answer_all().await;
+        l.deliver(late).await;
+        let ready = matches!(l.app.data_tab(tab).unwrap().structure, Load::Ready(_));
+        assert_eq!(ready, host == HOSTS[0], "{host}");
+        l.load(tab).await;
+        l.answer_all().await;
+        assert!(l.app.can_change_rows(tab), "{host}");
+    }
+}
+
 /// It was finishing when the connection was closed.
 #[tokio::test]
 async fn a_late_copy_is_not_taken_for_a_newer_one() {
@@ -595,6 +662,11 @@ async fn a_late_copy_is_not_taken_for_a_newer_one() {
     l.deliver(late).await;
     assert!(l.busy(tab));
     assert_eq!(l.told("Copied to clipboard").len(), 0);
+    let told = l.told("Not on the clipboard");
+    assert!(
+        told.len() == 1 && told[0].contains("did not wait"),
+        "{told:?}"
+    );
     l.deliver(newer).await;
     assert!(!l.busy(tab));
     assert_eq!(l.told("Copied to clipboard").len(), 1, "{:?}", l.told);

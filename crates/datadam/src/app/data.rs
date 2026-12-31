@@ -291,9 +291,6 @@ impl App {
             limit: asked.limit,
             mode,
         };
-        if structure.is_some() {
-            self.stop_waiting(Wait::Structure, tab);
-        }
         for request in structure.into_iter().chain([rows]) {
             self.dispatch(conn, request);
         }
