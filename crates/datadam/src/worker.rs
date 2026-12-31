@@ -72,6 +72,8 @@ pub enum Request {
         tab: TabId,
         job: ExportJob,
         not_on_new: Option<String>,
+        /// Else the session is closed after it.
+        keep_session: bool,
     },
     /// Runs SQL from a SQL tab on that tab's own session (opened on first
     /// use); with `begin` a transaction is started first.
@@ -882,6 +884,7 @@ async fn handle(req: Request, env: Env) -> Response {
             tab,
             job,
             not_on_new,
+            keep_session,
         } => {
             let result = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new.clone()).await?;
@@ -889,6 +892,9 @@ async fn handle(req: Request, env: Env) -> Response {
             }
             .await;
             let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
+            if !keep_session {
+                close_sessions(&sessions, |t, _| t == tab).await;
+            }
             let result = result.map_err(|e| say_closed(e, not_on_new));
             Response::Exported {
                 tab,
@@ -1712,6 +1718,7 @@ mod tests {
             tab: 1,
             job: json("t.json"),
             not_on_new: not_on_new.map(Into::into),
+            keep_session: true,
         };
         [more, all]
     }
@@ -1853,11 +1860,13 @@ mod tests {
             tab: 1,
             job,
             not_on_new: None,
+            keep_session: false,
         };
         let Response::Exported { result, .. } = worker.run(request).await else {
             panic!("another answer");
         };
         assert_eq!(result.unwrap().path.as_ref(), Some(&path));
+        assert!(worker.sessions.lock().unwrap().open.is_empty());
         assert_eq!(exports.saved.lock().unwrap()[&path], "[]\n");
     }
 }

@@ -7,7 +7,7 @@ mod window;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use datadam::app::{Action, App, DbChoice, Message, TabKind};
+use datadam::app::{Action, App, Clause, ClauseEdit, DbChoice, Message, TabKind};
 use datadam::ui::export_dialog::ExportMessage;
 use datadam_core::domain::{ConnectionConfig, DriverKind};
 use datadam_core::ports::{CHANGES_SOMETHING, Connector, Database, Ports};
@@ -165,6 +165,22 @@ impl Live {
         // What the first one asks for goes out with the next.
         for _ in 0..2 {
             self.window.update(Message::Frame(Instant::now())).await;
+        }
+    }
+
+    async fn write(&mut self, clause: Clause, text: &str) {
+        let paste = Edit::Edit(Change::Paste(Arc::new(text.to_string())));
+        let text = if text.is_empty() {
+            Edit::Edit(Change::Delete)
+        } else {
+            paste
+        };
+        for action in [Edit::SelectAll, text] {
+            let edit = ClauseEdit::Do(action);
+            let tab = self.tab;
+            self.window
+                .update(Message::Clause { tab, clause, edit })
+                .await;
         }
     }
 
@@ -357,6 +373,32 @@ async fn a_function_that_writes_does_so_once() {
         // The session can write again.
         s.run("SELECT schrijf(1)").await;
         assert_eq!(s.loaded(), 1);
+        s.clean_up().await;
+    }
+}
+
+/// The data viewer shows a limited number of rows, its export has them all.
+#[tokio::test]
+async fn an_export_of_a_table_has_more_than_its_limit() {
+    for cfg in configs() {
+        let mut s = Live::new(cfg, "tabel").await;
+        let conn = s.window.app.tab(s.tab).unwrap().conn;
+        let open = Action::OpenData {
+            conn,
+            database: s.name.clone(),
+            table: format!("groot_{}", s.name),
+        };
+        s.window.update(Message::Do(open)).await;
+        s.tab = s.window.app.active_tab.unwrap();
+        s.write(Clause::Where, "id > 1000").await;
+        let load = Message::Do(Action::ReloadData(s.tab));
+        s.window.update(load).await;
+        assert_eq!(s.loaded(), 200);
+        s.copy_all().await;
+        let (title, body) = s.told();
+        assert_eq!(title, "Copied to clipboard");
+        assert!(body.starts_with("2,000 row(s)"), "{body}");
+        assert_eq!(s.loaded(), 200, "the screen stays as it was");
         s.clean_up().await;
     }
 }

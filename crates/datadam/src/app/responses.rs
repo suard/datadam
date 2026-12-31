@@ -513,6 +513,9 @@ impl App {
                 t.unseen = !active;
                 if let TabKind::Data(d) = &mut t.kind {
                     d.loads.shown = d.loads.asked.clone();
+                    let limit = d.loads.shown.limit;
+                    let server = server.filter(|_| result.is_ok());
+                    d.query.ran = server.and_then(|s| Ran::of_table(s, &sql, limit));
                 }
                 let ran = t.kind.query_mut().and_then(|q| q.ran.as_mut());
                 if let (Some(ran), Some(server)) = (ran, server) {
