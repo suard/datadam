@@ -6,6 +6,7 @@
 use datadam::app::{App, Message};
 use datadam::worker::{Start, Worker};
 use datadam_core::ports::Ports;
+use datadam_core::testing::cells_read;
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::operation::{Outcome, black_box};
 use iced::advanced::widget::{Id, Operation};
@@ -17,6 +18,9 @@ use iced_test::futures::futures::executor::block_on;
 use iced_test::runtime::user_interface::{Cache, UserInterface};
 use iced_test::runtime::{Action, clipboard as clipboard_task, task};
 use iced_test::selector::{Candidate, Selector};
+
+/// How many cells one `update` may read, for a result of any size.
+const MOST_CELLS: usize = 5_000;
 
 /// The app as `main.rs` makes it, with these adapters.
 pub fn app_with(ports: Ports) -> App {
@@ -99,11 +103,7 @@ pub struct Window {
     pub focus_in_view: Option<f32>,
     /// What Ctrl+V pastes.
     pub clipboard: Option<String>,
-    /// Sees every message before the app gets it, also the answers.
-    pub watch: Option<Watch>,
 }
-
-pub type Watch = Box<dyn FnMut(&Message)>;
 
 struct Clipboard(Option<String>);
 
@@ -129,7 +129,6 @@ impl Window {
             tasks: Vec::new(),
             focus_in_view: None,
             clipboard: None,
-            watch: None,
         };
         // The app knows the size of its window from the first frame on.
         window.move_to(Point::ORIGIN);
@@ -164,10 +163,12 @@ impl Window {
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
-        if let Some(watch) = &mut self.watch {
-            watch(&message);
-        }
-        self.app.update(message)
+        let (copy, before) = (message.clone(), cells_read());
+        let task = self.app.update(message);
+        let read = cells_read() - before;
+        let what = || format!("{copy:?}").chars().take(100).collect::<String>();
+        assert!(read <= MOST_CELLS, "{read} cells read for {}", what());
+        task
     }
 
     /// Handles a message, and does everything the app wants to have done after

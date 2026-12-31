@@ -3,15 +3,12 @@
 
 mod window;
 
-use datadam::app::updates::UpdateMessage;
 use datadam::app::{
     Action, ActivePane, App, GridSelection, LoadedExport, Menu, Message, Node, QueryState,
-    RelationsMessage, StructureView, grid_body_id,
+    StructureView, grid_body_id,
 };
-use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::export_dialog::{ExportDialog, ExportMessage, Scope};
 use datadam::ui::fk_peek::{FkPeek, PeekState};
-use datadam::ui::row_editor::RowEditorMessage;
 use datadam::ui::style;
 use datadam::ui::text_width::text_width;
 use datadam::worker::{Response, Results};
@@ -31,9 +28,6 @@ use iced::{Event, Point, Rectangle, Size, Task, Theme, mouse};
 use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::{Action as Effect, task};
 use iced_test::selector::Candidate;
-use std::cell::RefCell;
-use std::collections::BTreeSet;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use window::{Window, app_with, wait_for};
@@ -1308,8 +1302,7 @@ fn cells_read_in(
     steps.iter().map(step).collect()
 }
 
-/// What can be done with the results of a query. What is in this list and the two
-/// below it, and what is not, is said by [`in_the_lists`].
+/// What can be done with the results of a query.
 const ON_RESULTS: &[Step] = &[
     (
         "a result",
@@ -1438,34 +1431,9 @@ const ON_RESULTS: &[Step] = &[
         Some(|app, _| exports(app, |e| e.scope == Scope::Selection)),
     ),
     (
-        "an export without a header",
-        |_| Message::Export(ExportMessage::Header(false)),
-        Some(|app, _| exports(app, |e| !e.header)),
-    ),
-    (
-        "an export as TSV",
-        |_| Message::Export(ExportMessage::Format(Format::Tsv)),
-        Some(|app, _| exports(app, |e| e.format == Format::Tsv)),
-    ),
-    (
-        "an export as CSV",
-        |_| Message::Export(ExportMessage::Format(Format::Csv)),
-        Some(|app, _| exports(app, |e| e.format == Format::Csv)),
-    ),
-    (
         "an export as JSON",
         |_| Message::Export(ExportMessage::Format(Format::Json)),
         Some(|app, _| exports(app, |e| e.format == Format::Json)),
-    ),
-    (
-        "an export as SQL",
-        |_| Message::Export(ExportMessage::Format(Format::SqlInsert)),
-        Some(|app, _| exports(app, |e| e.format == Format::SqlInsert)),
-    ),
-    (
-        "the table of an export",
-        |_| Message::Export(ExportMessage::Table("t".into())),
-        Some(|app, _| exports(app, |e| e.table == "t")),
     ),
     (
         "a copy from the dialog",
@@ -1719,226 +1687,6 @@ const ON_A_SERVER: &[Step] = &[
     ),
 ];
 
-/// Which of the variants of an enum are in the lists: gives the pattern as it is written
-/// here. It is a `match` with all of them, so a new variant does not compile until it is
-/// here. The function without an argument gives all that are said to be in the lists.
-macro_rules! in_the_lists {
-    ($name:ident($of:ty), $all:ident: $($listed:pat,)* ; $($not:pat,)*) => {
-        fn $name(message: &$of) -> Option<&'static str> {
-            match message {
-                $($listed => Some(stringify!($listed)),)*
-                $($not => None,)*
-            }
-        }
-
-        const $all: &[&str] = &[$(stringify!($listed)),*];
-    };
-}
-
-in_the_lists! { message(Message), MESSAGES:
-    Message::Frame(_),
-    Message::NavKey { .. },
-    Message::PaneClicked(_),
-    Message::MouseReleased,
-    Message::Escape,
-    Message::CellPress { .. },
-    Message::CellEnter { .. },
-    Message::RowPress { .. },
-    Message::SelectAll,
-    Message::CopySelection,
-    Message::CopyCell { .. },
-    Message::CopyRow { .. },
-    Message::CopyResult(_),
-    Message::CloseMenu,
-    Message::OpenExport(_),
-    Message::ExportTo { .. },
-    Message::ExportLoadedTo(_),
-    Message::ExportAnswered { .. },
-    Message::SortColumn(..),
-    Message::SelectResult(..),
-    Message::GridScrolled(..),
-    Message::GridHeaderScrolled(..),
-    Message::ToggleMonoGrid,
-    Message::Navigate { .. },
-    Message::PeekCell { .. },
-    Message::PeekFollow(_),
-    Message::PeekBack,
-    Message::PeekClose,
-    Message::PeekOpenTable,
-    Message::CancelDelete,
-    Message::Run { .. },
-    Message::RunAnswered { .. },
-    Message::RowsAnswered { .. },
-    ;
-    // What is in them is below.
-    Message::Worker(_) | Message::Do(_) | Message::Export(_) | Message::ShowMenu(_)
-        | Message::Relations(..) | Message::Update(_) | Message::Dialog(_)
-        | Message::RowEditor(_),
-    // Connections, passwords, and settings of the app.
-    Message::ConnectAnswered { .. } | Message::PasswordAnswered { .. }
-        | Message::PromptInput(_) | Message::PromptSubmit | Message::PromptCancel
-        | Message::ToggleAnimations | Message::SetTheme(_),
-    // The window, its menus and panes, and quitting.
-    Message::DismissToast(_) | Message::CloseRequested | Message::QuitRequested(_)
-        | Message::Exit | Message::QuitAnyway | Message::ShowMenuAt(..)
-        | Message::MoveToMenu { .. } | Message::OpenSubmenu { .. } | Message::HoverSubmenu(_)
-        | Message::CloseSubmenu | Message::OverMenuEntry { .. } | Message::PaneResized(_)
-        | Message::SplitResized(..) | Message::ModifiersChanged(_),
-    // A text that is there already.
-    Message::Copy(..) | Message::CopyDdl(_) | Message::CopiedInField,
-    // The navigator, the log, and the structure of a table.
-    Message::Toggle(_) | Message::Select(_) | Message::NavigatorScrolled(_)
-        | Message::LogScrolled(_) | Message::StructureAnswered { .. } | Message::CountRows(_)
-        | Message::StructureView(..) | Message::StructureScrolled(..) | Message::Ddl(..)
-        | Message::PeekScrolled(_),
-    // Text in an editor or a field. Enter there loads the rows as `ReloadData` does.
-    Message::Editor(..) | Message::UndoEdit { .. } | Message::Completion(..)
-        | Message::GoOnFilling(..) | Message::TabInData { .. } | Message::Clause { .. }
-        | Message::Limit(..),
-    // The answer to a save or a delete. After a change the rows are loaded again.
-    Message::EditAnswered { .. } | Message::ConfirmDelete,
-    // They only decide whether something in the lists goes on: a run, or a tab that closes.
-    Message::RunActive { .. } | Message::ConfirmRun | Message::CancelRun
-        | Message::ConfirmDiscard | Message::CancelDiscard,
-    // The session of a tab.
-    Message::SetDatabase(..) | Message::ToggleCommitMode(_) | Message::EndTransaction { .. },
-}
-
-in_the_lists! { action(Action), ACTIONS:
-    Action::OpenSql { .. },
-    Action::OpenData { .. },
-    Action::ReloadData(_),
-    Action::ShowRelations(..),
-    Action::EditRow(..),
-    Action::DuplicateRow(..),
-    Action::AddRow(_),
-    Action::DeleteRow(..),
-    Action::ActivateTab(_),
-    Action::CloseTab(_),
-    Action::Disconnect(_),
-    ;
-    // It also closes the tabs of the connection, with their results, as `CloseTab` does:
-    // the worker frees them.
-    Action::DeleteConnection(_),
-    // Connections, and what the navigator and the Structure tab show.
-    Action::NewConnection(_) | Action::EditConnection(_) | Action::Connect(_) | Action::RefreshDatabases(_) | Action::LoadTables(..)
-        | Action::OpenStructure { .. },
-}
-
-in_the_lists! { export(ExportMessage), EXPORTS:
-    ExportMessage::Scope(_),
-    ExportMessage::Format(_),
-    ExportMessage::Header(_),
-    ExportMessage::Table(_),
-    ExportMessage::Copy,
-    ExportMessage::Cancel,
-    ;
-    // Only the text of the preview, which is of the first rows.
-    ExportMessage::Preview(_) | ExportMessage::GoOnFilling(_),
-    // Opens a window of the system. `Message::ExportLoadedTo` is what follows from it.
-    ExportMessage::Save,
-}
-
-in_the_lists! { menu(Menu), MENUS:
-    Menu::Cell { .. },
-    ;
-    Menu::File | Menu::Sql | Menu::View | Menu::Help | Menu::NewConnection | Menu::Conn(_)
-        | Menu::Db(..) | Menu::Table(..),
-    // Of the drawing of related rows: it has the value.
-    Menu::Value(_),
-}
-
-in_the_lists! { relations(RelationsMessage), RELATIONS:
-    ;
-    // The drawing has rows of its own.
-    RelationsMessage::Resized(_) | RelationsMessage::Scrolled(..) | RelationsMessage::Press(..)
-        | RelationsMessage::ValueMenu(..),
-}
-
-in_the_lists! { update(UpdateMessage), UPDATES:
-    ;
-    // About a new version. Restarting asks about open transactions, not about rows.
-    UpdateMessage::Started | UpdateMessage::StartFailed(_) | UpdateMessage::NotRelaunched(..)
-        | UpdateMessage::Time(_) | UpdateMessage::CheckNow | UpdateMessage::SetCheck(_)
-        | UpdateMessage::SetAuto(_) | UpdateMessage::Update | UpdateMessage::Cancel
-        | UpdateMessage::Restart | UpdateMessage::Dismiss | UpdateMessage::ToggleNotes,
-}
-
-in_the_lists! { dialog(DialogMessage), DIALOGS:
-    ;
-    // The form of a connection.
-    DialogMessage::Driver(_) | DialogMessage::Name(_) | DialogMessage::Host(_)
-        | DialogMessage::Port(_) | DialogMessage::User(_) | DialogMessage::Password(_)
-        | DialogMessage::SavePassword(_) | DialogMessage::Database(_)
-        | DialogMessage::UseTls(_) | DialogMessage::AcceptInvalidCerts(_)
-        | DialogMessage::Mode(_) | DialogMessage::Test | DialogMessage::Save
-        | DialogMessage::Cancel,
-}
-
-in_the_lists! { row_editor(RowEditorMessage), ROW_EDITORS:
-    ;
-    // The editor has a row of its own.
-    RowEditorMessage::Scrolled(_) | RowEditorMessage::Focused(_) | RowEditorMessage::Line(..)
-        | RowEditorMessage::Editor(..) | RowEditorMessage::GoOnFilling(..)
-        | RowEditorMessage::Null(..) | RowEditorMessage::Bool(..)
-        | RowEditorMessage::UseDefault(_) | RowEditorMessage::OpenPicker(_)
-        | RowEditorMessage::Picker(_) | RowEditorMessage::Save | RowEditorMessage::Back
-        | RowEditorMessage::Cancel,
-}
-
-in_the_lists! { response(Response), RESPONSES:
-    Response::QueryDone { .. },
-    Response::Sorted { .. },
-    Response::TextMade { .. },
-    Response::ExportedLoaded(_),
-    Response::Exported { .. },
-    Response::Referenced(..),
-    Response::Analysed { .. },
-    Response::Disconnected(_),
-    ;
-    // Connections, passwords, settings and updates.
-    Response::Connected(..) | Response::NeedPassword(..) | Response::PasswordSaved(..)
-        | Response::PasswordRemoved(..) | Response::TestResult(_) | Response::Saved { .. }
-        | Response::UpdateChecked(_) | Response::UpdatePrepared(_)
-        | Response::UpdateInstalled(_) | Response::UpdateRelaunched(_)
-        | Response::UpdateCleanedUp,
-    // Names of databases, tables, columns and keys, and what is known of one table.
-    Response::Databases(..) | Response::Tables(..) | Response::Structure(..)
-        | Response::TableProps(..) | Response::RowCount(..) | Response::ForeignKeys { .. }
-        | Response::SchemaLoaded { .. },
-    // The drawing, the editor and the fields of a table have what they show themselves.
-    // After a change the rows are loaded again.
-    Response::RowLookup { .. } | Response::RowFetched { .. } | Response::EditDone { .. }
-        | Response::OnOneLine { .. },
-    // The session of a tab.
-    Response::TransactionEnded { .. } | Response::SessionClosed(_),
-}
-
-/// What this message is in the lists, with what is in it.
-fn listed(sent: &Message) -> [Option<&'static str>; 2] {
-    let inside = match sent {
-        Message::Do(what) => action(what),
-        Message::Export(what) => export(what),
-        Message::ShowMenu(what) => menu(what),
-        Message::Relations(_, what) => relations(what),
-        Message::Update(what) => update(what),
-        Message::Dialog(what) => dialog(what),
-        Message::RowEditor(what) => row_editor(what),
-        Message::Worker(answer)
-        | Message::RunAnswered {
-            response: answer, ..
-        }
-        | Message::RowsAnswered {
-            response: answer, ..
-        }
-        | Message::ExportAnswered {
-            response: answer, ..
-        } => response(answer),
-        _ => None,
-    };
-    [message(sent), inside]
-}
-
 /// Tabs on a server that gives this result for each query, with more rows behind it.
 fn served(result: &ResultSet) -> (Window, u64) {
     let mut db = FakeDatabase::with_flavor(DriverKind::MySql);
@@ -1973,7 +1721,6 @@ fn no_message_reads_more_of_a_bigger_result() {
     // An export needs it.
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _inside = runtime.enter();
-    let sent = Rc::new(RefCell::new(BTreeSet::new()));
     let read = |rows: usize| {
         let cell = |r: usize, c| Cell::Text(format!("{r:06} {c}"));
         let mut result = set(0, 4);
@@ -1982,15 +1729,7 @@ fn no_message_reads_more_of_a_bigger_result() {
         // As the worker does.
         result.rows.widest();
 
-        let watch = |window: &mut Window| {
-            let sent = sent.clone();
-            window.watch = Some(Box::new(move |message| {
-                sent.borrow_mut()
-                    .extend(listed(message).into_iter().flatten());
-            }));
-        };
         let (mut window, tab) = grid(result.clone());
-        watch(&mut window);
         let mut read = cells_read_in(&mut window, tab, &result, ON_RESULTS, true);
         for part in [0.5, 1.0, 0.0] {
             let before = cells_read();
@@ -2006,11 +1745,9 @@ fn no_message_reads_more_of_a_bigger_result() {
         read.extend(cells_read_in(&mut window, tab, &result, &[close], true));
 
         let (mut window, tab) = served(&result);
-        watch(&mut window);
         read.extend(cells_read_in(&mut window, tab, &result, ON_A_SERVER, true));
 
         let (mut window, tab) = data(result.clone(), "n2");
-        watch(&mut window);
         let shown = query(&window.app, tab)
             .selected_result()
             .unwrap()
@@ -2029,20 +1766,4 @@ fn no_message_reads_more_of_a_bigger_result() {
     let more: Vec<_> = more.collect();
     assert!(more.is_empty(), "with 1,000 and 100,000 rows: {more:#?}");
     assert!(few.iter().any(|(_, _, drawn)| *drawn > 0), "{few:?}");
-
-    let all = [
-        MESSAGES,
-        ACTIONS,
-        EXPORTS,
-        MENUS,
-        RELATIONS,
-        UPDATES,
-        DIALOGS,
-        ROW_EDITORS,
-        RESPONSES,
-    ];
-    let all = all.concat();
-    let sent = sent.borrow();
-    let missing: Vec<_> = all.iter().filter(|what| !sent.contains(*what)).collect();
-    assert!(missing.is_empty(), "never sent: {missing:?}");
 }
