@@ -19,6 +19,7 @@ pub mod schema;
 mod script;
 pub mod settings;
 pub mod sql;
+pub mod text;
 pub mod update;
 
 pub use bin::Bin;

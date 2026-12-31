@@ -1,6 +1,7 @@
 //! The window around the work: view, subscriptions, animation, toasts, the log,
 //! menus, the clipboard and quitting.
 
+use datadam_core::domain::text::cut_short;
 use iced::Font;
 
 use super::*;
@@ -293,11 +294,6 @@ impl App {
         title: impl Into<String>,
         body: impl Into<String>,
     ) {
-        let mut body: String = body.into();
-        if let Some((end, _)) = body.char_indices().nth(220) {
-            body.truncate(end);
-            body.push('…');
-        }
         let ttl = match kind {
             ToastKind::Error => Duration::from_secs(8),
             _ => Duration::from_millis(3500),
@@ -306,7 +302,7 @@ impl App {
             id: self.next_toast_id,
             kind,
             title: title.into(),
-            body,
+            body: cut_short(&body.into(), 220).into_owned(),
             born: self.motion.now,
             ttl,
             closing: None,

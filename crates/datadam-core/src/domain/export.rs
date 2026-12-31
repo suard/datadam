@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::sync::mpsc::sync_channel;
 
 use super::escape::{contains, push_escaped};
+use crate::domain::text::cut_short;
 use crate::domain::{Cell, ColumnMeta, Dialect, OffUi, ResultSet, Rows};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,7 +203,7 @@ pub fn preview(rs: &ResultSet, block: &Block, format: Format, opts: &Options) ->
     let mut columns: Vec<ColumnMeta> = rs.columns[cols.clone()]
         .iter()
         .map(|column| ColumnMeta {
-            name: preview_text(&column.name),
+            name: cut_short(&column.name, PREVIEW_CHARS).into_owned(),
             type_name: String::new(),
             origin: None,
         })
@@ -237,16 +238,9 @@ pub fn preview(rs: &ResultSet, block: &Block, format: Format, opts: &Options) ->
     text
 }
 
-fn preview_text(s: &str) -> String {
-    match s.char_indices().nth(PREVIEW_CHARS) {
-        Some((end, _)) => format!("{}…", &s[..end]),
-        None => s.into(),
-    }
-}
-
 fn preview_cell(cell: &Cell) -> Cell {
     match cell {
-        Cell::Text(s) => Cell::Text(preview_text(s)),
+        Cell::Text(s) => Cell::Text(cut_short(s, PREVIEW_CHARS).into_owned()),
         // Only its first bytes were kept. Without all of those, SQL would say
         // that it can't be exported.
         Cell::Null | Cell::Binary { .. } => cell.clone(),
