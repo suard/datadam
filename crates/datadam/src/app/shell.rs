@@ -25,6 +25,10 @@ pub(super) fn log_line(before: &str, long: &str, after: &str) -> String {
 impl App {
     pub(super) fn on_frame(&mut self) -> Task<Message> {
         self.expire_toasts();
+        let motion = self.motion;
+        for query in self.tabs.iter_mut().filter_map(|t| t.kind.query_mut()) {
+            query.tick_export(motion);
+        }
         self.show_first_rows()
     }
 
@@ -66,6 +70,8 @@ impl App {
             }
         } else if self.confirm_run.is_some() {
             self.confirm_run = None;
+        } else if self.large_copy.is_some() {
+            self.large_copy = None;
         } else if self.password_prompt.is_some() {
             return self.prompt_cancel();
         } else if self.export_dialog.is_some() {

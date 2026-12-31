@@ -108,6 +108,7 @@ impl Desk {
             path: path.map(Into::into),
             line_break: true,
             written: Arc::default(),
+            stop: Arc::default(),
         };
         let job = Some(Box::new(job));
         let tab = self.tab;
@@ -177,17 +178,19 @@ async fn a_late_answer_does_not_replace_a_newer_result() {
     assert_eq!(desk.shown().as_deref(), Some("new"));
 }
 
-/// Nothing ran since, and then what the server says is better than what the app
-/// thought.
+/// Not even when nothing ran since: the user was told that it is closed, and maybe
+/// goes on with another server.
 #[tokio::test]
-async fn a_late_answer_to_the_last_run_counts() {
+async fn a_late_answer_to_the_last_run_is_not_shown() {
     let (mut desk, _) = Desk::new(true).await;
     let late = desk.slow_run();
     desk.move_to(&server("new")).await;
-    assert!(desk.query().error_text().is_some());
+    let error = desk.query().error_text().map(String::from);
+    assert!(error.is_some());
     desk.tell(late).await;
-    assert_eq!(desk.query().error_text(), None);
-    assert_eq!(desk.shown().as_deref(), Some("old"));
+    assert_eq!(desk.query().error_text(), error.as_deref());
+    assert_eq!(desk.shown(), None);
+    assert_eq!(logged(&desk.app, "An earlier run ended after all"), 1);
 }
 
 const INSERTS: [&str; 2] = ["INSERT INTO t VALUES ('a')", "INSERT INTO t VALUES ('b')"];
@@ -328,7 +331,8 @@ async fn an_ending_that_is_late_leaves_the_new_transaction_open() {
             desk.tell(late).await;
             assert_eq!(desk.ending(), Some(true), "{what}");
             assert_eq!(desk.transaction(), (true, 1), "{what}");
-            assert_eq!(desk.app.toasts.len(), 0, "{what}");
+            // It can be a change of data, so it is told.
+            assert_eq!(desk.app.toasts.len(), 1, "{what}");
             let named = if commit { "commit" } else { "rollback" };
             assert_eq!(
                 logged(&desk.app, &format!("An earlier {named} ")),

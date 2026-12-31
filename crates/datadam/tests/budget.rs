@@ -402,6 +402,7 @@ fn many_rows(budget: &mut Budget) {
             format: Format::Csv,
             options: csv(),
             path: "/nowhere/t.csv".into(),
+            stop: Arc::default(),
         };
         only_update(window, Message::ExportLoadedTo(Some(Box::new(export))))
     });

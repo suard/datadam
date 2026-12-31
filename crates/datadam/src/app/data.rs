@@ -368,19 +368,17 @@ impl App {
     }
 
     /// After a row was changed. Not when that was on a connection that is gone:
-    /// it would connect again, maybe to another server. Then the tab says so.
-    pub(super) fn refresh_changed(&mut self, tab: TabId) {
+    /// it would connect again, maybe to another server. Then the tab says so. And
+    /// not when it was not on the `current` one: the rows can be newer.
+    pub(super) fn refresh_changed(&mut self, tab: TabId, current: bool) {
         let Some(conn) = self.tab(tab).map(|t| t.conn) else {
             return;
         };
-        let open = self
-            .conns
-            .get(&conn)
-            .is_some_and(|c| c.is_connected() && !c.closing);
+        let open = self.conns.get(&conn).is_some_and(ConnState::is_connected);
         if self.rows_outdated(tab) {
             return;
         }
-        if open && !self.is_leaving() {
+        if open && current && !self.is_leaving() {
             self.refresh_rows(tab);
         } else if let Some(d) = self.data_mut(tab) {
             d.loads.changed_since = true;
@@ -404,23 +402,6 @@ impl App {
             self.log_in(tab, &format!("Nothing was loaded: {why}"));
         }
         !tabs.is_empty()
-    }
-
-    /// Uses the rows of a table, unless the app gave up waiting for them: they
-    /// can be from another server than those that are there now, or are on
-    /// their way.
-    pub(super) fn rows_answered(
-        &mut self,
-        tab: TabId,
-        number: u64,
-        response: Response,
-    ) -> Task<Message> {
-        let awaited = |d: &DataTab| d.query.running && d.query.number == number;
-        if self.data_tab(tab).is_some_and(awaited) {
-            return self.on_response(response);
-        }
-        self.worker.free(response);
-        Task::none()
     }
 
     /// Does the load that waited for another one.
@@ -485,22 +466,6 @@ impl App {
         for request in structure.into_iter().chain([rows]) {
             self.dispatch(conn, request);
         }
-    }
-
-    /// Uses the structure of a table, unless it was asked for with older
-    /// settings: a data tab needs that of the server its rows are from.
-    pub(super) fn structure_answered(
-        &mut self,
-        conn: ConnId,
-        asked_with: u64,
-        response: Response,
-    ) -> Task<Message> {
-        let for_rows =
-            matches!(&response, Response::Structure(tab, _) if self.data_tab(*tab).is_some());
-        if for_rows && asked_with != self.settings_number(conn) {
-            return Task::none();
-        }
-        self.on_response(response)
     }
 
     pub(super) fn data_mut(&mut self, tab: TabId) -> Option<&mut DataTab> {

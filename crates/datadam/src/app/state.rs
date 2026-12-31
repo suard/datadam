@@ -1,6 +1,6 @@
 //! The app's UI state: connections, tabs, query results, menus and toasts.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use iced::Font;
 
@@ -71,10 +71,6 @@ pub struct ConnState {
     /// The last connect: the answers to those before it do not count. None has the
     /// number 0.
     pub(super) attempt: u64,
-    /// A Disconnect is out. A second one would be answered at once, and then
-    /// the first one's answer could end what was begun after a reconnect.
-    /// The answer replaces the whole state.
-    pub(super) closing: bool,
 }
 
 impl ConnState {
@@ -151,7 +147,52 @@ pub enum Doing {
     /// such as the order or the filter.
     Reload { same: bool },
     /// The same query again, for a file or the clipboard. Counts its rows.
-    Export(Arc<AtomicU64>),
+    Export(Exporting),
+}
+
+/// How far an export of all rows is, as the screen says it. The rows come in
+/// bursts, much faster than anyone can read. So this looks at them once in a
+/// while, and counts evenly to what it saw until it looks again.
+#[derive(Debug, Default, Clone)]
+pub struct Exporting {
+    written: Arc<AtomicU64>,
+    /// How many times it looked.
+    looks: u32,
+    /// What it saw the last two times.
+    from: u64,
+    to: u64,
+    /// The number of rows to show.
+    pub rows: u64,
+}
+
+impl Exporting {
+    /// How long it waits before it looks again.
+    const LOOK: Duration = Duration::from_millis(500);
+
+    pub(super) fn new(written: Arc<AtomicU64>) -> Self {
+        Self {
+            written,
+            ..Self::default()
+        }
+    }
+
+    /// The time to show. It changes when this looks at the rows.
+    pub fn seconds(&self) -> f32 {
+        (Self::LOOK * self.looks).as_secs_f32()
+    }
+
+    /// Without `glide` the rows go at once to what it saw.
+    fn tick(&mut self, elapsed: Duration, glide: bool) {
+        let looks = elapsed.as_secs_f64() / Self::LOOK.as_secs_f64();
+        if looks as u32 != self.looks {
+            self.looks = looks as u32;
+            self.from = self.to;
+            self.to = self.written.load(Ordering::Relaxed);
+        }
+        let part = if glide { looks.fract() } else { 1.0 };
+        let more = self.to.saturating_sub(self.from) as f64 * part;
+        self.rows = self.from + more as u64;
+    }
 }
 
 /// How long the rows of a table load before the tab shows that. Most are there
@@ -161,9 +202,6 @@ const QUIET_LOAD: Duration = Duration::from_millis(250);
 #[derive(Default)]
 pub struct QueryState {
     pub running: bool,
-    /// That of the last run, load, or anything else that made it busy. An answer with
-    /// another number is late: the app gave that up, and began something else.
-    pub(super) number: u64,
     pub started: Option<Instant>,
     /// Where the run puts its first rows.
     pub(super) first: Option<Arc<FirstRows>>,
@@ -306,10 +344,19 @@ impl QueryState {
     /// Starts a run that keeps the results.
     pub(super) fn start_beside(&mut self, doing: Doing) {
         self.running = true;
-        self.number += 1;
         self.started = Some(Instant::now());
         self.first = None;
         self.doing = doing;
+    }
+
+    /// Brings what the screen says about an export up to date.
+    pub(super) fn tick_export(&mut self, motion: Motion) {
+        if let (Doing::Export(export), Some(started)) = (&mut self.doing, self.started) {
+            export.tick(
+                motion.now.saturating_duration_since(started),
+                motion.enabled,
+            );
+        }
     }
 
     /// Shows the first rows of the run, when there are new ones.

@@ -111,7 +111,9 @@ impl FkPeek {
     /// The worker's answer; ignored when its row can no longer be shown.
     pub fn loaded(&mut self, id: u64, result: Result<Option<PeekRow>, String>) {
         let mut entries = self.stack.iter_mut().chain(&mut self.ahead);
-        let Some(entry) = entries.find(|e| e.id == id) else {
+        // One that was given up can still be answered, by an older server.
+        let waits = |e: &&mut PeekEntry| e.id == id && matches!(e.state, PeekState::Loading);
+        let Some(entry) = entries.find(waits) else {
             return;
         };
         entry.state = match result {
@@ -337,6 +339,14 @@ mod tests {
             PeekState::Missing => "missing".into(),
             PeekState::Failed(e) => e.clone(),
         }
+    }
+
+    #[test]
+    fn a_row_that_was_given_up_does_not_come_after_all() {
+        let (mut p, a) = FkPeek::open(1, Point::ORIGIN, "shop".into(), "customer".into(), key("7"));
+        p.fail_loading("gone");
+        p.loaded(a, row("7"));
+        assert_eq!(shown(&p), "gone");
     }
 
     #[test]

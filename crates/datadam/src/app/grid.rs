@@ -186,13 +186,24 @@ impl App {
     }
 
     pub(super) fn copy_result(&mut self, tab: TabId) -> Task<Message> {
-        let Some((conn, rs)) = self
+        if !self.busy_with_rows(tab) && self.ask_before_large_copy(tab, false) {
+            return Task::none();
+        }
+        self.copy_all_rows(tab)
+    }
+
+    /// [`Self::copy_result`], without a question.
+    pub(super) fn copy_all_rows(&mut self, tab: TabId) -> Task<Message> {
+        let Some((conn, q, rs)) = self
             .tab(tab)
-            .and_then(|t| Some((t.conn, t.kind.query()?.selected_result()?)))
+            .and_then(|t| Some((t.conn, t.kind.query()?)))
+            // With an error in view, the rows that are kept are older.
+            .filter(|(_, q)| q.error.is_none())
+            .and_then(|(conn, q)| Some((conn, q, q.selected_result()?)))
         else {
             return Task::none();
         };
-        if self.busy_with_rows(tab) {
+        if !q.shows_rows() || self.busy_with_rows(tab) {
             self.say_busy(tab);
             return Task::none();
         }

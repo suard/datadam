@@ -2,6 +2,7 @@
 //! each run, and asking before something would roll back open transactions.
 //! The rules themselves are in `datadam_core::usecase::transaction`.
 
+use super::late::maybe_committed;
 use super::*;
 
 impl App {
@@ -31,7 +32,7 @@ impl App {
             return false;
         }
         self.confirm_discard = Some(what);
-        self.discards_asked += 1;
+        self.questions_asked += 1;
         self.animate(300);
         true
     }
@@ -109,7 +110,7 @@ impl App {
                 self.log(format!("[{label}] {verb}"));
                 self.toast(ToastKind::Success, verb, label);
             }
-            Err(EditError::Unknown(e)) => self.maybe_not_committed(&label, &format!(" ({e})")),
+            Err(EditError::Unknown(e)) => self.maybe_not_committed(&label, &e),
             Err(EditError::Failed(e)) => {
                 let what = if commit {
                     "Commit failed"
@@ -135,43 +136,20 @@ impl App {
 
     /// The connection broke while the server had a commit to do.
     fn maybe_not_committed(&mut self, label: &str, why: &str) {
-        let what = "Maybe not committed";
-        let body = format!(
-            "It is not known whether the changes were committed. Look at the data before \
-             you make them again.{why}"
-        );
+        let (what, body) = maybe_committed(why);
         self.log(format!("[{label}] {what}: {body}"));
         self.toast(ToastKind::Error, what, format!("{label}: {body}"));
     }
 
-    /// The answer to a Commit or Rollback on a session that ended meanwhile: it says
-    /// nothing about the transaction that the tab has now.
-    pub(super) fn earlier_transaction_ended(
-        &mut self,
-        tab: TabId,
-        commit: bool,
-        result: Result<(), EditError>,
-    ) {
-        let what = if commit { "commit" } else { "rollback" };
-        let how = match result {
-            Ok(()) => format!("An earlier {what} was done after all"),
-            Err(EditError::Failed(e)) => format!("An earlier {what} failed: {e}"),
-            Err(EditError::Unknown(e)) => {
-                format!("An earlier {what} may or may not have been done: {e}")
-            }
-        };
-        self.log_in(tab, &how);
-    }
-
-    /// Follows a finished run of a SQL tab in its transaction state. `session`
-    /// says whether its session was lost, and whether a transaction is open on
-    /// it; `None` when that session has ended since.
+    /// Follows a finished run of a SQL tab in its transaction state: whether its
+    /// session was lost, and whether a transaction is open on it.
     pub(super) fn follow_transaction(
         &mut self,
         tab: TabId,
         script: &Script,
         ok: bool,
-        session: Option<(bool, Option<bool>)>,
+        lost: bool,
+        in_transaction: Option<bool>,
     ) {
         let Some(t) = self.tab(tab) else {
             return;
@@ -181,11 +159,6 @@ impl App {
             return;
         };
         s.tables_changed |= script.changes_tables();
-        // `end_transactions_of` has seen to the rest.
-        let Some((lost, in_transaction)) = session else {
-            self.reload_changed_names(tab);
-            return;
-        };
         let began = std::mem::take(&mut s.began);
         let was_open = s.tx.open || began;
         let notice = if lost {
@@ -250,8 +223,9 @@ impl App {
 
     /// The connection's sessions are gone, and their transactions with them.
     pub(super) fn end_transactions_of(&mut self, conn: ConnId) {
-        *self.sessions_ended.entry(conn).or_default() += 1;
+        self.sessions_ended.insert(conn, self.last_number);
         for t in self.tabs.iter_mut().filter(|t| t.conn == conn) {
+            self.waiting.remove(&(Wait::Ending, t.id));
             if let TabKind::Sql(s) = &mut t.kind {
                 s.tx.end();
                 s.began = false;

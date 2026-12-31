@@ -364,6 +364,7 @@ fn export_loaded() -> Message {
         format: Format::Csv,
         options: csv(),
         path: "t.csv".into(),
+        stop: Arc::default(),
     })))
 }
 
@@ -406,6 +407,7 @@ impl Setup {
                 path: path.map(Into::into),
                 line_break: true,
                 written: Arc::default(),
+                stop: Arc::default(),
             })),
         }
     }

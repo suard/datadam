@@ -2341,3 +2341,45 @@ async fn an_error_does_not_show_the_limit() {
     }
     session.close().await.unwrap();
 }
+
+/// Reading all rows is given up: before the first one, and in between. The
+/// server does not go on with it.
+#[tokio::test]
+async fn closing_ends_a_query_that_nobody_waits_for() {
+    struct Nothing;
+    impl RowSink for Nothing {
+        fn rows(&mut self, _: &ResultSet) -> Result<(), ExportError> {
+            Ok(())
+        }
+    }
+    let Some(mut cfg) = config() else { return };
+    // Telling the server to stop takes another connection, encrypted too.
+    if std::env::var("DATADAM_TEST_PG_TLS").is_ok() {
+        cfg.use_tls = true;
+        cfg.tls_accept_invalid_certs = true;
+    }
+    let conn = connect(&cfg).await;
+    let slow = "SELECT pg_sleep(30) AS gone_before";
+    let long = "SELECT i AS gone_between, repeat('x', 1000) FROM generate_series(1, 100000000) i";
+    for (sql, mark) in [(slow, "gone_before"), (long, "gone_between")] {
+        let sessions = format!(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE query LIKE '%{mark}%' AND pid <> pg_backend_pid()"
+        );
+        let session = conn.open_session().await.expect("session");
+        let mut sink = Nothing;
+        let read = session.read_all(sql, None, &mut sink);
+        let gave_up = tokio::time::timeout(Duration::from_secs(1), read).await;
+        assert!(gave_up.is_err(), "{mark} was done already");
+        assert_eq!(value(&conn, &sessions, None).await, "1", "{mark}");
+        let start = Instant::now();
+        // It never waits for the rows, whoever else asks.
+        let e = session.in_transaction().await.unwrap_err();
+        assert!(matches!(e, DbError::Unreachable(_)), "{e:?}");
+        session.close().await.unwrap();
+        while value(&conn, &sessions, None).await != "0" {
+            assert!(start.elapsed() < Duration::from_secs(3), "{mark} goes on");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}

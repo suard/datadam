@@ -96,6 +96,7 @@ impl App {
             || self.confirm_discard.is_some()
             || self.confirm_delete.is_some()
             || self.finishing_export()
+            || self.large_copy.is_some()
     }
 
     /// The panes Tab moves through, in order: the navigator, the SQL editor

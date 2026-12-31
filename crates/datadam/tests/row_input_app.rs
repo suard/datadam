@@ -308,8 +308,8 @@ fn fetch(window: &mut Window, tab: u64, row: usize, values: [&str; 2]) -> Messag
 }
 
 /// With a late answer the values of one row would be saved in another.
-#[test]
-fn the_answer_for_another_row_is_not_used() {
+#[tokio::test]
+async fn the_answer_for_another_row_is_not_used() {
     let (mut window, tab) = window_on_a_server(&[["7", "Ada"], ["8", "Bob"]]);
     let ada = fetch(&mut window, tab, 0, ["7", "Ada"]);
     window.tell(Message::Escape);
@@ -324,8 +324,8 @@ fn the_answer_for_another_row_is_not_used() {
 }
 
 /// The row can be another one by the time that it is opened again.
-#[test]
-fn the_answer_for_a_closed_dialog_of_the_same_row_is_not_used() {
+#[tokio::test]
+async fn the_answer_for_a_closed_dialog_of_the_same_row_is_not_used() {
     let (mut window, tab) = window_on_a_server(&[["7", "Ada"]]);
     let old = fetch(&mut window, tab, 0, ["7", "Ada"]);
     window.tell(Message::Escape);

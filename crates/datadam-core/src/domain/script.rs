@@ -21,6 +21,11 @@ pub struct Script {
     /// out later.
     can_read_again: [bool; DriverKind::ALL.len()],
     may_change_database: bool,
+    cannot_commit: bool,
+    /// Whether none of the statements does more than read, on each server.
+    only_reads: [bool; DriverKind::ALL.len()],
+    /// The same query without its limit, when it is one for the rows of a table.
+    all_rows: Option<Arc<Script>>,
 }
 
 /// What all the statements together do to a transaction. The app asks that of
@@ -160,6 +165,10 @@ impl Script {
             }
         };
         let ranges = sql::split_statements(dialect, sql);
+        let only_reads = DriverKind::ALL.map(|server| {
+            let reads = |r: &Range<usize>| sql::can_read_again(server, &sql[r.clone()]);
+            ranges.iter().all(reads)
+        });
         let statements: Vec<_> = ranges.into_iter().map(facts).collect();
         Self {
             text: sql.into(),
@@ -169,6 +178,22 @@ impl Script {
             statements,
             can_read_again: DriverKind::ALL.map(|server| sql::can_read_again(server, sql)),
             may_change_database: sql::may_change_database(sql),
+            cannot_commit: sql::cannot_commit(dialect, sql),
+            only_reads,
+            all_rows: None,
+        }
+    }
+
+    /// Reads a `select` that a driver made for the rows of a table: it ends with
+    /// the `limit`. When that is not how it ends, nobody can ask for all rows.
+    pub fn of_table(dialect: Dialect, select: &str, limit: usize, off: &OffUi) -> Self {
+        let all = select
+            .strip_suffix(&format!("LIMIT {limit}"))
+            // After a comment the limit is on the next line.
+            .and_then(|all| all.strip_suffix([' ', '\n']));
+        Self {
+            all_rows: all.map(|all| Arc::new(Self::analyse(dialect, all, off))),
+            ..Self::analyse(dialect, select, off)
         }
     }
 
@@ -182,6 +207,9 @@ impl Script {
             changes_tables: false,
             can_read_again: [false; DriverKind::ALL.len()],
             may_change_database: false,
+            cannot_commit: false,
+            only_reads: [false; DriverKind::ALL.len()],
+            all_rows: None,
         })
     }
 
@@ -205,8 +233,25 @@ impl Script {
         self.changes_tables
     }
 
+    /// Whether it is one statement that never commits by itself: see
+    /// [`sql::cannot_commit`].
+    pub fn cannot_commit(&self) -> bool {
+        self.cannot_commit
+    }
+
+    /// Whether it does nothing else than read, in all of its statements.
+    pub fn only_reads(&self, server: DriverKind) -> bool {
+        let mut all = DriverKind::ALL.iter().zip(self.only_reads);
+        all.any(|(s, reads)| *s == server && reads)
+    }
+
+    /// See [`Self::of_table`].
+    pub(crate) fn all_rows(&self) -> Option<&Arc<Self>> {
+        self.all_rows.as_ref()
+    }
+
     /// Whether it is one query that can simply be asked again.
-    pub(crate) fn can_read_again(&self, server: DriverKind) -> bool {
+    pub fn can_read_again(&self, server: DriverKind) -> bool {
         let mut all = DriverKind::ALL.iter().zip(self.can_read_again);
         all.any(|(s, again)| *s == server && again)
     }

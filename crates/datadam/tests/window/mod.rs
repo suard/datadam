@@ -5,9 +5,10 @@
 
 use datadam::app::{App, Message};
 use datadam::worker::{Response, Start, Worker};
+use datadam_core::domain::Script;
 use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind, ResultSet, ServerError};
 use datadam_core::ports::{Database, Ports};
-use datadam_core::testing::{FakeDatabase, cells_read, failure, script};
+use datadam_core::testing::{FakeDatabase, cells_read, failure, script, table_script};
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::operation::{Outcome, black_box};
 use iced::advanced::widget::{Id, Operation};
@@ -51,7 +52,20 @@ pub fn connected(app: &mut App, driver: DriverKind) -> ConnId {
 
 /// The answer to a run of `sql` on MySQL. It does not say whether a transaction is open.
 pub fn query_done(tab: u64, sql: &str, result: Result<Vec<ResultSet>, ServerError>) -> Message {
-    let sql = script(Dialect::MySql, sql);
+    done(tab, script(Dialect::MySql, sql), result)
+}
+
+/// The answer to `sql` for the rows of a table, with this limit.
+pub fn table_done(
+    tab: u64,
+    (dialect, limit): (Dialect, usize),
+    sql: &str,
+    result: Result<Vec<ResultSet>, ServerError>,
+) -> Message {
+    done(tab, table_script(dialect, sql, limit), result)
+}
+
+fn done(tab: u64, sql: Arc<Script>, result: Result<Vec<ResultSet>, ServerError>) -> Message {
     let result = match result {
         Ok(sets) => Ok(sets.into()),
         Err(said) => Err(failure(&sql, said)),

@@ -53,8 +53,13 @@ Tables open, sort and filter without a flash, and you filter them in fields that
 - When you sort, filter or refresh a table, the rows stay in view until the new ones are there. A refresh stays at the same row, and every tab keeps its place. (by Tim Fennis)
 - While the rows are from before what you asked for, Datadam says so. It also says so when you changed WHERE, ORDER BY or the limit and did not press Enter yet.
 - What you ask for while a table loads is no longer ignored: it comes right after. (by Tim Fennis)
+- Disconnecting ends everything a tab waits for, at once. Rows that still come then are never shown as the answer to what you ask next. When a change ends late, Datadam tells you what is known about it.
 - WHERE and ORDER BY are inside their fields, with the colours of SQL, undo, and suggestions with the columns of the table. Tab inserts a suggestion, and goes to the next field when there is none. Enter loads the rows, or inserts the suggestion that you chose with the arrow keys. (by Tim Fennis)
 - The query of a table is in the log now, with its number of rows and its time. (by Tim Fennis)
+- Copy all and Export take all rows of a table, or all that match WHERE, not only those up to the limit. (by Tim Fennis)
+- During an export or a copy of all rows, the number of rows counts up evenly, so you can read it. (by Tim Fennis)
+- Closing the tab, or the connection, stops an export or a copy of all rows. The clipboard and the file you would replace stay as they were.
+- Before Copy all of a table with more than about 100,000 rows, Datadam asks first, because all of them go through the memory. Export to a file is lighter.
 - A comment in WHERE no longer turns off ORDER BY.
 - The icon that sorts a column is a button that lights up under the mouse. (by Tim Fennis)
 - Numbers are at the right of their column, so they are easier to compare. The row numbers stay in view when you scroll to the right. (by Tim Fennis)

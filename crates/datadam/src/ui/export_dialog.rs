@@ -34,6 +34,8 @@ pub struct ExportDialog {
     pub all: Block,
     /// `all` is only what is loaded: the query is to run again for the rest.
     pub whole: bool,
+    /// What `whole` is called.
+    pub all_label: &'static str,
     /// Why `all` is only what is loaded, and stays so.
     part: Option<String>,
     /// Says that the rows do not belong to what the fields of their tab say.
@@ -100,6 +102,7 @@ impl ExportDialog {
             selection,
             all: Block::all(rs),
             whole: false,
+            all_label: "All rows of the query",
             part: None,
             from_before: None,
             generation: 0,
@@ -132,7 +135,8 @@ impl ExportDialog {
         self.preview = Editor::new(&preview);
     }
 
-    fn runs_again(&self) -> bool {
+    /// It is of all rows, for which the query has to run again.
+    pub fn runs_again(&self) -> bool {
         self.whole && self.scope == Scope::All
     }
 
@@ -213,7 +217,7 @@ impl ExportDialog {
             scope_button(
                 Scope::All,
                 if self.whole {
-                    "All rows of the query".into()
+                    self.all_label.into()
                 } else if self.part.is_some() {
                     format!("Loaded rows ({})", thousands(self.all.rows.len() as u64))
                 } else {

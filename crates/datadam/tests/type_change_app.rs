@@ -118,8 +118,11 @@ fn a_run_while_the_connection_closes_does_not_stay_waiting() {
     let _ = answer(&mut app, id, DriverKind::MySql);
     assert!(!app.conns[&id].is_connected());
 
+    // This one makes a new connection, which is not used either.
     let _ = window::run_sql(&mut app, tab, true);
     let _ = app.update(Message::Worker(Response::Disconnected(id)));
+    assert!(sql_tab(&app, tab).query.running, "that was the older one");
+    let _ = answer(&mut app, id, DriverKind::MySql);
     let s = sql_tab(&app, tab);
     assert!(!s.query.running && !s.began && !s.tx.open);
     let error = s.query.error_text().expect("says why");
@@ -150,7 +153,7 @@ fn no_other_request_stays_waiting() {
     let _ = app.update(Message::Do(Action::Connect(id)));
     let _ = answer(&mut app, id, DriverKind::MySql);
     let data = loaded_data_tab(&mut app, id);
-    let _ = app.update(Message::Worker(Response::Disconnected(id)));
+    let _ = app.update(Message::Do(Action::Disconnect(id)));
 
     // The first of these connects; all of them wait.
     let _ = app.update(Message::Do(Action::DeleteRow(data, 0)));

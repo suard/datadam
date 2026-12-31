@@ -29,6 +29,8 @@ pub struct Ran {
     refused: Option<OnlyOnce>,
     /// Scrolling does not ask for more: that failed.
     stopped: bool,
+    /// The rows of a table were asked for up to this limit, which `sql` lacks.
+    limit: Option<usize>,
 }
 
 impl Ran {
@@ -46,7 +48,19 @@ impl Ran {
             again,
             refused: None,
             stopped: false,
+            limit: None,
         }
+    }
+
+    /// The rows of a table, from a `select` that was read with
+    /// [`Script::of_table`]. Asking again is for all rows, so without the `limit`.
+    /// When the script does not know that query, it can't be asked again.
+    pub fn of_table(server: DriverKind, select: &Arc<Script>, limit: usize) -> Self {
+        let all = select.all_rows();
+        let mut ran = Self::new(server, all.unwrap_or(select), None);
+        ran.again &= all.is_some();
+        ran.limit = Some(limit);
+        ran
     }
 
     /// Whether asking it again would do nothing else than give rows.
@@ -64,17 +78,26 @@ impl Ran {
         self.again &= self.sql.can_read_again(server);
     }
 
-    /// With more rows, unless that would be too many to show.
+    /// With more rows, unless that would be too many to show. Of a table there
+    /// are as many as the user asked for.
     pub fn more(&self) -> Option<Self> {
-        (self.can_repeat() && !self.stopped && self.rows < MAX_ROWS).then(|| Self {
-            rows: (self.rows * MORE_TIMES).min(MAX_ROWS),
-            ..self.clone()
-        })
+        (self.can_repeat() && self.limit.is_none() && !self.stopped && self.rows < MAX_ROWS).then(
+            || Self {
+                rows: (self.rows * MORE_TIMES).min(MAX_ROWS),
+                ..self.clone()
+            },
+        )
     }
 
     /// Whether `results`, which it gave, lack rows that it can be asked for.
     pub fn has_unread(&self, results: &[impl Borrow<ResultSet>]) -> bool {
-        self.can_repeat() && matches!(results, [set] if set.borrow().truncated)
+        self.can_repeat() && matches!(results, [set] if self.lacks_rows(set.borrow()))
+    }
+
+    /// Whether there are more rows than those in `set`, or can be: a table that
+    /// gave as many as the limit may have had no others.
+    pub fn lacks_rows(&self, set: &ResultSet) -> bool {
+        set.truncated || self.limit.is_some_and(|limit| set.rows.len() >= limit)
     }
 
     /// It never runs again.
@@ -104,8 +127,8 @@ pub fn goes_on(old: &Rows, new: &[impl Borrow<ResultSet>], off: &OffUi) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::Cell;
-    use crate::testing::{script, with_off_ui};
+    use crate::domain::{Cell, Dialect};
+    use crate::testing::{script, table_script, with_off_ui};
 
     fn asked(server: DriverKind, sql: &str) -> Ran {
         Ran::new(server, &script(server.dialect(), sql), None)
@@ -185,6 +208,52 @@ mod tests {
         assert!(query.has_unread(std::slice::from_ref(&cut)) && query.more().is_none());
         query.refuse(OnlyOnce::ChangesSomething);
         assert!(!query.has_unread(&[cut]) && !query.can_repeat());
+    }
+
+    #[test]
+    fn a_table_is_asked_again_without_its_limit() {
+        let of = |select| table_script(Dialect::MySql, select, 2);
+        let table = |select| Ran::of_table(DriverKind::MySql, &of(select), 2);
+        let ran = table("SELECT * FROM t WHERE a = 1 ORDER BY b LIMIT 2");
+        assert_eq!(ran.sql.text(), "SELECT * FROM t WHERE a = 1 ORDER BY b");
+        assert!(ran.has_unread(&[set(&["1", "2"], false)]));
+        assert!(!ran.has_unread(&[set(&["1"], false)]), "that is all");
+        assert!(ran.more().is_none(), "scrolling keeps to the limit");
+        let writes = table("SELECT * FROM t WHERE schrijf(a) LIMIT 2");
+        assert!(!writes.has_unread(&[set(&["1", "2"], false)]));
+    }
+
+    /// After a comment the limit is on the next line.
+    #[test]
+    fn the_limit_of_a_table_can_be_on_its_own_line() {
+        for server in DriverKind::ALL {
+            let of = |filter: &str, order_by: &str| {
+                let select = server.dialect().select_table("s", "t", filter, order_by, 2);
+                Ran::of_table(server, &table_script(server.dialect(), &select, 2), 2)
+            };
+            let full = [set(&["1", "2"], false)];
+            for (filter, order_by, end) in [
+                ("a = 1", "", "WHERE a = 1"),
+                ("a = 1 -- deel", "", "WHERE a = 1 -- deel"),
+                ("", "b -- LIMIT 2", "ORDER BY b -- LIMIT 2"),
+            ] {
+                let ran = of(filter, order_by);
+                let sql = ran.sql.text();
+                assert!(sql.ends_with(end), "{sql}");
+                assert!(ran.has_unread(&full), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_query_that_is_not_recognised_can_have_more_rows() {
+        for select in ["SELECT * FROM t LIMIT 3", "SELECT * FROM t"] {
+            let select_of_table = table_script(Dialect::MySql, select, 2);
+            let ran = Ran::of_table(DriverKind::MySql, &select_of_table, 2);
+            let full = set(&["1", "2"], false);
+            assert!(ran.lacks_rows(&full) && !ran.lacks_rows(&set(&["1"], false)));
+            assert!(!ran.can_repeat() && !ran.has_unread(&[full]), "{select}");
+        }
     }
 
     #[test]

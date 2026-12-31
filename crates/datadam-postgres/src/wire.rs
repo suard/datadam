@@ -18,9 +18,10 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, NoTls, TlsConnect, TlsStream};
-use tokio_postgres::{Client, Config, SimpleQueryMessage};
+use tokio_postgres::{CancelToken, Client, Config, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::error::{connect_error, db_error};
@@ -43,6 +44,9 @@ pub enum TxStatus {
 /// One connection to the server.
 pub struct PgClient {
     client: Client,
+    /// Talks to the server for `client`, until that is dropped and it has all
+    /// its answers.
+    connection: JoinHandle<Result<(), tokio_postgres::Error>>,
     status: Arc<AtomicU8>,
     read_only: bool,
 }
@@ -220,15 +224,57 @@ pub async fn connect(cfg: &ConnectionConfig) -> Result<PgClient, DbError> {
         })?
 }
 
+async fn reach(cfg: &ConnectionConfig) -> io::Result<TcpStream> {
+    let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port)).await?;
+    tcp.set_nodelay(true)?;
+    Ok(tcp)
+}
+
+/// Closes a connection whose query is still running. The server only sees that
+/// a connection is gone when it has a row to send, so it is told to stop.
+pub async fn give_up(client: PgClient, cfg: ConnectionConfig) {
+    const AGAIN: Duration = Duration::from_millis(500);
+    let PgClient {
+        client,
+        mut connection,
+        ..
+    } = client;
+    let token = client.cancel_token();
+    drop(client);
+    let end = async {
+        // More than once: the query may not have reached the server yet.
+        loop {
+            let _ = cancel(&token, &cfg).await;
+            if tokio::time::timeout(AGAIN, &mut connection).await.is_ok() {
+                return;
+            }
+        }
+    };
+    if tokio::time::timeout(CONNECT_TIMEOUT, end).await.is_err() {
+        connection.abort();
+    }
+}
+
+async fn cancel(token: &CancelToken, cfg: &ConnectionConfig) -> Result<(), DbError> {
+    let tcp = reach(cfg)
+        .await
+        .map_err(|e| DbError::Unreachable(e.to_string()))?;
+    let sent = if cfg.use_tls {
+        let mut tls = MakeRustlsConnect::new(tls_config(cfg.tls_accept_invalid_certs)?);
+        let Ok(connect) = MakeTlsConnect::<TcpStream>::make_tls_connect(&mut tls, &cfg.host);
+        token.cancel_query_raw(tcp, connect).await
+    } else {
+        token.cancel_query_raw(tcp, NoTls).await
+    };
+    sent.map_err(db_error)
+}
+
 async fn connect_with(cfg: &ConnectionConfig, mut config: Config) -> Result<PgClient, DbError> {
     let unreachable = |e: io::Error| DbError::Unreachable(format!("{}: {e}", cfg.host));
-    let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port))
-        .await
-        .map_err(unreachable)?;
-    tcp.set_nodelay(true).map_err(unreachable)?;
+    let tcp = reach(cfg).await.map_err(unreachable)?;
 
     let status = Arc::new(AtomicU8::new(b'I'));
-    let client = if cfg.use_tls {
+    let (client, connection) = if cfg.use_tls {
         let mut tls = MakeRustlsConnect::new(tls_config(cfg.tls_accept_invalid_certs)?);
         let Ok(connect) = MakeTlsConnect::<TcpStream>::make_tls_connect(&mut tls, &cfg.host);
         // Never falls back to plain text.
@@ -238,8 +284,7 @@ async fn connect_with(cfg: &ConnectionConfig, mut config: Config) -> Result<PgCl
             status: status.clone(),
         };
         let (client, connection) = config.connect_raw(tcp, tls).await.map_err(connect_error)?;
-        tokio::spawn(connection);
-        client
+        (client, tokio::spawn(connection))
     } else {
         config.ssl_mode(SslMode::Disable);
         let stream = Tracked::new(tcp, status.clone());
@@ -247,11 +292,11 @@ async fn connect_with(cfg: &ConnectionConfig, mut config: Config) -> Result<PgCl
             .connect_raw(stream, NoTls)
             .await
             .map_err(connect_error)?;
-        tokio::spawn(connection);
-        client
+        (client, tokio::spawn(connection))
     };
     let client = PgClient {
         client,
+        connection,
         status,
         read_only: cfg.mode == ConnectionMode::ReadOnly,
     };

@@ -51,12 +51,9 @@ async fn save(
         format: Format::Csv,
         options: options(),
         path: path.to_path_buf(),
-    };
-    let request = Request::ExportLoaded {
-        export,
         stop: Arc::default(),
     };
-    match worker.run(request).await {
+    match worker.run(Request::ExportLoaded(export)).await {
         Response::ExportedLoaded(result) => result,
         _ => panic!("another answer"),
     }

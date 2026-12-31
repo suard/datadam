@@ -1139,6 +1139,21 @@ const POSTGRES_CHANGES: &[&str] = &[
     "REFRESH", "REINDEX", "IMPORT", "REASSIGN", "SECURITY",
 ];
 
+/// Whether `sql` is one statement that never commits by itself: not a `CALL`,
+/// for one, or anything that is not known.
+pub fn cannot_commit(dialect: Dialect, sql: &str) -> bool {
+    let [range] = &split_statements(dialect, sql)[..] else {
+        return false;
+    };
+    let words = top_level_words(dialect, &sql[range.clone()]);
+    words.first().is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "MERGE"
+        )
+    })
+}
+
 /// Whether the server may stop after the rows that are shown: `statement` is a
 /// query that does nothing else that counts. Not when that would lock fewer
 /// rows, write a file that is not whole, or have a function called less often
@@ -1785,6 +1800,32 @@ mod tests {
             "",
         ] {
             assert!(!changes_data(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn only_one_known_statement_cannot_commit() {
+        for dialect in [Dialect::MySql, Dialect::Postgres] {
+            for sql in [
+                "UPDATE t SET a = 1;",
+                "/* a */ insert into t values (1)",
+                "WITH x AS (SELECT 1) DELETE FROM t",
+            ] {
+                assert!(cannot_commit(dialect, sql), "{sql}");
+            }
+            for sql in [
+                "CALL p()",
+                "DO $$ BEGIN COMMIT; END $$",
+                "EXECUTE s",
+                "SET autocommit = 1",
+                "CREATE TABLE t (a int)",
+                "UPDATE t SET a = 1; COMMIT",
+                "BEGIN NOT ATOMIC COMMIT; END",
+                "/*! COMMIT */",
+                "",
+            ] {
+                assert!(!cannot_commit(dialect, sql), "{sql}");
+            }
         }
     }
 

@@ -246,17 +246,24 @@ async fn a_load_that_waits_does_not_connect_again_after_a_disconnect() {
     assert_eq!(desk.data().from_before(), Some(FromBefore::NotApplied));
 }
 
-/// The user asked for it after they clicked Disconnect, but before it was done.
+/// Of that the user asked after they clicked Disconnect, so it connects again. What
+/// is still to come of the older connection says nothing about it.
 #[tokio::test]
-async fn a_load_asked_for_while_the_connection_closes_does_not_connect_again() {
+async fn a_load_asked_for_while_the_connection_closes_is_on_a_new_one() {
     let mut desk = Desk::new().await;
     let late = desk.slow_load();
     let disconnect = desk.app.update(Message::Do(Action::Disconnect(desk.conn)));
-    desk.asks_again();
+    desk.connector.switch(Some(server("new")));
+    desk.filter("id > 1");
+    let refresh = desk.refresh();
     settle_task(&mut desk.app, disconnect).await;
     desk.tell(late).await;
-    desk.assert_did_not_load(1);
-    assert_eq!(logged(&desk.app, "Nothing was loaded"), 1);
+    assert!(desk.data().query.running);
+    assert_eq!(desk.shown(), "old");
+    assert_eq!(desk.deletes(), None);
+    settle_task(&mut desk.app, refresh).await;
+    assert_eq!((desk.shown(), desk.connects()), ("new".into(), 2));
+    assert_eq!(desk.asked(), 1, "only the first one");
 }
 
 #[tokio::test]
@@ -282,9 +289,11 @@ async fn a_load_that_waits_ends_with_a_connection_that_fails() {
     let mut desk = Desk::new().await;
     let late = desk.slow_load();
     desk.disconnect().await;
-    desk.asks_again();
     desk.connector.switch(None);
-    desk.connect().await;
+    desk.filter("id > 1");
+    let refresh = desk.refresh();
+    assert!(desk.data().query.running, "it waits");
+    settle_task(&mut desk.app, refresh).await;
     let error = desk.data().query.error_text().expect("an error");
     assert!(error.contains("No server in tests"), "{error}");
     desk.tell(late).await;
@@ -302,6 +311,7 @@ async fn a_load_that_waits_does_not_start_while_quitting() {
             format: Format::Csv,
             options: csv(),
             path: "t.csv".into(),
+            stop: Arc::default(),
         };
         let export = desk
             .app
@@ -404,14 +414,14 @@ async fn a_load_that_waits_for_a_password_ends_with_the_connection() {
     cfg.password = String::new();
     cfg.save_password = false;
     desk.app.config.upsert(cfg);
-    let disconnect = desk.app.update(Message::Do(Action::Disconnect(desk.conn)));
     let failed = Response::Connected(desk.conn, Err("No answer".into()));
     let _ = desk.app.update(Message::Worker(failed));
     let refresh = desk.refresh();
     assert!(desk.app.password_prompt.is_some());
     settle_task(&mut desk.app, refresh).await;
     assert!(desk.data().query.running);
-    settle_task(&mut desk.app, disconnect).await;
+    desk.disconnect().await;
+    assert!(desk.app.password_prompt.is_none());
     assert!(!desk.data().query.running, "nobody will answer it");
 }
 
@@ -571,11 +581,6 @@ impl Desk {
         self.connect().await;
     }
 
-    fn is_saving(&self) -> bool {
-        let editor = self.app.row_editor.as_ref();
-        editor.is_some_and(|e| matches!(e.status, Status::Saving))
-    }
-
     fn toast(&self) -> (&str, &str) {
         let toast = self.app.toasts.last().expect("a notification");
         (&toast.title, &toast.body)
@@ -628,11 +633,17 @@ async fn a_failing_connection_does_not_fail_a_change_that_was_sent() {
     desk.new_row("5").await;
     let late = desk.slow_save();
     desk.disconnect().await;
-    assert!(desk.is_saving());
+    let says = |desk: &Desk| {
+        let error = desk.typed().1.expect("says why").to_string();
+        assert!(
+            error.contains("not known whether the row was saved"),
+            "{error}"
+        );
+    };
+    says(&desk);
     desk.fail_to_connect().await;
-    assert!(desk.is_saving());
+    says(&desk);
     desk.tell(late).await;
-    assert!(desk.app.row_editor.is_none());
     assert_eq!(desk.toast().0, "Saved");
     assert_eq!(desk.edits(), 1);
 
@@ -640,8 +651,13 @@ async fn a_failing_connection_does_not_fail_a_change_that_was_sent() {
     desk.ask_to_delete();
     let late = desk.slow_delete();
     desk.disconnect().await;
+    assert_eq!(desk.question(), (false, false));
+    let told = |desk: &Desk| {
+        let mut toasts = desk.app.toasts.iter();
+        toasts.any(|t| t.title == "Maybe not deleted" && t.body.contains("not known"))
+    };
+    assert!(told(&desk));
     desk.fail_to_connect().await;
-    assert_eq!(desk.question(), (true, true));
     desk.tell(late).await;
     assert_eq!(desk.question(), (false, false));
     assert_eq!(desk.toast().0, "Saved");

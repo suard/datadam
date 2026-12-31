@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use datadam::app::{Action, DbChoice, Message, TabKind};
+use datadam::app::{Action, Clause, ClauseEdit, DbChoice, Message, TabKind};
 use datadam::ui::export_dialog::ExportMessage;
 use datadam_core::domain::{ConnectionConfig, DriverKind};
 use datadam_core::error::DbError;
 use datadam_core::ports::{CHANGES_SOMETHING, Connector, Database, Ports};
 use datadam_mysql::MySqlConnector;
 use datadam_postgres::PgConnector;
+use iced::futures::StreamExt;
 use window::{Window, app_with, retype, run, run_sql};
 
 const ROWS: usize = 3000;
@@ -202,6 +203,16 @@ impl Live {
         // What the first one asks for goes out with the next.
         for _ in 0..2 {
             self.window.update(Message::Frame(Instant::now())).await;
+        }
+    }
+
+    async fn write_field(&mut self, clause: Clause, text: &str) {
+        for action in retype(text) {
+            let edit = ClauseEdit::Do(action);
+            let tab = self.tab;
+            self.window
+                .update(Message::Clause { tab, clause, edit })
+                .await;
         }
     }
 
@@ -447,4 +458,235 @@ async fn a_run_that_outlives_its_connection_leaves_the_next_transaction_open() {
         }
     };
     tokio::task::LocalSet::new().run_until(test).await;
+}
+
+/// The data viewer shows a limited number of rows, its export has them all.
+#[tokio::test]
+async fn an_export_of_a_table_has_more_than_its_limit() {
+    for cfg in configs() {
+        let mut s = Live::new(cfg, "tabel").await;
+        let conn = s.window.app.tab(s.tab).unwrap().conn;
+        let open = Action::OpenData {
+            conn,
+            database: s.name.clone(),
+            table: format!("groot_{}", s.name),
+        };
+        s.window.update(Message::Do(open)).await;
+        s.tab = s.window.app.active_tab.unwrap();
+        s.write_field(Clause::Where, "id > 1000").await;
+        let load = Message::Do(Action::ReloadData(s.tab));
+        s.window.update(load).await;
+        assert_eq!(s.loaded(), 200);
+        s.copy_all().await;
+        let (title, body) = s.told();
+        assert_eq!(title, "Copied to clipboard");
+        assert!(body.starts_with("2,000 row(s)"), "{body}");
+        assert_eq!(s.loaded(), 200, "the screen stays as it was");
+
+        // After a comment the limit is on the next line.
+        let mut fields = vec![
+            ("id > 1000 -- laatste deel", "", "2,000"),
+            ("", "id DESC -- nieuwste eerst", "3,000"),
+            ("id > 500 -- deel", "id -- eerst", "2,500"),
+        ];
+        if !s.postgres {
+            fields.push(("id > 1000 # deel", "", "2,000"));
+        }
+        for (filter, order_by, rows) in fields {
+            s.write_field(Clause::Where, filter).await;
+            s.write_field(Clause::OrderBy, order_by).await;
+            let load = Message::Do(Action::ReloadData(s.tab));
+            s.window.update(load).await;
+            assert_eq!(s.loaded(), 200, "{filter} {order_by}");
+            s.copy_all().await;
+            let (title, body) = s.told();
+            assert_eq!(title, "Copied to clipboard", "{body}");
+            assert!(body.starts_with(&format!("{rows} row(s)")), "{body}");
+        }
+        s.clean_up().await;
+    }
+}
+
+/// What the user does while a change runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Leaves {
+    ClosesTab,
+    Disconnects,
+    /// And then no connection comes.
+    FailsToConnect,
+    /// And runs another change before the answer to this one.
+    RunsAnother,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// Each statement is committed at once.
+    Auto,
+    /// In a transaction of Datadam.
+    Manual,
+    /// The user turned autocommit off. Not in PostgreSQL.
+    AutocommitOff,
+    /// A procedure that fails after its change.
+    FailingCall,
+}
+
+/// What is said about a change that ends late is what the server has.
+#[tokio::test]
+async fn what_is_told_about_a_change_that_ends_late_is_true() {
+    use Kind::*;
+    let mut all = Vec::new();
+    for cfg in configs() {
+        for leaves in [
+            Leaves::ClosesTab,
+            Leaves::Disconnects,
+            Leaves::FailsToConnect,
+            Leaves::RunsAnother,
+        ] {
+            for change in [Auto, Manual, AutocommitOff, FailingCall] {
+                if change != AutocommitOff || cfg.driver != DriverKind::Postgres {
+                    let name = format!("laat_{leaves:?}_{change:?}").to_lowercase();
+                    all.push((cfg.clone(), leaves, change, name));
+                }
+            }
+        }
+    }
+    // They wait more than they work.
+    let all = all
+        .into_iter()
+        .map(|(cfg, leaves, change, name)| a_change_that_ends_late(cfg, leaves, change, name));
+    iced::futures::future::join_all(all).await;
+}
+
+async fn a_change_that_ends_late(
+    cfg: ConnectionConfig,
+    leaves: Leaves,
+    change: Kind,
+    name: String,
+) {
+    let conn = cfg.id;
+    let mut s = Live::new(cfg, &name).await;
+    let tab = s.tab;
+    let update = "UPDATE klant SET naam = 'nieuw' WHERE id = 1";
+    let second = format!("INSERT INTO {}.klant VALUES (2, 'oud')", s.name);
+    s.server.execute(&second, None, 1).await.expect("a row");
+    if change == Kind::FailingCall {
+        let create = match s.postgres {
+            true => format!(
+                "CREATE PROCEDURE {}.p() LANGUAGE plpgsql AS $$ BEGIN \
+                 UPDATE {0}.klant SET naam = 'nieuw' WHERE id = 1; COMMIT; \
+                 PERFORM pg_sleep(0.7); RAISE EXCEPTION 'nee'; END $$",
+                s.name
+            ),
+            false => format!(
+                "CREATE PROCEDURE {}.p() BEGIN \
+                 UPDATE {0}.klant SET naam = 'nieuw' WHERE id = 1; DO SLEEP(0.7); \
+                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'nee'; END",
+                s.name
+            ),
+        };
+        s.server.execute(&create, None, 1).await.expect("procedure");
+    }
+    if change != Kind::Manual {
+        s.window.update(Message::ToggleCommitMode(tab)).await;
+    }
+    if change == Kind::AutocommitOff {
+        s.run("SET autocommit = 0").await;
+    }
+    let sql = match (change, s.postgres) {
+        (Kind::FailingCall, _) => "CALL p()".to_string(),
+        (_, true) => format!("{update} AND pg_sleep(0.7)::text = ''"),
+        (_, false) => format!("{update} AND SLEEP(0.7) = 0"),
+    };
+    s.write(&sql).await;
+    let running = run_sql(&mut s.window.app, tab, true);
+    let mut effects = iced_test::runtime::task::into_stream(running).unwrap();
+    let answers = tokio::spawn(async move {
+        let mut answers = Vec::new();
+        while let Some(effect) = effects.next().await {
+            if let iced_test::runtime::Action::Output(message) = effect {
+                answers.push(message);
+            }
+        }
+        answers
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let close = match leaves {
+        Leaves::ClosesTab => Action::CloseTab(tab),
+        _ => Action::Disconnect(conn),
+    };
+    s.window.update(Message::Do(close)).await;
+    let asked = s.window.app.confirm_discard.is_some();
+    assert_eq!(asked, change == Kind::Manual);
+    if asked {
+        s.window.update(Message::ConfirmDiscard).await;
+    }
+    if leaves == Leaves::FailsToConnect {
+        let right = s.window.app.config.get(conn).unwrap().clone();
+        let mut wrong = right.clone();
+        wrong.port = 1;
+        s.window.app.config.upsert(wrong);
+        s.window.update(Message::Do(Action::Connect(conn))).await;
+        s.window.app.config.upsert(right);
+    }
+    let mut newer = None;
+    if leaves == Leaves::RunsAnother {
+        s.window.update(Message::Do(Action::Connect(conn))).await;
+        let sql = format!("UPDATE {}.klant SET naam = 'later' WHERE id = 2", s.name);
+        s.run(&sql).await;
+        let title = &s.window.app.toasts.last().unwrap().title;
+        assert!(title.starts_with("Done"), "{title}");
+        newer = s
+            .window
+            .app
+            .tab(tab)
+            .unwrap()
+            .kind
+            .query()
+            .unwrap()
+            .results
+            .first()
+            .cloned();
+        assert!(newer.is_some());
+    }
+    s.window.app.toasts.clear();
+    for answer in answers.await.unwrap() {
+        s.window.update(answer).await;
+    }
+    let toasts = s.window.app.toasts.iter();
+    let toasts: Vec<_> = toasts.map(|t| (&t.title, &t.body)).collect();
+    let what = format!("{} {leaves:?} {change:?}: {toasts:?}", s.postgres);
+    assert_eq!(toasts.len(), 1, "{what}");
+    let (title, body) = s.told();
+    let (title, body) = (title.to_string(), body.to_string());
+    let has = s.number("SELECT naam FROM {}.klant WHERE id = 1").await;
+    if title.starts_with("Done") || title == "An earlier run was done" {
+        assert_eq!(has, "nieuw", "{what}");
+    } else if title == "An earlier run was rolled back"
+        || body.contains("Nothing of it")
+        || body.contains("not committed")
+    {
+        assert_eq!(has, "oud", "{what}");
+    } else {
+        assert!(body.contains("look on the server"), "{what}");
+    }
+    if let Some(newer) = newer {
+        let shown = &s.window.app.tab(tab).unwrap().kind.query().unwrap().results;
+        assert!(Arc::ptr_eq(&shown[0], &newer), "{what}");
+        if change == Kind::Manual {
+            let commit = true;
+            s.window
+                .update(Message::EndTransaction { tab, commit })
+                .await;
+        }
+        assert_eq!(
+            s.number("SELECT naam FROM {}.klant WHERE id = 2").await,
+            "later"
+        );
+    }
+    // What can be known is said.
+    if change == Kind::Manual {
+        assert!(!body.contains("look on the server"), "{what}");
+    }
+    s.clean_up().await;
 }

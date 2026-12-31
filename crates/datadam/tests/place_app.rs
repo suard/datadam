@@ -639,8 +639,9 @@ async fn a_changed_row_is_told_with_the_connection() {
             let _ = app.update(done(Ok(1)));
             let toast = app.toasts.last().unwrap();
             let said = format!("public.klant · Production: {what}");
-            assert_eq!((&*toast.title, &toast.body), ("Saved", &said));
-            let logged = format!("[public.klant · Production] {what}");
+            assert_eq!(toast.title, "Saved");
+            assert!(toast.body.starts_with(&said), "{}", toast.body);
+            let logged = format!("[public.klant · Production] Saved: {what}");
             assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
 
             let _ = app.update(done(Err("no rights".into())));
@@ -649,9 +650,11 @@ async fn a_changed_row_is_told_with_the_connection() {
                 RowEdit::Delete { .. } => "Delete failed",
                 _ => "Saving failed",
             };
-            let said = "public.klant · Production: no rights";
-            assert_eq!((&*toast.title, &*toast.body), (title, said));
-            let logged = format!("[public.klant · Production] {title}: no rights");
+            let said = format!("{what}. no rights.");
+            assert_eq!(toast.title, title);
+            let body = format!("public.klant · Production: {said}");
+            assert!(toast.body.starts_with(&body), "{}", toast.body);
+            let logged = format!("[public.klant · Production] {title}: {said}");
             assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
         }
     }
@@ -1701,8 +1704,8 @@ async fn a_changed_row_is_told_with_the_name_it_was_sent_with() {
         let app = &window.app;
         let said = format!("public.klant · Test: {what}");
         let toasts: Vec<_> = app.toasts.iter().map(|t| &t.body).collect();
-        assert!(toasts.contains(&&said), "{toasts:?}");
-        let logged = format!("[public.klant · Test] {what}");
+        assert!(toasts.iter().any(|t| t.starts_with(&said)), "{toasts:?}");
+        let logged = format!("[public.klant · Test] Saved: {what}");
         assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
     }
 }

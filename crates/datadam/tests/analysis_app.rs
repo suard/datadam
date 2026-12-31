@@ -490,17 +490,19 @@ async fn a_connection_that_fails_during_the_analysis_fails_the_run() {
     assert_eq!(desk.connects(), 0);
 }
 
-/// Run was clicked while the connection was closing.
+/// It is closed at once, so this is a run without a connection. The end of the older
+/// one does not end it.
 #[tokio::test]
-async fn a_connection_that_closes_during_the_analysis_fails_the_run() {
+async fn a_run_after_a_disconnect_connects_again() {
     let mut desk = Desk::connected(WRITE).await;
     let disconnect = desk.app.update(Message::Do(Action::Disconnect(desk.conn)));
     let answer = desk.click();
     settle_task(&mut desk.app, disconnect).await;
-    assert!(desk.error().contains("connect again"), "{}", desk.error());
+    assert!(desk.sql(desk.tab).is_analysing());
     desk.send(answer).await;
-    desk.assert_nothing_ran();
-    assert_eq!(desk.connects(), 1);
+    assert_eq!(desk.connects(), 2);
+    let ran = desk.executed();
+    assert_eq!(ran.iter().filter(|sql| *sql == WRITE).count(), 1);
 }
 
 /// The answer comes while the user types the password.

@@ -185,11 +185,14 @@ page, put it in Applications, and do step 3 as well.
   selection as TSV (pastes into Excel or Numbers).
 - **Export** the selection or all rows as CSV, TSV, Markdown, JSON, SQL `INSERT` statements or an
   HTML table, with a preview: copy it, or save it via the system save dialog. When not all rows of a
-  query are loaded, the export runs it again and writes every row, up to your own `LIMIT`. *Copy all*
-  in the menu of a result does the same. When the query can't run again, both take the loaded rows
-  and say that there are more. A file you replace stays as it was until the export is complete. A table
-  tab, a selection and a result that is loaded whole are exported as loaded, with long values cut at
-  10,000 characters.
+  query are loaded, the export runs it again and writes every row, up to your own `LIMIT`. A table tab
+  does so too: you get all rows of the table, or all that match WHERE, however low *Limit* is. That is
+  for the WHERE and ORDER BY of the rows in view, not for what you typed and did not load yet. *Copy
+  all* in the menu of a result does the same. When the query can't run again, both take the loaded
+  rows and say that there are more, or can be. A file you replace stays as it was until the export is
+  complete. Closing the tab or the connection stops an export of all rows. *Copy all* of a table with
+  more than about 100,000 rows asks first, as they all go through the memory. A selection, and a
+  result that is loaded whole, are exported as loaded, with long values cut at 10,000 characters.
 - **Follow foreign keys**: values of a foreign key column get a `↗`. Click it (or
   Cmd/Ctrl+click the cell, or use the cell menu) to see the row it refers to in a small
   window; follow keys in that row further, go back with `←`, or open the table filtered
@@ -288,6 +291,8 @@ DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql 
 DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test idle_session_app
 # What a second run must not do, in the app: also with the two PostgreSQL variables below.
 DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test run_again_app
+# That the server stops too when an export is stopped: with the same variables.
+DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test stop_export_app
 # One test needs a second server, and a first one with a socket path that is free on your computer
 # (`docker run … mysql:8.4 --socket=/tmp/dd-test-a.sock`): set DATADAM_TEST_OTHER_PORT for it too.
 

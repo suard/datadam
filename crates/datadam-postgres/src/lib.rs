@@ -11,6 +11,7 @@ mod wire;
 
 use std::error::Error;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -301,6 +302,8 @@ impl Database for PgDatabase {
         let client = wire::connect(&self.cfg).await?;
         Ok(Arc::new(PgSession {
             client: tokio::sync::Mutex::new(Some(client)),
+            in_use: AtomicBool::new(false),
+            cfg: self.cfg.clone(),
         }))
     }
 }
@@ -406,6 +409,11 @@ impl ToSql for TextParam {
 /// resets it between runs.
 struct PgSession {
     client: tokio::sync::Mutex<Option<PgClient>>,
+    /// Set while a call uses `client`. Still set when that is free: the call
+    /// was dropped halfway, and its answer is still to come.
+    in_use: AtomicBool,
+    /// To end from outside what it runs.
+    cfg: ConnectionConfig,
 }
 
 impl PgSession {
@@ -416,8 +424,12 @@ impl PgSession {
         let guard = self.client.lock().await;
         let client = guard
             .as_ref()
+            .filter(|_| !self.in_use.load(Ordering::Relaxed))
             .ok_or_else(|| DbError::Unreachable("The session is closed".into()))?;
-        f(client).await
+        self.in_use.store(true, Ordering::Relaxed);
+        let result = f(client).await;
+        self.in_use.store(false, Ordering::Relaxed);
+        result
     }
 }
 
@@ -484,6 +496,11 @@ impl Session for PgSession {
         let Some(client) = self.client.lock().await.take() else {
             return Ok(());
         };
+        if self.in_use.load(Ordering::Relaxed) {
+            // Who closes it may not wait that long, but it does go on.
+            let _ = tokio::spawn(wire::give_up(client, self.cfg.clone())).await;
+            return Ok(());
+        }
         // The server rolls back on disconnect too; saying it first is clearer.
         let _ = client.batch("ROLLBACK").await;
         Ok(())

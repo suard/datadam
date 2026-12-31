@@ -918,16 +918,16 @@ fn the_log_is_never_empty_after_a_new_width() {
         for width in [2_400.0, 800.0, 3_000.0, 1_200.0] {
             window.size.width = width;
             frame(&mut window);
-            let lines = window.select(move |c| match c {
-                iced_test::selector::Candidate::Text {
-                    content,
-                    visible_bounds,
-                    ..
-                } if content.contains("words") => visible_bounds,
+            // All of them, as the first lines are about connecting.
+            let lines = window.select(|c| match c {
+                iced_test::selector::Candidate::Text { visible_bounds, .. } => visible_bounds,
                 _ => None,
             });
-            let high: f32 = lines.iter().filter(|b| b.y > log.y).map(|b| b.height).sum();
-            assert!(high > 50.0, "{width}: {high}");
+            let top = log.y + log.height;
+            let lines = lines.iter().filter(|b| b.y > top);
+            let high: f32 = lines.map(|b| b.height).sum();
+            let room = window.size.height - top;
+            assert!(high > room * 0.8, "{width}: {high} of {room}");
         }
     }
 }
@@ -1411,6 +1411,7 @@ const ON_RESULTS: &[Step] = &[
                 format: Format::Csv,
                 options: csv(),
                 path: "/nowhere/t.csv".into(),
+                stop: Arc::default(),
             })))
         },
         Some(said),
@@ -1623,6 +1624,7 @@ const ON_A_SERVER: &[Step] = &[
                 path: Some("/nowhere/t.csv".into()),
                 line_break: true,
                 written: Arc::default(),
+                stop: Arc::default(),
             })),
         },
         Some(said),

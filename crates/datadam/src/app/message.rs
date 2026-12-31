@@ -1,7 +1,5 @@
 //! Messages: everything the UI and the worker tell the app.
 
-use std::sync::atomic::AtomicBool;
-
 use super::*;
 
 /// Things the UI can ask for that change connections or tabs.
@@ -49,16 +47,6 @@ pub enum FillTarget {
     RowField(usize),
 }
 
-/// What was known when something was asked on the session of a tab.
-#[derive(Debug, Clone, Copy)]
-pub struct SentRun {
-    /// The connection, and how many times its sessions had ended.
-    pub(super) sessions: (ConnId, u64),
-    pub(super) tab: TabId,
-    /// Which run of the tab this was.
-    pub(super) number: u64,
-}
-
 #[derive(Debug, Clone)]
 pub enum Message {
     Worker(Response),
@@ -72,24 +60,9 @@ pub enum Message {
         no_password: bool,
         response: Response,
     },
-    /// The answer to asking for the structure of a table.
-    StructureAnswered {
-        conn: ConnId,
-        /// [`App::settings_number`] when it was asked.
-        asked_with: u64,
-        response: Response,
-    },
-    /// The answer to asking for the rows of a table.
-    RowsAnswered {
-        tab: TabId,
-        /// Which load of the tab this was.
-        number: u64,
-        response: Response,
-    },
-    /// The answer to a change of a row.
-    EditAnswered {
-        /// The table and the connection, as they were called when it was sent.
-        label: String,
+    /// The answer to what a tab asked for.
+    Answered {
+        sent: Box<Sent>,
         response: Response,
     },
     /// The answer to saving or removing a password.
@@ -280,14 +253,7 @@ pub enum Message {
     /// The answer to an export of loaded rows.
     ExportAnswered {
         /// What stops it.
-        stop: Arc<AtomicBool>,
-        /// `None` for loaded rows, which need no session.
-        run: Option<SentRun>,
-        response: Response,
-    },
-    /// The answer to a run on a tab's session, or to its Commit or Rollback.
-    RunAnswered {
-        run: SentRun,
+        stop: Arc<Stop>,
         response: Response,
     },
     /// Do not wait for the exports that are still going on.
@@ -305,6 +271,9 @@ pub enum Message {
     /// Go ahead with `App::confirm_discard`, rolling back open transactions.
     ConfirmDiscard,
     CancelDiscard,
+    /// Go ahead with `App::large_copy`.
+    ConfirmLargeCopy,
+    CancelLargeCopy,
     /// Something in the drawing of a row and the rows related to it.
     Relations(TabId, RelationsMessage),
     /// Updating Datadam itself.

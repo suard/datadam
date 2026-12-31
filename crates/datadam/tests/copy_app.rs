@@ -321,6 +321,7 @@ async fn an_export_to_a_file_cancels_no_copy() {
         path: Some(path.clone()),
         line_break: true,
         written: Arc::default(),
+        stop: Arc::default(),
     };
     let export = app.update(Message::ExportTo {
         tab,
@@ -483,7 +484,7 @@ async fn what_can_not_run_again_is_copied_as_far_as_it_is_loaded() {
         let (mut app, tab) = first_rows(sql);
         if sql == ALL {
             let conn = app.tab(tab).unwrap().conn;
-            let _ = app.update(Message::Worker(Response::Disconnected(conn)));
+            let _ = app.update(Message::Do(Action::Disconnect(conn)));
             app.toasts.clear();
         }
         let task = app.update(Message::CopyResult(tab));

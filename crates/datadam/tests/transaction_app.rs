@@ -519,7 +519,7 @@ async fn only_one_disconnect_of_a_connection_is_under_way() {
     let first = app.update(disconnect.clone());
     let second = app.update(disconnect.clone());
     assert!(window::run(second).await.messages.is_empty(), "sent again");
-    assert!(app.conns[&conn].is_connected());
+    assert!(!app.conns[&conn].is_connected(), "at once");
 
     answer_all(&mut app, first).await;
     assert!(!app.conns[&conn].is_connected());

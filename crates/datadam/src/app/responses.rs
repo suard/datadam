@@ -1,5 +1,6 @@
 //! Worker responses: what the app does when a request comes back.
 
+use super::late::maybe_edited;
 use super::shell::log_line;
 use super::*;
 use crate::ui::format::thousands;
@@ -21,81 +22,57 @@ impl App {
         self.label(&format!("{database}.{table}"), conn)
     }
 
-    /// Tells about a change of a row with the name that its connection had when
-    /// it was sent: that can be another server by now.
-    pub(super) fn edit_answered(&mut self, label: String, response: Response) -> Task<Message> {
-        match response {
-            Response::EditDone {
-                tab,
-                number,
-                edit,
-                result,
-                ..
-            } => {
-                self.edit_done(&label, tab, number, &edit, result);
-                Task::none()
-            }
-            other => self.on_response(other),
-        }
-    }
-
-    /// By now what asked for the change can be closed, or another one can be open.
-    fn edit_done(
+    /// Tells about a change of a row, and what waits for it. By now that can be
+    /// closed, or another one can be open. `label` is as it was called when it was
+    /// sent: that can be another server by now. And the connection of the tab is
+    /// maybe not the `current` one that it was on.
+    pub(super) fn edit_done(
         &mut self,
         label: &str,
         tab: TabId,
         number: u64,
         edit: &RowEdit,
         result: Result<u64, EditError>,
+        current: bool,
     ) {
         let now = self.motion.now;
-        let was_delete = matches!(edit, RowEdit::Delete { .. });
-        if self.deleting == Some(number) {
+        let changed = !matches!(result, Err(EditError::Failed(_)));
+        let was_delete = self.deleting == Some(number);
+        let saving =
+            |e: &&mut RowEditor| e.save_number == number && matches!(e.status, Status::Saving);
+        let was_save = self.row_editor.as_mut().filter(saving).is_some();
+        if was_delete {
             self.confirm_delete = None;
             self.deleting = None;
         }
-        let editor = self.row_editor.as_mut();
-        let editor = editor.filter(|e| e.save_number == number);
-        match result {
-            Ok(_) => {
-                let summary = edit.describe();
-                if editor.is_some() {
-                    self.close_row_editor();
+        if !was_delete && !was_save {
+            self.late_edit(label, edit, result);
+        } else {
+            match result {
+                Ok(_) => {
+                    let summary = edit.describe();
+                    if was_save {
+                        self.close_row_editor();
+                    }
+                    self.log(format!("[{label}] {summary}"));
+                    self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
                 }
-                self.log(format!("[{label}] {summary}"));
-                self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
-                self.refresh_changed(tab);
-            }
-            Err(error) => {
-                let unknown = matches!(error, EditError::Unknown(_));
-                let (what, e) = match (error, was_delete) {
-                    (EditError::Failed(e), true) => ("Delete failed", e),
-                    (EditError::Failed(e), false) => ("Saving failed", e),
-                    (EditError::Unknown(e), true) => (
-                        "Maybe not deleted",
-                        format!(
-                            "It is not known whether the row was deleted. Look at the table \
-                             before you delete it again. ({e})"
-                        ),
-                    ),
-                    (EditError::Unknown(e), false) => (
-                        "Maybe not saved",
-                        format!(
-                            "It is not known whether the row was saved. Look at the table \
-                             before you save it again. ({e})"
-                        ),
-                    ),
-                };
-                let line = format!("[{label}] {what}: {e}");
-                match editor {
-                    Some(editor) => editor.save_failed(e, now),
-                    None => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
-                }
-                self.log(line);
-                if unknown {
-                    self.refresh_changed(tab);
+                Err(error) => {
+                    let (what, e) = match (error, was_delete) {
+                        (EditError::Failed(e), true) => ("Delete failed", e),
+                        (EditError::Failed(e), false) => ("Saving failed", e),
+                        (EditError::Unknown(e), deletes) => maybe_edited(deletes, &e),
+                    };
+                    self.log(format!("[{label}] {what}: {e}"));
+                    match self.row_editor.as_mut().filter(saving) {
+                        Some(editor) => editor.save_failed(e, now),
+                        None => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
+                    }
                 }
             }
+        }
+        if changed {
+            self.refresh_changed(tab, current);
         }
         self.animate(900);
     }
@@ -112,7 +89,7 @@ impl App {
         response: Response,
     ) -> Task<Message> {
         let id = sent.id;
-        let waits = |c: &ConnState| c.attempt == attempt && !c.closing;
+        let waits = |c: &ConnState| c.attempt == attempt;
         if !self.conns.get(&id).is_some_and(waits) {
             return Task::none();
         }
@@ -207,6 +184,44 @@ impl App {
         Task::none()
     }
 
+    /// A connection is closed, with all that ran on it or was asked of it.
+    pub(super) fn disconnected(&mut self, id: ConnId) {
+        for tab in self.tabs.iter_mut().filter(|t| t.conn == id) {
+            if let TabKind::Data(d) = &mut tab.kind {
+                d.loads.again = None;
+                if d.query.running && matches!(d.query.doing, Doing::Reload { .. }) {
+                    // What was asked for does not come: the fields say more
+                    // than the rows.
+                    d.loads.asked = d.loads.shown.clone();
+                }
+            }
+            // The rows in view stay.
+            if let Some(q) = tab.kind.query_mut()
+                && q.running
+                && matches!(
+                    q.doing,
+                    Doing::Reload { .. } | Doing::More | Doing::Export(_)
+                )
+            {
+                q.running = false;
+                q.doing = Doing::Run;
+            }
+        }
+        self.fail_waiting(id, "The connection was closed; connect again");
+        self.end_transactions_of(id);
+        let name = self.conn_name(id);
+        self.log(format!("Disconnected from {name}"));
+        self.toast(ToastKind::Info, "Disconnected", name);
+        let state = self.conns.entry(id).or_default();
+        *state = ConnState {
+            round: state.round + 1,
+            ..ConnState::default()
+        };
+        self.expanded.retain(|n| match n {
+            Node::Conn(c) | Node::Db(c, _) | Node::Table(c, ..) => *c != id,
+        });
+    }
+
     fn refuse_dialect(&mut self, id: ConnId, info: &ServerInfo) {
         let name = self.conn_name(id);
         let set_to = self.config.get(id).map_or("", |c| c.driver.label());
@@ -217,14 +232,8 @@ impl App {
         self.refuse_connection(id, reason);
     }
 
-    /// Drops a connection the app must not use. It stays "connecting" until it
-    /// is closed, so nothing is sent to it and no new connection crosses the
-    /// closing of this one.
+    /// Drops a connection the app must not use.
     fn refuse_connection(&mut self, id: ConnId, reason: String) {
-        let now = self.motion.now;
-        let state = self.conns.entry(id).or_default();
-        // It can be something else already.
-        state.set_status(ConnStatus::Connecting, now);
         self.not_connected(id, reason);
         self.disconnect(id);
     }
@@ -238,84 +247,6 @@ impl App {
     }
 
     pub(super) fn handle_response(&mut self, resp: Response) {
-        self.handle_answer(resp, None);
-    }
-
-    /// What an answer says of its session, as far as that still holds: whether it was
-    /// lost, and whether a transaction is open on it. That the session which the tab
-    /// has now was lost always counts, whatever the tab began since. Without a `run` all
-    /// of it holds.
-    pub(super) fn session_news(
-        &self,
-        run: Option<SentRun>,
-        lost: bool,
-        in_transaction: Option<bool>,
-    ) -> Option<(bool, Option<bool>)> {
-        let Some(run) = run else {
-            return Some((lost, in_transaction));
-        };
-        let same_session = self.sessions_of(run.sessions.0) == run.sessions;
-        let counts = same_session && (lost || !self.is_overtaken(run));
-        counts.then_some((lost, in_transaction))
-    }
-
-    /// The answer to a run, to an export of all rows to the clipboard, or to a Commit
-    /// or Rollback.
-    pub(super) fn run_answered(&mut self, run: SentRun, resp: Response) -> Task<Message> {
-        if let Response::TransactionEnded {
-            tab,
-            commit,
-            result,
-            in_transaction,
-            lost_session,
-        } = resp
-        {
-            // Nothing else runs on the session until this answer, so it is current for
-            // as long as the session is.
-            if self.sessions_of(run.sessions.0) == run.sessions {
-                self.transaction_ended(tab, commit, result, in_transaction, lost_session);
-            } else {
-                self.earlier_transaction_ended(tab, commit, result);
-            }
-        } else if self.is_overtaken(run) {
-            self.overtaken(run, resp);
-        } else {
-            self.handle_answer(resp, Some(run));
-        }
-        self.go_on_leaving()
-    }
-
-    /// An answer to a run that the app gave up, in a tab that began something else
-    /// since. Its rows and errors are not those of the tab any more. But it did run,
-    /// so the log says how it ended.
-    fn overtaken(&mut self, run: SentRun, resp: Response) {
-        let tab = run.tab;
-        match resp {
-            Response::QueryDone {
-                sql,
-                result,
-                lost_session,
-                in_transaction,
-                ..
-            } => {
-                let session = self.session_news(Some(run), lost_session, in_transaction);
-                self.follow_transaction(tab, &sql, result.is_ok(), session);
-                let how = match &result {
-                    Ok(results) => {
-                        let n = results.sets.len();
-                        format!("An earlier run ended after all: {n} statement(s) executed")
-                    }
-                    Err(failure) => format!("An earlier run failed: {}", failure.summary()),
-                };
-                self.log_in(tab, &how);
-                self.worker.free(result);
-            }
-            other => self.handle_answer(other, Some(run)),
-        }
-    }
-
-    /// `run`: what was known when the answer was asked for on the session of a tab.
-    fn handle_answer(&mut self, resp: Response, run: Option<SentRun>) {
         match resp {
             Response::UpdateChecked(result) => self.update_checked(result),
             Response::UpdatePrepared(result) => self.update_prepared(result),
@@ -440,37 +371,8 @@ impl App {
                 self.transaction_ended(tab, commit, result, in_transaction, lost_session);
             }
             Response::SessionClosed(_) => {}
-            // Deleted, and with it all that was known of it.
-            Response::Disconnected(id) if self.config.get(id).is_none() => {
-                self.conns.remove(&id);
-            }
-            Response::Disconnected(id) => {
-                // What was asked while it closed is still queued: of a refused
-                // connection, or until the user gives a password.
-                let why = "The connection was closed; connect again";
-                let waits = |c: &ConnState| {
-                    matches!(c.status, ConnStatus::Connecting) || !c.pending.is_empty()
-                };
-                self.end_question(id);
-                if self.conns.get(&id).is_some_and(waits) {
-                    self.fail_waiting(id, why);
-                }
-                self.fail_runs(id, why);
-                self.forget_loads(Some(id), why);
-                self.fail_row_lookups(id, "Disconnected");
-                self.end_transactions_of(id);
-                let name = self.conn_name(id);
-                self.log(format!("Disconnected from {name}"));
-                self.toast(ToastKind::Info, "Disconnected", name);
-                let state = self.conns.entry(id).or_default();
-                *state = ConnState {
-                    round: state.round + 1,
-                    ..ConnState::default()
-                };
-                self.expanded.retain(|n| match n {
-                    Node::Conn(c) | Node::Db(c, _) | Node::Table(c, ..) => *c != id,
-                });
-            }
+            // For the app it was closed already: see `disconnect`.
+            Response::Disconnected(_) => {}
             Response::TestResult(result) => {
                 if let Some(dialog) = &mut self.dialog {
                     dialog.tested_at = Some(self.motion.now);
@@ -565,7 +467,9 @@ impl App {
                 let now = self.motion.now;
                 // By now the dialog can be closed, or another one can be open.
                 match &mut self.row_editor {
-                    Some(editor) if editor.number == number => {
+                    Some(editor)
+                        if editor.number == number && matches!(editor.status, Status::Loading) =>
+                    {
                         editor.loaded(result, now);
                         self.animate(900);
                     }
@@ -580,12 +484,12 @@ impl App {
                 result,
             } => {
                 let label = self.edit_label(conn, &edit);
-                self.edit_done(&label, tab, number, &edit, result);
+                self.edit_done(&label, tab, number, &edit, result, true);
             }
             Response::Analysed { tab, number, found } => self.analysed(tab, number, found),
             // Those of a file come through `export_answered`.
             Response::ExportedLoaded(result) => self.exported_loaded(result, false),
-            Response::Exported { .. } => self.whole_export_answered(run, false, resp),
+            Response::Exported { .. } => self.whole_export_answered(resp),
             Response::Sorted {
                 tab,
                 generation,
@@ -611,14 +515,8 @@ impl App {
                 in_transaction,
                 session_database,
             } => {
-                let session = self.session_news(run, lost_session, in_transaction);
-                self.follow_transaction(tab, &sql, result.is_ok(), session);
-                self.query_done(
-                    tab,
-                    &sql,
-                    result,
-                    session_database.filter(|_| session.is_some()),
-                );
+                self.follow_transaction(tab, &sql, result.is_ok(), lost_session, in_transaction);
+                self.query_done(tab, &sql, result, session_database);
             }
         }
     }
@@ -628,7 +526,7 @@ impl App {
     fn query_done(
         &mut self,
         tab: TabId,
-        sql: &Script,
+        sql: &Arc<Script>,
         result: Result<Results, Box<Failure>>,
         session_database: Option<SessionDatabase>,
     ) {
@@ -645,6 +543,8 @@ impl App {
         if let TabKind::Data(d) = &mut t.kind {
             d.loads.shown = d.loads.asked.clone();
             d.loads.changed_since = false;
+            let limit = d.loads.shown.limit;
+            d.query.ran = result.is_ok().then(|| Ran::of_table(server, sql, limit));
         }
         if let Some(ran) = t.kind.query_mut().and_then(|q| q.ran.as_mut()) {
             ran.confirm(server);

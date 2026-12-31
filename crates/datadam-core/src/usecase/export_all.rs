@@ -9,6 +9,7 @@ use crate::domain::export::{Exporter, Format, Options};
 use crate::domain::{ResultSet, Script, off_ui};
 use crate::error::{DbError, ExportError};
 use crate::ports::{ExportFile, ExportFiles, RowSink, Session};
+use crate::usecase::stop::{STOPPED, Stop};
 
 #[derive(Debug, Clone)]
 pub struct ExportJob {
@@ -22,6 +23,7 @@ pub struct ExportJob {
     pub line_break: bool,
     /// Counts the rows, to show how far it is.
     pub written: Arc<AtomicU64>,
+    pub stop: Arc<Stop>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,21 +56,25 @@ impl Target {
 struct Sink<'a> {
     exporter: Exporter,
     to: Target,
-    written: &'a AtomicU64,
+    job: &'a ExportJob,
 }
 
 impl RowSink for Sink<'_> {
     fn rows(&mut self, part: &ResultSet) -> Result<(), ExportError> {
+        if self.job.stop.is_stopped() {
+            return Err(ExportError(STOPPED.into()));
+        }
         let text = off_ui(|off| self.exporter.part(part, off));
         self.to.write(&text)?;
         let rows = part.rows.len() as u64;
-        self.written.fetch_add(rows, Ordering::Relaxed);
+        self.job.written.fetch_add(rows, Ordering::Relaxed);
         Ok(())
     }
 }
 
 /// Runs the query of `job` on `session` and writes all its rows. When that
-/// fails, a file that was there before is still what it was.
+/// fails or is stopped, a file that was there before is still what it was. A
+/// copy can be stopped until it is on the clipboard.
 pub async fn export_all(
     session: &dyn Session,
     files: &dyn ExportFiles,
@@ -82,7 +88,7 @@ pub async fn export_all(
     let mut sink = Sink {
         exporter: Exporter::new(job.format, job.options.clone()),
         to,
-        written: &job.written,
+        job,
     };
     session
         .read_all(job.sql.text(), job.database.as_deref(), &mut sink)
@@ -93,6 +99,9 @@ pub async fn export_all(
     to.write(exporter.end()).map_err(failed)?;
     let text = match to {
         Target::File(file) => {
+            if !job.stop.finish() {
+                return Err(DbError::Other(STOPPED.into()));
+            }
             file.finish().map_err(failed)?;
             String::new()
         }
@@ -143,6 +152,7 @@ mod tests {
             path: path.map(PathBuf::from),
             line_break: true,
             written: Arc::default(),
+            stop: Arc::default(),
         }
     }
 
@@ -199,5 +209,36 @@ mod tests {
         let result = now(export_all(&*session, &files, &job(Some("t.csv"))));
         assert_eq!(result.unwrap_err(), DbError::Query("no".into()));
         assert_eq!(files.saved.lock().unwrap()[&path], "old");
+    }
+
+    #[test]
+    fn a_stopped_export_takes_no_rows_and_leaves_the_old_file() {
+        let (db, files) = (two_rows(), MemoryExports::default());
+        let path = PathBuf::from("t.csv");
+        let old = |path: &PathBuf| {
+            let mut saved = files.saved.lock().unwrap();
+            saved.insert(path.clone(), "old".into());
+        };
+        old(&path);
+        let session = now(db.open_session()).unwrap();
+        let job = job(Some("t.csv"));
+        job.stop.stop();
+        let result = now(export_all(&*session, &files, &job));
+        assert_eq!(result.unwrap_err(), DbError::Other(STOPPED.into()));
+        assert_eq!(job.written.load(Ordering::Relaxed), 0);
+        assert_eq!(files.saved.lock().unwrap()[&path], "old");
+    }
+
+    #[test]
+    fn a_file_is_stopped_or_there() {
+        let (db, files) = (two_rows(), MemoryExports::default());
+        let session = now(db.open_session()).unwrap();
+        let done = job(Some("t.csv"));
+        now(export_all(&*session, &files, &done)).unwrap();
+        assert!(!done.stop.stop(), "too late: the file is there");
+        // The clipboard is still to come.
+        let copy = job(None);
+        now(export_all(&*session, &files, &copy)).unwrap();
+        assert!(copy.stop.stop());
     }
 }

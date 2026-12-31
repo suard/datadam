@@ -70,6 +70,7 @@ use datadam_core::usecase::passwords::{self, KeychainChange};
 use datadam_core::usecase::rows;
 use datadam_core::usecase::run::{Decisions, RunDecision};
 use datadam_core::usecase::schema_cache::SchemaCache;
+use datadam_core::usecase::stop::Stop;
 use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, TxNotice};
 
 mod actions;
@@ -82,6 +83,8 @@ mod exporting;
 mod grid;
 mod history;
 mod keys;
+mod large_copy;
+mod late;
 mod leaving;
 mod message;
 mod navigator;
@@ -97,6 +100,7 @@ pub mod updates;
 
 use grid::{TakeAt, reset_grid_scroll, scroll_grid_to_top};
 use keys::shortcut;
+use late::Wait;
 use leaving::{ABOUT_TO_CLOSE, ExportsOut, Leaving};
 use updates::{UpdateMessage, Updates};
 
@@ -107,6 +111,8 @@ use data::is_edit;
 pub use data::{loaded_before, outdated_reason};
 pub(crate) use edit_history::EditHistory;
 pub use grid::{grid_body_id, grid_header_id};
+pub use large_copy::LargeCopy;
+pub use late::Sent;
 pub use message::*;
 pub use navigator::{NavigatorScroll, Run, Said};
 pub use query::{Again, NotAgain};
@@ -140,6 +146,8 @@ pub struct App {
     /// into view, also when it is the active one.
     pub(crate) tab_shown: u64,
     next_tab_id: TabId,
+    /// The number of what each tab waits for: see [`late`].
+    waiting: HashMap<(late::Wait, TabId), u64>,
     pub dialog: Option<ConnectionDialog>,
     pub row_editor: Option<RowEditor>,
     pub row_editor_opened: Option<Instant>,
@@ -164,15 +172,17 @@ pub struct App {
     password_changes: HashMap<ConnId, u64>,
     /// How many times a connection got settings that need a new session.
     settings_changes: HashMap<ConnId, u64>,
-    /// How many times a connection's sessions ended. An answer to what was
-    /// asked before says nothing of the sessions there are now.
+    /// [`Self::last_number`] when a connection's sessions last ended. An answer to
+    /// what was asked before says nothing of the sessions there are now.
     sessions_ended: HashMap<ConnId, u64>,
     pub confirm_run: Option<PendingRun>,
     /// Closing a tab, disconnecting or quiting would roll back open
     /// transactions: waiting for the user's go-ahead.
     pub confirm_discard: Option<PendingDiscard>,
-    /// How many times that was asked: each question starts with its own focus.
-    pub discards_asked: u64,
+    /// The very large copy that waits for an answer.
+    pub large_copy: Option<LargeCopy>,
+    /// How many times this or [`Self::large_copy`] was asked: each question starts with its own focus.
+    pub questions_asked: u64,
     /// macOS holds up a logout until this gets its answer.
     logout: Option<Logout>,
     /// Quitting has been agreed to and is under way.
@@ -226,6 +236,11 @@ pub struct App {
     /// Number of the copy on the clipboard: an older one that is ready later
     /// must not replace it.
     on_clipboard: u64,
+    /// The exports and copies for which a query runs again, by its tab.
+    whole_exports: HashMap<TabId, exporting::WholeExport>,
+    /// All exports that closing a tab or a connection has to stop, also those
+    /// for which the user still chooses a file.
+    stoppable: Vec<exporting::Stoppable>,
     /// When the newest log line arrived (highlight).
     pub log_at: Option<Instant>,
     /// Where the keyboard works; see [`App::active_pane`].
@@ -266,6 +281,9 @@ impl App {
         let mut app = Self {
             updates,
             on_clipboard: 0,
+            waiting: HashMap::new(),
+            whole_exports: HashMap::new(),
+            stoppable: Vec::new(),
             worker,
             tasks: Vec::new(),
             last_number: 0,
@@ -293,7 +311,8 @@ impl App {
             sessions_ended: HashMap::new(),
             confirm_run: None,
             confirm_discard: None,
-            discards_asked: 0,
+            large_copy: None,
+            questions_asked: 0,
             logout: None,
             quitting: false,
             leaving: None,
@@ -356,7 +375,7 @@ impl App {
     }
 
     /// Tells what is asked for, and its answer, apart from all others: a connect, a
-    /// save, SQL to read, a paste, a row editor or a change of a row. A later one is
+    /// save, a paste, a row editor, or anything that a tab asks for. A later one is
     /// higher.
     fn next_number(&mut self) -> u64 {
         self.last_number += 1;
@@ -454,6 +473,7 @@ impl App {
         if self.export_dialog.is_some() && self.export_source().is_none() {
             self.export_dialog = None;
         }
+        self.close_stale_large_copy();
         task
     }
 
@@ -466,17 +486,7 @@ impl App {
                 no_password,
                 response,
             } => self.connect_answered(&sent, attempt, no_password, response),
-            Message::StructureAnswered {
-                conn,
-                asked_with,
-                response,
-            } => self.structure_answered(conn, asked_with, response),
-            Message::RowsAnswered {
-                tab,
-                number,
-                response,
-            } => self.rows_answered(tab, number, response),
-            Message::EditAnswered { label, response } => self.edit_answered(label, response),
+            Message::Answered { sent, response } => self.answered(*sent, response),
             Message::PasswordAnswered {
                 number,
                 name,
@@ -528,12 +538,7 @@ impl App {
             Message::OpenExport(tab) => self.open_export_dialog(tab),
             Message::Export(msg) => self.export_message(msg),
             Message::ExportLoadedTo(export) => self.export_loaded(export),
-            Message::ExportAnswered {
-                stop,
-                run,
-                response,
-            } => self.export_answered(&stop, run, response),
-            Message::RunAnswered { run, response } => self.run_answered(run, response),
+            Message::ExportAnswered { stop, response } => self.export_answered(&stop, response),
             Message::QuitAnyway => self.quit_anyway(),
             Message::PaneResized(e) => self.resize_panes(e),
             Message::Toggle(node) => self.on_toggle(node),
@@ -566,6 +571,8 @@ impl App {
             Message::ConfirmDiscard => self.discard_confirmed(),
             Message::CancelDiscard => self.discard_cancelled(),
             Message::CancelRun => self.run_cancelled(),
+            Message::ConfirmLargeCopy => self.large_copy_confirmed(),
+            Message::CancelLargeCopy => self.large_copy_cancelled(),
             Message::SortColumn(tab, column) => self.sort_column(tab, column),
             Message::StructureView(tab, view) => self.set_structure_view(tab, view),
             Message::SplitResized(tab, e) => self.resize_split(tab, e),

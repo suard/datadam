@@ -6,7 +6,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use datadam_core::domain::export::{Block, Format, Options, export, export_to, row_to_tsv};
 use datadam_core::domain::failure::Failure;
@@ -16,6 +15,7 @@ use datadam_core::domain::{
 use datadam_core::error::{DbError, ExportError};
 use datadam_core::ports::ExportFiles;
 use datadam_core::usecase::run::{Decisions, check_table_select};
+use datadam_core::usecase::stop::{STOPPED, Stop};
 
 use crate::{PANICKED, Results};
 
@@ -129,7 +129,7 @@ pub(crate) async fn explain(sql: Arc<Script>, said: DbError) -> Box<Failure> {
     let plain = (sql.clone(), said.clone());
     let explained = run("error", move |off| Failure::of(sql, said, off)).await;
     // What the server said is told also when explaining it panicked.
-    Box::new(explained.unwrap_or_else(|_| Failure::plain(plain.0, plain.1.into())))
+    Box::new(explained.unwrap_or_else(|_| Failure::unexplained(plain.0, plain.1)))
 }
 
 /// Compares the rows that were there with those of `results`.
@@ -149,11 +149,15 @@ pub(crate) async fn follow(old: Rows, mut results: Results) -> Results {
 pub(crate) async fn read_table_select(
     dialect: Dialect,
     sql: String,
+    limit: usize,
     mode: ConnectionMode,
 ) -> (Arc<Script>, Result<(), String>) {
     let read = run("analysis", move |off| {
         let allowed = check_table_select(dialect, &sql, mode);
-        (Arc::new(Script::analyse(dialect, &sql, off)), allowed)
+        (
+            Arc::new(Script::of_table(dialect, &sql, limit, off)),
+            allowed,
+        )
     });
     read.await
         .unwrap_or_else(|e| (Script::empty(dialect), Err(e)))
@@ -178,14 +182,14 @@ pub struct LoadedExport {
     pub format: Format,
     pub options: Options,
     pub path: PathBuf,
+    pub stop: Arc<Stop>,
 }
 
-/// Writes piece by piece: the whole text never has to be in memory. Fails soon
-/// after `stop` is set, and then leaves no file either.
+/// Writes piece by piece: the whole text never has to be in memory. When it fails or
+/// is stopped, a file that was there before is still what it was.
 pub(crate) async fn export_loaded(
     files: Arc<dyn ExportFiles>,
     export: LoadedExport,
-    stop: Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
     let write = move |off: &OffUi| {
         let LoadedExport {
@@ -194,18 +198,22 @@ pub(crate) async fn export_loaded(
             format,
             options,
             path,
+            stop,
         } = export;
-        let go_on = || match stop.load(Ordering::Relaxed) {
-            true => Err(ExportError("The export was stopped".into())),
-            false => Ok(()),
-        };
+        let stopped = || ExportError(STOPPED.into());
+        // Closed while the user chose the file.
+        if stop.is_stopped() {
+            return Err(stopped());
+        }
         let mut file = files.create(&path)?;
-        let sink = |piece: &str| {
-            go_on()?;
-            file.write(piece)
+        let sink = |piece: &str| match stop.is_stopped() {
+            true => Err(stopped()),
+            false => file.write(piece),
         };
         export_to(&result, &block, format, &options, sink, off)?;
-        go_on()?;
+        if !stop.finish() {
+            return Err(stopped());
+        }
         file.finish()?;
         Ok(path)
     };
@@ -238,14 +246,16 @@ fn text_of(what: &TextOf, off: &OffUi) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::mpsc::TryRecvError;
     use std::time::{Duration, Instant};
 
     use datadam_core::domain::{Bin, ColumnMeta, ConnectionMode, FirstRows, Schema};
-    use datadam_core::ports::Ports;
+    use datadam_core::ports::{ExportFile, Ports};
     use datadam_core::testing::{MemoryExports, ports, with_off_ui};
     use datadam_core::usecase::complete::TableClause;
     use datadam_core::usecase::run::RunDecision;
+    use datadam_infra::DiskExports;
 
     use super::*;
     use crate::{Request, Response, Worker};
@@ -381,12 +391,9 @@ mod tests {
             format: Format::Csv,
             options: csv(),
             path: "t.csv".into(),
-        };
-        let request = Request::ExportLoaded {
-            export,
             stop: Arc::default(),
         };
-        (result, request)
+        (result, Request::ExportLoaded(export))
     }
 
     fn csv() -> Options {
@@ -451,10 +458,10 @@ mod tests {
         let exports = MemoryExports::default();
         let saved = exports.saved.clone();
         let (_, request) = export_of(3);
-        let Request::ExportLoaded { stop, .. } = &request else {
+        let Request::ExportLoaded(export) = &request else {
             panic!();
         };
-        stop.store(true, Ordering::Relaxed);
+        export.stop.stop();
         assert!(exported(&worker_with(exports), request).await.is_err());
         assert!(saved.lock().unwrap().is_empty());
     }
@@ -466,6 +473,105 @@ mod tests {
         let (_, request) = export_of(3);
         let result = exported(&worker_with(exports), request).await;
         assert_eq!(result, Err("t.csv: disk full".into()));
+    }
+
+    /// A folder on the disk with the older file that an export replaces.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("datadam-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("t.csv"), "old").unwrap();
+            Self(dir)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("t.csv")
+        }
+
+        fn has_only_the_old_file(&self) {
+            assert_eq!(std::fs::read_to_string(self.file()).unwrap(), "old");
+            assert_eq!(std::fs::read_dir(&self.0).unwrap().count(), 1);
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The tab is closed while the piece with this number is written.
+    struct ClosedAt(usize, Arc<Stop>);
+
+    struct ClosedFile(Box<dyn ExportFile>, usize, Arc<Stop>);
+
+    impl ExportFiles for ClosedAt {
+        fn create(&self, path: &Path) -> Result<Box<dyn ExportFile>, ExportError> {
+            let file = DiskExports.create(path)?;
+            Ok(Box::new(ClosedFile(file, self.0, self.1.clone())))
+        }
+    }
+
+    impl ExportFile for ClosedFile {
+        fn write(&mut self, text: &str) -> Result<(), ExportError> {
+            self.1 = self.1.wrapping_sub(1);
+            if self.1 == 0 {
+                self.2.stop();
+            }
+            self.0.write(text)
+        }
+
+        fn finish(self: Box<Self>) -> Result<(), ExportError> {
+            self.0.finish()
+        }
+    }
+
+    async fn export_to_disk(
+        files: impl ExportFiles + 'static,
+        folder: &Folder,
+        rows: usize,
+        stop: Arc<Stop>,
+    ) -> Result<PathBuf, String> {
+        let (_, Request::ExportLoaded(mut export)) = export_of(rows) else {
+            panic!("another request");
+        };
+        export.path = folder.file();
+        export.stop = stop;
+        let worker = Worker::new(Ports {
+            exports: Arc::new(files),
+            ..ports()
+        });
+        exported(&worker, Request::ExportLoaded(export)).await
+    }
+
+    #[tokio::test]
+    async fn loaded_rows_do_not_replace_a_file_after_closing() {
+        let folder = Folder::new("closed");
+        // The last piece too: after that there is nothing left to stop.
+        for closed_at in 1.. {
+            let stop = Arc::<Stop>::default();
+            let files = ClosedAt(closed_at, stop.clone());
+            let saved = export_to_disk(files, &folder, 3_000, stop.clone()).await;
+            if !stop.is_stopped() {
+                assert!(closed_at > 3 && saved.is_ok(), "{closed_at}");
+                break;
+            }
+            assert_eq!(saved, Err(STOPPED.into()), "{closed_at}");
+            folder.has_only_the_old_file();
+        }
+    }
+
+    /// The file is chosen, and the tab or its connection closed meanwhile.
+    #[tokio::test]
+    async fn a_file_chosen_too_late_is_not_written() {
+        let folder = Folder::new("late");
+        let stop = Arc::<Stop>::default();
+        stop.stop();
+        let saved = export_to_disk(DiskExports, &folder, 3, stop).await;
+        assert_eq!(saved, Err(STOPPED.into()));
+        folder.has_only_the_old_file();
     }
 
     /// The runtime waits for its blocking tasks, so a job may not be one.

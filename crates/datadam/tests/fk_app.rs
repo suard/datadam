@@ -178,7 +178,7 @@ fn late_foreign_keys_do_not_refill_a_cache_that_was_cleared() {
         let tab = orders_tab(&mut app, id);
         let asked = app.conns[&id].round;
         if disconnect {
-            let _ = app.update(Message::Worker(Response::Disconnected(id)));
+            let _ = app.update(Message::Do(Action::Disconnect(id)));
         } else {
             let _ = app.update(Message::Do(Action::RefreshDatabases(id)));
         }

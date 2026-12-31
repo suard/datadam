@@ -1,8 +1,6 @@
 //! Quitting, and starting the new version after an update: both end this
 //! Datadam, so they wait for what is still out.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use super::*;
 
 /// Why nothing starts any more.
@@ -22,17 +20,14 @@ pub(super) enum Leaving {
 #[derive(Default)]
 pub(super) struct ExportsOut {
     count: usize,
-    /// Set once the user does not want to wait for them. Each export got it
-    /// when it started: it stops those of loaded rows, and the failure of one
-    /// that has it set is only logged.
-    stop: Arc<AtomicBool>,
+    /// The user does not want to wait for them: they were stopped.
+    skipped: bool,
 }
 
 impl ExportsOut {
-    /// One more. Gives what stops it.
-    pub fn started(&mut self) -> Arc<AtomicBool> {
+    /// One more.
+    pub fn started(&mut self) {
         self.count += 1;
-        self.stop.clone()
     }
 
     pub fn ended(&mut self) {
@@ -41,7 +36,7 @@ impl ExportsOut {
 
     /// Whether the user does not want to wait for them.
     pub fn skipped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.skipped
     }
 
     fn hold_up(&self) -> bool {
@@ -104,7 +99,8 @@ impl App {
         if !self.finishing_export() {
             return Task::none();
         }
-        self.exports.stop.store(true, Ordering::Relaxed);
+        self.exports.skipped = true;
+        self.stop_all_exports();
         self.go_on_leaving()
     }
 
@@ -122,14 +118,15 @@ impl App {
     /// The new version did not take over, so this one goes on: from now on it
     /// waits for exports again, unless it is quitting.
     pub(super) fn stay(&mut self) {
-        if !self.quitting && self.exports.skipped() {
-            self.exports.stop = Arc::default();
+        if !self.quitting {
+            self.exports.skipped = false;
         }
     }
 
     /// Disconnects everything and installs a version that waits, then exits.
     /// Nothing that fails here stops the quitting.
     fn close_and_exit(&mut self) -> Task<Message> {
+        self.stop_all_exports();
         let install = self.finish_updates();
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();
         let closing = ids

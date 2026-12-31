@@ -46,8 +46,8 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Point, Vector};
 
 use crate::app::{
-    Action, ActivePane, App, FillTarget, MainPane, Menu, Message, OpenMenu, PendingDiscard,
-    PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
+    Action, ActivePane, App, FillTarget, LargeCopy, MainPane, Menu, Message, OpenMenu,
+    PendingDiscard, PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
 };
 use crate::ui::driver_icon::driver_icon;
 use crate::ui::row_editor::RowEditorMessage;
@@ -124,6 +124,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if let Some(prompt) = &app.password_prompt {
         let shown = app.motion.progress(Some(prompt.opened), 220);
         layers = layers.push(modal(password_prompt(prompt), shown));
+    }
+    if let Some(asked) = &app.large_copy {
+        layers = layers.push(modal(confirm_large_copy(app, asked), 1.0));
     }
     if let Some(run) = &app.confirm_run {
         let shown = app.motion.progress(Some(run.asked), 220);
@@ -486,6 +489,54 @@ fn statement_list<'a>(statements: &'a [String]) -> Element<'a, Message> {
         .into()
 }
 
+/// Asks before all rows of a very large table go to the clipboard.
+fn confirm_large_copy<'a>(app: &'a App, asked: &LargeCopy) -> Element<'a, Message> {
+    const WIDTH: f32 = 560.0;
+    let room = WIDTH - 2.0 * QUESTION_PADDING;
+    let rows = format::thousands(asked.rows);
+    let rows = match asked.filtered {
+        true => format!("Up to about {rows} rows of"),
+        false => format!("About {rows} rows of"),
+    };
+    let sentence = app.tab(asked.tab).map(|tab| {
+        let table = match &tab.kind {
+            crate::app::TabKind::Data(d) => format!("{}.{}", d.database, d.table),
+            _ => String::new(),
+        };
+        let table = place::limited(&table, 2, room, style::size::BODY, style::SANS);
+        let before = vec![text(rows), table, text("on")];
+        place::on_connection(before, app.named(tab.conn), ".", room)
+    });
+    let body = column![
+        text("Copy all rows?")
+            .size(style::size::TITLE)
+            .font(style::BOLD),
+        sentence,
+        text(
+            "They all go through the memory of this computer to the clipboard. \
+             Export… to a file is lighter."
+        ),
+    ]
+    .spacing(10);
+    let buttons = row![
+        space().width(Fill),
+        focus::button(
+            button("Copy all").on_press(Message::ConfirmLargeCopy),
+            Some(Message::ConfirmLargeCopy),
+        ),
+        // Enter by habit must not fill the memory.
+        focus::default_button(
+            button("Cancel")
+                .style(style::secondary)
+                .on_press(Message::CancelLargeCopy),
+            Message::CancelLargeCopy,
+        ),
+    ]
+    .spacing(8);
+    let dialog = question(app, body.into(), buttons.into(), WIDTH);
+    focus::question(dialog, app.questions_asked)
+}
+
 /// Asks before closing a tab, disconnecting, deleting or changing a connection,
 /// quitting or restarting rolls back open transactions.
 fn confirm_discard<'a>(app: &'a App, what: PendingDiscard) -> Element<'a, Message> {
@@ -568,7 +619,7 @@ fn confirm_discard<'a>(app: &'a App, what: PendingDiscard) -> Element<'a, Messag
         .padding(16)
         .width(560)
         .style(style::popup);
-    focus::question(dialog, app.discards_asked)
+    focus::question(dialog, app.questions_asked)
 }
 
 /// Says what quitting, or a restart for an update, waits for.

@@ -1188,6 +1188,7 @@ fn export(app: &mut App) -> Task<Message> {
         format: Format::Json,
         options: csv(),
         path: "t.json".into(),
+        stop: Arc::default(),
     }))))
 }
 
@@ -1308,6 +1309,7 @@ async fn an_export_of_all_rows_that_was_stopped_stays_stopped() {
             path: Some("t.csv".into()),
             line_break: true,
             written: Default::default(),
+            stop: Default::default(),
         })),
     });
     assert!(!press(&mut s.app, "Restart now").await);

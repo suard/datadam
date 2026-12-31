@@ -78,18 +78,30 @@ pub struct Failure {
     pub lines: Vec<Vec<Piece>>,
     /// Why it can never run again for more of its rows, when it was asked to.
     pub only_once: Option<OnlyOnce>,
+    /// The connection broke: what was run can have been done.
+    pub unreachable: bool,
 }
 
 impl Failure {
     /// [`Self::new`] for what a port says.
     pub fn of(sql: Arc<Script>, error: DbError, off: &OffUi) -> Self {
-        let only_once = match &error {
-            DbError::OnlyOnce(why) => Some(why.clone()),
-            _ => None,
-        };
+        let known = Self::unexplained(sql.clone(), error.clone());
         Self {
-            only_once,
+            only_once: known.only_once,
+            unreachable: known.unreachable,
             ..Self::new(sql, error.into(), off)
+        }
+    }
+
+    /// Like [`Self::of`], when nobody can read the SQL.
+    pub fn unexplained(sql: Arc<Script>, error: DbError) -> Self {
+        Self {
+            only_once: match &error {
+                DbError::OnlyOnce(why) => Some(why.clone()),
+                _ => None,
+            },
+            unreachable: matches!(error, DbError::Unreachable(_)),
+            ..Self::plain(sql, error.into())
         }
     }
 
@@ -102,6 +114,7 @@ impl Failure {
         Self {
             lines: lines.unwrap_or_default(),
             only_once: None,
+            unreachable: false,
             sql,
             said,
             explained,
@@ -120,6 +133,7 @@ impl Failure {
             },
             lines: Vec::new(),
             only_once: None,
+            unreachable: false,
             sql,
             said,
         }
