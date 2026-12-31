@@ -246,7 +246,7 @@ async fn a_load_that_waits_does_not_connect_again_after_a_disconnect() {
     assert_eq!(desk.data().from_before(), Some(FromBefore::NotApplied));
 }
 
-/// Of that the user asked after they clicked Disconnect, so it connects again. What
+/// The user asked for it after they clicked Disconnect, so it connects again. What
 /// is still to come of the older connection says nothing about it.
 #[tokio::test]
 async fn a_load_asked_for_while_the_connection_closes_is_on_a_new_one() {

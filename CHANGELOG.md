@@ -4,47 +4,42 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
-## Unreleased
+## 0.8.0
 
 Datadam goes on working while it handles a lot of data, long scripts and large values.
 
-- Sorting a big result no longer stops the window. You can go on meanwhile.
-- A table or a result with hundreds of columns scrolls as smoothly as a small one. So do a server with thousands of tables, the Structure tab, the row editor and the window with the row behind a foreign key.
-- An SQL script of a few MB opens, runs and undoes without a pause. A large text goes into the editor in parts: until all of it is there you can scroll, but not type or run it.
-- Typing in a long script is faster.
-- A row with a value of several MB opens at once. The value comes in while you look at the row, and Save waits for it.
-- Datadam reads your SQL before it runs it, without stopping the window. When the settings of the connection change meanwhile, it runs nothing and says so.
-- An error about a long script is there at once.
-- A long text that you paste in WHERE or ORDER BY is first put on one line. Enter waits for that, and then loads the rows.
+- Sorting a big result no longer stops the window. You can go on meanwhile. (by Tim Fennis)
+- A table or a result with hundreds of columns scrolls as smoothly as a small one. So do a server with thousands of tables, the Structure tab, the row editor and the window with the row behind a foreign key. (by Tim Fennis)
+- An SQL script of a few MB opens, runs and undoes without a pause. A large text goes into the editor in parts: until all of it is there you can scroll, but not type or run it. (by Tim Fennis)
+- Typing in a long script is faster. (by Tim Fennis)
+- A row with a value of several MB opens at once. The value comes in while you look at the row, and Save waits for it. (by Tim Fennis)
+- Datadam reads your SQL before it runs it, without stopping the window. When the settings of the connection change meanwhile, it runs nothing and says so. (by Tim Fennis)
+- An error about a long script is there at once. (by Tim Fennis)
+- A long text that you paste in WHERE or ORDER BY is first put on one line. Enter waits for that, and then loads the rows. (by Tim Fennis)
 
 Some things work in another way now:
 
-- SQL of more than 64 kB has no colours.
-- A script that gives more than 20 results shows the buttons around the one you look at.
-- A line in the log is cut after 2,000 characters. Copy in the error above the results gives all of it.
-- In the editor for a new row, or a copy of one, a long INSERT is cut on the screen. All of it is saved.
-- An export to a file that is write-protected is refused. It used to replace that file.
-- When you quit, Datadam first finishes the exports to a file, and says so. Choose Quit anyway to stop them.
+- SQL of more than 64 kB has no colours. (by Tim Fennis)
+- A script that gives more than 20 results shows the buttons around the one you look at. (by Tim Fennis)
+- A line in the log is cut after 2,000 characters. Copy in the error above the results gives all of it. (by Tim Fennis)
+- In the editor for a new row, or a copy of one, a long INSERT is cut on the screen. All of it is saved. (by Tim Fennis)
+- An export to a file that is write-protected is refused. It used to replace that file. (by Tim Fennis)
+- When you quit, Datadam first finishes the exports to a file, and says so. Choose Quit anyway to stop them. (by Tim Fennis)
 
 Also better:
 
-- After you disconnect, Datadam no longer connects again by itself because a table was still loading.
-- When you close the editor of a row and open that of another, a late answer no longer puts the values of the first row in it. Saving wrote those to the wrong row.
-- A late answer to a save no longer closes the editor of another row.
-- When the connection breaks while a row is saved or deleted, Datadam no longer says that it failed. It says that it does not know, and to look at the table first. Else you could add a row twice.
-- The same goes for Commit, and for a script that commits. Datadam used to say that the transaction was rolled back.
-- You can close the question about deleting a row while the server is still busy with it. A notification tells how it ended.
-- Cancel stops a save that still waits for a connection. Before, the row was added after all, and twice if you saved it again.
-- When a row was saved but the connection is closed, the table says that its rows are from before the change.
-- When a run failed because the connection broke, its late answer no longer replaces the result of the next run. The log says how it ended.
-- A run, Commit or Rollback that ends after you disconnected and connected again no longer closes the new session of its tab, with the transaction that is open there.
-- When the server closed a session with an open transaction, the next SQL does not run outside of it. Datadam says that the transaction is gone.
-- SQL that still waits for a connection does not run any more when you quit.
-- When you disconnect or change the settings while Datadam is connecting, a late answer of the old server no longer breaks the new connection or asks for a password.
-- When something goes wrong inside Datadam during a run, a save or a connect, it says so. The tab or window no longer stays busy for good.
-- Keys that you hold down, such as Ctrl+Enter, Ctrl+C or Enter in a field, do their work once.
+- You can close the question about deleting a row while the server is still busy with it. A notification tells how it ended. (by Tim Fennis)
+- Cancel stops a save that still waits for a connection. Before, the row was added after all, and twice if you saved it again. (by Tim Fennis)
+- When a row was saved but the connection is closed, the table says that its rows are from before the change. (by Tim Fennis)
+- When the server closed a session with an open transaction, the next SQL does not run outside of it. Datadam says that the transaction is gone. (by Tim Fennis)
+- SQL that still waits for a connection does not run any more when you quit. (by Tim Fennis)
+- When you disconnect or change the settings while Datadam is connecting, a late answer of the old server no longer breaks the new connection or asks for a password. (by Tim Fennis)
+- When something goes wrong inside Datadam during a run, a save or a connect, it says so. The tab or window no longer stays busy for good. (by Tim Fennis)
+- Keys that you hold down, such as Ctrl+Enter, Ctrl+C or Enter in a field, do their work once. (by Tim Fennis)
 
 Still slow: one line of 60 kB or more in the SQL editor, in a value or in WHERE and ORDER BY, and typing in 5 MB of SQL.
+
+Thanks to Tim Fennis for every improvement marked with that name.
 
 ## 0.7.0
 

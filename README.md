@@ -275,7 +275,7 @@ cargo clippy --workspace --all-targets
 cargo check --workspace   # as users get it: the other two also build what is only for tests
 ```
 
-GitHub runs the format check, these checks and these tests on Linux at every push (`ci.yml`); the tests that
+GitHub runs the format check and all of these on Linux at every push (`ci.yml`); the tests that
 need macOS run there at each release (`release.yml`), except the two that are skipped without
 `DATADAM_TEST_UPDATE`: a whole update (see below) and starting the app again after one.
 
@@ -450,7 +450,8 @@ keychain or file-system crate, so such an import does not compile.
   `ui::widgets`.
 - **Worker**: `datadam-worker` owns the ports. `Worker::run` turns a `Request` into a
   future; the app runs it as an iced `Task` on the tokio runtime and gets a `Response`
-  back as `Message::Worker`. If a connection is not open yet, `App::dispatch` connects
+  back as `Message::Worker`, or as `Message::Answered` with a number when a tab waits for
+  it: an answer that comes too late is not shown. If a connection is not open yet, `App::dispatch` connects
   first and queues the request.
 - **Drivers**: everything goes through the `Database` and `Connector` ports. Adding a
   database (SQLite, …) means: a new adapter crate implementing both, a variant in

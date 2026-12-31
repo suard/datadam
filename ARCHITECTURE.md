@@ -127,13 +127,32 @@ A new view of something that can be long gets a test like the others.
 - **The panes of an SQL tab** go through `pane_click::keep_panes`: iced would lay out all of
   them twice.
 
+### Answers that come late
+
+Between a question and its answer the user can close the tab, disconnect, or connect with
+another server. `app/late.rs` keeps that right for all that a tab asks of a server:
+
+- **One numbering.** `App::send` gives each such request a number (`App::next_number`), and
+  notes that the tab waits for it. The answer comes back with it, as `Message::Answered`, and
+  is only used when the tab still waits for that number.
+- **A connection is closed at once** for the app (`App::disconnect`): its tabs wait for nothing
+  any more. The worker still has to end it, and there can be a newer one by then. Nothing of
+  the older one is used for that: not its rows, structure or counts, nor how its transaction ended.
+- **A late change is told.** Rows that come late are never shown. A change, a commit or a
+  rollback that ends late is, and only what is certain is called done or rolled back. When
+  nobody knows, `maybe_edited` and `maybe_committed` have the words.
+- **One way to stop.** An export has one `Stop` (`usecase/stop.rs` in the core), for closing its
+  tab, disconnecting and quitting. Either it is stopped and leaves nothing, or it is finished and
+  told as such. The worker then drops the query, and the adapters end it on the server.
+
 ### Adding a job
 
 1. Add a `Request` and its `Response` to `datadam-worker`. Give it what it needs as it is
    now, in an `Arc` or a `Rows`: those are shared, not copied.
 2. Do the work in `jobs.rs` with `run`. It gives an `&OffUi`, on a thread of its own, and
    an answer when the job panics.
-3. Put a number or a generation in the request that comes back in the answer. When it is
+3. For a request to a server on behalf of a tab, add it to `App::number` in `app/late.rs`.
+   For other jobs put a number or a generation in the request that comes back in the answer. When it is
    there `update` compares that with what the tab shows by then, and gives an answer that is
    too late to `Worker::free`.
 4. Say on screen that it is busy when it can take long, and think of what the user can do
@@ -190,6 +209,7 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 | add a setting | a field with a default on `ViewSettings` in `domain/settings.rs` or `UpdateSettings` in `domain/update.rs`; an older `settings.json` lacks it |
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect`; `domain/script.rs` keeps the answers per statement |
 | change what is refused or asked before a run | `usecase/run.rs` in `datadam-core`; when that is decided, and what can happen meanwhile, is in `app/query.rs` |
+| change what happens to an answer that comes late | `app/late.rs` in `crates/datadam/src/` ([how](#answers-that-come-late)) |
 | change what the row editor shows or saves | `ui/row_editor.rs`, and `ui/row_field.rs` for one value, in `crates/datadam/src/`; which columns are written is in `usecase/rows.rs` in `datadam-core` |
 | put text in an editor, or change how an edit or undo does | `ui/fill.rs` and `app/edit_history.rs` in `crates/datadam/src/` |
 | change what the SQL editor and the `WHERE` and `ORDER BY` fields suggest | `usecase/complete/` in `datadam-core`; the popup is `app/completion.rs` and `ui/completion.rs` in `crates/datadam/src/` |
