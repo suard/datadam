@@ -35,7 +35,9 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn new(app: App, size: (f32, f32)) -> Self {
+    /// Tooltips come at once in it. See `tip_app.rs` for when they really do.
+    pub fn new(mut app: App, size: (f32, f32)) -> Self {
+        app.tips.delay = std::time::Duration::ZERO;
         let mut window = Self {
             app,
             size: size.into(),

@@ -144,7 +144,7 @@ pub fn shorten_middle(s: &str, lines: usize, room: f32, size: f32, font: Font) -
 }
 
 /// How many lines `s` takes when it wraps within `room`.
-fn wrapped(s: &str, room: f32, size: f32, font: Font) -> usize {
+pub(super) fn wrapped(s: &str, room: f32, size: f32, font: Font) -> usize {
     let height = |s: &str| measure(s, size, font, room).height;
     (height(s) / height("x")).round() as usize
 }

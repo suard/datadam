@@ -42,6 +42,7 @@ use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
 use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::results::row_to_tsv;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
+use crate::ui::tip::Tips;
 use crate::ui::widgets::Pointer;
 use crate::worker::{Request, Response, SessionDatabase, TabId, Worker};
 pub use datadam_core::domain::ThemeChoice;
@@ -189,6 +190,7 @@ pub struct App {
     /// Whether a result is in the monospaced font.
     pub mono_grid: bool,
     pub pointer: Pointer,
+    pub tips: Tips,
     /// The time for animations, and whether they are on.
     pub motion: Motion,
     /// Keep drawing frames until this moment (one-shot animations).
@@ -312,6 +314,7 @@ impl App {
             theme: settings.view.theme,
             mono_grid: settings.view.mono_grid,
             pointer: Pointer::default(),
+            tips: Tips::default(),
             motion: Motion::new(settings.view.animations),
             animate_until: Instant::now(),
             toasts: Vec::new(),

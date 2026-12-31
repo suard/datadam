@@ -28,6 +28,7 @@ pub mod style;
 pub mod tab_strip;
 pub mod tabs;
 pub mod text_width;
+pub mod tip;
 pub mod updates;
 pub mod widgets;
 
