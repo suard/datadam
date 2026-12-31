@@ -29,7 +29,9 @@ pub const SHAPED: f32 = 1.02;
 
 /// How wide `s` is on one line.
 pub fn text_width(s: &str, size: f32, font: Font) -> f32 {
-    s.chars().map(|c| char_width(c, font)).sum::<f32>() * size
+    // In an `f32` the rounding of a long text adds up.
+    let widths = s.chars().map(|c| f64::from(char_width(c, font)));
+    (widths.sum::<f64>() * f64::from(size)) as f32
 }
 
 /// The same for a text that may be far wider than `room`: it stops measuring
