@@ -292,11 +292,10 @@ impl App {
     /// An arrow in the grid: moves the selected cell (Shift: only the focus
     /// of the block) and scrolls it into view.
     pub(super) fn grid_key(&mut self, key: key::Named, shift: bool) -> Task<Message> {
-        use crate::ui::results::{NUMBER_WIDTH, ROW_HEIGHT, column_widths};
+        use crate::ui::results::{NUMBER_WIDTH, ROW_HEIGHT};
         let Some(tab) = self.active_tab else {
             return Task::none();
         };
-        let font = self.grid_font();
         let Some(q) = self.active_query_mut() else {
             return Task::none();
         };
@@ -307,7 +306,6 @@ impl App {
         if rows == 0 || cols == 0 {
             return Task::none();
         }
-        let widths = column_widths(rs, font);
         let Some(sel) = q.selection else {
             if matches!(
                 key,
@@ -351,13 +349,12 @@ impl App {
         }
         let mut x = scroll.x;
         if scroll.width > 0.0 {
-            let left = NUMBER_WIDTH + widths[..focus.1].iter().sum::<f32>();
-            let right = left + widths[focus.1];
+            let (left, right) = q.columns().place(focus.1);
             // The row numbers stay in view at the left edge.
-            if left - NUMBER_WIDTH < x {
-                x = left - NUMBER_WIDTH;
-            } else if right > x + scroll.width {
-                x = right - scroll.width;
+            if left < x {
+                x = left;
+            } else if NUMBER_WIDTH + right > x + scroll.width {
+                x = NUMBER_WIDTH + right - scroll.width;
             }
         }
         if (x, y) == (scroll.x, scroll.y) {

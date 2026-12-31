@@ -1,10 +1,12 @@
 //! Contents of the editor tabs: SQL editor, data viewer and structure.
 
+use std::ops::Range;
+
 use iced::keyboard::{Key, Modifiers, key};
 use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{
-    button, center, column, container, pane_grid, pick_list, responsive, row, rule, scrollable,
-    space, table, text, text_editor, text_input, tooltip,
+    button, center, column, container, pane_grid, responsive, row, rule, scrollable, space, table,
+    text, text_editor, text_input, tooltip,
 };
 use iced::{Alignment, Element, Fill};
 
@@ -21,6 +23,7 @@ use crate::ui::clause_input::{clause_id, clause_input};
 use crate::ui::driver_icon::driver_icon;
 use crate::ui::fill::filling;
 use crate::ui::highlight::{self, SqlHighlighter};
+use crate::ui::long_pick_list::long_pick_list;
 use crate::ui::navigator::tip;
 use crate::ui::pane_click::pane_click;
 use crate::ui::place::one_line;
@@ -32,6 +35,9 @@ use crate::worker::TabId;
 use datadam_core::domain::{ColumnInfo, IndexInfo, Sort, TableKind};
 use datadam_core::domain::{ConnId, ConnectionMode, Dialect, DriverKind};
 use datadam_core::usecase::transaction::CommitMode;
+
+/// With more results than this, not every one has a button.
+const MANY_RESULTS: usize = 20;
 
 pub fn welcome<'a>(no_connections: bool) -> Element<'a, Message> {
     let mut content = column![
@@ -199,15 +205,6 @@ fn sql_tab<'a>(
     let busy = (t.query.running && !matches!(t.query.doing, Doing::More))
         || t.analysis_takes_long(motion.now);
 
-    let databases: Vec<DbChoice> = std::iter::once(DbChoice(None))
-        .chain(
-            conn.map(|c| c.database_names())
-                .unwrap_or_default()
-                .iter()
-                .map(|d| DbChoice(Some(d.clone()))),
-        )
-        .collect();
-
     let mut toolbar = row![
         tooltip(
             button(busy_label(busy, "▶ Run", "Running…", motion)).on_press_maybe(
@@ -234,10 +231,12 @@ fn sql_tab<'a>(
             Dialect::MySql => "Database:",
             Dialect::Postgres => "Schema:",
         }),
-        pick_list(databases, Some(DbChoice(t.database.clone())), move |c| {
-            Message::SetDatabase(id, c)
-        })
-        .width(170),
+        long_pick_list(
+            conn.map_or(&[DbChoice(None)], ConnState::database_choices),
+            Some(DbChoice(t.database.clone())),
+            170.0,
+            move |c| Message::SetDatabase(id, c),
+        ),
     ]
     .spacing(8)
     .height(32)
@@ -706,6 +705,16 @@ impl TableBar {
     }
 }
 
+/// Which of `count` results get a button: all of a few, and else those around
+/// the one that is shown.
+fn result_buttons(count: usize, selected: usize) -> Range<usize> {
+    if count <= MANY_RESULTS {
+        return 0..count;
+    }
+    let around = MANY_RESULTS / 2;
+    selected.saturating_sub(around)..(selected + around + 1).min(count)
+}
+
 fn query_results<'a>(
     app: &'a App,
     id: TabId,
@@ -773,7 +782,6 @@ fn query_results<'a>(
             .width(Fill)
             .style(style::flash(flash));
 
-        let links = app.links(id);
         // The grid fades in and rises a few pixels.
         let scroll = q.scroll;
         let selection = app.selection_block(id);
@@ -783,12 +791,13 @@ fn query_results<'a>(
             result_grid(
                 id,
                 rs,
+                q.columns(),
                 scroll,
                 sort,
                 sorting,
                 editable,
                 selection.clone(),
-                &links,
+                q.links(),
                 font,
                 size,
             )
@@ -813,13 +822,21 @@ fn query_results<'a>(
     let mut choices = row![].spacing(BAR_GAP).align_y(Alignment::Center);
     if q.results.len() > 1 {
         let selected = q.selected.min(q.results.len() - 1);
-        for i in 0..q.results.len() {
+        let shown = result_buttons(q.results.len(), selected);
+        let left_out = || text("…").style(style::weak_text);
+        if shown.start > 0 {
+            choices = choices.push(left_out());
+        }
+        for i in shown.clone() {
             choices = choices.push(
                 button(text(format!("Result {}", i + 1)).size(style::size::BODY))
                     .style(style::toggle(i == selected))
                     .padding([3, 8])
                     .on_press(Message::SelectResult(id, i)),
             );
+        }
+        if shown.end < q.results.len() {
+            choices = choices.push(left_out());
         }
         choices = choices.push(rule::vertical(1));
     }

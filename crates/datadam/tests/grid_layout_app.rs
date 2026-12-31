@@ -83,6 +83,8 @@ fn scroll_right(window: &mut Window, tab: u64, x: f32) {
         };
         wait_for(window.finish(operation::scroll_to(id, offset)));
     }
+    // The app hears of it with the next frame, and builds other columns.
+    window.redraw();
 }
 
 #[test]

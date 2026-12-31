@@ -308,7 +308,7 @@ impl App {
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.set_status(ConnStatus::Connected(info), now);
-                state.databases = Load::Loading;
+                state.set_databases(Load::Loading);
                 let pending = std::mem::take(&mut state.pending);
                 self.send(Request::ListDatabases(id));
                 for req in pending {
@@ -408,10 +408,10 @@ impl App {
                 let now = self.motion.now;
                 let state = self.conns.entry(id).or_default();
                 state.databases_loaded = Some(now);
-                state.databases = match result {
+                state.set_databases(match result {
                     Ok(v) => Load::Ready(v),
                     Err(e) => Load::Failed(e),
-                };
+                });
                 self.refresh_completion(id);
             }
             Response::Tables(id, db, result) => {

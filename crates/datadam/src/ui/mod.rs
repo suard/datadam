@@ -16,6 +16,8 @@ pub mod footer;
 pub mod format;
 pub mod frozen;
 pub mod highlight;
+pub mod in_view;
+pub mod long_pick_list;
 pub mod navigator;
 pub mod pane_click;
 pub mod place;

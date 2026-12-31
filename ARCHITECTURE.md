@@ -102,6 +102,12 @@ first, and an update to this file.
    SQL, so `Failure::new` needs an `&OffUi`. An error that Datadam says itself
    has no place in the SQL: `Failure::plain` reads none of it, and the app may
    make one. Of a text of the server the error view draws at most 4,000 characters.
+   A view builds only what is in view, with a little around it: a frame costs the same
+   for any number of rows and columns. `ui/in_view.rs` puts each item in its own place
+   in the whole list. It also keeps the state of a widget, such as the mouse over it,
+   with its own item: iced goes by the position among the others, which changes while
+   scrolling. What every frame needs to know of all columns (`Columns`, the links) is
+   worked out at the end of `update` when it changed, and kept (`App::keep_columns`).
 6. **Only `main.rs` picks the adapters.** The worker receives them as
    `Arc<dyn …>` and never names a concrete adapter. The app gets a `Worker` and
    holds no port. `DriverConnector` in the worker picks a database adapter by the

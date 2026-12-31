@@ -1,0 +1,385 @@
+//! A lot of columns, tables, databases, results or log lines: only what is in
+//! view is built, and it works as with a few.
+
+mod window;
+
+use datadam::app::{Action, App, GridSelection, Message, QueryState, grid_body_id};
+use datadam::worker::Response;
+use datadam_core::domain::{
+    Cell, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, ResultSet, ServerError,
+    ServerInfo, Sort,
+};
+use datadam_core::testing::script;
+use iced::keyboard::key::Named;
+use iced::widget::Id;
+use iced::widget::operation::{self, AbsoluteOffset};
+use iced::{Event, Point, Rectangle, Size, Task, Theme, mouse};
+use window::{Window, app_with, wait_for};
+
+const ROW_HEIGHT: f32 = 24.0;
+/// That of a column with a short name and short values.
+const NARROW: f32 = 60.0;
+const NUMBER_WIDTH: f32 = 52.0;
+
+/// A window with an SQL tab on a connection.
+fn window() -> (Window, ConnId, u64) {
+    let mut app = app_with(datadam_core::testing::ports());
+    app.motion.enabled = false;
+    let mut c = ConnectionConfig::new(DriverKind::MySql);
+    c.name = "Shop".into();
+    c.password = "secret".into();
+    let conn = c.id;
+    app.config.upsert(c);
+    let info = ServerInfo {
+        version: "8.4".into(),
+        flavor: DriverKind::MySql,
+    };
+    let _ = app.update(Message::Worker(Response::Connected(conn, Ok(info))));
+    let _ = app.update(Message::Do(Action::OpenSql {
+        conn,
+        database: None,
+        sql: "SELECT 1".into(),
+    }));
+    let tab = app.active_tab.unwrap();
+    (Window::new(app, (1200.0, 700.0)), conn, tab)
+}
+
+/// Does all that follows from what happened, and then the same for a frame.
+fn frame(window: &mut Window) {
+    for _ in 0..2 {
+        let tasks = std::mem::take(&mut window.tasks);
+        wait_for(window.finish(Task::batch(tasks)));
+        window.redraw();
+    }
+    let tasks = std::mem::take(&mut window.tasks);
+    wait_for(window.finish(Task::batch(tasks)));
+}
+
+fn scroll_to(window: &mut Window, id: Id, x: f32, y: f32) {
+    let offset = AbsoluteOffset {
+        x: Some(x),
+        y: Some(y),
+    };
+    wait_for(window.finish(operation::scroll_to(id, offset)));
+    frame(window);
+}
+
+/// Turns the wheel, with the mouse where it is.
+fn wheel(window: &mut Window, x: f32, y: f32) {
+    let delta = mouse::ScrollDelta::Pixels { x: -x, y: -y };
+    window.send(vec![Event::Mouse(mouse::Event::WheelScrolled { delta })]);
+    frame(window);
+}
+
+fn at(window: &mut Window, label: &str) -> Rectangle {
+    let found = window.visible(label);
+    found.unwrap_or_else(|| panic!("{label} is not in view"))
+}
+
+// --- The grid -------------------------------------------------------------
+
+fn finish(window: &mut Window, tab: u64, result: Result<Vec<ResultSet>, ServerError>) {
+    use datadam_core::testing::failure;
+    let sql = script(Dialect::MySql, "SELECT 1");
+    let result = match result {
+        Ok(sets) => Ok(sets.into()),
+        Err(e) => Err(failure(&sql, e)),
+    };
+    let _ = window.app.update(Message::Worker(Response::QueryDone {
+        tab,
+        sql,
+        result,
+        lost_session: false,
+        in_transaction: None,
+        session_database: None,
+    }));
+}
+
+/// Column 7 is called "n7", and has "r3c7" in row 3.
+fn set(rows: usize, columns: usize) -> ResultSet {
+    let column = |i| ColumnMeta {
+        name: format!("n{i}"),
+        type_name: "VAR_STRING".into(),
+        origin: None,
+    };
+    let row = |r| -> Vec<Cell> {
+        let cell = |c| Cell::Text(format!("r{r}c{c}"));
+        (0..columns).map(cell).collect()
+    };
+    ResultSet {
+        columns: (0..columns).map(column).collect(),
+        rows: (0..rows).map(row).collect::<Vec<_>>().into(),
+        ..ResultSet::default()
+    }
+}
+
+/// As [`set`], with all columns as wide as each other.
+fn narrow(rows: usize, columns: usize) -> ResultSet {
+    let row = vec![Cell::Text("x".into()); columns];
+    let mut set = set(0, columns);
+    for column in &mut set.columns {
+        column.name = "n".into();
+    }
+    set.rows = vec![row; rows].into();
+    set
+}
+
+fn grid(set: ResultSet) -> (Window, u64) {
+    let (mut window, _, tab) = window();
+    finish(&mut window, tab, Ok(vec![set]));
+    frame(&mut window);
+    (window, tab)
+}
+
+fn query(app: &App, tab: u64) -> &QueryState {
+    app.tab(tab).unwrap().kind.query().unwrap()
+}
+
+#[test]
+fn the_grid_draws_the_same_for_any_number_of_columns() {
+    let drawn = |columns: usize| {
+        let (mut window, tab) = grid(narrow(100, columns));
+        let places = [0.0, (columns / 2) as f32 * NARROW, 1.0e6];
+        places.map(|x| {
+            scroll_to(&mut window, grid_body_id(tab), x, 0.0);
+            window.texts().len()
+        })
+    };
+    assert_eq!(drawn(200), drawn(1_000));
+}
+
+#[test]
+fn a_cell_far_to_the_right_is_the_one_clicked() {
+    let (mut window, tab) = grid(set(50, 1_000));
+    scroll_to(&mut window, grid_body_id(tab), 1.0e6, 0.0);
+    let cell = at(&mut window, "r3c997").center();
+    window.click_at(cell);
+    let one = GridSelection {
+        anchor: (3, 997),
+        focus: (3, 997),
+        dragging: true,
+    };
+    assert_eq!(query(&window.app, tab).selection, Some(one));
+}
+
+#[test]
+fn the_header_stays_above_its_columns() {
+    let (mut window, tab) = grid(set(50, 1_000));
+    let same = |window: &mut Window, column: usize| {
+        let name = at(window, &format!("n{column}"));
+        let cell = at(window, &format!("r0c{column}"));
+        assert!((name.x - cell.x).abs() < 0.5, "{column}: {name:?} {cell:?}");
+    };
+    same(&mut window, 3);
+    // With the mouse over the rows, and over the header.
+    for (over, column) in [("r2c3", 40), ("n40", 80), ("r2c80", 400)] {
+        let mouse = at(&mut window, over).center();
+        window.move_to(mouse);
+        // The widths of the names n0 to n9, n10 to n99 and the rest.
+        let width = |c: usize| {
+            let of = |from: usize, to: usize| c.clamp(from, to) - from;
+            of(0, 10) as f32 * 75.0 + of(10, 100) as f32 * 82.8 + of(100, 1_000) as f32 * 90.6
+        };
+        let x = query(&window.app, tab).scroll.x;
+        wheel(&mut window, width(column) - x, 0.0);
+        let around = column.saturating_sub(60)..(column + 60).min(1_000);
+        let shown = around.filter(|c| window.visible(&format!("n{c}")).is_some());
+        let shown: Vec<usize> = shown.collect();
+        assert!(shown.len() > 5, "{shown:?}");
+        for column in shown {
+            // One at the edge can be behind the row numbers.
+            if window.visible(&format!("r0c{column}")).is_some() {
+                same(&mut window, column);
+            }
+        }
+        if window.visible(&format!("n{column}")).is_none() {
+            panic!("{column} is not in view");
+        }
+    }
+}
+
+#[test]
+fn scrolling_sideways_keeps_the_row_numbers_and_the_header_in_place() {
+    let (mut window, tab) = grid(set(50, 1_000));
+    let sign = at(&mut window, "#");
+    let header = at(&mut window, "n0").y;
+    let numbers = Rectangle::new(
+        Point::new(sign.center_x() - NUMBER_WIDTH / 2.0, sign.y),
+        // Without the line at the right, that is there while scrolled.
+        Size::new(NUMBER_WIDTH - 2.0, 6.0 * ROW_HEIGHT),
+    );
+    let before = window.pixels(&Theme::Dark, 1.0).part(numbers);
+    scroll_to(&mut window, grid_body_id(tab), 1.0e6, 0.0);
+    let after = window.pixels(&Theme::Dark, 1.0).part(numbers);
+    assert!(before == after, "the row numbers");
+    assert_eq!(at(&mut window, "n997").y, header);
+
+    window.sent.clear();
+    let second = Point::new(sign.center_x(), sign.center_y() + 2.0 * ROW_HEIGHT);
+    window.click_at(second);
+    let row = |m: &Message| matches!(m, Message::RowPress { row: 1, .. });
+    assert!(window.sent.iter().any(row), "{:?}", window.sent);
+}
+
+#[test]
+fn sorting_a_column_far_to_the_right_sorts_that_one() {
+    let (mut window, tab) = grid(set(9, 1_000));
+    scroll_to(&mut window, grid_body_id(tab), 1.0e6, 0.0);
+    // Ascending, and then descending.
+    for (first, descending) in [("r0c997", false), ("r8c997", true)] {
+        let name = at(&mut window, "n997").center();
+        window.click_at(name);
+        frame(&mut window);
+        let sort = Sort {
+            column: 997,
+            descending,
+        };
+        assert_eq!(query(&window.app, tab).sort, Some(sort));
+        // In the first row, and the grid is still at that column.
+        let row = at(&mut window, first).y - at(&mut window, "n997").y;
+        assert!((row - ROW_HEIGHT).abs() < 2.0, "{row}");
+    }
+}
+
+#[test]
+fn an_arrow_reaches_a_column_far_to_the_right() {
+    let (mut window, tab) = grid(set(9, 1_000));
+    let first = at(&mut window, "r0c0").center();
+    window.click_at(first);
+    wait_for(window.update(Message::MouseReleased));
+    let key = |key| Message::NavKey { key, shift: false };
+    wait_for(window.update(Message::PaneClicked(datadam::app::ActivePane::Grid)));
+    for column in 1..=60 {
+        wait_for(window.update(key(Named::ArrowRight)));
+        let cell = at(&mut window, &format!("r0c{column}"));
+        assert!(cell.width > 20.0, "{column}: {cell:?}");
+    }
+    assert_eq!(query(&window.app, tab).selection.unwrap().focus, (0, 60));
+    frame(&mut window);
+    let (name, cell) = (at(&mut window, "n60"), at(&mut window, "r0c60"));
+    assert!((name.x - cell.x).abs() < 0.5);
+}
+
+/// The mouse stays where it is while the grid moves under it, by as much as the
+/// columns or rows that are built do.
+#[test]
+fn a_drag_goes_on_past_what_is_in_view() {
+    for (x, y) in [(NARROW, 0.0), (0.0, ROW_HEIGHT)] {
+        let (mut window, tab) = grid(narrow(200, 200));
+        let cell = window.visible_all("x")[0].center();
+        // Past the columns and rows that are built outside the view.
+        window.move_to(cell + iced::Vector::new(5.0 * NARROW, 0.0));
+        let press = mouse::Event::ButtonPressed(mouse::Button::Left);
+        window.send(vec![Event::Mouse(press)]);
+        let from = query(&window.app, tab).selection.unwrap().anchor;
+        for step in 1..=30 {
+            wheel(&mut window, x, y);
+            let selection = query(&window.app, tab).selection.unwrap();
+            let wanted = if x > 0.0 {
+                (from.0, from.1 + step)
+            } else {
+                (from.0 + step, from.1)
+            };
+            assert_eq!(selection.focus, wanted, "{step}");
+            assert_eq!(selection.anchor, from);
+        }
+    }
+}
+
+#[test]
+fn a_tooltip_does_not_go_to_another_column() {
+    let long = "a long value that does not fit in a column of 360 wide, not at all";
+    let mut wide = narrow(30, 200);
+    let mut row = vec![Cell::Text("x".into()); 200];
+    row[6] = Cell::Text(long.into());
+    // The width of a column goes by its first 200 rows.
+    let mut rows = vec![vec![Cell::Text("x".into()); 200]; 220];
+    rows[210] = row;
+    wide.rows = rows.into();
+    let (mut window, tab) = grid(wide);
+    scroll_to(&mut window, grid_body_id(tab), 0.0, 205.0 * ROW_HEIGHT);
+    let cell = at(&mut window, long);
+    // The rows, without the scrollbars: those look at the mouse as well.
+    let rows = Rectangle::new(Point::new(350.0, 420.0), Size::new(800.0, 145.0));
+    let away = Point::new(5.0, 5.0);
+    let look = |window: &mut Window, mouse: Point| {
+        window.move_to(mouse);
+        frame(window);
+        window.pixels(&Theme::Dark, 1.0).part(rows)
+    };
+    let closed = look(&mut window, away);
+    let mouse = cell.center();
+    assert!(look(&mut window, mouse) != closed, "there is a tooltip");
+    // To the next column, which has nothing to tell.
+    wheel(&mut window, NARROW, 0.0);
+    let moved = window.pixels(&Theme::Dark, 1.0).part(rows);
+    assert!(moved == look(&mut window, away), "and then not");
+    // And back.
+    window.move_to(mouse);
+    wheel(&mut window, -NARROW, 0.0);
+    assert!(look(&mut window, mouse) != closed, "there it is again");
+}
+
+#[test]
+fn many_results_show_a_few_buttons() {
+    let buttons = |window: &Window| {
+        let texts = window.texts();
+        let shown = |t: &&String| t.starts_with("Result ") || *t == "…";
+        texts.iter().filter(shown).cloned().collect::<Vec<_>>()
+    };
+    let results = |from: usize, to: usize| (from..=to).map(|i| format!("Result {i}"));
+    let dots = || std::iter::once("…".to_string());
+
+    let (mut window, _, tab) = window();
+    finish(&mut window, tab, Ok(vec![set(1, 1); 20]));
+    assert!(buttons(&window).into_iter().eq(results(1, 20)));
+
+    finish(&mut window, tab, Ok(vec![set(1, 1); 10_000]));
+    assert!(
+        buttons(&window)
+            .into_iter()
+            .eq(results(1, 11).chain(dots()))
+    );
+    window.click("Result 11");
+    assert_eq!(query(&window.app, tab).selected, 10);
+    assert!(
+        buttons(&window)
+            .into_iter()
+            .eq(results(1, 21).chain(dots()))
+    );
+    wait_for(window.update(Message::SelectResult(tab, 11)));
+    let around = dots().chain(results(2, 22)).chain(dots());
+    assert!(buttons(&window).into_iter().eq(around));
+    wait_for(window.update(Message::SelectResult(tab, 9_999)));
+    let last = dots().chain(results(9_990, 10_000));
+    assert!(buttons(&window).into_iter().eq(last));
+}
+
+/// The list above an SQL editor follows the databases of its connection.
+#[test]
+fn a_database_can_be_chosen_from_the_list() {
+    let (mut window, conn, tab) = window();
+    let label = at(&mut window, "Database:");
+    let list = Point::new(label.x + label.width + 60.0, label.center_y());
+    let pick = |window: &mut Window, line: usize| {
+        window.click_at(list);
+        frame(window);
+        // The lines are below the list, which is 32 high.
+        let line = 32.0 + line as f32 * 28.0;
+        window.click_at(list + iced::Vector::new(0.0, line));
+        frame(window);
+        let tab = &window.app.tab(tab).unwrap().kind;
+        let datadam::app::TabKind::Sql(sql) = tab else {
+            panic!("an SQL tab");
+        };
+        sql.database.clone()
+    };
+    for names in [vec!["a", "b"], vec!["c", "d", "e"]] {
+        let all = names.iter().map(|n| n.to_string()).collect();
+        let _ = (window.app).update(Message::Worker(Response::Databases(conn, Ok(all))));
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(pick(&mut window, i + 1).as_deref(), Some(*name));
+        }
+        assert_eq!(pick(&mut window, 0), None);
+    }
+}

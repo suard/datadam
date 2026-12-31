@@ -34,7 +34,7 @@ impl App {
             }
             Action::RefreshDatabases(id) => {
                 let state = self.conns.entry(id).or_default();
-                state.databases = Load::Loading;
+                state.set_databases(Load::Loading);
                 state.tables.clear();
                 state.forget_keys();
                 self.dispatch(id, Request::ListDatabases(id));

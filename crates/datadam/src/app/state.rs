@@ -2,8 +2,10 @@
 
 use std::sync::atomic::AtomicU64;
 
+use iced::Font;
+
 use super::*;
-use crate::ui::results::ROW_HEIGHT;
+use crate::ui::results::{Columns, ROW_HEIGHT};
 
 #[derive(Default)]
 pub enum Load<T> {
@@ -27,6 +29,9 @@ pub enum ConnStatus {
 pub struct ConnState {
     pub status: ConnStatus,
     pub databases: Load<Vec<String>>,
+    /// What an SQL editor can choose from: these, after no database at all.
+    /// Made with the names, and not for every frame. Empty without names.
+    pub(super) choices: Vec<DbChoice>,
     pub tables: HashMap<String, Load<Vec<TableInfo>>>,
     /// When `status` last changed (drives the "ping" on the status dot).
     pub since: Option<Instant>,
@@ -52,6 +57,23 @@ pub struct ConnState {
 }
 
 impl ConnState {
+    pub(super) fn set_databases(&mut self, databases: Load<Vec<String>>) {
+        self.databases = databases;
+        let names = self.database_names().iter().cloned().map(Some);
+        self.choices = match names.len() {
+            0 => Vec::new(),
+            _ => std::iter::once(None).chain(names).map(DbChoice).collect(),
+        };
+    }
+
+    /// The databases that an SQL editor can choose from, and none.
+    pub fn database_choices(&self) -> &[DbChoice] {
+        match &self.choices[..] {
+            [] => &[DbChoice(None)],
+            choices => choices,
+        }
+    }
+
     pub fn database_names(&self) -> &[String] {
         match &self.databases {
             Load::Ready(v) => v,
@@ -150,6 +172,27 @@ pub struct QueryState {
     /// Changes whenever the shown rows change (new run, result, sort), so
     /// anything holding row/column positions can tell it is out of date.
     pub generation: u64,
+    pub(super) shown_columns: ShownColumns,
+}
+
+/// What the grid needs in every frame to know of the columns of the shown
+/// result: see [`App::keep_columns`].
+#[derive(Default)]
+pub(super) struct ShownColumns {
+    /// What it was worked out for.
+    pub of: Option<ShownFor>,
+    pub places: Columns,
+    pub links: Vec<Option<ColumnLink>>,
+}
+
+/// With another one of these, [`ShownColumns`] can be different.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct ShownFor {
+    pub generation: u64,
+    pub result: usize,
+    pub font: Font,
+    /// Which foreign keys of the connection are known.
+    pub keys: Option<(u64, u64)>,
 }
 
 /// A block of selected cells: from where it started to where it ends now,
@@ -338,6 +381,16 @@ impl QueryState {
     pub fn sort_takes_long(&self, now: Instant) -> bool {
         let long = |out| now.saturating_duration_since(out) >= TAKES_LONG;
         self.sort != self.applied && self.sort_out.is_some_and(long)
+    }
+
+    /// Foreign key link of each column of the shown result, while the tab is in view.
+    pub fn links(&self) -> &[Option<ColumnLink>] {
+        &self.shown_columns.links
+    }
+
+    /// Where the columns of the shown result are, while the tab is in view.
+    pub(crate) fn columns(&self) -> &Columns {
+        &self.shown_columns.places
     }
 
     pub fn selected_result(&self) -> Option<&Arc<ResultSet>> {

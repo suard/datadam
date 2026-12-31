@@ -434,6 +434,7 @@ impl App {
             self.remember(before);
         }
         self.load_more_rows();
+        self.keep_columns();
         self.release_logout();
         // An export dialog whose rows changed (new result, sort, closed tab)
         // would export the wrong cells: close it.
