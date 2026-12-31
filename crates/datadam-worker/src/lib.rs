@@ -557,18 +557,22 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// Runs a blocking update call that changes the app on disk or starts it:
-/// quitting waits for it. It always gives an answer, also when the call
-/// panics: the app waits for one.
+/// quitting waits for it. It has the update folder to itself, once `installing` is
+/// free. It always gives an answer, also when the call panics: the app waits for one.
 async fn updating<T: Send + 'static>(
+    installing: Arc<tokio::sync::Mutex<()>>,
     f: impl FnOnce() -> Result<T, UpdateError> + Send + 'static,
 ) -> Result<T, UpdateError> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .unwrap_or_else(|_| Err(update_panicked()))
+    let turn = installing.lock_owned().await;
+    let done = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        f()
+    });
+    done.await.unwrap_or_else(|_| Err(update_panicked()))
 }
 
 /// Like [`updating`], for calls that wait for the network: quitting does not wait
-/// until that gives up.
+/// until that gives up. It takes no turn.
 async fn downloading<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, UpdateError> + Send + 'static,
 ) -> Result<T, UpdateError> {
@@ -972,32 +976,20 @@ async fn handle(req: Request, env: Env) -> Response {
             Response::UpdatePrepared(downloading(prepare).await)
         }
         Request::InstallUpdate => {
-            let turn = installing.lock_owned().await;
-            let install = move || {
-                let _turn = turn;
-                installer.install()
-            };
-            Response::UpdateInstalled(updating(install).await)
+            Response::UpdateInstalled(updating(installing, move || installer.install()).await)
         }
         Request::RelaunchUpdate => {
-            let turn = installing.lock_owned().await;
-            let relaunch = move || {
-                let _turn = turn;
-                installer.relaunch()
-            };
-            Response::UpdateRelaunched(updating(relaunch).await)
+            Response::UpdateRelaunched(updating(installing, move || installer.relaunch()).await)
         }
         Request::CleanUpUpdate { staged_too } => {
-            let turn = installing.lock_owned().await;
             let clean_up = move || {
-                let _turn = turn;
                 if staged_too || installer.staged().is_none() {
                     installer.clean_up();
                 }
                 Ok(())
             };
             // Nothing depends on it: what is left goes the next time.
-            let _ = updating(clean_up).await;
+            let _ = updating(installing, clean_up).await;
             Response::UpdateCleanedUp
         }
         Request::Connect {
