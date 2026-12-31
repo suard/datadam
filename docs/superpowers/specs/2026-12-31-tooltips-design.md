@@ -24,8 +24,8 @@ One widget of our own, `ui/tip.rs`, replaces iced's tooltip in all 18 places.
 - 6 px from the widget, and at least 8 px from the edge of the window.
 - On the preferred side. Without room there, on the opposite side if that has room, otherwise on the
   side with the most. Then moved along that side to fit.
-- Wide widgets and values: horizontally at the mouse, above or below the row, never over it. It stays
-  where it opened.
+- Above or below a widget it starts at the same left edge. Next to a widget wider than itself it is at
+  the mouse instead. A value is below or above its row, never over it. It stays where it opened.
 - Only the visible part of a widget counts, when the rest is scrolled out of view.
 - The mouse goes through it, as now.
 

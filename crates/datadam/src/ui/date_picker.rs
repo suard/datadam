@@ -304,7 +304,7 @@ impl DatePicker {
                     button(now)
                         .style(style::secondary)
                         .on_press(PickerMessage::Now),
-                    Tip::new("From this computer's clock".to_string()),
+                    Tip::new("From this computer's clock"),
                     Side::Above,
                 ),
                 space().width(Fill),

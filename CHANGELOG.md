@@ -22,6 +22,7 @@ Tables open, sort and filter without a flash, and you filter them in fields that
 - The icon that sorts a column is a button that lights up under the mouse. (by Tim Fennis)
 - Numbers are at the right of their column, so they are easier to compare. The row numbers stay in view when you scroll to the right. (by Tim Fennis)
 - The popup with all of a value only comes when the value is cut off in its cell. (by Tim Fennis)
+- Tooltips wait half a second, and close when you click, type or scroll. They stay next to what they are about, and a long value no longer covers its row or the whole window. (by Tim Fennis)
 - Tabs that do not fit scroll with the mouse wheel, under a thin scrollbar at the top, and the active tab comes into view. (by Tim Fennis)
 - Datadam remembers the theme, the font of the tables and the animations you chose in the View menu. (by Tim Fennis)
 - A settings file that can't be read is kept under another name, and Datadam says so. One wrong value in it no longer resets the others.

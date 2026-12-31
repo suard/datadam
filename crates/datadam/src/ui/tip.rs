@@ -164,8 +164,9 @@ impl Tips {
 }
 
 /// The corner of a tooltip of this size, for a widget that is in view at
-/// `anchor` and the mouse at `at`.
-fn place(anchor: Rectangle, at: Point, value: bool, size: Size, window: Size, side: Side) -> Point {
+/// `anchor` and the mouse at `at`. It starts where the widget does, or is at the
+/// mouse next to a widget that is wider.
+fn place(anchor: Rectangle, at: Point, size: Size, window: Size, side: Side) -> Point {
     let right = anchor.x + anchor.width;
     let bottom = anchor.y + anchor.height;
     // What is left when it is on this side; less than nothing without room.
@@ -192,8 +193,6 @@ fn place(anchor: Rectangle, at: Point, value: bool, size: Size, window: Size, si
     let wide = anchor.width > size.width;
     let along = if wide {
         (at.x - size.width / 2.0).clamp(anchor.x, right - size.width)
-    } else if value {
-        at.x - size.width / 2.0
     } else {
         anchor.x
     };
@@ -293,6 +292,9 @@ struct State {
     phase: Phase,
     /// The value that the phase is about.
     about: String,
+    /// The part of the widget that is in view, from the last event: what an
+    /// overlay hears about that is not in the coordinates of the layout.
+    seen: Rectangle,
     /// Of the tooltip itself: it is made anew each time.
     tip: Option<Tree>,
 }
@@ -455,10 +457,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Tipped<'_, Messag
         let closes = closes(event);
         if now.is_some() || closes || matches!(event, Event::Mouse(_)) {
             let state = tree.state.downcast_mut::<State>();
-            let over = layout
-                .bounds()
-                .intersection(viewport)
-                .and_then(|seen| cursor.position_over(seen));
+            let seen = layout.bounds().intersection(viewport);
+            let over = seen.and_then(|seen| cursor.position_over(seen));
             let next = if closes && over.is_some() {
                 Phase::Closed
             } else {
@@ -473,7 +473,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Tipped<'_, Messag
                 state.about.clone_from(&self.tip.text);
             }
             state.phase = next;
-            if was_open != open {
+            let seen = seen.unwrap_or_default();
+            let moved = seen != std::mem::replace(&mut state.seen, seen);
+            if was_open != open || (open && moved) {
                 shell.invalidate_layout();
                 shell.request_redraw();
             }
@@ -546,17 +548,16 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Tipped<'_, Messag
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
         let state = tree.state.downcast_mut::<State>();
-        let tip = match (state.phase, layout.bounds().intersection(viewport)) {
-            (Phase::Open { at, shown, .. }, Some(anchor)) if !self.tips.blocked => {
+        let tip = match state.phase {
+            Phase::Open { at, shown, .. } if !self.tips.blocked => {
                 let content = self.tip.view(self.value, shown);
                 let tree = state.tip.get_or_insert_with(Tree::empty);
                 tree.diff(&content);
                 Some(overlay::Element::new(Box::new(Open {
                     content,
                     tree,
-                    anchor: anchor + translation,
+                    anchor: state.seen + translation,
                     at: at + translation,
-                    value: self.value,
                     side: self.side,
                 })))
             }
@@ -584,7 +585,6 @@ struct Open<'b, Message> {
     tree: &'b mut Tree,
     anchor: Rectangle,
     at: Point,
-    value: bool,
     side: Side,
 }
 
@@ -597,14 +597,18 @@ impl<Message> overlay::Overlay<Message, iced::Theme, iced::Renderer> for Open<'_
             .as_widget_mut()
             .layout(self.tree, renderer, &limits);
         let size = node.size();
-        node.move_to(place(
-            self.anchor,
-            self.at,
-            self.value,
-            size,
-            window,
-            self.side,
-        ))
+        node.move_to(place(self.anchor, self.at, size, window, self.side))
+    }
+
+    fn operate(
+        &mut self,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(self.tree, layout, renderer, operation);
     }
 
     fn draw(
@@ -640,7 +644,7 @@ mod tests {
     }
 
     fn placed(anchor: Rectangle, side: Side) -> Rectangle {
-        let at = place(anchor, anchor.center(), false, TIP, WINDOW, side);
+        let at = place(anchor, anchor.center(), TIP, WINDOW, side);
         Rectangle::new(at, TIP)
     }
 
@@ -684,7 +688,7 @@ mod tests {
     #[test]
     fn next_to_a_wide_widget_it_is_at_the_mouse() {
         let bar = Rectangle::new(Point::new(190.0, 80.0), Size::new(600.0, 28.0));
-        let x = |at: f32| place(bar, Point::new(at, 90.0), false, TIP, WINDOW, Below).x;
+        let x = |at: f32| place(bar, Point::new(at, 90.0), TIP, WINDOW, Below).x;
         assert_eq!(x(500.0), 400.0);
         // But not beyond the ends of the widget.
         assert_eq!(x(195.0), 190.0);
@@ -692,23 +696,9 @@ mod tests {
     }
 
     #[test]
-    fn a_value_is_at_the_mouse_too() {
-        let cell = button_at(300.0, 200.0);
-        let at = place(cell, Point::new(310.0, 210.0), true, TIP, WINDOW, Below);
-        assert_eq!((at.x, at.y), (210.0, 230.0));
-    }
-
-    #[test]
     fn one_that_fits_nowhere_starts_in_view() {
         let size = Size::new(900.0, 600.0);
-        let at = place(
-            button_at(300.0, 200.0),
-            Point::ORIGIN,
-            false,
-            size,
-            WINDOW,
-            Below,
-        );
+        let at = place(button_at(300.0, 200.0), Point::ORIGIN, size, WINDOW, Below);
         assert_eq!((at.x, at.y), (MARGIN, MARGIN));
     }
 

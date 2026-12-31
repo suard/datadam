@@ -669,7 +669,7 @@ impl RowEditor {
                 )
                 .padding([5, 0])
                 .width(Fill),
-                Tip::new("Binary columns can't be edited here".to_string()),
+                Tip::new("Binary columns can't be edited here"),
                 Side::Above,
             )
         } else if let Some(e) = &f.editor {
@@ -728,7 +728,7 @@ impl RowEditor {
                             button(text("📅").size(style::size::SMALL))
                                 .style(style::secondary)
                                 .on_press(RowEditorMessage::OpenPicker(i)),
-                            Tip::new(hint.to_string()),
+                            Tip::new(hint),
                             Side::Above,
                         ),
                     ]
