@@ -120,6 +120,9 @@ fn lines_in_view(app: &App, size: Size) -> Element<'_, Message> {
 fn rows(line: &str, width: f32) -> Vec<&str> {
     let room = width / TEXT;
     WIDTHS.with_borrow_mut(|widths| {
+        if let Some(wide) = same_width(line, widths) {
+            return rows_of_same(line, (room / wide) as usize);
+        }
         let mut rows = Vec::new();
         let mut rest = line;
         while let Some(end) = rest.find(['\n', '\r']) {
@@ -155,6 +158,47 @@ fn rows_of<'a>(line: &'a str, room: f32, widths: &mut [f32]) -> Vec<&'a str> {
     }
     rows.push(&line[start..]);
     rows
+}
+
+/// The width of each character of `line`, if that is the same for all of them and it
+/// is one line. In a monospaced font only a few are wider or narrower.
+fn same_width(line: &str, widths: &mut [f32]) -> Option<f32> {
+    // Looks at every byte, which is faster than to stop at the first other one.
+    let control = |found, b: u8| found | (b < b' ') | (b == 0x7f);
+    if line.bytes().fold(false, control) {
+        return None;
+    }
+    let wide = mono_width('x', widths);
+    // A space is measured in another way, which rounds differently.
+    let mut same = |c| (mono_width(c, widths) - wide).abs() < wide * 1e-4;
+    let all = (' '..='~').all(&mut same)
+        && (line.is_ascii() || line.chars().all(|c| c.is_ascii() || same(c)));
+    (all && wide > 0.0).then_some(wide)
+}
+
+/// [`rows_of`] for a line whose characters are all as wide, with room for `fits` of
+/// them. It looks only at the ends of the rows.
+fn rows_of_same(line: &str, fits: usize) -> Vec<&str> {
+    let fits = fits.max(1);
+    let mut rows = Vec::new();
+    let mut rest = line;
+    loop {
+        // The first one that does not fit: a space may stick out.
+        let row = rest.as_bytes().get(..fits);
+        let full = match row {
+            Some(row) if row.is_ascii() => fits,
+            _ => rest.char_indices().nth(fits).map_or(rest.len(), |(i, _)| i),
+        };
+        let behind = rest[full..].trim_start_matches(' ');
+        if behind.is_empty() {
+            rows.push(rest);
+            return rows;
+        }
+        let over = rest.len() - behind.len();
+        let end = rest[..over].rfind(' ').map_or(over, |space| space + 1);
+        rows.push(&rest[..end]);
+        rest = &rest[end..];
+    }
 }
 
 /// Characters below this one have a place in the table.
@@ -208,6 +252,41 @@ mod tests {
         );
         assert_eq!(rows("éééééééééééé é", ten), ["éééééééééé", "éé é"]);
         assert_eq!(rows("abc", 0.0), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn characters_as_wide_as_each_other_break_the_same_line_in_the_same_places() {
+        let lines = [
+            "",
+            " ",
+            "one two three",
+            "0123456789 ab  cd   ",
+            "a 0123456789abc d           e",
+            "permission denied for table refund, ask the owner of the schema",
+            "          x",
+            "éé wörds and ë… (2,000 characters)",
+            "…ééééééééééééééééééé  é",
+        ];
+        for chars in 0..70 {
+            let room = wide(chars) / TEXT;
+            WIDTHS.with_borrow_mut(|widths| {
+                for line in lines {
+                    let one = same_width(line, widths).expect("all are as wide");
+                    let same = rows_of_same(line, (room / one) as usize);
+                    assert_eq!(same, rows_of(line, room, widths), "{chars}: {line}");
+                }
+            });
+        }
+        WIDTHS.with_borrow_mut(|widths| {
+            for other in ["a\nb", "a\rb", "a\tb", "\u{7f}"] {
+                assert_eq!(same_width(other, widths), None, "{other:?}");
+            }
+            // Not in a character of another font: that depends on the computer.
+            let mut widths = widths.clone();
+            widths['é' as usize] *= 2.0;
+            assert_eq!(same_width("wé", &mut widths), None);
+            assert!(same_width("we", &mut widths).is_some());
+        });
     }
 
     #[test]
