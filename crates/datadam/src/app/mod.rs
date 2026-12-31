@@ -47,8 +47,8 @@ use crate::ui::log::LogView;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
 use crate::worker::{
-    Analysis, Pick, Request, Response, Results, Saved, SessionDatabase, Start, TabId, TextOf,
-    Worker,
+    Analysis, EditError, Pick, Request, Response, Results, Saved, SessionDatabase, Start, TabId,
+    TextOf, Worker,
 };
 pub use datadam_core::domain::ThemeChoice;
 use datadam_core::domain::export::{self, Block};
@@ -149,6 +149,10 @@ pub struct App {
     pub confirm_delete: Option<(TabId, RowKey, Instant)>,
     /// A delete that is running.
     pub deleting: bool,
+    /// The number of the change that it is about.
+    delete_number: u64,
+    /// How many changes of rows there were.
+    edits: u64,
     /// Asks for a connection's password when the keychain can't provide it.
     pub password_prompt: Option<PasswordPrompt>,
     /// Connections that need a password while that of another is being asked
@@ -288,6 +292,8 @@ impl App {
             export_opened: None,
             confirm_delete: None,
             deleting: false,
+            delete_number: 0,
+            edits: 0,
             launched: false,
             password_prompt: None,
             refused_prompts: Vec::new(),

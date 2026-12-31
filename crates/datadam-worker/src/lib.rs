@@ -242,8 +242,8 @@ pub enum Request {
     ApplyEdit {
         conn: ConnId,
         tab: TabId,
-        /// The row editor that it is saved in. Comes back with the answer.
-        number: Option<u64>,
+        /// Of all changes. Comes back with the answer, which there always is.
+        number: u64,
         edit: RowEdit,
     },
     CheckUpdate,
@@ -297,6 +297,21 @@ impl fmt::Display for NoPassword {
 impl From<SecretError> for NoPassword {
     fn from(e: SecretError) -> Self {
         Self::Failed(e)
+    }
+}
+
+/// Why a change of a row was not done, as far as that is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditError {
+    /// Nothing was changed.
+    Failed(String),
+    /// The change was sent, and nobody can tell whether it was made.
+    Unknown(String),
+}
+
+impl From<&str> for EditError {
+    fn from(e: &str) -> Self {
+        Self::Failed(e.into())
     }
 }
 
@@ -404,9 +419,9 @@ pub enum Response {
     EditDone {
         conn: ConnId,
         tab: TabId,
-        number: Option<u64>,
+        number: u64,
         edit: RowEdit,
-        result: Result<u64, String>,
+        result: Result<u64, EditError>,
     },
     UpdateChecked(Result<Release, UpdateError>),
     UpdatePrepared(Result<(), UpdateError>),
@@ -486,6 +501,9 @@ struct Sessions {
 }
 
 type SessionMap = Arc<Mutex<Sessions>>;
+
+/// What the user hears of something that panicked.
+const PANICKED: &str = "Something went wrong in Datadam";
 
 /// How long closing a connection may take before we give up on it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -591,7 +609,7 @@ async fn downloading<T: Send + 'static>(
 
 /// What the user hears when an update call panicked.
 fn update_panicked() -> UpdateError {
-    UpdateError::Install("Something went wrong in Datadam".into())
+    UpdateError::Install(PANICKED.into())
 }
 
 /// Fills in the password from the keychain. One that is not there is never
@@ -647,7 +665,7 @@ async fn session(
     if sessions.lock().unwrap().closed.contains(&tab) {
         return Err(DbError::Other("The tab was closed".into()));
     }
-    let Some(Open { attempt, db }) = conns.open(conn) else {
+    let Some(Open { attempt, db, .. }) = conns.open(conn) else {
         return Err(DbError::Unreachable("Not connected".into()));
     };
     if let Some(reason) = not_on_new {
@@ -768,6 +786,33 @@ async fn close_sessions(sessions: &SessionMap, which: impl Fn(TabId, &TabSession
         .iter()
         .map(|s| tokio::time::timeout(CLOSE_TIMEOUT, s.close()));
     join_all(closing).await;
+}
+
+/// Changes a row. The app waits for the answer with a dialog that can do nothing else,
+/// so there always is one: also when the driver panics, and when the server does not
+/// answer and the connection ends.
+async fn apply_edit(conns: &Conns, conn: ConnId, edit: &RowEdit) -> Result<u64, EditError> {
+    let Some(mut open) = conns.open(conn) else {
+        return Err("Not connected".into());
+    };
+    let db = open.db.clone();
+    let change = AssertUnwindSafe(db.apply_edit(edit)).catch_unwind();
+    let given_up = async {
+        open.ended().await;
+        // As long as closing takes, it may still be done.
+        tokio::time::sleep(CLOSE_TIMEOUT).await;
+    };
+    tokio::select! {
+        biased;
+        done = change => match done {
+            Ok(Ok(count)) => Ok(count),
+            // The server can have made the change before it was gone.
+            Ok(Err(e @ DbError::Unreachable(_))) => Err(EditError::Unknown(err(e))),
+            Ok(Err(e)) => Err(EditError::Failed(err(e))),
+            Err(_) => Err(EditError::Unknown(PANICKED.into())),
+        },
+        () = given_up => Err(EditError::Unknown("The connection was closed".into())),
+    }
 }
 
 /// Ends the connects up to this one, and closes what they opened. A driver that
@@ -1193,8 +1238,7 @@ async fn handle(req: Request, env: Env) -> Response {
                     (open, Some(false))
                 }
             };
-            let result = result
-                .unwrap_or_else(|| Err(DbError::Other("Something went wrong in Datadam".into())));
+            let result = result.unwrap_or_else(|| Err(DbError::Other(PANICKED.into())));
             Response::Exported {
                 tab,
                 sql: job.sql,
@@ -1361,10 +1405,7 @@ async fn handle(req: Request, env: Env) -> Response {
             number,
             edit,
         } => {
-            let result = match conns.get(conn) {
-                Ok(c) => c.apply_edit(&edit).await.map_err(err),
-                Err(e) => Err(e),
-            };
+            let result = apply_edit(&conns, conn, &edit).await;
             Response::EditDone {
                 conn,
                 tab,
@@ -2635,5 +2676,90 @@ mod tests {
         assert!(!closed(&two.old));
         assert!(!executed(&two.old).contains(&"CLOSE".to_string()));
         assert_eq!(two.reaches(2).await, Some("old"));
+    }
+
+    fn edit(conn: ConnId) -> Request {
+        Request::ApplyEdit {
+            conn,
+            tab: 1,
+            number: 7,
+            edit: RowEdit::Insert {
+                database: "shop".into(),
+                table: "orders".into(),
+                values: Vec::new(),
+            },
+        }
+    }
+
+    fn edited(answer: Response) -> Result<u64, EditError> {
+        match answer {
+            Response::EditDone {
+                number: 7, result, ..
+            } => result,
+            other => panic!("another answer: {other:?}"),
+        }
+    }
+
+    /// The dialog waits for the answer, so there has to be one. And it may only say
+    /// that nothing was changed when that is so.
+    #[tokio::test]
+    async fn a_change_that_ends_halfway_is_not_said_to_have_failed() {
+        let db = Arc::new(FakeDatabase::default());
+        let (worker, _, _) = worker(&db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        let result = edited(worker.run(edit(cfg.id)).await);
+        assert_eq!(result, Err(EditError::Failed("Not connected".into())));
+
+        connect(&worker, &cfg).await;
+        *db.edit_error.lock().unwrap() = Some(DbError::Other("duplicate id".into()));
+        let result = edited(worker.run(edit(cfg.id)).await);
+        assert_eq!(result, Err(EditError::Failed("duplicate id".into())));
+
+        *db.edit_error.lock().unwrap() = Some(DbError::Unreachable("broken pipe".into()));
+        let result = edited(worker.run(edit(cfg.id)).await);
+        assert!(matches!(result, Err(EditError::Unknown(_))), "{result:?}");
+
+        db.edit_panics.store(true, Ordering::SeqCst);
+        let result = edited(worker.run(edit(cfg.id)).await);
+        let wrong = "Something went wrong in Datadam";
+        assert_eq!(result, Err(EditError::Unknown(wrong.into())));
+    }
+
+    /// Starts a change that the server does not answer yet, and disconnects.
+    async fn edit_while_disconnecting(
+        db: &Arc<FakeDatabase>,
+    ) -> (tokio::task::JoinHandle<Response>, Instant) {
+        let (worker, _, _) = worker(db);
+        let cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        connect(&worker, &cfg).await;
+        db.edit_waits.store(true, Ordering::SeqCst);
+        let change = tokio::spawn(worker.run(edit(cfg.id)));
+        while db.edits.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let start = Instant::now();
+        worker.run(disconnect(cfg.id)).await;
+        (change, start)
+    }
+
+    #[tokio::test]
+    async fn a_change_without_an_answer_ends_with_its_connection() {
+        let db = Arc::new(FakeDatabase::default());
+        let (change, start) = edit_while_disconnecting(&db).await;
+        let answer = tokio::time::timeout(CLOSE_TIMEOUT * 2, change).await;
+        db.edit_waits.store(false, Ordering::SeqCst);
+        let result = edited(answer.expect("an answer").unwrap());
+        assert!(matches!(result, Err(EditError::Unknown(_))), "{result:?}");
+        // Closing lets the server finish what it can.
+        let took = start.elapsed();
+        assert!(took >= CLOSE_TIMEOUT, "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_change_that_is_done_while_the_connection_closes_is_done() {
+        let db = Arc::new(FakeDatabase::default());
+        let (change, _) = edit_while_disconnecting(&db).await;
+        db.edit_waits.store(false, Ordering::SeqCst);
+        assert_eq!(edited(change.await.unwrap()), Ok(1));
     }
 }

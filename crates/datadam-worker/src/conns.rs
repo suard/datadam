@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use datadam_core::domain::ConnId;
 use datadam_core::ports::Database;
+use tokio::sync::watch;
 
 #[derive(Clone, Default)]
 pub(crate) struct Conns(Arc<Mutex<HashMap<ConnId, Known>>>);
@@ -16,18 +17,34 @@ pub(crate) struct Conns(Arc<Mutex<HashMap<ConnId, Known>>>);
 struct Known {
     /// The attempts up to this one are over.
     over: u64,
-    open: Option<Open>,
+    /// With what tells those who wait for its end, by being dropped.
+    open: Option<(Open, watch::Sender<()>)>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Open {
     pub attempt: u64,
     pub db: Arc<dyn Database>,
+    alive: watch::Receiver<()>,
+}
+
+impl Open {
+    /// Comes when the connection is ended. What is under way on it then can still go
+    /// on for a while.
+    pub(crate) async fn ended(&mut self) {
+        while self.alive.changed().await.is_ok() {}
+    }
 }
 
 impl Conns {
     pub(crate) fn open(&self, id: ConnId) -> Option<Open> {
-        self.0.lock().unwrap().get(&id)?.open.clone()
+        self.0
+            .lock()
+            .unwrap()
+            .get(&id)?
+            .open
+            .as_ref()
+            .map(|(open, _)| open.clone())
     }
 
     /// The database of a connection, or why there is none.
@@ -48,8 +65,8 @@ impl Conns {
         let mut known = self.0.lock().unwrap();
         let known = known.entry(id).or_default();
         known.over = known.over.max(up_to);
-        let ended = known.open.take_if(|o| o.attempt <= up_to);
-        ended.map(|o| o.db)
+        let ended = known.open.take_if(|(o, _)| o.attempt <= up_to);
+        ended.map(|(o, _)| o.db)
     }
 
     /// Keeps what an attempt opened, unless that is over by now. Then the caller
@@ -61,10 +78,9 @@ impl Conns {
         if attempt <= known.over {
             return false;
         }
-        known.open = Some(Open {
-            attempt,
-            db: db.clone(),
-        });
+        let (ends, alive) = watch::channel(());
+        let db = db.clone();
+        known.open = Some((Open { attempt, db, alive }, ends));
         true
     }
 }

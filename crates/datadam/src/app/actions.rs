@@ -197,6 +197,7 @@ impl App {
             // The list goes, and a new one starts at the top.
             self.navigator_scroll = NavigatorScroll::default();
         }
+        self.fail_waiting(id, "The connection was deleted.");
         self.conns.remove(&id);
         self.lost_passwords.remove(&id);
         // To free a large text takes long.

@@ -39,27 +39,23 @@ impl App {
         }
     }
 
-    /// `number` is that of the row editor it was saved in. By now that can be
-    /// closed, or another one can be open.
+    /// By now what asked for the change can be closed, or another one can be open.
     fn edit_done(
         &mut self,
         label: &str,
         tab: TabId,
-        number: Option<u64>,
+        number: u64,
         edit: &RowEdit,
-        result: Result<u64, String>,
+        result: Result<u64, EditError>,
     ) {
         let now = self.motion.now;
         let was_delete = matches!(edit, RowEdit::Delete { .. });
-        if let RowEdit::Delete { key, .. } = edit
-            && self.deleting
-            && matches!(&self.confirm_delete, Some((t, k, _)) if (*t, k) == (tab, key))
-        {
+        if was_delete && self.deleting && self.delete_number == number {
             self.confirm_delete = None;
             self.deleting = false;
         }
         let editor = self.row_editor.as_mut();
-        let editor = editor.filter(|e| Some(e.number) == number);
+        let editor = editor.filter(|e| e.save_number == number);
         match result {
             Ok(_) => {
                 let summary = edit.describe();
@@ -70,11 +66,25 @@ impl App {
                 self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
                 self.refresh_changed(tab);
             }
-            Err(e) => {
-                let what = if was_delete {
-                    "Delete failed"
-                } else {
-                    "Saving failed"
+            Err(error) => {
+                let unknown = matches!(error, EditError::Unknown(_));
+                let (what, e) = match (error, was_delete) {
+                    (EditError::Failed(e), true) => ("Delete failed", e),
+                    (EditError::Failed(e), false) => ("Saving failed", e),
+                    (EditError::Unknown(e), true) => (
+                        "Maybe not deleted",
+                        format!(
+                            "It is not known whether the row was deleted. Look at the table \
+                             before you delete it again. ({e})"
+                        ),
+                    ),
+                    (EditError::Unknown(e), false) => (
+                        "Maybe not saved",
+                        format!(
+                            "It is not known whether the row was saved. Look at the table \
+                             before you save it again. ({e})"
+                        ),
+                    ),
                 };
                 let line = format!("[{label}] {what}: {e}");
                 match editor {
@@ -82,6 +92,9 @@ impl App {
                     None => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
                 }
                 self.log(line);
+                if unknown {
+                    self.refresh_changed(tab);
+                }
             }
         }
         self.animate(900);
@@ -578,6 +591,7 @@ impl App {
                 t.unseen = !active;
                 if let TabKind::Data(d) = &mut t.kind {
                     d.loads.shown = d.loads.asked.clone();
+                    d.loads.changed_since = false;
                 }
                 let ran = t.kind.query_mut().and_then(|q| q.ran.as_mut());
                 if let (Some(ran), Some(server)) = (ran, server) {

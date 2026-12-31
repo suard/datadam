@@ -407,32 +407,41 @@ impl App {
     }
 
     /// No connection came: nothing that waits for it will be answered. Forgets
-    /// the queued requests and tells what was waiting for them why.
+    /// the queued requests and tells what was waiting for them why. A change of a
+    /// row that was sent already does get an answer: whether it was made does not
+    /// depend on this connection.
     pub(super) fn fail_waiting(&mut self, conn: ConnId, reason: &str) {
         let state = self.conns.entry(conn).or_default();
-        state.pending.clear();
+        let pending = std::mem::take(&mut state.pending);
         state.fks.forget_loading();
         state.schemas.forget_loading();
         if let Some(peek) = self.fk_peek.as_mut().filter(|p| p.conn == conn) {
             peek.fail_loading(reason);
         }
-        self.fail_row_edits(conn, reason);
+        self.fail_row_edits(conn, &pending, reason);
         self.fail_running_tabs(conn, reason);
         self.fail_row_lookups(conn, reason);
     }
 
-    fn fail_row_edits(&mut self, conn: ConnId, err: &str) {
+    fn fail_row_edits(&mut self, conn: ConnId, pending: &[Request], err: &str) {
         let now = self.motion.now;
-        let on_conn = |tab: TabId| self.tabs.iter().any(|t| t.id == tab && t.conn == conn);
-        if self.deleting && self.confirm_delete.as_ref().is_some_and(|d| on_conn(d.0)) {
+        let waited = |change: u64| {
+            let is_it =
+                |r: &Request| matches!(r, Request::ApplyEdit { number, .. } if *number == change);
+            pending.iter().any(is_it)
+        };
+        if self.deleting && waited(self.delete_number) {
             self.confirm_delete = None;
             self.deleting = false;
         }
-        if let Some(editor) = self.row_editor.as_mut().filter(|e| on_conn(e.tab)) {
+        let on_conn = |tab: TabId| self.tabs.iter().any(|t| t.id == tab && t.conn == conn);
+        if let Some(editor) = self.row_editor.as_mut() {
             match editor.status {
-                Status::Loading => editor.loaded(Err(err.to_string()), now),
-                Status::Saving => editor.save_failed(err.to_string(), now),
-                Status::LoadFailed(_) | Status::Ready | Status::Failed(_) => {}
+                Status::Loading if on_conn(editor.tab) => editor.loaded(Err(err.to_string()), now),
+                Status::Saving if waited(editor.save_number) => {
+                    editor.save_failed(err.to_string(), now);
+                }
+                _ => {}
             }
         }
     }

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -258,6 +259,10 @@ pub struct FakeDatabase {
     pub session_error: Arc<Mutex<Option<DbError>>>,
     /// When set, the next change of a row fails with it.
     pub edit_error: Arc<Mutex<Option<DbError>>>,
+    /// While set, a change of a row waits, as one that the server does not answer.
+    pub edit_waits: AtomicBool,
+    /// While set, a change of a row panics.
+    pub edit_panics: AtomicBool,
     /// When set, the next session fails to open with it.
     pub open_error: Arc<Mutex<Option<DbError>>>,
     /// When set, the next `in_transaction` check fails with it.
@@ -272,6 +277,8 @@ pub struct FakeDatabase {
     pub database_questions: Arc<Mutex<usize>>,
     /// When set, closing never ends, as with a server that stopped answering.
     pub close_hangs: Arc<AtomicBool>,
+    /// How many changes of rows it was sent.
+    pub edits: AtomicUsize,
     /// How often the connection itself was closed.
     pub closed: AtomicUsize,
     /// While set, `in_transaction` panics, as a bug in a driver would.
@@ -319,12 +326,15 @@ impl FakeDatabase {
             sessions: Arc::default(),
             session_error: Arc::default(),
             edit_error: Arc::default(),
+            edit_waits: AtomicBool::default(),
+            edit_panics: AtomicBool::default(),
             open_error: Arc::default(),
             probe_error: Arc::default(),
             in_transaction: Arc::default(),
             current_database: Arc::new(Mutex::new(Ok(None))),
             database_questions: Arc::default(),
             close_hangs: Arc::default(),
+            edits: AtomicUsize::default(),
             closed: AtomicUsize::default(),
             probe_panics: Arc::default(),
             close_panics: Arc::default(),
@@ -419,6 +429,16 @@ impl Database for FakeDatabase {
     }
 
     async fn apply_edit(&self, _edit: &RowEdit) -> Result<u64, DbError> {
+        self.edits.fetch_add(1, Ordering::SeqCst);
+        std::future::poll_fn(|cx| {
+            if self.edit_waits.load(Ordering::SeqCst) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        })
+        .await;
+        assert!(!self.edit_panics.load(Ordering::SeqCst), "on purpose");
         self.edit_error.lock().unwrap().take().map_or(Ok(1), Err)
     }
 

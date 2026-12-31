@@ -2,6 +2,7 @@
 //! settings of the connection, or after a newer load.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use datadam::app::{
     Action, App, Clause, ClauseEdit, DataTab, FromBefore, LoadedExport, Message, TabKind,
@@ -510,23 +511,183 @@ async fn a_late_save_does_not_connect_again() {
     }
 }
 
-/// The connection failed, so the question went away, and another was asked.
+impl Desk {
+    fn ask_to_delete(&mut self) {
+        let ask = Message::Do(Action::DeleteRow(self.tab, 0));
+        let _ = self.app.update(ask);
+        assert!(self.app.confirm_delete.is_some() && !self.app.deleting);
+    }
+
+    /// Agrees to that. The app does not know the answer yet.
+    fn slow_delete(&mut self) -> Vec<Message> {
+        let late = answers(self.app.update(Message::ConfirmDelete));
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert!(self.app.deleting);
+        late
+    }
+
+    /// Whether the question is there, and whether it waits for the server.
+    fn question(&self) -> (bool, bool) {
+        (self.app.confirm_delete.is_some(), self.app.deleting)
+    }
+
+    /// From now on the server is gone.
+    async fn fail_to_connect(&mut self) {
+        self.connector.switch(None);
+        self.connect().await;
+    }
+
+    fn is_saving(&self) -> bool {
+        let editor = self.app.row_editor.as_ref();
+        editor.is_some_and(|e| matches!(e.status, Status::Saving))
+    }
+
+    fn toast(&self) -> (&str, &str) {
+        let toast = self.app.toasts.last().expect("a notification");
+        (&toast.title, &toast.body)
+    }
+
+    fn edits(&self) -> usize {
+        self.old.edits.load(Ordering::SeqCst)
+    }
+}
+
+/// The user closed the question, and asks for the same row again.
 #[tokio::test]
 async fn a_late_answer_to_a_delete_is_not_for_the_next_question() {
+    for runs in [false, true] {
+        let mut desk = Desk::new().await;
+        desk.ask_to_delete();
+        let late = desk.slow_delete();
+        desk.send(Message::CancelDelete).await;
+        assert_eq!(desk.question(), (false, false));
+        desk.ask_to_delete();
+        let own = if runs { desk.slow_delete() } else { Vec::new() };
+        desk.tell(late).await;
+        assert_eq!(desk.question(), (true, runs));
+        assert_eq!(desk.toast().0, "Saved");
+        // Its own answer does close it.
+        desk.tell(own).await;
+        assert_eq!(desk.question(), (!runs, false));
+    }
+}
+
+/// A server that never answers does not keep the window from being used.
+#[tokio::test]
+async fn the_question_of_a_delete_can_be_closed_while_that_runs() {
     let mut desk = Desk::new().await;
-    let ask = |desk: &mut Desk| {
-        let _ = desk.app.update(Message::Do(Action::DeleteRow(desk.tab, 0)));
-        assert!(desk.app.confirm_delete.is_some());
-    };
-    ask(&mut desk);
-    let late = answers(desk.app.update(Message::ConfirmDelete));
+    desk.ask_to_delete();
+    let late = desk.slow_delete();
+    let mut window = window::Window::new(desk.app, (1200.0, 800.0));
+    window.click("Close");
+    assert!(window.app.confirm_delete.is_none() && !window.app.deleting);
+    desk.app = window.app;
+    desk.tell(late).await;
+    assert_eq!(desk.toast().0, "Saved");
+}
+
+/// The server has the row already when the connection closes and a new one fails. That
+/// says nothing about the row: who saves again adds it twice.
+#[tokio::test]
+async fn a_failing_connection_does_not_fail_a_change_that_was_sent() {
+    let mut desk = Desk::new().await;
+    desk.new_row("5").await;
+    let late = desk.slow_save();
+    desk.disconnect().await;
+    assert!(desk.is_saving());
+    desk.fail_to_connect().await;
+    assert!(desk.is_saving());
+    desk.tell(late).await;
+    assert!(desk.app.row_editor.is_none());
+    assert_eq!(desk.toast().0, "Saved");
+    assert_eq!(desk.edits(), 1);
+
+    let mut desk = Desk::new().await;
+    desk.ask_to_delete();
+    let late = desk.slow_delete();
+    desk.disconnect().await;
+    desk.fail_to_connect().await;
+    assert_eq!(desk.question(), (true, true));
+    desk.tell(late).await;
+    assert_eq!(desk.question(), (false, false));
+    assert_eq!(desk.toast().0, "Saved");
+}
+
+#[tokio::test]
+async fn a_change_that_waits_for_a_connection_fails_with_it() {
+    let mut desk = Desk::new().await;
     desk.disconnect().await;
     desk.connector.switch(None);
+    desk.new_row("5").await;
+    desk.send(Message::RowEditor(RowEditorMessage::Save)).await;
+    let error = desk.typed().1.expect("says why").to_string();
+    assert!(error.contains("No server in tests"), "{error}");
+    assert!(!error.contains("not known"), "{error}");
+    // It is not sent after all, and can be saved again.
+    desk.connector.switch(Some(desk.old.clone()));
     desk.connect().await;
-    assert!(desk.app.confirm_delete.is_none());
-    ask(&mut desk);
+    assert_eq!(desk.edits(), 0);
+    desk.send(Message::RowEditor(RowEditorMessage::Save)).await;
+    assert!(desk.app.row_editor.is_none());
+    assert_eq!(desk.edits(), 1);
+}
+
+#[tokio::test]
+async fn a_change_with_an_unknown_end_says_so() {
+    let gone = || Some(DbError::Unreachable("broken pipe".into()));
+    let mut desk = Desk::new().await;
+    desk.new_row("5").await;
+    *desk.old.edit_error.lock().unwrap() = gone();
+    desk.send(Message::RowEditor(RowEditorMessage::Save)).await;
+    let error = desk.typed().1.expect("says why").to_string();
+    assert!(
+        error.contains("It is not known whether the row was saved"),
+        "{error}"
+    );
+    assert!(error.contains("before you save it again"), "{error}");
+    assert!(error.contains("broken pipe"), "{error}");
+    assert_eq!(desk.logged("not known whether the row was saved"), 1);
+    desk.send(Message::Escape).await;
+
+    desk.ask_to_delete();
+    *desk.old.edit_error.lock().unwrap() = gone();
+    desk.send(Message::ConfirmDelete).await;
+    assert_eq!(desk.question(), (false, false));
+    let (title, body) = desk.toast();
+    assert_eq!(title, "Maybe not deleted");
+    assert!(
+        body.contains("It is not known whether the row was deleted"),
+        "{body}"
+    );
+}
+
+/// It was never sent, so it can still be stopped.
+#[tokio::test]
+async fn a_delete_that_waits_for_a_connection_can_be_cancelled() {
+    let mut desk = Desk::new().await;
+    desk.ask_to_delete();
+    desk.disconnect().await;
+    let connecting = desk.app.update(Message::ConfirmDelete);
+    desk.send(Message::CancelDelete).await;
+    assert_eq!(desk.question(), (false, false));
+    desk.settle(connecting).await;
+    assert!(desk.app.conns[&desk.conn].is_connected());
+    assert_eq!(desk.edits(), 0);
+}
+
+/// The rows are only read again on an open connection.
+#[tokio::test]
+async fn rows_from_before_a_late_save_say_so() {
+    let mut desk = Desk::new().await;
+    desk.new_row("5").await;
+    let late = desk.slow_save();
+    desk.disconnect().await;
+    assert_eq!(desk.data().from_before(), None);
     desk.tell(late).await;
-    assert!(desk.app.confirm_delete.is_some());
+    assert_eq!(desk.data().from_before(), Some(FromBefore::Changed));
+    let refresh = desk.refresh();
+    desk.settle(refresh).await;
+    assert_eq!(desk.data().from_before(), None);
 }
 
 /// Too long to be read before the next frame. Ends with `last`.

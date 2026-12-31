@@ -516,6 +516,8 @@ pub enum FromBefore {
     Loading,
     /// Something was typed, and nobody asked for its rows.
     NotApplied,
+    /// A row was changed, or maybe, and there was no connection to read them again.
+    Changed,
 }
 
 impl FromBefore {
@@ -524,6 +526,7 @@ impl FromBefore {
         match self {
             FromBefore::Loading => "Rows from before, loading…",
             FromBefore::NotApplied => "Rows from before, press Enter",
+            FromBefore::Changed => "Rows from before the last change",
         }
     }
 
@@ -532,6 +535,7 @@ impl FromBefore {
         match self {
             FromBefore::Loading => "These rows are from before, the new ones are still loading.",
             FromBefore::NotApplied => "From before what you typed, which is not applied yet.",
+            FromBefore::Changed => "These rows are from before the last change.",
         }
     }
 }
@@ -552,6 +556,8 @@ pub(super) struct Loads {
     /// The last one began while the tab said already that its rows are from
     /// before, so that is no news.
     pub said_before: bool,
+    /// A row was changed after those that are shown were read.
+    pub changed_since: bool,
 }
 
 pub struct DataTab {
@@ -698,7 +704,11 @@ impl DataTab {
         {
             return Some(FromBefore::Loading);
         }
-        (self.unapplied() != Unapplied::default()).then_some(FromBefore::NotApplied)
+        if self.unapplied() != Unapplied::default() {
+            return Some(FromBefore::NotApplied);
+        }
+        let changed = self.loads.changed_since && self.has_rows_in_view();
+        changed.then_some(FromBefore::Changed)
     }
 
     /// How much of that note is to be seen. When it is news it comes slowly:

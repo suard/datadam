@@ -159,7 +159,9 @@ impl App {
             RowEditorAction::Cancel => self.close_row_editor(),
             RowEditorAction::Save(edit) => {
                 let tab = editor.tab;
-                let number = Some(editor.number);
+                self.edits += 1;
+                let number = self.edits;
+                editor.save_number = number;
                 if let Some(conn) = self.tab(tab).map(|t| t.conn) {
                     let request = Request::ApplyEdit {
                         conn,
@@ -206,10 +208,12 @@ impl App {
             };
             let tab = *tab;
             self.deleting = true;
+            self.edits += 1;
+            self.delete_number = self.edits;
             let request = Request::ApplyEdit {
                 conn,
                 tab,
-                number: None,
+                number: self.delete_number,
                 edit,
             };
             self.dispatch(conn, request);
@@ -217,9 +221,15 @@ impl App {
         Task::none()
     }
 
+    /// Also while the server deletes the row: it may never answer. When it does, a
+    /// notification says so. A delete that was not sent yet does not happen.
     pub(super) fn delete_cancelled(&mut self) -> Task<Message> {
-        if !self.deleting {
-            self.confirm_delete = None;
+        self.confirm_delete = None;
+        if std::mem::take(&mut self.deleting) {
+            let ours = |r: &Request| matches!(r, Request::ApplyEdit { number, .. } if *number == self.delete_number);
+            for state in self.conns.values_mut() {
+                state.pending.retain(|r| !ours(r));
+            }
         }
         Task::none()
     }
@@ -348,7 +358,7 @@ impl App {
     }
 
     /// After a row was changed. Not when that was on a connection that is gone:
-    /// it would connect again, maybe to another server.
+    /// it would connect again, maybe to another server. Then the tab says so.
     pub(super) fn refresh_changed(&mut self, tab: TabId) {
         let Some(conn) = self.tab(tab).map(|t| t.conn) else {
             return;
@@ -357,8 +367,13 @@ impl App {
             .conns
             .get(&conn)
             .is_some_and(|c| c.is_connected() && !c.closing);
-        if open && !self.rows_outdated(tab) && !self.is_leaving() {
+        if self.rows_outdated(tab) {
+            return;
+        }
+        if open && !self.is_leaving() {
             self.refresh_rows(tab);
+        } else if let Some(TabKind::Data(d)) = self.tab_mut(tab).map(|t| &mut t.kind) {
+            d.loads.changed_since = true;
         }
     }
 

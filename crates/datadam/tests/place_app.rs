@@ -644,7 +644,7 @@ async fn a_changed_row_is_told_with_the_connection() {
                 Message::Worker(Response::EditDone {
                     conn: production,
                     tab,
-                    number: None,
+                    number: 0,
                     edit: edit.clone(),
                     result,
                 })

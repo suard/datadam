@@ -50,6 +50,9 @@ pub enum Status {
 pub struct RowEditor {
     /// Of all that were opened. The answer with the row has it too.
     pub number: u64,
+    /// Of the change that it saves, or tried to save last. Another answer to a change
+    /// is not for this dialog.
+    pub save_number: u64,
     pub tab: TabId,
     pub database: String,
     pub table: String,
@@ -170,6 +173,7 @@ impl RowEditor {
         let heights = specs.iter().map(|_| Default::default()).collect();
         let mut editor = Self {
             number: 0,
+            save_number: 0,
             tab,
             database,
             table,

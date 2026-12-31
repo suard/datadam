@@ -351,9 +351,10 @@ fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> El
                 button::danger
             })
             .on_press_maybe((!busy).then_some(Message::ConfirmDelete)),
-        button("Cancel")
+        // The server may never answer.
+        button(if busy { "Close" } else { "Cancel" })
             .style(style::secondary)
-            .on_press_maybe((!busy).then_some(Message::CancelDelete)),
+            .on_press(Message::CancelDelete),
     ]
     .spacing(8);
     question(app, body.into(), buttons.into(), WIDTH)

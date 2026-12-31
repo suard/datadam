@@ -683,7 +683,9 @@ impl TableBar {
     /// right. The room for a note is always kept, so nothing moves when it comes.
     fn view(self, width: f32, parts: Vec<Part<'_>>) -> Element<'_, Message> {
         let note = |f: FromBefore| text_width(f.note(), style::size::SMALL, style::SANS);
-        let note = note(FromBefore::Loading).max(note(FromBefore::NotApplied));
+        let note = note(FromBefore::Loading)
+            .max(note(FromBefore::NotApplied))
+            .max(note(FromBefore::Changed));
         let needed = parts.iter().filter(|p| p.needed);
         let mut left = width - note - needed.map(|p| p.width + BAR_GAP).sum::<f32>();
         let mut bar = row![].spacing(BAR_GAP).align_y(Alignment::Center);
