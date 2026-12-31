@@ -660,6 +660,45 @@ impl<'a> Part<'a> {
             },
         }
     }
+
+    /// Weak text with numbers that change all the time. Every digit has a box
+    /// that fits any digit, so nothing moves until a number gets longer.
+    fn counting(words: &str) -> Self {
+        let boxes = digit_boxes(words);
+        Self {
+            width: boxes.iter().map(|(_, width)| width).sum(),
+            needed: false,
+            view: row(boxes.into_iter().map(|(words, width)| {
+                text(words.to_owned())
+                    .style(style::weak_text)
+                    .wrapping(text::Wrapping::None)
+                    .width(width)
+                    .align_x(Alignment::Center)
+                    .into()
+            }))
+            .into(),
+        }
+    }
+}
+
+/// Every digit of `words`, and what is between them, with the width of its box.
+fn digit_boxes(words: &str) -> Vec<(&str, f32)> {
+    let width = |s: &str| text_width(s, style::size::BODY, style::SANS);
+    let digit = ('0'..='9')
+        .map(|d| width(d.encode_utf8(&mut [0; 4])))
+        .fold(0.0, f32::max);
+    let mut boxes = Vec::new();
+    for piece in words.split_inclusive(|c: char| c.is_ascii_digit()) {
+        let end = piece.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let (between, number) = piece.split_at(end);
+        if !between.is_empty() {
+            boxes.push((between, width(between)));
+        }
+        if !number.is_empty() {
+            boxes.push((number, digit));
+        }
+    }
+    boxes
 }
 
 impl TableBar {
@@ -821,7 +860,7 @@ fn query_results<'a>(
             Doing::Export(export) if export.rows == 0 => {
                 format!("exporting all… {:.1} s", export.seconds())
             }
-            // The time is first, so the rows do not move it when they count up.
+            // The time is first, so the rows do not move it when they get longer.
             Doing::Export(export) => format!(
                 "exporting all… {:.1} s, {} so far",
                 export.seconds(),
@@ -837,6 +876,7 @@ fn query_results<'a>(
             "First "
         };
         let count = format!("{part}{} row(s)", format::thousands(rs.rows.len() as u64));
+        let counts = matches!(q.doing, Doing::Export(_));
         return with_grid(bar_of(Box::new(move || {
             vec![
                 Part {
@@ -845,7 +885,11 @@ fn query_results<'a>(
                     view: anim::spinner(14.0, motion),
                 },
                 Part::text(count.clone(), true, true),
-                Part::text(doing.clone(), false, false),
+                if counts {
+                    Part::counting(&doing)
+                } else {
+                    Part::text(doing.clone(), false, false)
+                },
             ]
         })));
     }
@@ -1158,7 +1202,7 @@ mod tests {
     use iced::keyboard::{Key, Modifiers, key};
     use iced::widget::text_editor::{Binding, KeyPress, Status};
 
-    use super::editor_binding;
+    use super::{digit_boxes, editor_binding};
 
     fn press(named: key::Named, modifiers: Modifiers) -> KeyPress {
         KeyPress {
@@ -1176,6 +1220,21 @@ mod tests {
             text: Some("\t".into()),
             status: Status::Active,
         }
+    }
+
+    #[test]
+    fn numbers_that_count_do_not_move_what_is_beside_them() {
+        let boxes = digit_boxes("all… 12.5 s, 1,111 so far");
+        let words: Vec<_> = boxes.iter().map(|(words, _)| *words).collect();
+        let expected = [
+            "all… ", "1", "2", ".", "5", " s, ", "1", ",", "1", "1", "1", " so far",
+        ];
+        assert_eq!(words, expected);
+        let widths = |s| -> Vec<f32> { digit_boxes(s).iter().map(|(_, w)| *w).collect() };
+        assert_eq!(
+            widths("all… 12.5 s, 1,111 so far"),
+            widths("all… 48.0 s, 8,406 so far")
+        );
     }
 
     #[test]
