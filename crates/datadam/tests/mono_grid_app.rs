@@ -1,4 +1,4 @@
-//! View → Monospaced table font: the rows of a result in the font of the SQL.
+//! View → Monospaced table font: a result in the font of the SQL.
 
 mod window;
 
@@ -13,6 +13,8 @@ const NARROW: &str = "iiiiiiiiii";
 const WIDE: &str = "WWWWWWWWWW";
 /// Fits in the widest column.
 const LONG: &str = "0123456789012345678901234567890123456789";
+/// Wider than the values below it.
+const LONG_NAME: &str = "number_of_orders_in_the_last_month";
 
 fn window() -> Window {
     let mut app = App::new(datadam_core::testing::ports());
@@ -32,9 +34,9 @@ fn window() -> Window {
         type_name: "text".into(),
         origin: None,
     };
-    let row = |s: &str| vec![Cell::Text(s.into()), Cell::Null];
+    let row = |s: &str| vec![Cell::Text(s.into()), Cell::Null, Cell::Null];
     let result = ResultSet {
-        columns: ["value", "next"].map(column).into(),
+        columns: ["value", "next", LONG_NAME].map(column).into(),
         rows: [NARROW, WIDE, LONG].map(row).into(),
         ..ResultSet::default()
     };
@@ -64,7 +66,7 @@ fn width(window: &mut Window, text: &str) -> f32 {
 }
 
 #[test]
-fn the_view_menu_switches_the_font_of_the_rows() {
+fn the_view_menu_switches_the_font_of_the_table() {
     let mut window = window();
     let (narrow, name) = (width(&mut window, NARROW), width(&mut window, "value"));
     assert!(narrow < width(&mut window, WIDE), "off at first");
@@ -72,10 +74,13 @@ fn the_view_menu_switches_the_font_of_the_rows() {
     choose(&mut window);
     let same = width(&mut window, NARROW) - width(&mut window, WIDE);
     assert!(same.abs() < 0.1, "every character is as wide");
-    assert_eq!(width(&mut window, "value"), name, "not the header");
+    let per_character = |window: &mut Window, s: &str| width(window, s) / s.len() as f32;
+    let header = per_character(&mut window, "value") - per_character(&mut window, "next");
+    assert!(header.abs() < 0.1, "in the header too");
 
     choose(&mut window);
     assert_eq!(width(&mut window, NARROW), narrow, "off again");
+    assert_eq!(width(&mut window, "value"), name, "off again");
 }
 
 /// The characters are a little wider than the column was made for.
@@ -88,4 +93,14 @@ fn a_column_is_wide_enough_for_the_monospaced_font() {
     let next = window.visible("next").unwrap().x;
     assert!(next > before, "the column grows with its values");
     assert!(value.x + value.width <= next - 12.0, "nothing is cut off");
+}
+
+#[test]
+fn a_column_is_wide_enough_for_its_monospaced_name() {
+    let mut window = window();
+    choose(&mut window);
+    let character = width(&mut window, "next") / 4.0;
+    let all = character * LONG_NAME.len() as f32;
+    let shown = width(&mut window, LONG_NAME);
+    assert!(shown > all - 0.5, "nothing is cut off: {shown} of {all}");
 }

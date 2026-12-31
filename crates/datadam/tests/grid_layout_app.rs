@@ -1,0 +1,268 @@
+//! Where values are in the result grid: numbers at the right, and the row
+//! numbers centred and always in view.
+
+mod window;
+
+use datadam::app::{Action, App, Message, grid_body_id, grid_header_id};
+use datadam::worker::Response;
+use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
+use iced::widget::operation::{self, AbsoluteOffset};
+use iced::{Point, Rectangle, Size, Theme};
+use iced_test::futures::futures::executor::block_on;
+use iced_test::selector::Candidate;
+use window::Window;
+
+/// Wide enough for the row numbers.
+const NUMBER_WIDTH: f32 = 52.0;
+const ROW_HEIGHT: f32 = 24.0;
+const PADDING: f32 = 6.0;
+
+fn window(columns: &[(&str, &str)], rows: Vec<Vec<Cell>>) -> (Window, u64) {
+    let mut app = App::new(datadam_core::testing::ports());
+    app.motion.enabled = false;
+    let mut c = ConnectionConfig::new(DriverKind::MySql);
+    c.password = "secret".into();
+    let conn = c.id;
+    app.config.upsert(c);
+    let _ = app.update(Message::Do(Action::OpenSql {
+        conn,
+        database: None,
+        sql: "SELECT 1".into(),
+    }));
+    let tab = app.active_tab.unwrap();
+    let columns = columns.iter().map(|(name, type_name)| ColumnMeta {
+        name: (*name).into(),
+        type_name: (*type_name).into(),
+        origin: None,
+    });
+    let result = ResultSet {
+        columns: columns.collect(),
+        rows,
+        ..ResultSet::default()
+    };
+    let _ = app.update(Message::Worker(Response::QueryDone {
+        tab,
+        sql: "SELECT 1".into(),
+        result: Ok(vec![result]),
+        lost_session: false,
+        in_transaction: Some(false),
+        session_database: None,
+    }));
+    (Window::new(app, (1200.0, 700.0)), tab)
+}
+
+fn text(s: &str) -> Cell {
+    Cell::Text(s.into())
+}
+
+/// More columns than fit in the window.
+fn wide() -> (Window, u64) {
+    let names: Vec<String> = (0..40).map(|i| format!("column_{i}")).collect();
+    let columns: Vec<_> = names.iter().map(|n| (n.as_str(), "VAR_STRING")).collect();
+    window(&columns, vec![vec![text("WWWWWWWW"); 40]; 5])
+}
+
+fn right(r: Rectangle) -> f32 {
+    r.x + r.width
+}
+
+/// The header and the cells of the row numbers.
+fn numbers(window: &mut Window) -> Rectangle {
+    let sign = window.visible("#").expect("the header of the row numbers");
+    Rectangle::new(
+        Point::new(sign.center_x() - NUMBER_WIDTH / 2.0, sign.y - 3.0),
+        Size::new(NUMBER_WIDTH, 6.0 * ROW_HEIGHT),
+    )
+}
+
+fn scroll_right(window: &mut Window, tab: u64, x: f32) {
+    for id in [grid_body_id(tab), grid_header_id(tab)] {
+        let offset = AbsoluteOffset {
+            x: Some(x),
+            y: None,
+        };
+        block_on(window.finish(operation::scroll_to(id, offset)));
+    }
+}
+
+#[test]
+fn numbers_are_at_the_right_and_text_at_the_left() {
+    let columns = [
+        ("amount", "LONGLONG"),
+        ("a_label", "VAR_STRING"),
+        ("z", "TINY"),
+    ];
+    let rows = vec![
+        vec![text("7"), text("42"), text("1")],
+        vec![text("15000"), text("4200"), text("2")],
+        vec![Cell::Null, text("x"), text("3")],
+    ];
+    let (mut window, _) = window(&columns, rows);
+    let mut at = |s: &str| window.visible(s).unwrap_or_else(|| panic!("{s}"));
+
+    let label = at("a_label").x;
+    assert_eq!(at("42").x, label);
+    assert_eq!(at("4200").x, label);
+
+    // Up to what a cell keeps free at its right and the next at its left.
+    let edge = label - 2.0 * PADDING;
+    for value in ["7", "15000", "NULL"] {
+        assert!((right(at(value)) - edge).abs() < 0.5, "{value}");
+    }
+    let header = right(at("amount"));
+    // The button reaches the edge of the cell.
+    let button = edge + PADDING - ROW_HEIGHT;
+    assert!(
+        header < button && header > button - 6.0,
+        "beside the sort button"
+    );
+}
+
+/// The first digits matter most.
+#[test]
+fn a_number_that_does_not_fit_keeps_its_first_digits() {
+    let long = "9".repeat(65);
+    let columns = [("a", "NEWDECIMAL"), ("b", "VAR_STRING")];
+    let (mut window, _) = window(&columns, vec![vec![text(&long), text("x")]]);
+    let left = numbers(&mut window);
+    let shown = window.visible(&long).unwrap();
+    assert!((shown.x - right(left) - PADDING).abs() < 0.5, "{shown:?}");
+}
+
+#[test]
+fn row_numbers_are_centred() {
+    let (mut window, _) = window(&[("a", "VAR_STRING")], vec![vec![text("x")]; 10]);
+    window.size.height = 900.0;
+    let centre = window.visible("#").unwrap().center_x();
+    for number in ["2", "10"] {
+        let shown = window.visible(number).unwrap().center_x();
+        assert!((shown - centre).abs() < 0.5, "{number}");
+    }
+}
+
+#[test]
+fn row_numbers_stay_in_view() {
+    for theme in [Theme::Light, Theme::Dark] {
+        let (mut window, tab) = wide();
+        let column = numbers(&mut window);
+        // Without the line that separates them from what is behind, and without
+        // the upper edge: that is a part of a pixel, which the software renderer
+        // mixes with what is behind.
+        let inside = Rectangle {
+            y: column.y + 1.0,
+            width: column.width - 2.0,
+            height: column.height - 1.0,
+            ..column
+        };
+        let before = window.pixels(&theme, 1.0);
+        scroll_right(&mut window, tab, 130.0);
+        let after = window.pixels(&theme, 1.0);
+        assert!(before.part(inside) == after.part(inside), "{theme}");
+
+        let beside = Rectangle {
+            x: right(column) + 1.0,
+            ..column
+        };
+        assert!(before.part(beside) != after.part(beside), "the rest moves");
+    }
+}
+
+#[test]
+fn a_click_on_a_row_number_in_a_scrolled_grid_selects_the_row() {
+    let (mut window, tab) = wide();
+    let column = numbers(&mut window);
+    scroll_right(&mut window, tab, 130.0);
+    let second = Point::new(column.center_x(), column.y + 2.5 * ROW_HEIGHT);
+
+    window.sent.clear();
+    window.click_at(second);
+    let pressed = |w: &Window, row| {
+        w.sent
+            .iter()
+            .any(|m| matches!(m, Message::RowPress { row: r, .. } if *r == row))
+    };
+    assert!(pressed(&window, 1), "{:?}", window.sent);
+    let cell = |m: &Message| matches!(m, Message::CellPress { .. } | Message::CellEnter { .. });
+    assert!(!window.sent.iter().any(cell), "not the cell behind it");
+
+    window.sent.clear();
+    window.click_at(Point::new(right(column) + 5.0, second.y));
+    assert!(window.sent.iter().any(cell), "the cell beside it");
+
+    // The same for the header: no sorting by the column behind it.
+    window.sent.clear();
+    window.click_at(Point::new(column.center_x(), column.y + ROW_HEIGHT / 2.0));
+    let sorts = |m: &Message| matches!(m, Message::SortColumn(..));
+    assert!(!window.sent.iter().any(sorts), "{:?}", window.sent);
+}
+
+/// The rows of the grid in the window, and how large everything in them is.
+fn grid(window: &mut Window, tab: u64) -> (Rectangle, Size) {
+    let mut found = None;
+    let wanted = grid_body_id(tab);
+    window.select(|candidate: Candidate<'_>| {
+        if let Candidate::Scrollable {
+            id,
+            bounds,
+            content_bounds,
+            ..
+        } = candidate
+            && id == Some(&wanted)
+        {
+            found = Some((bounds, content_bounds.size()));
+        }
+        None
+    });
+    found.expect("a grid")
+}
+
+/// The width of a scrollbar of iced.
+const SCROLLBAR: f32 = 10.0;
+
+#[test]
+fn the_last_column_can_be_scrolled_clear_of_the_scrollbar() {
+    let names: Vec<String> = (0..20).map(|i| format!("column_{i}")).collect();
+    let mut columns: Vec<_> = names.iter().map(|n| (n.as_str(), "VAR_STRING")).collect();
+    columns.push(("note", "VAR_STRING"));
+    columns.push(("amount", "LONGLONG"));
+    let row = |i: usize| {
+        let mut cells = vec![text("WWWWWWWW"); 20];
+        cells.extend([text(&format!("n{i}")), text(&(126_000 + i).to_string())]);
+        cells
+    };
+    let (mut window, tab) = window(&columns, (0..300).map(row).collect());
+    let (bounds, content) = grid(&mut window, tab);
+    assert!(content.width > bounds.width && content.height > bounds.height);
+    scroll_right(&mut window, tab, 1.0e6);
+
+    let value = window.visible("126003").expect("the last column");
+    assert!(value.width > 40.0, "all of its digits: {value:?}");
+    let clear = right(bounds) - SCROLLBAR;
+    assert!(right(value) <= clear, "{value:?} ends before {clear}");
+    // Not farther than needed, and the header goes along.
+    assert!(right(value) > clear - 20.0, "{value:?}");
+    let (name, cell) = (window.visible("note"), window.visible("n3"));
+    assert_eq!(name.map(|r| r.x), cell.map(|r| r.x));
+}
+
+#[test]
+fn columns_that_fit_do_not_scroll() {
+    let columns = [("a", "VAR_STRING"), ("b", "VAR_STRING"), ("c", "LONGLONG")];
+    let rows = vec![vec![text(&"x".repeat(30)), text(&"y".repeat(30)), text("4711")]; 100];
+    let (mut window, tab) = window(&columns, rows);
+    let (bounds, _) = grid(&mut window, tab);
+    let value = window.visible("4711").expect("the last column");
+    let columns = right(value) + PADDING - bounds.x;
+    // Windows in which they fit easily, just, and not anymore.
+    let mut seen = [false; 2];
+    for width in 900..1100 {
+        window.size.width = width as f32;
+        let (bounds, content) = grid(&mut window, tab);
+        let room = bounds.width - columns;
+        // Next to the vertical scrollbar.
+        let scrolls = content.width > bounds.width + 0.01;
+        assert_eq!(scrolls, room < 14.0 - 0.01, "with {room} beside them");
+        seen[usize::from(scrolls)] = true;
+    }
+    assert_eq!(seen, [true; 2]);
+}

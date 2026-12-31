@@ -50,7 +50,10 @@ version of Datadam, and nothing about your databases.
   `Applications` in your home folder.
 - Updating works only in `Datadam.app`, not in a program you built with `cargo`.
 - Settings are in `settings.json`, beside `connections.json` in
-  `~/Library/Application Support/dev.datadam.datadam/`. An update keeps both files.
+  `~/Library/Application Support/dev.datadam.datadam/`. An update keeps both files. A value in
+  `settings.json` that means nothing gets its default, and Datadam names it when it starts. When the
+  whole file can't be read, Datadam says so and starts with the defaults; the file is kept as
+  `settings-unreadable-<time>.json` once you change a setting.
 - **An older Datadam that you built yourself can lose your connections.** Builds of the source
   from before 28 December 2026 that cannot read `connections.json` start with an empty list and
   overwrite the file at the next save. Copy the file first. Every released version keeps a file it
@@ -147,7 +150,12 @@ page, put it in Applications, and do step 3 as well.
 - **Errors that point at the mistake**: when the server refuses your SQL, Datadam shows what kind of
   mistake it is and marks it in the SQL, with a tip for common ones such as `==`, a comma too many, a
   misspelled keyword or a quote that is not closed. Copy gives all that the server said.
-- **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`.
+- **Data viewer** per table with `WHERE`, `ORDER BY` and `LIMIT`. Type behind the keyword in the field;
+  it has the colours of the SQL editor and the same keys for undo. `Enter` loads the rows, and `Tab`
+  goes to the next field. Suggestions work as in the SQL editor, with the columns of the table:
+  `Tab` inserts one, and `Enter` does once you chose it with the arrow keys.
+  What you typed but did not run yet says so below its field and at the rows, which are still those
+  from before.
 - **Edit, add, duplicate and delete rows** in the data viewer: double-click a row (or
   right-click → Edit row…) to open it in a form, with a NULL checkbox per nullable column and
   the SQL shown before you save. The row is fetched again in full, so long values are never
@@ -160,12 +168,18 @@ page, put it in Applications, and do step 3 as well.
   this sets `ORDER BY` and reloads, so it holds beyond the row limit; in SQL results it sorts
   the fetched rows (numbers by value, `NULL` first). The icon at the right of each header shows
   the order: two triangles when the column is not sorted.
+- **Tables load without a flash**: when you sort, filter or refresh, the rows stay in view until
+  the new ones are there. A refresh stays at the same row, and every tab keeps its place.
+- **Tabs** that do not fit scroll with the mouse wheel, or with the thin scrollbar above them. The
+  active one comes into view when you go to it.
 - **Structure** per table: columns, indexes, DDL (`SHOW CREATE TABLE`; for PostgreSQL
   rebuilt from the catalog) and **Info**: the estimated row count (with a button to count
   exactly), data and index size, next auto increment, engine, collation and dates, as far as
   the server keeps them. The data viewer shows the estimate next to the number of loaded rows.
 - **Result grid** with virtual scrolling, NULL display, BLOB preview and copying
-  (cell, row or everything as TSV).
+  (cell, row or everything as TSV). Numbers are at the right and other values at the left; the
+  row numbers stay in view when you scroll to the right. A value that is cut off in its cell shows in
+  full in a popup under the mouse.
 - **Select cells like a spreadsheet**: click, drag or Shift+click a block; click a row number
   for the whole row; Cmd/Ctrl+A selects everything, Esc clears it. Cmd/Ctrl+C copies the
   selection as TSV (pastes into Excel or Numbers).
@@ -190,13 +204,15 @@ page, put it in Applications, and do step 3 as well.
   a big table without an index does not hold up the rest.
 - A MySQL or MariaDB server is recognized on connect (`VERSION()`), so you get a notice
   when a "MySQL" connection is actually a MariaDB server (or the other way round).
-- Light and dark theme, or follow the system (View menu).
-- **Monospaced table font** (View menu): the rows of a result in the font of the SQL editor.
+- Light and dark theme, or follow the system (View menu). Datadam remembers what you choose in this
+  menu.
+- **Monospaced table font** (View menu): a result, with its column names, in the font of the SQL
+  editor.
 - **Updates itself** on macOS, when you ask it to or automatically (Help menu); see
   [Updating](#updating).
 - **Visible progress everywhere**: connection status dots, spinners and progress lines while
   connecting, loading or running a query (with elapsed time), toasts when work finishes or
-  fails, flashes and shakes on new results and errors, and a pulsing dot on background tabs
+  fails, flashes and shakes on new results of SQL and errors, and a pulsing dot on background tabs
   with new results. Turn the animations off under View → Animations.
 
 ## Fonts

@@ -127,15 +127,20 @@ impl Failure {
     }
 }
 
-/// What a run is for. All but the first keep the rows on the screen.
+/// What a run is for. All but the first two keep the rows on the screen.
 #[derive(Debug, Default, Clone)]
 pub enum Doing {
     #[default]
     Run,
+    /// The rows of a table that shows none yet.
+    Load,
     /// Its first rows are there already.
     Rest,
     /// The same query again, for more rows.
     More,
+    /// The rows of a table again. `same` when nothing about them was changed,
+    /// such as the order or the filter.
+    Reload { same: bool },
     /// The same query again, for a file or the clipboard. Counts its rows.
     Export(Exporting),
 }
@@ -166,6 +171,10 @@ impl Exporting {
     }
 }
 
+/// How long the rows of a table load before the tab shows that. Most are there
+/// sooner, and then that would only flicker.
+const QUIET_LOAD: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 pub struct QueryState {
     pub running: bool,
@@ -180,7 +189,6 @@ pub struct QueryState {
     pub results: Vec<Arc<ResultSet>>,
     pub selected: usize,
     pub error: Option<Failure>,
-    pub last_sql: String,
     pub scroll: GridScroll,
     /// When the last run finished (flash, count-up, fade-in, shake).
     pub finished: Option<Instant>,
@@ -255,7 +263,16 @@ impl QueryState {
 
     /// Whether there are rows to see, also while a run goes on.
     pub fn shows_rows(&self) -> bool {
-        !self.running || !matches!(self.doing, Doing::Run)
+        !self.running || !matches!(self.doing, Doing::Run | Doing::Load)
+    }
+
+    /// Whether the tab shows that a run goes on.
+    pub fn shows_busy(&self, now: Instant) -> bool {
+        let quiet = matches!(self.doing, Doing::Load | Doing::Reload { .. })
+            && self
+                .started
+                .is_some_and(|s| now.saturating_duration_since(s) < QUIET_LOAD);
+        self.running && !quiet
     }
 
     /// The query of the results when there are rows that are not loaded, and it
@@ -424,13 +441,87 @@ pub struct SqlTab {
     pub(super) tables_changed: bool,
 }
 
+/// What the rows of a table are asked for with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Asked {
+    pub filter: String,
+    pub order_by: String,
+    pub limit: usize,
+}
+
+impl Asked {
+    /// Whether it is about the same rows: the server gets the text of a field
+    /// without the spaces around it.
+    fn is_same(&self, other: &Asked) -> bool {
+        self.differs(other) == Unapplied::default()
+    }
+
+    fn differs(&self, other: &Asked) -> Unapplied {
+        Unapplied {
+            filter: self.filter.trim() != other.filter.trim(),
+            order_by: self.order_by.trim() != other.order_by.trim(),
+            limit: self.limit != other.limit,
+        }
+    }
+}
+
+/// The fields of a data tab with something else in them than was asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unapplied {
+    pub filter: bool,
+    pub order_by: bool,
+    pub limit: bool,
+}
+
+/// What there is to say about the rows of a data tab that do not belong to
+/// what the fields above them say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FromBefore {
+    /// The rows for the other filter, order or limit are on their way.
+    Loading,
+    /// Something was typed, and nobody asked for its rows.
+    NotApplied,
+}
+
+impl FromBefore {
+    /// At the rows.
+    pub fn note(self) -> &'static str {
+        match self {
+            FromBefore::Loading => "Rows from before, loading…",
+            FromBefore::NotApplied => "Rows from before, press Enter",
+        }
+    }
+
+    /// About a copy or an export of them.
+    pub(super) fn sentence(self) -> &'static str {
+        match self {
+            FromBefore::Loading => "These rows are from before, the new ones are still loading.",
+            FromBefore::NotApplied => "From before what you typed, which is not applied yet.",
+        }
+    }
+}
+
+/// What the loads of a data tab are for. The fields can have another text by
+/// the time their rows come.
+#[derive(Default)]
+pub(super) struct Loads {
+    /// The last one that was sent.
+    pub asked: Asked,
+    /// The one that the rows are from.
+    pub shown: Asked,
+    /// One that was asked for while another was running: it comes after that.
+    pub again: Option<Asked>,
+    /// The last one began while the tab said already that its rows are from
+    /// before, so that is no news.
+    pub said_before: bool,
+}
+
 pub struct DataTab {
     pub database: String,
     pub table: String,
-    pub filter: String,
-    /// The filter of the last load; `filter` may have been typed in since.
-    pub(super) loaded_filter: String,
-    pub order_by: String,
+    pub filter: ClauseText,
+    pub(super) loads: Box<Loads>,
+    pub order_by: ClauseText,
     /// Column (by name) and direction picked by clicking a header; `None` when
     /// ORDER BY was typed by hand or is empty.
     pub sort: Option<(String, bool)>,
@@ -441,6 +532,33 @@ pub struct DataTab {
 }
 
 impl DataTab {
+    pub fn clause(&self, clause: Clause) -> &ClauseText {
+        match clause {
+            Clause::Where => &self.filter,
+            Clause::OrderBy => &self.order_by,
+        }
+    }
+
+    /// Changes the text of a field. Another order than that of the header that
+    /// was clicked takes its arrow away.
+    pub(super) fn change<T>(
+        &mut self,
+        clause: Clause,
+        change: impl FnOnce(&mut ClauseText) -> T,
+    ) -> T {
+        match clause {
+            Clause::Where => change(&mut self.filter),
+            Clause::OrderBy => {
+                let before = self.order_by.text();
+                let result = change(&mut self.order_by);
+                if self.order_by.text() != before {
+                    self.sort = None;
+                }
+                result
+            }
+        }
+    }
+
     /// Whether what the tab shows, or waits for, is from before the settings
     /// that have this number: it can be from another server.
     pub(super) fn is_outdated(&self, settings: u64) -> bool {
@@ -467,6 +585,71 @@ impl DataTab {
 
     pub fn editable(&self) -> bool {
         self.key_columns().is_ok()
+    }
+
+    /// Whether it is not known yet if rows can be changed.
+    pub fn awaits_key(&self) -> bool {
+        matches!(self.structure, Load::Idle | Load::Loading)
+            || (self.query.running && self.query.selected_result().is_none())
+    }
+
+    /// What a load now does: rows that are shown stay until the new ones come.
+    pub(super) fn next_load(&self) -> Doing {
+        if self.query.error.is_some() || self.query.selected_result().is_none() {
+            return Doing::Load;
+        }
+        Doing::Reload {
+            same: self.loads.asked.is_same(&self.loads.shown),
+        }
+    }
+
+    /// What is in the fields.
+    pub(super) fn typed(&self) -> Asked {
+        Asked {
+            filter: self.filter.text(),
+            order_by: self.order_by.text(),
+            limit: parse_limit(&self.limit, DEFAULT_DATA_LIMIT),
+        }
+    }
+
+    /// What the rows will be from when all that was asked for is there.
+    pub(super) fn wanted(&self) -> &Asked {
+        let again = self.loads.again.as_ref().filter(|_| self.query.running);
+        again.unwrap_or(&self.loads.asked)
+    }
+
+    fn has_rows_in_view(&self) -> bool {
+        let q = &self.query;
+        q.shows_rows() && q.error.is_none() && q.selected_result().is_some()
+    }
+
+    /// Which fields were not run yet. None without rows: then there is nothing
+    /// to take for the answer.
+    pub fn unapplied(&self) -> Unapplied {
+        if !self.has_rows_in_view() {
+            return Unapplied::default();
+        }
+        self.typed().differs(self.wanted())
+    }
+
+    /// Whether the rows in view are not those of the fields.
+    pub fn from_before(&self) -> Option<FromBefore> {
+        if self.query.running
+            && self.has_rows_in_view()
+            && !self.wanted().is_same(&self.loads.shown)
+        {
+            return Some(FromBefore::Loading);
+        }
+        (self.unapplied() != Unapplied::default()).then_some(FromBefore::NotApplied)
+    }
+
+    /// How much of that note is to be seen. When it is news it comes slowly:
+    /// most rows are there before it is, and then it would only flicker.
+    pub fn note_shown(&self, motion: Motion) -> f32 {
+        if self.loads.said_before || !self.query.running {
+            return 1.0;
+        }
+        motion.linear(self.query.started, 400)
     }
 
     /// The primary key of a shown row.
@@ -529,6 +712,8 @@ impl StructureTab {
     }
 }
 
+// There are only a few tabs, so their size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum TabKind {
     Sql(SqlTab),
     Data(DataTab),
@@ -560,6 +745,11 @@ impl TabKind {
             TabKind::Relations(r) => r.is_loading(),
             _ => self.query().is_some_and(|q| q.running),
         }
+    }
+
+    /// Whether the tab shows that it waits.
+    pub fn shows_busy(&self, now: Instant) -> bool {
+        self.is_busy() && self.query().is_none_or(|q| q.shows_busy(now))
     }
 }
 
@@ -620,6 +810,11 @@ pub struct OpenMenu {
     /// Opened with the keyboard, which then goes on in it.
     pub focus: bool,
     pub submenu: Option<OpenSubmenu>,
+    /// In a menu that leads to a submenu: which other entry the mouse is on.
+    pub over: Option<usize>,
+    /// Where the mouse was when a key put this menu under it. It opens no
+    /// submenu until it moves.
+    pub resting: Option<Point>,
 }
 
 /// The menu next to the entry of [`OpenMenu`] that leads to it.
@@ -654,13 +849,6 @@ pub struct Toast {
 pub enum CopyTarget {
     Result(TabId),
     Ddl(TabId),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThemeChoice {
-    System,
-    Light,
-    Dark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

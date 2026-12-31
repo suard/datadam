@@ -6,9 +6,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use super::*;
 use crate::version;
 use crate::worker::update_panicked;
-use datadam_core::domain::{Release, Version};
+use datadam_core::domain::{Release, UpdateSettings, Version};
 use datadam_core::error::UpdateError;
-use datadam_core::ports::SettingsStore;
 use datadam_core::usecase::update::{Job, Next, Say, StartStep, State, Updater, at_start};
 
 #[derive(Debug, Clone)]
@@ -50,7 +49,6 @@ pub struct Updates {
     /// The tabs whose open transaction the user agreed to lose in a restart,
     /// as long as nothing else runs in them.
     pub(super) agreed: Vec<TabId>,
-    store: Arc<dyn SettingsStore>,
 }
 
 /// Installs a version that waits, before the window opens. Returns the first
@@ -59,7 +57,7 @@ pub struct Updates {
 /// window from opening.
 pub fn before_start(ports: &Ports) -> Option<UpdateMessage> {
     let installer = &*ports.installer;
-    let settings = ports.settings.load();
+    let settings = ports.settings.load().settings.updates;
     let step = caught(|| at_start(installer, &settings, version())).unwrap_or_else(|| {
         // As after any other failure: not again at every start.
         let _ = caught(|| installer.clean_up());
@@ -89,19 +87,18 @@ fn unix_now() -> u64 {
 }
 
 impl Updates {
-    pub(super) fn new(ports: &Ports) -> Self {
+    pub(super) fn new(ports: &Ports, settings: UpdateSettings) -> Self {
         let blocked = ports
             .releases
             .ready()
             .and_then(|()| ports.installer.ready());
         Self {
-            updater: Updater::new(version(), blocked.err(), ports.settings.load()),
+            updater: Updater::new(version(), blocked.err(), settings),
             notes: false,
             relaunching: false,
             relaunched: false,
             starting: false,
             agreed: Vec::new(),
-            store: ports.settings.clone(),
         }
     }
 
@@ -312,10 +309,8 @@ impl App {
     }
 
     fn follow_update(&mut self, next: Next) {
-        if next.save
-            && let Err(e) = self.updates.store.save(self.updates.updater.settings())
-        {
-            self.log(format!("Saving the settings failed: {e}"));
+        if next.save {
+            self.save_settings();
         }
         match next.say {
             Some(Say::UpToDate) => self.toast(

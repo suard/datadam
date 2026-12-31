@@ -105,7 +105,7 @@ impl App {
                         && matches!(&t.kind, TabKind::Structure(s) if s.database == database && s.table == table)
                 });
                 if let Some(t) = existing {
-                    self.active_tab = Some(t.id);
+                    self.show_tab(t.id);
                     return;
                 }
                 let id = self.open_tab(
@@ -157,7 +157,7 @@ impl App {
             }
             Action::AddRow(tab) => self.open_row_editor(tab, Mode::Insert { from: None }),
             Action::DeleteRow(tab, row) => {
-                if self.rows_editable(tab).is_err() {
+                if !self.can_change_rows(tab) {
                     return;
                 }
                 if let Some(key) = self.data_tab(tab).and_then(|d| d.row_key(row)) {
@@ -167,7 +167,7 @@ impl App {
             }
             Action::ActivateTab(id) => {
                 self.fk_peek = None;
-                self.active_tab = Some(id);
+                self.show_tab(id);
                 if let Some(t) = self.tab_mut(id) {
                     t.unseen = false;
                 }

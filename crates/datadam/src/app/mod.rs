@@ -11,6 +11,7 @@
 //! - `connections`: connecting, passwords, the connection dialog
 //! - `connector`: the adapter that fits a connection's type
 //! - `query`: the SQL editor; `edit_history`: undo and redo in it; `data`: the data viewer and row edits;
+//!   `clause`: the text of its `WHERE` and `ORDER BY` fields;
 //!   `completion`: suggestions while typing; `structure`: the Structure tab; `grid`: the result grid
 //! - `row_graph`: the drawing of a row and the rows related to it
 //! - `history`: the back and forward buttons of the mouse
@@ -43,6 +44,7 @@ use crate::ui::results::row_to_tsv;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::widgets::Pointer;
 use crate::worker::{Request, Response, SessionDatabase, TabId, Worker};
+pub use datadam_core::domain::ThemeChoice;
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::fk::ColumnLink;
 use datadam_core::domain::sql;
@@ -53,7 +55,8 @@ use datadam_core::domain::{
     Cell, ColumnInfo, ColumnMeta, ResultSet, RowKey, ServerInfo, TableInfo, TableProps,
     TableRelations, TableStructure,
 };
-use datadam_core::ports::{ConfigStore, ExportFiles, Ports};
+use datadam_core::domain::{FoundSettings, Settings, SettingsProblem, ViewSettings};
+use datadam_core::ports::{ConfigStore, ExportFiles, Ports, SettingsStore};
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::fk_cache::FkCache;
 use datadam_core::usecase::paging::{MAX_ROWS, Ran, goes_on};
@@ -64,6 +67,7 @@ use datadam_core::usecase::schema_cache::SchemaCache;
 use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, TxNotice};
 
 mod actions;
+mod clause;
 mod completion;
 mod connections;
 pub mod connector;
@@ -85,12 +89,13 @@ mod structure;
 mod transactions;
 pub mod updates;
 
-use grid::{TakeAt, reset_grid_scroll};
+use grid::{TakeAt, reset_grid_scroll, scroll_grid_to_top};
 use keys::shortcut;
 use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
 
-pub use completion::{CompletionMessage, OpenCompletion};
+pub use clause::{Clause, ClauseEdit, ClauseText};
+pub use completion::{CompletionMessage, OpenCompletion, TypedIn};
 pub use connections::password_prompt_id;
 pub use data::{loaded_before, outdated_reason};
 pub use grid::{grid_body_id, grid_header_id};
@@ -112,6 +117,7 @@ pub struct App {
     worker: Worker,
     /// Where the saved connections are kept.
     config_store: Arc<dyn ConfigStore>,
+    settings_store: Arc<dyn SettingsStore>,
     /// Worker tasks queued during the current `update`.
     tasks: Vec<Task<Message>>,
     pub config: AppConfig,
@@ -119,6 +125,9 @@ pub struct App {
     pub conns: HashMap<ConnId, ConnState>,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<TabId>,
+    /// How often the user went to a tab that was there already. That brings it
+    /// into view, also when it is the active one.
+    pub(crate) tab_shown: u64,
     next_tab_id: TabId,
     pub dialog: Option<ConnectionDialog>,
     pub row_editor: Option<RowEditor>,
@@ -165,7 +174,7 @@ pub struct App {
     pub selected: Option<Node>,
     pub menu: Option<OpenMenu>,
     pub theme: ThemeChoice,
-    /// Whether the rows of a result are in the monospaced font.
+    /// Whether a result is in the monospaced font.
     pub mono_grid: bool,
     pub pointer: Pointer,
     /// The time for animations, and whether they are on.
@@ -182,7 +191,7 @@ pub struct App {
     /// The suggestions at the caret of the SQL editor.
     pub completion: Option<OpenCompletion>,
     /// The word (its tab and where it starts) for which they were closed.
-    dismissed: Option<(TabId, usize)>,
+    dismissed: Option<(TypedIn, usize)>,
     /// How often each suggestion was inserted.
     inserted: HashMap<String, u32>,
     /// Number of the last copy that was asked for.
@@ -229,7 +238,8 @@ impl App {
                 b: Box::new(Configuration::Pane(MainPane::Log)),
             }),
         });
-        let updates = Updates::new(&ports);
+        let FoundSettings { settings, problem } = ports.settings.load();
+        let updates = Updates::new(&ports, settings.updates);
         let mut app = Self {
             updates,
             exports: ports.exports.clone(),
@@ -245,9 +255,11 @@ impl App {
             tasks: Vec::new(),
             config: ports.config.load(),
             config_store: ports.config,
+            settings_store: ports.settings,
             conns: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
+            tab_shown: 0,
             next_tab_id: 1,
             dialog: None,
             row_editor: None,
@@ -275,10 +287,10 @@ impl App {
             expanded: HashSet::new(),
             selected: None,
             menu: None,
-            theme: ThemeChoice::System,
-            mono_grid: false,
+            theme: settings.view.theme,
+            mono_grid: settings.view.mono_grid,
             pointer: Pointer::default(),
-            motion: Motion::new(true),
+            motion: Motion::new(settings.view.animations),
             animate_until: Instant::now(),
             toasts: Vec::new(),
             next_toast_id: 1,
@@ -297,6 +309,9 @@ impl App {
         if let Some(location) = app.config_store.location() {
             app.log(format!("Config: {location}"));
         }
+        if let Some(problem) = problem {
+            app.say_settings_problem(&problem);
+        }
         app
     }
 
@@ -310,6 +325,12 @@ impl App {
             ThemeChoice::Light => Some(Theme::Light),
             ThemeChoice::Dark => Some(Theme::Dark),
         }
+    }
+
+    /// Goes to a tab that is there already.
+    fn show_tab(&mut self, id: TabId) {
+        self.active_tab = Some(id);
+        self.tab_shown += 1;
     }
 
     fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
@@ -350,6 +371,7 @@ impl App {
             }
             self.launched = true;
         }
+        let in_view = self.active_tab;
         self.motion.now = match message {
             Message::Frame(at) => at,
             _ => Instant::now(),
@@ -382,6 +404,11 @@ impl App {
         let navigating = matches!(message, Message::Navigate { .. });
         let before = self.whereabouts();
         let task = self.handle(message);
+        let task = if self.active_tab == in_view {
+            task
+        } else {
+            Task::batch([self.restore_grid_scroll(), task])
+        };
         self.close_stale_completion();
         if !navigating {
             self.remember(before);
@@ -440,7 +467,9 @@ impl App {
             Message::MoveToMenu { menu, at, focus } => self.move_to_menu(menu, at, focus),
             Message::CloseMenu => self.close_menu(),
             Message::OpenSubmenu { menu, focus } => self.open_submenu(menu, focus),
+            Message::HoverSubmenu(menu) => self.hover_submenu(menu),
             Message::CloseSubmenu => self.close_submenu(),
+            Message::OverMenuEntry { index, on } => self.over_menu_entry(index, on),
             Message::SetTheme(theme) => self.set_theme(theme),
             Message::Copy(text, what) => self.copy(text, &what),
             Message::CountRows(tab) => self.count_rows(tab),
@@ -467,7 +496,7 @@ impl App {
             Message::Select(node) => self.on_select(node),
             Message::Editor(tab, action) => self.editor_action(tab, action),
             Message::UndoEdit { tab, redo } => self.undo_edit(tab, redo),
-            Message::Completion(tab, msg) => self.completion_message(tab, msg),
+            Message::Completion(at, msg) => self.completion_message(at, msg),
             Message::Ddl(tab, action) => self.ddl_action(tab, action),
             Message::Run { tab, script } => self.run_sql(tab, script),
             Message::RunActive { script } => match self.active_tab {
@@ -476,8 +505,8 @@ impl App {
             },
             Message::SetDatabase(tab, choice) => self.set_database(tab, choice),
             Message::ExportTo { tab, job } => self.export_all(tab, job),
-            Message::Filter(tab, v) => self.set_filter(tab, v),
-            Message::OrderBy(tab, v) => self.set_order_by(tab, v),
+            Message::TabInData { tab, field, back } => self.tab_in_data(tab, field, back),
+            Message::Clause { tab, clause, edit } => self.edit_clause(tab, clause, edit),
             Message::Limit(tab, v) => self.set_limit(tab, v),
             Message::SelectResult(tab, i) => self.select_result(tab, i),
             Message::RowEditor(msg) => self.row_editor_message(msg),

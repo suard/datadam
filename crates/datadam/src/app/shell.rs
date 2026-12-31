@@ -32,6 +32,7 @@ impl App {
         self.motion.enabled = !self.motion.enabled;
         let state = if self.motion.enabled { "on" } else { "off" };
         self.toast(ToastKind::Info, format!("Animations {state}"), "");
+        self.save_settings();
         Task::none()
     }
 
@@ -113,6 +114,8 @@ impl App {
             open.at = at;
             open.focus = focus;
             open.submenu = None;
+            open.over = None;
+            open.resting = focus.then(|| self.pointer.position());
         }
         Task::none()
     }
@@ -136,6 +139,14 @@ impl App {
         Task::none()
     }
 
+    pub(super) fn hover_submenu(&mut self, menu: Menu) -> Task<Message> {
+        let at = self.pointer.position();
+        if self.menu.as_ref().is_some_and(|m| m.resting == Some(at)) {
+            return Task::none();
+        }
+        self.open_submenu(menu, false)
+    }
+
     pub(super) fn close_submenu(&mut self) -> Task<Message> {
         if let Some(open) = &mut self.menu {
             open.submenu = None;
@@ -143,17 +154,72 @@ impl App {
         Task::none()
     }
 
+    pub(super) fn over_menu_entry(&mut self, index: usize, on: bool) -> Task<Message> {
+        if let Some(open) = &mut self.menu {
+            if on {
+                open.over = Some(index);
+            } else if open.over == Some(index) {
+                // Otherwise the mouse is on another entry already.
+                open.over = None;
+            }
+        }
+        Task::none()
+    }
+
     pub(super) fn set_theme(&mut self, theme: ThemeChoice) -> Task<Message> {
         self.theme = theme;
+        self.save_settings();
         Task::none()
     }
 
     pub(super) fn toggle_mono_grid(&mut self) -> Task<Message> {
         self.mono_grid = !self.mono_grid;
+        self.save_settings();
         Task::none()
     }
 
-    /// The font of the rows of a result.
+    /// Keeps the user's choices for the next start.
+    pub(super) fn save_settings(&mut self) {
+        let settings = Settings {
+            updates: self.updates.updater.settings().clone(),
+            view: ViewSettings {
+                theme: self.theme,
+                mono_grid: self.mono_grid,
+                animations: self.motion.enabled,
+            },
+        };
+        match self.settings_store.save(&settings) {
+            Ok(None) => {}
+            Ok(Some(kept)) => {
+                self.log(format!(
+                    "The settings that could not be read are kept as {kept}"
+                ));
+            }
+            Err(e) => self.log(format!("Saving the settings failed: {e}")),
+        }
+    }
+
+    /// Once, at the start.
+    pub(super) fn say_settings_problem(&mut self, problem: &SettingsProblem) {
+        let (title, body) = match problem {
+            SettingsProblem::Unreadable(why) => {
+                self.log(format!("The settings could not be read: {why}"));
+                // More than two lines would be cut off.
+                let body = "Standard settings are used, also for updates. Your old file is kept \
+                            when you change one.";
+                ("Your settings could not be read", body.to_string())
+            }
+            SettingsProblem::Values(names) => {
+                let names = names.join(", ");
+                let body = format!("Datadam uses the standard value for: {names}.");
+                self.log(format!("Not understood in the settings: {names}"));
+                ("Not all settings could be read", body)
+            }
+        };
+        self.toast(ToastKind::Error, title, body);
+    }
+
+    /// The font of a result.
     pub(crate) fn grid_font(&self) -> Font {
         if self.mono_grid {
             style::MONO
@@ -281,6 +347,8 @@ impl App {
             opened: self.motion.now,
             focus: false,
             submenu: None,
+            over: None,
+            resting: None,
         });
         self.animate(200);
     }

@@ -51,9 +51,11 @@ impl<'s, 'a, 'n> Resolver<'s, 'a, 'n> {
         }
     }
 
-    /// The database with this name, as the server writes it.
+    /// The database with this name, as the server writes it. The default one is
+    /// there for sure, also while the list is not.
     pub fn database(&self, name: &str) -> Option<&'n str> {
-        let mut all = self.names.databases.iter().map(String::as_str);
+        let listed = self.names.databases.iter().map(String::as_str);
+        let mut all = listed.chain(self.names.default);
         all.clone()
             .find(|d| *d == name)
             .or_else(|| all.find(|d| d.eq_ignore_ascii_case(name)))

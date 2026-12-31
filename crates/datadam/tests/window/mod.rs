@@ -100,7 +100,7 @@ impl Window {
         }
     }
 
-    fn operate(&mut self, operation: Box<dyn Operation>) {
+    pub fn operate(&mut self, operation: Box<dyn Operation>) {
         let mut ui = UserInterface::build(
             self.app.view(),
             self.size,
@@ -189,7 +189,7 @@ impl Window {
     }
 
     /// Unlike a [`iced_test::Simulator`], this keeps what was scrolled.
-    fn select(
+    pub fn select(
         &mut self,
         pick: impl FnMut(Candidate<'_>) -> Option<Rectangle> + Send,
     ) -> Vec<Rectangle> {
@@ -242,8 +242,40 @@ impl Window {
         self.send(iced_test::simulator::tap_key(key, None).collect());
     }
 
-    /// The window as it looks now, with `scale` pixels to a point.
+    /// The next frame. Widgets also see the mouse then, without it moving.
+    pub fn redraw(&mut self) {
+        let now = std::time::Instant::now();
+        self.send(vec![Event::Window(window::Event::RedrawRequested(now))]);
+    }
+
+    /// The window as it looks now, with `scale` pixels to a point. What only
+    /// looks at the mouse while it is drawn does not see it.
     pub fn pixels(&mut self, theme: &iced::Theme, scale: f32) -> Pixels {
+        self.pixels_at(theme, scale, std::time::Instant::now())
+    }
+
+    /// The window as it looks in the frame at `now`.
+    pub fn pixels_at(
+        &mut self,
+        theme: &iced::Theme,
+        scale: f32,
+        now: std::time::Instant,
+    ) -> Pixels {
+        self.draw(theme, scale, now, mouse::Cursor::Unavailable)
+    }
+
+    /// The same as `pixels`, with the mouse where it is.
+    pub fn pixels_with_mouse(&mut self, theme: &iced::Theme) -> Pixels {
+        self.draw(theme, 1.0, std::time::Instant::now(), self.cursor)
+    }
+
+    fn draw(
+        &mut self,
+        theme: &iced::Theme,
+        scale: f32,
+        now: std::time::Instant,
+        cursor: mouse::Cursor,
+    ) -> Pixels {
         let mut ui = UserInterface::build(
             self.app.view(),
             self.size,
@@ -251,7 +283,7 @@ impl Window {
             &mut self.renderer,
         );
         // Lays out what floats on top, such as a tooltip.
-        let redraw = window::Event::RedrawRequested(std::time::Instant::now());
+        let redraw = window::Event::RedrawRequested(now);
         let _ = ui.update(
             &[Event::Window(redraw)],
             self.cursor,
@@ -261,12 +293,7 @@ impl Window {
         );
         let text_color = theme.palette().text;
         let style = iced::advanced::renderer::Style { text_color };
-        ui.draw(
-            &mut self.renderer,
-            theme,
-            &style,
-            mouse::Cursor::Unavailable,
-        );
+        ui.draw(&mut self.renderer, theme, &style, cursor);
         self.cache = ui.into_cache();
         let size = self.size * scale;
         let size = Size::new(size.width as u32, size.height as u32);

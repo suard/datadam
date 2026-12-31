@@ -4,6 +4,27 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.7.0
+
+Tables open, sort and filter without a flash, and you filter them in fields that know SQL.
+
+- When you sort, filter or refresh a table, the rows stay in view until the new ones are there. A refresh stays at the same row, and every tab keeps its place. (by Tim Fennis)
+- While the rows are from before what you asked for, Datadam says so. It also says so when you changed WHERE, ORDER BY or the limit and did not press Enter yet.
+- What you ask for while a table loads is no longer ignored: it comes right after. (by Tim Fennis)
+- WHERE and ORDER BY are inside their fields, with the colours of SQL, undo, and suggestions with the columns of the table. Tab inserts a suggestion, and goes to the next field when there is none. Enter loads the rows, or inserts the suggestion that you chose with the arrow keys. (by Tim Fennis)
+- The query of a table is in the log now, with its number of rows and its time. (by Tim Fennis)
+- A comment in WHERE no longer turns off ORDER BY.
+- The icon that sorts a column is a button that lights up under the mouse. (by Tim Fennis)
+- Numbers are at the right of their column, so they are easier to compare. The row numbers stay in view when you scroll to the right. (by Tim Fennis)
+- The popup with all of a value only comes when the value is cut off in its cell. (by Tim Fennis)
+- Tabs that do not fit scroll with the mouse wheel, under a thin scrollbar at the top, and the active tab comes into view. (by Tim Fennis)
+- Datadam remembers the theme, the font of the tables and the animations you chose in the View menu. (by Tim Fennis)
+- A settings file that can't be read is kept under another name, and Datadam says so. One wrong value in it no longer resets the others.
+- The monospaced table font is also for the column names. (by Tim Fennis)
+- In the menus only one entry lights up at a time, and you can drag from any entry to another. A click on a line or a grey entry does nothing. (by Tim Fennis)
+
+Thanks to Tim Fennis for every improvement marked with that name.
+
 ## 0.6.0
 
 The SQL editor helps you write, and big results are there at once.

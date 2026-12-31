@@ -29,7 +29,7 @@ struct Setup {
 fn setup() -> Setup {
     let installer = Arc::new(FakeInstaller::default());
     let settings = Arc::new(MemorySettings::default());
-    settings.saved.lock().unwrap().auto_update = true;
+    settings.saved.lock().unwrap().updates.auto_update = true;
     let mut app = App::new(Ports {
         releases: Arc::new(FakeReleases::default()),
         installer: installer.clone(),

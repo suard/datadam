@@ -2,6 +2,7 @@
 
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
@@ -59,6 +60,34 @@ pub(crate) fn write(path: &Path, text: &str) -> Result<()> {
             .with_context(|| format!("Writing to {} failed", dir.display()))?;
     }
     Ok(())
+}
+
+/// Renames a file that could not be read, so that a save does not destroy what
+/// is in it: it may be damaged, or written by a newer Datadam. Returns its new
+/// name, such as `connections-unreadable-1798665710.json`.
+pub(crate) fn set_aside(path: &Path) -> Result<PathBuf> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    // A rename replaces what is there: take the first second that is free.
+    let aside = (now..)
+        .map(|seconds| path.with_file_name(format!("{name}-unreadable-{seconds}.json")))
+        .find(|aside| aside.symlink_metadata().is_err())
+        .context("No free name for the unreadable file")?;
+    std::fs::rename(path, &aside).with_context(|| {
+        format!(
+            "{} is unreadable and could not be renamed to {}",
+            path.display(),
+            aside.display()
+        )
+    })?;
+    eprintln!(
+        "Kept the unreadable {} as {}",
+        path.display(),
+        aside.display()
+    );
+    Ok(aside)
 }
 
 /// Creates the config directory, readable by the owner only (on Unix).

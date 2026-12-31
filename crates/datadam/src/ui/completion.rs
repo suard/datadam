@@ -69,16 +69,17 @@ fn footer(list: &OpenCompletion, motion: Motion) -> Element<'_, CompletionMessag
             .into(),
     };
     let mut footer = row![container(about).width(Fill).clip(true)];
+    // A field has one line: there Enter loads the rows.
+    let enter = match list.at.clause {
+        Some(_) => "run",
+        None => "new line",
+    };
     let keys: &[_] = if !list.has_items() {
         &[]
     } else if list.takes_enter() {
         &[("Enter or Tab", "insert")]
     } else {
-        &[
-            ("Tab", "insert"),
-            ("Arrows", "choose"),
-            ("Enter", "new line"),
-        ]
+        &[("Tab", "insert"), ("Arrows", "choose"), ("Enter", enter)]
     };
     for (key, does) in keys {
         let key = small(key.to_string()).font(style::BOLD);

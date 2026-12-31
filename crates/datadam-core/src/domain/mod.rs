@@ -14,6 +14,7 @@ pub mod model;
 pub mod relations;
 mod reserved;
 pub mod schema;
+pub mod settings;
 pub mod sql;
 pub mod update;
 
@@ -24,4 +25,5 @@ pub use failure::ServerError;
 pub use model::*;
 pub use relations::*;
 pub use schema::{Schema, SchemaTable, TableColumn};
-pub use update::{Blocked, InvalidVersion, Progress, Release, Settings, Version};
+pub use settings::{FoundSettings, Settings, SettingsProblem, ThemeChoice, ViewSettings};
+pub use update::{Blocked, InvalidVersion, Progress, Release, UpdateSettings, Version};

@@ -38,6 +38,8 @@ pub struct ExportDialog {
     pub whole: bool,
     /// Why `all` is only what is loaded, and stays so.
     part: Option<String>,
+    /// Says that the rows do not belong to what the fields of their tab say.
+    pub from_before: Option<String>,
     /// `QueryState::generation` when the dialog opened: the blocks above are
     /// only valid while the tab still shows those rows.
     pub generation: u64,
@@ -99,6 +101,7 @@ impl ExportDialog {
             all: Block::all(rs),
             whole: false,
             part: None,
+            from_before: None,
             generation: 0,
             preview: text_editor::Content::new(),
         };
@@ -218,7 +221,7 @@ impl ExportDialog {
                 true
             ),
         ]
-        .push(self.part.as_deref().map(|why| {
+        .push(self.part.as_ref().or(self.from_before.as_ref()).map(|why| {
             text(why)
                 .size(style::size::SMALL)
                 .style(style::caution_text)

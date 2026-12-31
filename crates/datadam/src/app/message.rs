@@ -108,7 +108,14 @@ pub enum Message {
         menu: Menu,
         focus: bool,
     },
+    /// The mouse is on the entry that leads to this submenu.
+    HoverSubmenu(Menu),
     CloseSubmenu,
+    /// The mouse came on (or left) this entry of a menu that leads to a submenu.
+    OverMenuEntry {
+        index: usize,
+        on: bool,
+    },
     SetTheme(ThemeChoice),
     /// Copies text; the second field says what, for the notification.
     Copy(String, String),
@@ -138,7 +145,7 @@ pub enum Message {
         redo: bool,
     },
     /// The list with suggestions in a tab's SQL editor.
-    Completion(TabId, CompletionMessage),
+    Completion(TypedIn, CompletionMessage),
     Ddl(TabId, text_editor::Action),
     Run {
         tab: TabId,
@@ -149,8 +156,19 @@ pub enum Message {
         script: bool,
     },
     SetDatabase(TabId, DbChoice),
-    Filter(TabId, String),
-    OrderBy(TabId, String),
+    /// Tab or Shift+Tab in a data tab, while this one of its
+    /// [`crate::ui::tabs::data_fields`] had the focus.
+    TabInData {
+        tab: TabId,
+        field: Option<usize>,
+        back: bool,
+    },
+    /// Typing, moving the caret or undoing in a field of the data viewer.
+    Clause {
+        tab: TabId,
+        clause: Clause,
+        edit: ClauseEdit,
+    },
     Limit(TabId, String),
     SelectResult(TabId, usize),
     /// Click on a result column header: sort ascending, descending, then off.
