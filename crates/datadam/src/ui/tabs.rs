@@ -817,12 +817,15 @@ fn query_results<'a>(
         let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
         let since = |doing: &str| format!("{doing}… {:.1} s", elapsed.as_secs_f32());
         let doing = match &q.doing {
-            // How far it is, is only known after a second.
-            Doing::Export(export) if export.seconds == 0 => "exporting all…".into(),
+            // "0 so far" tells nothing.
+            Doing::Export(export) if export.rows == 0 => {
+                format!("exporting all… {:.1} s", export.seconds())
+            }
+            // The time is first, so the rows do not move it when they count up.
             Doing::Export(export) => format!(
-                "exporting all, {} so far… {} s",
-                format::thousands(export.rows),
-                export.seconds
+                "exporting all… {:.1} s, {} so far",
+                export.seconds(),
+                format::thousands(export.rows)
             ),
             Doing::Reload { .. } => since("loading"),
             _ => since("loading more"),

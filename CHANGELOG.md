@@ -14,7 +14,7 @@ Tables open, sort and filter without a flash, and you filter them in fields that
 - WHERE and ORDER BY are inside their fields, with the colours of SQL, undo, and suggestions with the columns of the table. Tab inserts a suggestion, and goes to the next field when there is none. Enter loads the rows, or inserts the suggestion that you chose with the arrow keys. (by Tim Fennis)
 - The query of a table is in the log now, with its number of rows and its time. (by Tim Fennis)
 - Copy all and Export take all rows of a table, or all that match WHERE, not only those up to the limit. (by Tim Fennis)
-- During an export or a copy of all rows, the number of rows changes once a second, so you can read it. (by Tim Fennis)
+- During an export or a copy of all rows, the number of rows counts up evenly, so you can read it. (by Tim Fennis)
 - Closing the tab, or the connection, stops an export or a copy of all rows. The clipboard and the file you would replace stay as they were.
 - Before Copy all of a table with more than about 100,000 rows, Datadam asks first, because all of them go through the memory. Export to a file is lighter.
 - A comment in WHERE no longer turns off ORDER BY.

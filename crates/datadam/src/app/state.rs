@@ -146,15 +146,24 @@ pub enum Doing {
 }
 
 /// How far an export of all rows is, as the screen says it. The rows come in
-/// much faster than anyone can read, so this only changes once a second.
+/// bursts, much faster than anyone can read. So this looks at them once in a
+/// while, and counts evenly to what it saw until it looks again.
 #[derive(Debug, Default, Clone)]
 pub struct Exporting {
     written: Arc<AtomicU64>,
+    /// How many times it looked.
+    looks: u32,
+    /// What it saw the last two times.
+    from: u64,
+    to: u64,
+    /// The number of rows to show.
     pub rows: u64,
-    pub seconds: u64,
 }
 
 impl Exporting {
+    /// How long it waits before it looks again.
+    const LOOK: Duration = Duration::from_millis(500);
+
     pub(super) fn new(written: Arc<AtomicU64>) -> Self {
         Self {
             written,
@@ -162,12 +171,22 @@ impl Exporting {
         }
     }
 
-    fn tick(&mut self, elapsed: Duration) {
-        let seconds = elapsed.as_secs();
-        if seconds != self.seconds {
-            self.seconds = seconds;
-            self.rows = self.written.load(Ordering::Relaxed);
+    /// The time to show. It changes when this looks at the rows.
+    pub fn seconds(&self) -> f32 {
+        (Self::LOOK * self.looks).as_secs_f32()
+    }
+
+    /// Without `glide` the rows go at once to what it saw.
+    fn tick(&mut self, elapsed: Duration, glide: bool) {
+        let looks = elapsed.as_secs_f64() / Self::LOOK.as_secs_f64();
+        if looks as u32 != self.looks {
+            self.looks = looks as u32;
+            self.from = self.to;
+            self.to = self.written.load(Ordering::Relaxed);
         }
+        let part = if glide { looks.fract() } else { 1.0 };
+        let more = self.to.saturating_sub(self.from) as f64 * part;
+        self.rows = self.from + more as u64;
     }
 }
 
@@ -307,9 +326,12 @@ impl QueryState {
     }
 
     /// Brings what the screen says about an export up to date.
-    pub(super) fn tick_export(&mut self, now: Instant) {
+    pub(super) fn tick_export(&mut self, motion: Motion) {
         if let (Doing::Export(export), Some(started)) = (&mut self.doing, self.started) {
-            export.tick(now.saturating_duration_since(started));
+            export.tick(
+                motion.now.saturating_duration_since(started),
+                motion.enabled,
+            );
         }
     }
 

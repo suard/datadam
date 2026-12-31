@@ -302,7 +302,7 @@ async fn a_copy_of_all_rows_says_that_they_are_from_before() {
 }
 
 #[tokio::test]
-async fn an_export_first_only_says_that_it_goes_on() {
+async fn an_export_only_says_how_long_it_takes_until_there_are_rows() {
     let mut t = Table::plain().await;
     t.update(Message::CopyResult(t.tab));
     let started = Instant::now();
@@ -311,7 +311,7 @@ async fn an_export_first_only_says_that_it_goes_on() {
         let texts: Vec<_> = texts.filter(|s| s.starts_with("exporting all")).collect();
         texts
     };
-    assert_eq!(says(&t), ["exporting all…"]);
+    assert_eq!(says(&t), ["exporting all… 0.0 s"]);
     t.update(Message::Frame(started + Duration::from_millis(1500)));
-    assert_eq!(says(&t), ["exporting all, 0 so far… 1 s"]);
+    assert_eq!(says(&t), ["exporting all… 1.5 s"]);
 }
