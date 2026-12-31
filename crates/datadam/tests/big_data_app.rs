@@ -3,12 +3,15 @@
 
 mod window;
 
+use datadam::app::updates::UpdateMessage;
 use datadam::app::{
     Action, ActivePane, App, GridSelection, LoadedExport, Menu, Message, Node, QueryState,
-    StructureView, grid_body_id,
+    RelationsMessage, StructureView, grid_body_id,
 };
+use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::export_dialog::{ExportDialog, ExportMessage, Scope};
 use datadam::ui::fk_peek::{FkPeek, PeekState};
+use datadam::ui::row_editor::RowEditorMessage;
 use datadam::ui::style;
 use datadam::ui::text_width::text_width;
 use datadam::worker::{Response, Results};
@@ -1768,11 +1771,13 @@ in_the_lists! { message(Message), MESSAGES:
     Message::RowsAnswered { .. },
     ;
     // What is in them is below.
-    Message::Worker(_) | Message::Do(_) | Message::Export(_) | Message::ShowMenu(_),
+    Message::Worker(_) | Message::Do(_) | Message::Export(_) | Message::ShowMenu(_)
+        | Message::Relations(..) | Message::Update(_) | Message::Dialog(_)
+        | Message::RowEditor(_),
     // Connections, passwords, and settings of the app.
-    Message::ConnectAnswered { .. } | Message::PasswordAnswered { .. } | Message::Dialog(_)
+    Message::ConnectAnswered { .. } | Message::PasswordAnswered { .. }
         | Message::PromptInput(_) | Message::PromptSubmit | Message::PromptCancel
-        | Message::ToggleAnimations | Message::SetTheme(_) | Message::Update(_),
+        | Message::ToggleAnimations | Message::SetTheme(_),
     // The window, its menus and panes, and quitting.
     Message::DismissToast(_) | Message::CloseRequested | Message::QuitRequested(_)
         | Message::Exit | Message::QuitAnyway | Message::ShowMenuAt(..)
@@ -1781,18 +1786,17 @@ in_the_lists! { message(Message), MESSAGES:
         | Message::SplitResized(..) | Message::ModifiersChanged(_),
     // A text that is there already.
     Message::Copy(..) | Message::CopyDdl(_) | Message::CopiedInField,
-    // The navigator, the log, the structure of a table, and the drawing of related
-    // rows, which has rows of its own.
+    // The navigator, the log, and the structure of a table.
     Message::Toggle(_) | Message::Select(_) | Message::NavigatorScrolled(_)
         | Message::LogScrolled(_) | Message::StructureAnswered { .. } | Message::CountRows(_)
         | Message::StructureView(..) | Message::StructureScrolled(..) | Message::Ddl(..)
-        | Message::PeekScrolled(_) | Message::Relations(..),
+        | Message::PeekScrolled(_),
     // Text in an editor or a field. Enter there loads the rows as `ReloadData` does.
     Message::Editor(..) | Message::UndoEdit { .. } | Message::Completion(..)
         | Message::GoOnFilling(..) | Message::TabInData { .. } | Message::Clause { .. }
         | Message::Limit(..),
-    // The editor has a row of its own. After a change the rows are loaded again.
-    Message::RowEditor(_) | Message::EditAnswered { .. } | Message::ConfirmDelete,
+    // The answer to a save or a delete. After a change the rows are loaded again.
+    Message::EditAnswered { .. } | Message::ConfirmDelete,
     // They only decide whether something in the lists goes on: a run, or a tab that closes.
     Message::RunActive { .. } | Message::ConfirmRun | Message::CancelRun
         | Message::ConfirmDiscard | Message::CancelDiscard,
@@ -1842,6 +1846,44 @@ in_the_lists! { menu(Menu), MENUS:
     Menu::Value(_),
 }
 
+in_the_lists! { relations(RelationsMessage), RELATIONS:
+    ;
+    // The drawing has rows of its own.
+    RelationsMessage::Resized(_) | RelationsMessage::Scrolled(..) | RelationsMessage::Press(..)
+        | RelationsMessage::ValueMenu(..),
+}
+
+in_the_lists! { update(UpdateMessage), UPDATES:
+    ;
+    // About a new version. Restarting asks about open transactions, not about rows.
+    UpdateMessage::Started | UpdateMessage::StartFailed(_) | UpdateMessage::NotRelaunched(..)
+        | UpdateMessage::Time(_) | UpdateMessage::CheckNow | UpdateMessage::SetCheck(_)
+        | UpdateMessage::SetAuto(_) | UpdateMessage::Update | UpdateMessage::Cancel
+        | UpdateMessage::Restart | UpdateMessage::Dismiss | UpdateMessage::ToggleNotes,
+}
+
+in_the_lists! { dialog(DialogMessage), DIALOGS:
+    ;
+    // The form of a connection.
+    DialogMessage::Driver(_) | DialogMessage::Name(_) | DialogMessage::Host(_)
+        | DialogMessage::Port(_) | DialogMessage::User(_) | DialogMessage::Password(_)
+        | DialogMessage::SavePassword(_) | DialogMessage::Database(_)
+        | DialogMessage::UseTls(_) | DialogMessage::AcceptInvalidCerts(_)
+        | DialogMessage::Mode(_) | DialogMessage::Test | DialogMessage::Save
+        | DialogMessage::Cancel,
+}
+
+in_the_lists! { row_editor(RowEditorMessage), ROW_EDITORS:
+    ;
+    // The editor has a row of its own.
+    RowEditorMessage::Scrolled(_) | RowEditorMessage::Focused(_) | RowEditorMessage::Line(..)
+        | RowEditorMessage::Editor(..) | RowEditorMessage::GoOnFilling(..)
+        | RowEditorMessage::Null(..) | RowEditorMessage::Bool(..)
+        | RowEditorMessage::UseDefault(_) | RowEditorMessage::OpenPicker(_)
+        | RowEditorMessage::Picker(_) | RowEditorMessage::Save | RowEditorMessage::Back
+        | RowEditorMessage::Cancel,
+}
+
 in_the_lists! { response(Response), RESPONSES:
     Response::QueryDone { .. },
     Response::Sorted { .. },
@@ -1876,6 +1918,10 @@ fn listed(sent: &Message) -> [Option<&'static str>; 2] {
         Message::Do(what) => action(what),
         Message::Export(what) => export(what),
         Message::ShowMenu(what) => menu(what),
+        Message::Relations(_, what) => relations(what),
+        Message::Update(what) => update(what),
+        Message::Dialog(what) => dialog(what),
+        Message::RowEditor(what) => row_editor(what),
         Message::Worker(answer)
         | Message::RunAnswered {
             response: answer, ..
@@ -1982,7 +2028,18 @@ fn no_message_reads_more_of_a_bigger_result() {
     assert!(more.is_empty(), "with 1,000 and 100,000 rows: {more:#?}");
     assert!(few.iter().any(|(_, _, drawn)| *drawn > 0), "{few:?}");
 
-    let all = [MESSAGES, ACTIONS, EXPORTS, MENUS, RESPONSES].concat();
+    let all = [
+        MESSAGES,
+        ACTIONS,
+        EXPORTS,
+        MENUS,
+        RELATIONS,
+        UPDATES,
+        DIALOGS,
+        ROW_EDITORS,
+        RESPONSES,
+    ];
+    let all = all.concat();
     let sent = sent.borrow();
     let missing: Vec<_> = all.iter().filter(|what| !sent.contains(*what)).collect();
     assert!(missing.is_empty(), "never sent: {missing:?}");
