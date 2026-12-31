@@ -311,7 +311,9 @@ impl DatePicker {
                     tooltip::Position::Top,
                 ),
                 space().width(Fill),
-                button("Done").on_press(PickerMessage::Done),
+                button("Done")
+                    .style(style::primary)
+                    .on_press(PickerMessage::Done),
             ]
             .spacing(8),
         );

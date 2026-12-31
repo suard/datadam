@@ -374,7 +374,9 @@ impl ConnectionDialog {
             ),
             space().width(Fill),
             focus::button(
-                button("Save").on_press(DialogMessage::Save),
+                button("Save")
+                    .style(style::primary)
+                    .on_press(DialogMessage::Save),
                 Some(DialogMessage::Save),
             ),
             focus::button(

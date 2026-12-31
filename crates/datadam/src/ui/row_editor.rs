@@ -789,7 +789,9 @@ impl RowEditor {
         } else {
             row![
                 space().width(Fill),
-                button(save_label).on_press_maybe(sql.is_some().then_some(RowEditorMessage::Save)),
+                button(save_label)
+                    .style(style::primary)
+                    .on_press_maybe(sql.is_some().then_some(RowEditorMessage::Save)),
                 button("Cancel")
                     .style(style::secondary)
                     .on_press(RowEditorMessage::Cancel),

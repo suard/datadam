@@ -289,7 +289,9 @@ fn password_prompt(prompt: &crate::app::PasswordPrompt) -> Element<'_, Message> 
         ),
         row![
             space().width(Fill),
-            button("Connect").on_press(Message::PromptSubmit),
+            button("Connect")
+                .style(style::primary)
+                .on_press(Message::PromptSubmit),
             button("Cancel")
                 .style(style::secondary)
                 .on_press(Message::PromptCancel),
@@ -353,7 +355,7 @@ fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> El
             .style(if cautious {
                 style::caution_button
             } else {
-                button::danger
+                style::danger
             })
             .on_press_maybe((!busy).then_some(Message::ConfirmDelete)),
         // The server may never answer.
@@ -521,7 +523,9 @@ fn confirm_large_copy<'a>(app: &'a App, asked: &LargeCopy) -> Element<'a, Messag
     let buttons = row![
         space().width(Fill),
         focus::button(
-            button("Copy all").on_press(Message::ConfirmLargeCopy),
+            button("Copy all")
+                .style(style::primary)
+                .on_press(Message::ConfirmLargeCopy),
             Some(Message::ConfirmLargeCopy),
         ),
         // Enter by habit must not fill the memory.
