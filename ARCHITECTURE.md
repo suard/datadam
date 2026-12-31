@@ -57,7 +57,7 @@ first, and an update to this file.
    die with the process (`on_own_thread`). Before the window opens `main.rs` calls
    `before_start`, which installs a version that waits, and `Start::load`, which
    reads what the app starts with. Both may block. `crates/datadam/clippy.toml`
-   refuses the usual blocking calls in the app; an `#[allow]` there says why.
+   refuses the usual blocking calls in the app; an `#[allow]` or `#[expect]` there says why.
    Nor may `update` or `view` take longer for more data, SQL or text: see
    [The UI thread](#the-ui-thread).
 6. **Only `main.rs` picks the adapters.** The worker receives them as
@@ -82,10 +82,11 @@ it goes in the list of known limits below, with its number and its cause.
 
 | Mistake | Caught by |
 |---|---|
-| calling the database, the keychain or a store from the app | the compiler: the app has none of them |
+| calling the database, the keychain or a store from the app | the compiler: the app gets none of them. Only `main.rs` may name the crates that have them: `tests/adapters.rs` |
 | going through all rows, or reading all of the SQL, in `update` or `view` | the compiler: that needs an `&OffUi` |
 | making an `OffUi` in the app | clippy, `disallowed-methods` |
-| `std::fs`, `File`, `thread::sleep`, a thread, process or socket, `block_on` or `Content::with_text` in the app | clippy, in `crates/datadam/clippy.toml` |
+| using the fakes and helpers of `datadam_core::testing` in the app | `cargo check --workspace`: with `--all-targets` they are there for the tests, and so for the app too |
+| `std::fs`, `File`, `Path::exists` and the like, `thread::sleep`, a thread, process or socket, waiting for a channel, a file dialog that blocks, `block_on` or `Content::with_text` in the app | clippy, in `crates/datadam/clippy.toml` |
 | a loop with `Rows::row` or `Rows::cell` | `no_message_reads_more_of_a_bigger_result`, which counts the cells that are read, for the messages in its lists |
 | leaving `Rows::widest` to the app | `rows_come_with_their_widest_values` in the worker |
 | more widgets for more rows, columns, tables or lines | the tests named `…_draws_the_same_for_any_number_of_…` |
@@ -95,7 +96,8 @@ That counting test (`tests/big_data_app.rs`) does the same on 1,000 and on 100,0
 wants as many cells to be read. So a loop that stops before the 1,000th row passes. It does
 not see what goes through rows without `Rows::row` or `Rows::cell`, or through something
 else that is long. Its `in_the_lists!` names every message: a new one does not compile there
-until you say that it is in the lists, or why it does not touch rows. The test fails when one
+until you say that it is in the lists, or that it is not. Say there also why it does not
+touch rows: the compiler does not ask for that. The test fails when one
 that is said to be in the lists is not sent.
 
 A new view of something that can be long gets a test like the others.
@@ -253,5 +255,6 @@ come last in `budget.rs`.
 - UI: `iced_test` simulator tests in `crates/datadam/tests/`.
 - How long the UI thread takes: `tests/budget.rs` there, by hand ([how](#measuring)).
 
-`cargo test --workspace` and `cargo clippy --workspace --all-targets` are
-green before every merge.
+`cargo test --workspace`, `cargo clippy --workspace --all-targets` and
+`cargo check --workspace` are green before every merge. The last one builds the app as
+users get it, without what is only there for the tests.

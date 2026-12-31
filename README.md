@@ -268,9 +268,11 @@ is somewhere else, and `--uninstall` to remove both files again.
 
 ```bash
 cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo check --workspace   # as users get it: the other two also build what is only for tests
 ```
 
-GitHub runs the format check, clippy and these tests on Linux at every push (`ci.yml`); the tests that
+GitHub runs the format check, these checks and these tests on Linux at every push (`ci.yml`); the tests that
 need macOS run there at each release (`release.yml`), except the two that are skipped without
 `DATADAM_TEST_UPDATE`: a whole update (see below) and starting the app again after one.
 
