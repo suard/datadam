@@ -18,7 +18,7 @@ One widget of our own, `ui/tip.rs`, replaces iced's tooltip in all 18 places.
 - Closes when the mouse leaves, and on a click, scroll, key press or loss of window focus. After those
   it stays closed until the mouse has left the widget. It never captures the event: Escape still does
   what it did.
-- Never open while a menu is open, nor behind a dialog. Tooltips inside a dialog do work.
+- Never open while a menu or the foreign key peek is open, while a mouse button is down, nor behind a dialog. Tooltips inside a dialog do work.
 
 **Placement**
 - 6 px from the widget, and at least 8 px from the edge of the window.

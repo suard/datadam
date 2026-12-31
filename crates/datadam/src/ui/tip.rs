@@ -13,7 +13,8 @@ use iced::{
 };
 
 use crate::ui::style;
-use crate::ui::text_width::{shorten_lines, wrapped};
+use crate::ui::text_width::{SHAPED, shorten, shorten_lines, text_width, wrapped};
+use crate::ui::widgets::Pointer;
 
 const DELAY: Duration = Duration::from_millis(500);
 /// This soon after another one was left, the next comes at once.
@@ -29,6 +30,8 @@ const LINES: usize = 10;
 /// So that there is always room for what is below it.
 const TITLE_LINES: usize = 6;
 const PADDING: [f32; 2] = [6.0, 10.0];
+/// Between the first line and the detail.
+const DETAIL_GAP: f32 = 10.0;
 const TEXT: f32 = style::size::SMALL;
 
 /// On which side of its widget a tooltip goes when there is room.
@@ -84,6 +87,7 @@ pub struct Tips {
     fades: bool,
     blocked: bool,
     left: Rc<Cell<Left>>,
+    pointer: Pointer,
 }
 
 /// When the mouse last left a widget with an open tooltip.
@@ -103,11 +107,18 @@ impl Default for Tips {
             fades: false,
             blocked: false,
             left: Rc::default(),
+            pointer: Pointer::default(),
         }
     }
 }
 
 impl Tips {
+    /// None comes while a button of this mouse is down.
+    pub fn with(mut self, pointer: &Pointer) -> Self {
+        self.pointer = pointer.clone();
+        self
+    }
+
     pub fn fading(mut self, fades: bool) -> Self {
         self.fades = fades;
         self
@@ -213,6 +224,8 @@ fn place(anchor: Rectangle, at: Point, size: Size, window: Size, side: Side) -> 
 
 /// As much of `s` as fits in this many lines, and how many it takes.
 fn fit(s: &str, lines: usize, room: f32, font: Font) -> (String, usize) {
+    // A text breaks its lines at these too.
+    let s = s.replace("\r\n", "\n").replace('\r', "\n");
     let mut shown = String::new();
     let mut used = 0;
     let mut rest = s.lines().peekable();
@@ -249,28 +262,42 @@ impl Tip {
                 .font(font)
                 .wrapping(text::Wrapping::WordOrGlyph)
         };
+        // The detail keeps its place on the first line, whatever that is.
+        let detail = self.detail.as_deref().map(|detail| {
+            let (detail, _) = shorten(detail, room / 2.0, TEXT, style::SANS);
+            let wide = text_width(&detail, TEXT, style::SANS) * SHAPED + DETAIL_GAP;
+            let detail = say(detail, style::SANS)
+                .wrapping(text::Wrapping::None)
+                .style(move |theme| style::faded(style::weak_text(theme), alpha));
+            (detail, wide)
+        });
+        let (detail, first_room) = match detail {
+            Some((detail, wide)) => (Some(detail), room - wide),
+            None => (None, room),
+        };
+        let first = |s: String, font| container(say(s, font)).max_width(first_room);
+
         let (title, used) = match &self.title {
             Some(title) => {
-                let (title, used) = fit(title, TITLE_LINES, room, style::BOLD);
-                (Some(say(title, style::BOLD)), used)
+                let (title, used) = fit(title, TITLE_LINES, first_room, style::BOLD);
+                (Some(first(title, style::BOLD)), used)
             }
             None => (None, 0),
         };
-        let body = (!self.text.is_empty()).then(|| {
-            let (body, _) = fit(&self.text, LINES - used, room, style::SANS);
-            say(body, style::SANS)
-        });
-        let detail = self.detail.clone().map(|detail| {
-            say(detail, style::SANS)
-                .style(move |theme| style::faded(style::weak_text(theme), alpha))
-        });
-        // The detail is on the first line, whatever that is.
-        let (first, second) = match title {
-            Some(title) => (Some(title), body),
-            None => (body, None),
+        let left = LINES.saturating_sub(used);
+        let (top, below) = match title {
+            Some(title) => {
+                let body = (left > 0 && !self.text.is_empty())
+                    .then(|| say(fit(&self.text, left, room, style::SANS).0, style::SANS));
+                (title, body)
+            }
+            None => {
+                let (body, _) = fit(&self.text, LINES, first_room, style::SANS);
+                (first(body, style::SANS), None)
+            }
         };
-        let first = row![].push(first).push(detail).spacing(10);
-        let content = column![first.align_y(Alignment::Start)].push(second);
+        let top = row![top].push(detail).spacing(DETAIL_GAP);
+        let content = column![top.align_y(Alignment::Start)].push(below);
         container(content.spacing(2))
             .padding(PADDING)
             .max_width(width)
@@ -337,6 +364,8 @@ impl<Message> Tipped<'_, Message> {
         };
         match phase {
             Phase::Closed => Phase::Closed,
+            // It may be selecting or dragging. No wait until that is over.
+            Phase::Away | Phase::Waiting { .. } if self.tips.pointer.is_held() => Phase::Away,
             Phase::Away | Phase::Waiting { .. } if self.tips.delay.is_zero() => open(now),
             Phase::Away => match now {
                 Some(now) if !self.value && self.tips.is_warm(now) => open(Some(now)),
@@ -718,5 +747,40 @@ mod tests {
             let fitted = fit(short, 10, 300.0, style::SANS);
             assert_eq!(fitted, (short.to_string(), lines));
         }
+    }
+
+    /// The size of the text of `label` in a tooltip, or of all of it.
+    fn laid_out(tip: Tip, label: Option<&str>) -> Size {
+        let view: Element<'_, ()> = tip.view(false, 1.0);
+        let mut ui = iced_test::Simulator::with_size(style::settings(), (800.0, 600.0), view);
+        match label {
+            Some(label) => ui.find(label).expect("the text").bounds().size(),
+            None => ui.find("body").expect("the body").bounds().size(),
+        }
+    }
+
+    #[test]
+    fn a_long_title_leaves_room_for_the_detail() {
+        let alone = laid_out(
+            Tip::new("body").title("id").detail("VARCHAR"),
+            Some("VARCHAR"),
+        );
+        assert!(alone.height < 20.0);
+        for title in ["CONCAT(first_name, last_name) ".repeat(9), "x".repeat(300)] {
+            let tip = Tip::new("body").title(title).detail("VARCHAR");
+            let detail = laid_out(tip, Some("VARCHAR"));
+            assert_eq!(detail.height, alone.height);
+            assert!((detail.width - alone.width).abs() < 1.0, "{detail:?}");
+        }
+    }
+
+    #[test]
+    fn every_kind_of_line_break_counts() {
+        let (shown, lines) = fit(&"ab\r".repeat(300), 10, 300.0, style::SANS);
+        assert_eq!(lines, 10);
+        assert_eq!(wrapped(&shown, 300.0, TEXT, style::SANS), 10);
+        // Neither can a title take all lines and more.
+        let tip = Tip::new("body").title("a\r".repeat(40));
+        assert!(laid_out(tip, None).height < 20.0);
     }
 }

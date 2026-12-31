@@ -92,13 +92,14 @@ impl App {
     /// For the tooltips of the main window: none while something is on top.
     pub(crate) fn pane_tips(&self) -> Tips {
         self.dialog_tips()
-            .blocked(self.menu.is_some() || self.modal_open())
+            .blocked(self.menu.is_some() || self.modal_open() || self.fk_peek.is_some())
     }
 
     /// For those in a dialog.
     pub(crate) fn dialog_tips(&self) -> Tips {
         self.tips
             .clone()
+            .with(&self.pointer)
             .fading(self.motion.enabled)
             .blocked(self.menu.is_some())
     }

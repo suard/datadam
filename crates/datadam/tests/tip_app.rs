@@ -222,7 +222,8 @@ fn it_closes_until_the_mouse_has_left() {
     let ways: [(&str, Close); 4] = [
         ("click", |w| {
             let press = mouse::Event::ButtonPressed(mouse::Button::Middle);
-            w.send(vec![Event::Mouse(press)]);
+            let release = mouse::Event::ButtonReleased(mouse::Button::Middle);
+            w.send(vec![Event::Mouse(press), Event::Mouse(release)]);
         }),
         ("wheel", |w| {
             let delta = mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 };
@@ -324,4 +325,22 @@ fn only_the_part_in_view_of_a_cell_counts() {
     desk.after(DELAY);
     let tip = desk.window.visible(&long(1, 0)).expect("the value");
     assert!(tip.x > at.x - 70.0 && tip.x < at.x, "{tip:?} at {at:?}");
+}
+
+#[test]
+fn none_comes_while_a_button_is_down() {
+    let mut desk = Desk::new(5);
+    let (from, to) = (desk.cell(0, 0), desk.cell(2, 0));
+    let button = mouse::Button::Left;
+    desk.move_to(from);
+    let press = Event::Mouse(mouse::Event::ButtonPressed(button));
+    desk.window.send(vec![press]);
+    desk.move_to(to);
+    desk.after(DELAY);
+    assert!(!desk.shows_value(2, 0), "selecting");
+    let release = Event::Mouse(mouse::Event::ButtonReleased(button));
+    desk.window.send(vec![release]);
+    desk.after(0);
+    desk.after(DELAY);
+    assert!(desk.shows_value(2, 0), "selected");
 }
