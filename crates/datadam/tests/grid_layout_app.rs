@@ -4,6 +4,8 @@
 mod window;
 
 use datadam::app::{Action, Message, grid_body_id, grid_header_id};
+use datadam::ui::style;
+use datadam::ui::text_width::measure;
 use datadam::worker::Response;
 use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, Dialect, DriverKind, ResultSet};
 use datadam_core::testing::script;
@@ -269,42 +271,81 @@ fn columns_that_fit_do_not_scroll() {
     assert_eq!(seen, [true; 2]);
 }
 
-/// Only the "…" tells that there are more lines.
+/// What the cells of a column of 360 wide show of these values, which all start
+/// with the same characters.
+fn shown(values: &[String], mono: bool) -> Vec<String> {
+    let rows = values.iter().map(|v| vec![text(v)]).collect();
+    let (mut window, _) = window(&[("a", "VAR_STRING")], rows);
+    window.app.mono_grid = mono;
+    let start: String = values[0].chars().take(20).collect();
+    let mut texts = window.texts();
+    texts.retain(|t| t.starts_with(&start));
+    assert_eq!(texts.len(), values.len(), "all rows are there");
+    texts
+}
+
+/// Only the "…" tells that there are more lines, or the part of it that fits.
 #[test]
 fn a_first_line_that_just_fits_shows_that_more_lines_follow() {
-    for length in 36..=48 {
-        for (part, end) in [("AVATo ", "\nsecond line"), ("customer ", "\r\n")] {
-            let first: String = part.chars().cycle().take(length).collect();
-            let value = format!("{first}{end}");
-            let (mut window, _) = window(&[("a", "VAR_STRING")], vec![vec![text(&value)]]);
-            window.app.mono_grid = false;
-            let texts = window.texts();
-            // All of it, or as much as is seen and a sign that this is not all.
-            let start: String = first.chars().take(20).collect();
-            let shown = texts
-                .iter()
-                .find(|t| t.starts_with(&start) && t.ends_with('…'));
-            let shown = shown.unwrap_or_else(|| panic!("no … after {first:?}"));
-            assert!(first.starts_with(shown.trim_end_matches('…')), "{shown}");
-            let all = shown.chars().count() == length + 1;
-            assert!(all || length > 45, "{shown}");
+    // A window loads the fonts, so there is one before anything is measured.
+    drop(shown(&["x".into()], false));
+    // Up to the border of the cell.
+    let edge = 360.0 - PADDING;
+    let wide = |s: &str| measure(s, style::size::BODY, style::SANS, f32::INFINITY).width;
+    let dots = wide("…");
+    for words in ["AVATo ", "customer order number "] {
+        let mut first = String::new();
+        for c in words.chars().cycle() {
+            if wide(&first) > edge - 35.0 {
+                break;
+            }
+            first.push(c);
+        }
+        // About three pixels more each time.
+        let firsts: Vec<_> = (1..=22)
+            .map(|i| format!("{first}{}", "i".repeat(i)))
+            .collect();
+        let values: Vec<_> = firsts.iter().map(|f| format!("{f}\nsecond line")).collect();
+        let [mut all, mut part, mut none] = [0; 3];
+        for (first, shown) in firsts.iter().zip(shown(&values, false)) {
+            let end = wide(&format!("{first}…"));
+            if end - dots <= edge {
+                assert_eq!(shown, format!("{first}…"));
+            }
+            *match end {
+                _ if end <= edge => &mut all,
+                _ if end - dots <= edge => &mut part,
+                _ => &mut none,
+            } += 1;
+        }
+        assert!(all > 2 && part > 1 && none > 2, "{all} {part} {none}");
+    }
+}
+
+/// The end of the line cannot be seen, so it does not look complete. To lay out a
+/// "…" past the edge takes twice as long, for the letters before it too.
+#[test]
+fn a_first_line_wider_than_its_cell_is_laid_out_as_a_value_of_one_line() {
+    for mono in [false, true] {
+        for part in ["a -> To ", "é", "日本", "e\u{301}x"] {
+            let firsts = [70, 100, 199, 200, 201, 220]
+                .map(|length| part.chars().cycle().take(length).collect::<String>());
+            let one = shown(&firsts, mono);
+            for end in ["\nsecond line", "\r\n", "\n\n"] {
+                let several = firsts.each_ref().map(|first| format!("{first}{end}"));
+                assert_eq!(shown(&several, mono), one, "{mono}");
+            }
         }
     }
 }
 
-/// iced lays out a text of only ASCII in another way: without kerning.
+/// From right to left the end of a line is at the left of its cell, so it is seen
+/// however long the line is.
 #[test]
-fn a_first_line_wider_than_its_cell_is_laid_out_as_with_its_end() {
-    for mono in [false, true] {
-        for length in [50, 100, 199, 200, 201, 220] {
-            let first: String = "a -> To ".chars().cycle().take(length).collect();
-            let value = format!("{first}\nsecond line");
-            let (mut window, _) = window(&[("a", "VAR_STRING")], vec![vec![text(&value)]]);
-            window.app.mono_grid = mono;
-            let texts = window.texts();
-            let shown = texts.iter().find(|t| t.starts_with("a -> To a"));
-            let shown = shown.expect("the value");
-            assert!(shown.ends_with('…'), "{length} {mono}: {shown}");
-        }
+fn a_long_line_from_right_to_left_shows_that_more_lines_follow() {
+    for word in ["שלום ", "مرحبا "] {
+        let first = word.repeat(30);
+        let shown = shown(&[format!("{first}\nsecond line")], false);
+        assert_eq!(shown, [format!("{first}…")]);
     }
 }

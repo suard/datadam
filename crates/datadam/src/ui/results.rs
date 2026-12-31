@@ -15,7 +15,7 @@ use crate::ui::in_view::{self, Item};
 use crate::ui::navigator::tip;
 use crate::ui::sort_icon::{busy_icon, sort_button};
 use crate::ui::style;
-use crate::ui::text_width::{char_width, text_width};
+use crate::ui::text_width::{char_width, kerning, text_width};
 use crate::worker::TabId;
 use datadam_core::domain::export::Block;
 use datadam_core::domain::fk::ColumnLink;
@@ -43,6 +43,8 @@ const MAX_INLINE_CHARS: usize = 200;
 /// How much wider the characters of a text can be on their own than together,
 /// where they move closer, as in "To".
 const NARROWEST: f32 = 1.3;
+/// How far the end of a line can be from where its pairs of characters say.
+const SLACK: f64 = 1.0;
 /// No more of a value is read to find its first line: it can be megabytes long.
 const READ: usize = 4_096;
 /// Left and right of what is in a cell.
@@ -394,8 +396,14 @@ fn cell_view(
     if linked {
         room -= LINK_GAP + text_width(LINK, TEXT_SIZE, style::SANS);
     }
+    // Beside a link nothing is drawn past the room.
+    let edge = if linked { room } else { room + CELL_PADDING };
     let (content, hidden) = cell_text(cell, TEXT_SIZE, font, |line, follows| {
-        in_cell(line, follows, room, font)
+        if follows && ends_before(line, edge, font) {
+            return (format!("{line}…"), true);
+        }
+        let (shown, more) = in_cell(line, room, font);
+        (shown, more || follows)
     });
     let hover = hidden.then(|| hover_text(cell));
     let content = if linked {
@@ -429,14 +437,54 @@ fn cell_view(
     }
 }
 
+/// Whether the end of a line can be seen in a cell with this edge. A "…" must come
+/// after it then, if there are more lines, or the value looks complete. Every
+/// frame asks this of every cell, so nothing is laid out for it.
+fn ends_before(line: &str, edge: f32, font: Font) -> bool {
+    if line.chars().nth(MAX_INLINE_CHARS).is_some() {
+        return false;
+    }
+    let size = f64::from(TEXT_SIZE);
+    let edge = f64::from(edge);
+    let mut width = 0.0;
+    for c in line.chars() {
+        if c == '\r' || !c.is_ascii() && Script::of(c).is_none() {
+            // The end can be anywhere, such as at the left. All of the line is laid
+            // out (see `unseen`), so a "…" costs nothing.
+            return true;
+        }
+        // How wide a tab is depends on where it is.
+        if !c.is_control() {
+            width += char_width(c, font) * size;
+        }
+    }
+    if width <= edge {
+        return true;
+    }
+    if width > edge * f64::from(NARROWEST) {
+        return false;
+    }
+    // With the "…" the characters move closer, as in "To".
+    let letters = || {
+        line.chars()
+            .filter(|c| Script::of(*c) != Some(Script::Mark))
+    };
+    let pairs = letters().zip(letters().skip(1));
+    let pairs = pairs.filter(|(a, b)| {
+        let kerned = |c: &char| Script::of(*c) == Some(Script::Plain);
+        kerned(a) && kerned(b)
+    });
+    let closer: f64 = pairs.map(|(a, b)| kerning(a, b, font)).sum();
+    width + closer * size <= edge + SLACK
+}
+
 /// What a cell with this much room shows of a line, and whether there is more to
 /// it than can be seen. A character past the edge takes as long to lay out as one
-/// before it, so of those only a few are there. When more `follows` the line, or
-/// when it is very long, it ends in a "…", as far as that can be seen.
-fn in_cell(line: &str, follows: bool, room: f32, font: Font) -> (String, bool) {
+/// before it, so of those only a few are there.
+fn in_cell(line: &str, room: f32, font: Font) -> (String, bool) {
     let (line, long) = match line.char_indices().nth(MAX_INLINE_CHARS) {
         Some((end, _)) => (&line[..end], true),
-        None => (line, follows),
+        None => (line, false),
     };
     // Up to the edge of the cell, for a text that is as narrow as can be. Without
     // kerning (see `unseen`) it is as wide as its characters.
@@ -538,10 +586,12 @@ impl Script {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::text_width::tests::fonts;
+    use crate::ui::text_width::{LAID_OUT, measure};
 
     fn cell(line: &str) -> (String, bool) {
-        let _ = style::settings();
-        in_cell(line, false, 348.0, style::SANS)
+        fonts();
+        in_cell(line, 348.0, style::SANS)
     }
 
     #[test]
@@ -565,6 +615,45 @@ mod tests {
         start(&"日".repeat(1_000), "日…");
         start(&format!("{}日本é", "x".repeat(150)), "x日");
         start(&format!("{}éé日", "x".repeat(150)), "xé日");
+    }
+
+    #[test]
+    fn a_mark_on_a_letter_does_not_hide_that_the_next_is_closer() {
+        fonts();
+        let line = "T\u{301}o".repeat(20);
+        let wide = |s: &str| measure(s, TEXT_SIZE, style::SANS, f32::INFINITY).width;
+        let edge = wide(&format!("{line}…")) - wide("…");
+        assert!(text_width(&line, TEXT_SIZE, style::SANS) > edge + 5.0);
+        assert!(ends_before(&line, edge, style::SANS));
+        assert!(!ends_before(&line, edge - 5.0, style::SANS));
+    }
+
+    /// Every frame asks this of every cell in view.
+    #[test]
+    fn where_a_line_ends_is_known_without_laying_it_out_again() {
+        fonts();
+        let mut ends = [0; 2];
+        for font in [style::SANS, style::MONO] {
+            for part in [
+                "AVATo ",
+                "some words ",
+                "0123456789",
+                "é",
+                "日本",
+                "a\tb",
+                "👩\u{200d}👧",
+            ] {
+                for length in 1..=80 {
+                    let line: String = part.chars().cycle().take(length).collect();
+                    let known = ends_before(&line, 354.0, font);
+                    let before = LAID_OUT.get();
+                    assert_eq!(ends_before(&line, 354.0, font), known);
+                    assert_eq!(LAID_OUT.get(), before, "{line}");
+                    ends[usize::from(known)] += 1;
+                }
+            }
+        }
+        assert!(ends.iter().all(|n| *n > 100), "{ends:?}");
     }
 
     /// From right to left, or one sign of more than one character.

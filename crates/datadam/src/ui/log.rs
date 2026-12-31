@@ -185,7 +185,7 @@ mod tests {
 
     /// Room for so many characters.
     fn wide(chars: usize) -> f32 {
-        let _ = style::settings();
+        crate::ui::text_width::tests::fonts();
         (chars as f32 + 0.5) * char_width('x', style::MONO) as f32 * TEXT
     }
 

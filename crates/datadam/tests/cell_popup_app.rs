@@ -121,3 +121,14 @@ fn the_link_of_a_foreign_key_takes_room_from_the_value() {
     assert!(has_popup(&mut window(&[&key], true), &key));
     assert!(!has_popup(&mut window(&["7"], true), "7"));
 }
+
+/// Whether its first line fits or not.
+#[test]
+fn a_value_of_several_lines_has_a_popup() {
+    for first in ["short", &"0123456789".repeat(4), &"0123456789".repeat(10)] {
+        for linked in [false, true] {
+            let value = format!("{first}\nsecond line");
+            assert!(has_popup(&mut window(&[&value], linked), first), "{first}");
+        }
+    }
+}
