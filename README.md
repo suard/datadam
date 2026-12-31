@@ -14,7 +14,10 @@ while the rest comes in, always tells you which database you are in, and asks be
 **[Download for Mac](https://github.com/suard/datadam/releases/latest)** · Apple silicon, macOS 13 or
 newer · about 12 MB · [other systems](#other-systems)
 
-![Datadam with the orders of a shop, and in a small window the customer that one order refers to](docs/screenshot.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img alt="Datadam with the orders of a shop on a production connection, and in a small window the customer that one order refers to" src="docs/screenshot.png">
+</picture>
 
 ## Why Datadam
 
