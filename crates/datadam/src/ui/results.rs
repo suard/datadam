@@ -15,7 +15,7 @@ use crate::ui::in_view::{self, Item};
 use crate::ui::navigator::tip;
 use crate::ui::sort_icon::{busy_icon, sort_button};
 use crate::ui::style;
-use crate::ui::text_width::{char_width, kerning, text_width};
+use crate::ui::text_width::{char_width, text_width};
 use crate::worker::TabId;
 use datadam_core::domain::export::Block;
 use datadam_core::domain::fk::ColumnLink;
@@ -42,8 +42,10 @@ const OVERSCAN_COLUMNS: usize = 2;
 const MAX_INLINE_CHARS: usize = 200;
 /// How much wider the characters of a text can be on their own than together,
 /// where they move closer, as in "To".
-const NARROWEST: f32 = 1.3;
-/// How far the end of a line can be from where its pairs of characters say.
+const NARROWEST: f64 = 1.3;
+/// The same for those of an arrow, which is one sign in the font of the grid: "<=>".
+const NARROWEST_ARROW: f64 = 1.6;
+/// Widths are not more exact than this.
 const SLACK: f64 = 1.0;
 /// No more of a value is read to find its first line: it can be megabytes long.
 const READ: usize = 4_096;
@@ -444,8 +446,7 @@ fn ends_before(line: &str, edge: f32, font: Font) -> bool {
     if line.chars().nth(MAX_INLINE_CHARS).is_some() {
         return false;
     }
-    let size = f64::from(TEXT_SIZE);
-    let edge = f64::from(edge);
+    let ascii = line.is_ascii();
     let mut width = 0.0;
     for c in line.chars() {
         if c == '\r' || !c.is_ascii() && Script::of(c).is_none() {
@@ -455,27 +456,21 @@ fn ends_before(line: &str, edge: f32, font: Font) -> bool {
         }
         // How wide a tab is depends on where it is.
         if !c.is_control() {
-            width += char_width(c, font) * size;
+            width += least(c, char_width(c, font), ascii);
         }
     }
-    if width <= edge {
-        return true;
+    width * f64::from(TEXT_SIZE) <= f64::from(edge) + SLACK
+}
+
+/// The least room that a character of this width takes in a line. When all of the
+/// line is ASCII iced leaves out the kerning (see `unseen`), and it is as wide as its
+/// characters.
+fn least(c: char, width: f64, ascii: bool) -> f64 {
+    match c {
+        _ if ascii => width,
+        '<' | '=' | '>' => width / NARROWEST_ARROW,
+        _ => width / NARROWEST,
     }
-    if width > edge * f64::from(NARROWEST) {
-        return false;
-    }
-    // With the "…" the characters move closer, as in "To".
-    let letters = || {
-        line.chars()
-            .filter(|c| Script::of(*c) != Some(Script::Mark))
-    };
-    let pairs = letters().zip(letters().skip(1));
-    let pairs = pairs.filter(|(a, b)| {
-        let kerned = |c: &char| Script::of(*c) == Some(Script::Plain);
-        kerned(a) && kerned(b)
-    });
-    let closer: f64 = pairs.map(|(a, b)| kerning(a, b, font)).sum();
-    width + closer * size <= edge + SLACK
 }
 
 /// What a cell with this much room shows of a line, and whether there is more to
@@ -486,25 +481,21 @@ fn in_cell(line: &str, room: f32, font: Font) -> (String, bool) {
         Some((end, _)) => (&line[..end], true),
         None => (line, false),
     };
-    // Up to the edge of the cell, for a text that is as narrow as can be. Without
-    // kerning (see `unseen`) it is as wide as its characters.
-    let narrowest = if line.is_ascii() && !long {
-        1.0
-    } else {
-        NARROWEST
-    };
-    let enough = f64::from((room + CELL_PADDING) * narrowest + TEXT_SIZE);
-    let size = f64::from(TEXT_SIZE);
-    let mut width = 0.0;
+    // Up to the edge of the cell, for a text that is as narrow as can be.
+    let enough = f64::from((room + CELL_PADDING) / TEXT_SIZE + 1.0);
+    let ascii = line.is_ascii() && !long;
+    let (mut width, mut least_width) = (0.0, 0.0);
     let mut end = line.len();
     for (i, c) in line.char_indices() {
-        if width > enough {
+        if least_width > enough {
             end = i;
             break;
         }
-        width += char_width(c, font) * size;
+        let one = char_width(c, font);
+        width += one;
+        least_width += least(c, one, ascii);
     }
-    let more = long || width as f32 > room;
+    let more = long || (width * f64::from(TEXT_SIZE)) as f32 > room;
     let (seen, rest) = line.split_at(end);
     let mut shown = match unseen(seen, rest, long) {
         Some(far) if end < line.len() => return (format!("{seen}{far}"), more),
@@ -617,43 +608,58 @@ mod tests {
         start(&format!("{}éé日", "x".repeat(150)), "xé日");
     }
 
+    /// Wider than the cell by their characters, but not in it.
     #[test]
-    fn a_mark_on_a_letter_does_not_hide_that_the_next_is_closer() {
+    fn the_end_of_a_line_that_is_not_as_wide_as_its_characters_counts_as_seen() {
         fonts();
-        let line = "T\u{301}o".repeat(20);
-        let wide = |s: &str| measure(s, TEXT_SIZE, style::SANS, f32::INFINITY).width;
-        let edge = wide(&format!("{line}…")) - wide("…");
-        assert!(text_width(&line, TEXT_SIZE, style::SANS) > edge + 5.0);
-        assert!(ends_before(&line, edge, style::SANS));
-        assert!(!ends_before(&line, edge - 5.0, style::SANS));
+        for part in [
+            "a\t",
+            "xxxxxxxxxxxxxxxxxxxx\r",
+            "🇳🇱",
+            "👩\u{200d}👧",
+            "שלום ",
+        ] {
+            let line = part.repeat(80 / part.chars().count());
+            let wide = text_width(&line, TEXT_SIZE, style::SANS);
+            assert!(ends_before(&line, wide / 1.8, style::SANS), "{part:?}");
+        }
     }
 
-    /// Every frame asks this of every cell in view.
+    /// Every frame asks this of every cell in view, and new ones scroll in.
     #[test]
-    fn where_a_line_ends_is_known_without_laying_it_out_again() {
+    fn nothing_is_laid_out_to_know_where_a_line_ends() {
         fonts();
-        let mut ends = [0; 2];
+        let signs = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=_(){};. éü";
+        let signs: Vec<char> = signs.chars().collect();
         for font in [style::SANS, style::MONO] {
-            for part in [
-                "AVATo ",
-                "some words ",
-                "0123456789",
-                "é",
-                "日本",
-                "a\tb",
-                "👩\u{200d}👧",
-            ] {
-                for length in 1..=80 {
-                    let line: String = part.chars().cycle().take(length).collect();
-                    let known = ends_before(&line, 354.0, font);
-                    let before = LAID_OUT.get();
-                    assert_eq!(ends_before(&line, 354.0, font), known);
-                    assert_eq!(LAID_OUT.get(), before, "{line}");
-                    ends[usize::from(known)] += 1;
-                }
+            // To draw the characters asks for these too.
+            for c in &signs {
+                char_width(*c, font);
+            }
+            let before = LAID_OUT.get();
+            let mut ends = [0; 2];
+            for i in 0..300 {
+                // Other pairs in each.
+                let line = (0..30 + i % 50).map(|n| signs[(i * 7 + n * (i + 1)) % signs.len()]);
+                let line: String = line.collect();
+                ends[usize::from(ends_before(&line, 354.0, font))] += 1;
+            }
+            assert_eq!(LAID_OUT.get(), before);
+            assert!(ends.iter().all(|n| *n > 30), "{ends:?}");
+        }
+    }
+
+    /// In the font of the grid an arrow is a sign of its own.
+    #[test]
+    fn a_line_of_arrows_is_there_up_to_the_edge() {
+        fonts();
+        for font in [style::SANS, style::MONO] {
+            for part in ["<==>", "==>", "<=> ", "-->", "=>", "<--> ==> "] {
+                let (shown, more) = in_cell(&format!("é{}", part.repeat(45)), 348.0, font);
+                let wide = measure(&shown, TEXT_SIZE, font, f32::INFINITY).width;
+                assert!(more && wide >= 354.0, "{part}: {wide}");
             }
         }
-        assert!(ends.iter().all(|n| *n > 100), "{ends:?}");
     }
 
     /// From right to left, or one sign of more than one character.

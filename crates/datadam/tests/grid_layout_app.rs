@@ -293,32 +293,52 @@ fn a_first_line_that_just_fits_shows_that_more_lines_follow() {
     let edge = 360.0 - PADDING;
     let wide = |s: &str| measure(s, style::size::BODY, style::SANS, f32::INFINITY).width;
     let dots = wide("…");
-    for words in ["AVATo ", "customer order number "] {
-        let mut first = String::new();
-        for c in words.chars().cycle() {
-            if wide(&first) > edge - 35.0 {
-                break;
+    let arrows = "--> <-- ==> <-> ";
+    for words in [
+        "AVATo ",
+        "customer order number ",
+        "é",
+        arrows,
+        "<==>",
+        "=> ",
+    ] {
+        // Only ASCII is laid out in another way, with a "…" as well.
+        for start in ["", "é "] {
+            let ascii = start.is_empty() && words.is_ascii();
+            // Where the line ends in its cell.
+            let end = |line: &str| match ascii {
+                true => wide(line),
+                false => wide(&format!("{line}…")) - dots,
+            };
+            let mut first = String::from(start);
+            for c in words.chars().cycle() {
+                if end(&first) > edge - 35.0 {
+                    break;
+                }
+                first.push(c);
             }
-            first.push(c);
-        }
-        // About three pixels more each time.
-        let firsts: Vec<_> = (1..=22)
-            .map(|i| format!("{first}{}", "i".repeat(i)))
-            .collect();
-        let values: Vec<_> = firsts.iter().map(|f| format!("{f}\nsecond line")).collect();
-        let [mut all, mut part, mut none] = [0; 3];
-        for (first, shown) in firsts.iter().zip(shown(&values, false)) {
-            let end = wide(&format!("{first}…"));
-            if end - dots <= edge {
-                assert_eq!(shown, format!("{first}…"));
+            // About three pixels more each time.
+            let firsts: Vec<_> = (1..=22)
+                .map(|i| format!("{first}{}", "i".repeat(i)))
+                .collect();
+            let values: Vec<_> = firsts.iter().map(|f| format!("{f}\nsecond line")).collect();
+            let [mut all, mut part, mut none] = [0; 3];
+            let one = shown(&firsts, false);
+            for ((first, shown), one) in firsts.iter().zip(shown(&values, false)).zip(one) {
+                let end = end(first);
+                if end <= edge {
+                    assert_eq!(shown, format!("{first}…"));
+                } else if ascii && end > edge + 2.0 {
+                    assert_eq!(shown, one);
+                }
+                *match end {
+                    _ if end + dots <= edge => &mut all,
+                    _ if end <= edge => &mut part,
+                    _ => &mut none,
+                } += 1;
             }
-            *match end {
-                _ if end <= edge => &mut all,
-                _ if end - dots <= edge => &mut part,
-                _ => &mut none,
-            } += 1;
+            assert!(all > 2 && part > 1 && none > 2, "{all} {part} {none}");
         }
-        assert!(all > 2 && part > 1 && none > 2, "{all} {part} {none}");
     }
 }
 
@@ -328,7 +348,9 @@ fn a_first_line_that_just_fits_shows_that_more_lines_follow() {
 fn a_first_line_wider_than_its_cell_is_laid_out_as_a_value_of_one_line() {
     for mono in [false, true] {
         for part in ["a -> To ", "é", "日本", "e\u{301}x"] {
-            let firsts = [70, 100, 199, 200, 201, 220]
+            // One that is not ASCII can be narrower than its characters.
+            let short = if part.is_ascii() { 70 } else { 110 };
+            let firsts = [short, 120, 199, 200, 201, 220]
                 .map(|length| part.chars().cycle().take(length).collect::<String>());
             let one = shown(&firsts, mono);
             for end in ["\nsecond line", "\r\n", "\n\n"] {

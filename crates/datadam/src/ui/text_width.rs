@@ -20,8 +20,6 @@ thread_local! {
     static WIDTHS: RefCell<HashMap<(char, Font), f64>> = RefCell::default();
     /// The same for the characters of most texts, which is faster to look in.
     static COMMON_WIDTHS: RefCell<Vec<(Font, [f64; COMMON])>> = RefCell::default();
-    /// How much further apart two characters are than their widths say.
-    static KERNING: RefCell<HashMap<(char, char, Font), f64>> = RefCell::default();
 }
 
 #[cfg(test)]
@@ -82,22 +80,6 @@ pub(crate) fn char_width(c: char, font: Font) -> f64 {
             *width = one(c, font);
         }
         *width
-    })
-}
-
-/// How much further apart these two characters are in a text that is not all ASCII,
-/// as a part of the size of the text. Mostly less than nothing.
-pub(crate) fn kerning(a: char, b: char, font: Font) -> f64 {
-    KERNING.with_borrow_mut(|pairs| {
-        *pairs.entry((a, b, font)).or_insert_with(|| {
-            // The space at the end is not ASCII, and has no width there.
-            let width = |s: &str| {
-                let s = format!("|{s}|\u{a0}");
-                f64::from(measure(&s, MEASURED, font, f32::INFINITY).width / MEASURED)
-            };
-            let both = width(&format!("{a}{b}")) - width("");
-            both - char_width(a, font) - char_width(b, font)
-        })
     })
 }
 
