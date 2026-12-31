@@ -475,7 +475,7 @@ fn a_second_click_halfway_opens_it_from_there() {
     window.click_at(at);
     // Not with `hold`: the second click is at the time that it is.
     let fold = window.app.folds.get_mut(&node).expect("it folds");
-    fold.at = window.now - Duration::from_millis(70);
+    fold.at = Instant::now() - Duration::from_millis(70);
     let _ = window.app.update(Message::Toggle(node.clone()));
     settle(&mut window);
     let top = window.app.nav_view.top;

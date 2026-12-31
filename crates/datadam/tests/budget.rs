@@ -510,16 +510,18 @@ fn many_names(budget: &mut Budget) {
         send(window, Message::NavigatorFilter(String::new()));
     };
 
-    let mut last = None;
-    let tables = fifteen(|| {
-        let (mut window, conn, _) = databases(1);
-        let answer = open(&mut window, conn, "database_0", 10_000);
-        let took = send(&mut window, answer);
-        last = Some(window);
-        took
-    });
-    budget.all("10,000 tables: they arrive", &tables);
-    moves(budget, "10,000 tables", &mut last.unwrap());
+    for (count, name) in [(10_000, "10,000 tables"), (20_000, "20,000 tables")] {
+        let mut last = None;
+        let tables = fifteen(|| {
+            let (mut window, conn, _) = databases(1);
+            let answer = open(&mut window, conn, "database_0", count);
+            let took = send(&mut window, answer);
+            last = Some(window);
+            took
+        });
+        budget.all(&format!("{name}: they arrive"), &tables);
+        moves(budget, name, &mut last.unwrap());
+    }
 
     let mut last = None;
     let names = fifteen(|| {
