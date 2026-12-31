@@ -122,7 +122,7 @@ mod tests {
             assert!(dropped.load(Ordering::SeqCst));
         }
         // It does not even begin.
-        let mut late = Box::pin(stop.unless_stopped(async { panic!("it began") }));
+        let mut late = pin!(stop.unless_stopped(async { panic!("it began") }));
         assert_eq!(late.as_mut().poll(&mut cx), Poll::<Option<()>>::Ready(None));
     }
 }
