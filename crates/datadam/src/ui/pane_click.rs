@@ -14,18 +14,35 @@ pub fn pane_click<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     Element::new(PaneClick {
         content: content.into(),
-        on_press,
+        on_press: Some(on_press),
+    })
+}
+
+/// A `pane_grid` that keeps the widgets of its panes. iced only knows which panes
+/// there were from the second time on that it compares them with the last frame. The
+/// first time it throws the widgets away, with all that was laid out in the frame
+/// before: here that happens before there is any layout.
+pub fn keep_panes<'a, Message: Clone + 'a>(
+    panes: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(PaneClick {
+        content: panes.into(),
+        on_press: None,
     })
 }
 
 struct PaneClick<'a, Message> {
     content: Element<'a, Message>,
-    on_press: Message,
+    on_press: Option<Message>,
 }
 
 impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for PaneClick<'_, Message> {
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
+        let mut tree = Tree::new(&self.content);
+        if self.on_press.is_none() {
+            tree.diff(&self.content);
+        }
+        vec![tree]
     }
 
     fn diff(&self, tree: &mut Tree) {
@@ -89,8 +106,8 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for PaneClick<
             }
             _ => false,
         };
-        if pressed {
-            shell.publish(self.on_press.clone());
+        if let Some(on_press) = self.on_press.as_ref().filter(|_| pressed) {
+            shell.publish(on_press.clone());
         }
     }
 

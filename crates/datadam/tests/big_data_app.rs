@@ -1114,3 +1114,21 @@ fn the_window_with_a_row_scrolls_through_all_columns() {
     wheel(&mut window, 0.0, 1.0e6);
     assert_eq!(names_in_view(&mut window).last().unwrap().0, 999);
 }
+
+// --- The panes of an SQL tab --------------------------------------------------
+
+/// iced makes the widgets of new panes twice, and then lays out all of a grid again.
+#[test]
+fn a_grid_is_laid_out_once_when_its_tab_comes_into_view() {
+    let (mut window, conn, tab) = window();
+    finish(&mut window, tab, Ok(vec![set(1_000, 5)]));
+    open_structure(&mut window, conn, "orders", 5);
+    window.sent.clear();
+    window.tell(Message::Do(Action::ActivateTab(tab)));
+    for _ in 0..3 {
+        window.redraw();
+    }
+    // A grid tells its place when it is new, and when that changes.
+    let told = |m: &&Message| matches!(m, Message::GridScrolled(..));
+    assert_eq!(window.sent.iter().filter(told).count(), 1);
+}

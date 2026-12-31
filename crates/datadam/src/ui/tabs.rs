@@ -25,7 +25,7 @@ use crate::ui::fill::filling;
 use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::long_pick_list::long_pick_list;
 use crate::ui::navigator::tip;
-use crate::ui::pane_click::pane_click;
+use crate::ui::pane_click::{keep_panes, pane_click};
 use crate::ui::place::one_line;
 use crate::ui::query_error;
 use crate::ui::results::{ROW_HEIGHT, result_grid};
@@ -300,9 +300,13 @@ fn sql_tab<'a>(
     .spacing(4);
 
     let toolbar = pane_click(toolbar, Message::PaneClicked(ActivePane::Editor));
-    column![toolbar, anim::progress_line(busy, motion), split]
-        .spacing(4)
-        .into()
+    column![
+        toolbar,
+        anim::progress_line(busy, motion),
+        keep_panes(split)
+    ]
+    .spacing(4)
+    .into()
 }
 
 /// The keys that are for the list with suggestions, and not for the editor.
