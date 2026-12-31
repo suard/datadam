@@ -231,6 +231,8 @@ pub struct App {
     /// The buttons of the copies that are not ready yet, which say so once the
     /// text is there.
     copy_targets: HashMap<u64, CopyTarget>,
+    /// The newest copy of cells whose text is not there yet, and its number.
+    making: Option<(u64, exporting::MakingBlock)>,
     /// Number of the copy on the clipboard: an older one that is ready later
     /// must not replace it.
     on_clipboard: u64,
@@ -337,6 +339,7 @@ impl App {
             copies: 0,
             pastes: 0,
             copy_targets: HashMap::new(),
+            making: None,
             log_at: None,
             pane: ActivePane::Navigator,
             history: history::History::default(),

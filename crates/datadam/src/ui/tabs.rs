@@ -30,6 +30,7 @@ use crate::ui::place::one_line;
 use crate::ui::query_error;
 use crate::ui::results::{ROW_HEIGHT, result_grid};
 use crate::ui::text_width::{shorten_middle, text_width};
+use crate::ui::widgets::enter_once;
 use crate::ui::{completion, format, row_graph, style};
 use crate::worker::TabId;
 use datadam_core::domain::{ConnId, ConnectionMode, Dialect, DriverKind};
@@ -572,11 +573,13 @@ fn data_tab<'a>(app: &'a App, id: TabId, t: &'a DataTab) -> Element<'a, Message>
         ),
         text("Limit"),
         with_words_below(
-            text_input("", &t.limit)
-                .id(limit_id(id))
-                .on_input(move |v| Message::Limit(id, v))
-                .on_submit(reload.clone())
-                .width(90),
+            enter_once(
+                text_input("", &t.limit)
+                    .id(limit_id(id))
+                    .on_input(move |v| Message::Limit(id, v))
+                    .on_submit(reload.clone())
+                    .width(90),
+            ),
             mark(unapplied.limit, "not applied yet"),
         ),
         button(busy_label(loading, "⟳ Refresh", "Loading…", app.motion))

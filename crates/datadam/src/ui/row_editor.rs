@@ -24,6 +24,7 @@ use crate::ui::place::{self, Named};
 use crate::ui::row_field::Field;
 use crate::ui::style;
 use crate::ui::text_width::text_width;
+use crate::ui::widgets::enter_once;
 use crate::worker::TabId;
 use datadam_core::domain::{Cell, ColumnInfo, Dialect, EditValue, RowEdit, RowKey};
 use datadam_core::usecase::rows::{FieldInput, build_edit};
@@ -917,9 +918,10 @@ impl RowEditor {
                 })
                 .height(Length::Fixed(110.0))
                 .font(style::MONO);
-            filling(editor, f.fill.as_ref().filter(|_| fills), move |id| {
+            let editor = filling(editor, f.fill.as_ref().filter(|_| fills), move |id| {
                 RowEditorMessage::GoOnFilling(i, id)
-            })
+            });
+            if one_line { enter_once(editor) } else { editor }
         } else if f.has_editor() {
             // It comes into view with the next message.
             space().width(Fill).height(EDITOR_FIELD_HEIGHT).into()
@@ -976,10 +978,12 @@ impl RowEditor {
             } else {
                 f.line.as_deref().unwrap_or("")
             };
-            let line = text_input(&placeholder, value)
-                .on_input(move |v| RowEditorMessage::Line(i, v))
-                .on_submit(RowEditorMessage::Save)
-                .width(Fill);
+            let line = enter_once(
+                text_input(&placeholder, value)
+                    .on_input(move |v| RowEditorMessage::Line(i, v))
+                    .on_submit(RowEditorMessage::Save)
+                    .width(Fill),
+            );
             match self.picker_kind(i) {
                 Some(kind) => {
                     let hint = match kind {
@@ -1001,7 +1005,7 @@ impl RowEditor {
                     .align_y(Alignment::Center)
                     .into()
                 }
-                None => line.into(),
+                None => line,
             }
         };
 

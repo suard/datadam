@@ -9,7 +9,16 @@ pub(super) fn shortcut(
     status: event::Status,
     _window: window::Id,
 ) -> Option<Message> {
+    if ui::widgets::is_held_action(&event) {
+        return None;
+    }
     let (key, modifiers) = match event {
+        // Enter opens what is selected: once for each press.
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key::Named::Enter),
+            repeat: true,
+            ..
+        }) => return None,
         Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => (key, modifiers),
         Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
             return Some(Message::ModifiersChanged(m));
@@ -343,5 +352,44 @@ mod tests {
         }
         assert!(matches!(press("c", free), Some(Message::CopySelection)));
         assert!(press("x", free).is_none() && press("v", used).is_none());
+    }
+    #[test]
+    fn a_held_key_goes_on_moving_and_does_nothing_else_again() {
+        use key::Named;
+        let held = |key: keyboard::Key, modifiers, repeat| {
+            let event = keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            };
+            let ignored = event::Status::Ignored;
+            shortcut(Event::Keyboard(event), ignored, window::Id::unique())
+        };
+        let none = keyboard::Modifiers::empty();
+        let command = keyboard::Modifiers::COMMAND;
+        for (key, modifiers) in [
+            (keyboard::Key::Character("a".into()), command),
+            (keyboard::Key::Character("c".into()), command),
+            (keyboard::Key::Named(Named::Escape), none),
+            (keyboard::Key::Named(Named::Enter), none),
+            (keyboard::Key::Named(Named::Enter), command),
+        ] {
+            assert!(held(key.clone(), modifiers, false).is_some(), "{key:?}");
+            assert!(held(key.clone(), modifiers, true).is_none(), "{key:?}");
+        }
+        for key in [
+            Named::Tab,
+            Named::ArrowUp,
+            Named::ArrowDown,
+            Named::ArrowLeft,
+            Named::ArrowRight,
+        ] {
+            let key = keyboard::Key::Named(key);
+            assert!(held(key.clone(), none, true).is_some(), "{key:?}");
+        }
     }
 }

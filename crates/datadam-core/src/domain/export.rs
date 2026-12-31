@@ -113,7 +113,7 @@ impl Block {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Column names as the first line (CSV, TSV, Markdown, HTML).
     pub header: bool,

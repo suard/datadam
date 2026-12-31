@@ -15,6 +15,7 @@ use crate::ui::highlight::{self, SqlHighlighter};
 use crate::ui::style;
 use crate::ui::tabs::{completion_key, undo_key, with_suggestions};
 use crate::ui::text_width::text_width;
+use crate::ui::widgets::enter_once;
 use crate::worker::TabId;
 use datadam_core::domain::Dialect;
 use datadam_core::domain::sql::TokenKind;
@@ -91,13 +92,13 @@ pub fn clause_input<'a>(
             border: iced::Border::default(),
             ..text_editor::default(theme, status)
         });
-    let field = Element::new(ClauseInput {
+    let field = enter_once(Element::new(ClauseInput {
         children: [keyword_text.into(), editor.into()],
         widths: clause_text.widths(),
         keyword_width: text_width(keyword, SIZE, style::MONO) + text_width(" ", SIZE, style::MONO),
         portion,
         min_width,
-    });
+    }));
     with_suggestions(field, list, app.motion)
 }
 

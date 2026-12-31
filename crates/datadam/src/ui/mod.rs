@@ -277,11 +277,13 @@ fn password_prompt(prompt: &crate::app::PasswordPrompt) -> Element<'_, Message> 
             .size(style::size::TITLE)
             .font(style::BOLD),
         text(&prompt.reason).style(style::weak_text),
-        iced::widget::text_input("Password", &prompt.input)
-            .id(crate::app::password_prompt_id())
-            .secure(true)
-            .on_input(Message::PromptInput)
-            .on_submit(Message::PromptSubmit),
+        widgets::enter_once(
+            iced::widget::text_input("Password", &prompt.input)
+                .id(crate::app::password_prompt_id())
+                .secure(true)
+                .on_input(Message::PromptInput)
+                .on_submit(Message::PromptSubmit),
+        ),
         row![
             space().width(Fill),
             button("Connect").on_press(Message::PromptSubmit),

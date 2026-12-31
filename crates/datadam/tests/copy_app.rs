@@ -172,6 +172,39 @@ async fn a_newer_copy_wins() {
     dropped(&app, "2 row(s) as TSV, with header");
 }
 
+/// A large text can take a while; asking again must not make it twice at once.
+#[tokio::test]
+async fn the_same_copy_is_made_once_at_a_time() {
+    let (mut app, tab) = app();
+    let _ = app.update(Message::SelectAll);
+    let first = run(app.update(Message::CopySelection)).await.messages;
+    let again = run(app.update(Message::CopySelection)).await.messages;
+    assert_eq!((first.len(), again.len()), (1, 0));
+    // The other one is newer: the selection has to become the newest again.
+    let other = run(app.update(Message::CopyResult(tab))).await.messages;
+    let newest = run(app.update(Message::CopySelection)).await.messages;
+    assert_eq!((other.len(), newest.len()), (1, 1));
+    let mut copied = Vec::new();
+    for message in [first, other, newest].concat() {
+        copied.extend(run(app.update(message)).await.copied);
+    }
+    assert_eq!(copied.last().unwrap(), "2\t\n1\ta b\n");
+    // It is there: the next one is made.
+    let next = run(app.update(Message::CopySelection)).await.messages;
+    assert_eq!(next.len(), 1);
+}
+
+/// What a field put on the clipboard since is not the selection.
+#[tokio::test]
+async fn a_copy_is_made_again_after_one_of_a_field() {
+    let (mut app, _) = app();
+    let _ = app.update(Message::SelectAll);
+    let first = run(app.update(Message::CopySelection)).await.messages;
+    let _ = app.update(Message::CopiedInField);
+    let again = run(app.update(Message::CopySelection)).await.messages;
+    assert_eq!((first.len(), again.len()), (1, 1));
+}
+
 #[tokio::test]
 async fn a_copy_has_the_rows_from_when_it_was_asked_for() {
     let (mut app, tab) = app();

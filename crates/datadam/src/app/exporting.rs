@@ -3,6 +3,7 @@
 //! worker makes it, and writes the files.
 
 use std::path::PathBuf;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use datadam_core::error::DbError;
@@ -21,6 +22,37 @@ fn ask_file(
         .add_filter(format.label(), &[format.extension()])
         .save_file();
     async { Some(file.await?.path().to_path_buf()) }
+}
+
+/// The cells whose text is being made for a copy. It does not keep the rows: the
+/// last one to let go of many has to do that on the worker.
+pub(super) struct MakingBlock {
+    result: Weak<ResultSet>,
+    text: (Block, export::Format, export::Options, bool),
+}
+
+impl MakingBlock {
+    /// `None` for one cell or row: that is quick.
+    fn of(what: &TextOf) -> Option<Self> {
+        let TextOf::Block {
+            result,
+            block,
+            format,
+            options,
+            line_break,
+        } = what
+        else {
+            return None;
+        };
+        Some(Self {
+            result: Arc::downgrade(result),
+            text: (block.clone(), *format, options.clone(), *line_break),
+        })
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        self.result.ptr_eq(&other.result) && self.text == other.text
+    }
 }
 
 impl App {
@@ -204,7 +236,16 @@ impl App {
         label: String,
         target: Option<CopyTarget>,
     ) -> Task<Message> {
+        let block = MakingBlock::of(&what);
+        // The newest copy is of the same, and its text is not there yet.
+        let same = |(number, making): &(u64, MakingBlock)| {
+            *number == self.copies && block.as_ref().is_some_and(|b| b.is(making))
+        };
+        if self.making.as_ref().is_some_and(same) {
+            return Task::none();
+        }
         let number = self.next_copy(target);
+        self.making = block.map(|block| (number, block));
         self.send(Request::MakeText {
             number,
             what,
@@ -220,6 +261,7 @@ impl App {
         text: Result<(String, usize), String>,
     ) {
         let target = self.copy_targets.remove(&number);
+        self.making.take_if(|(making, _)| *making == number);
         // The user copied something else in the meantime.
         if number < self.on_clipboard {
             let what = format!("{label}. Something else was copied later.");
