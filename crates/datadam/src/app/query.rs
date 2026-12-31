@@ -260,9 +260,8 @@ impl App {
     fn refuses_run(&mut self) -> bool {
         let closing = self.is_leaving();
         if closing {
-            let why = "Datadam is about to close.";
-            self.log(format!("Nothing was run: {why}"));
-            self.toast(ToastKind::Error, "Nothing was run", why);
+            self.log(format!("Nothing was run: {ABOUT_TO_CLOSE}"));
+            self.toast(ToastKind::Error, "Nothing was run", ABOUT_TO_CLOSE);
         }
         closing
     }

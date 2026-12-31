@@ -102,8 +102,7 @@ impl App {
     fn refuses_export(&mut self) -> bool {
         let closing = self.is_leaving();
         if closing {
-            let why = "Datadam is about to close.";
-            self.toast(ToastKind::Error, "Nothing was exported", why);
+            self.toast(ToastKind::Error, "Nothing was exported", ABOUT_TO_CLOSE);
         }
         closing
     }

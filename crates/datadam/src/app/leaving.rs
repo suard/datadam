@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
+/// Why nothing starts any more.
+pub(super) const ABOUT_TO_CLOSE: &str = "Datadam is about to close.";
+
 /// How this Datadam is about to end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Leaving {
@@ -59,7 +62,8 @@ impl App {
                 self.updates.relaunching = false;
             }
         }
-        self.forget_runs(None, "Datadam is about to close.");
+        self.forget_runs(None, ABOUT_TO_CLOSE);
+        self.forget_loads(None, ABOUT_TO_CLOSE);
         self.leaving = Some(how);
         self.go_on_leaving()
     }

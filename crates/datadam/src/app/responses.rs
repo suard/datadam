@@ -348,15 +348,17 @@ impl App {
             }
             Response::SessionClosed(_) => {}
             Response::Disconnected(id) => {
-                // A refused connection: what was asked of it while it closed
-                // is still queued.
-                if matches!(
-                    self.conns.get(&id).map(|c| &c.status),
-                    Some(ConnStatus::Connecting)
-                ) {
-                    self.fail_waiting(id, "The connection was closed; connect again");
+                // What was asked while it closed is still queued: of a refused
+                // connection, or until the user gives a password.
+                let why = "The connection was closed; connect again";
+                let waits = |c: &ConnState| {
+                    matches!(c.status, ConnStatus::Connecting) || !c.pending.is_empty()
+                };
+                if self.conns.get(&id).is_some_and(waits) {
+                    self.fail_waiting(id, why);
                 }
-                self.fail_runs(id, "The connection was closed; connect again");
+                self.fail_runs(id, why);
+                self.forget_loads(Some(id), why);
                 self.fail_row_lookups(id, "Disconnected");
                 self.end_transactions_of(id);
                 let name = self.conn_name(id);

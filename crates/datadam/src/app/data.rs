@@ -321,8 +321,49 @@ impl App {
         }
     }
 
+    /// Forgets the loads that wait in the data tabs on `conn`, or in all of
+    /// them. Later they would connect again by themselves, maybe to another
+    /// server than the user saw. Says whether there were any.
+    pub(super) fn forget_loads(&mut self, conn: Option<ConnId>, why: &str) -> bool {
+        let tabs = self.tabs.iter_mut();
+        let tabs = tabs.filter(|t| conn.is_none_or(|conn| conn == t.conn));
+        let tabs: Vec<TabId> = tabs
+            .filter_map(|t| match &mut t.kind {
+                TabKind::Data(d) => d.loads.again.take().map(|_| t.id),
+                _ => None,
+            })
+            .collect();
+        for &tab in &tabs {
+            let label = self.tab(tab).map(|t| self.tab_label(t));
+            let label = label.unwrap_or_default();
+            self.log(format!("[{label}] Nothing was loaded: {why}"));
+        }
+        !tabs.is_empty()
+    }
+
+    /// Uses the rows of a table, unless the app gave up waiting for them: they
+    /// can be from another server than those that are there now, or are on
+    /// their way.
+    pub(super) fn rows_answered(
+        &mut self,
+        tab: TabId,
+        number: u64,
+        response: Response,
+    ) -> Task<Message> {
+        let awaited = |d: &DataTab| d.query.running && d.loads.number == number;
+        if self.data_tab(tab).is_some_and(awaited) {
+            return self.on_response(response);
+        }
+        self.worker.free(response);
+        Task::none()
+    }
+
     /// Does the load that waited for another one.
     pub(super) fn load_again(&mut self, tab: TabId) {
+        if self.is_leaving() {
+            self.forget_loads(None, ABOUT_TO_CLOSE);
+            return;
+        }
         if let Some(Tab {
             kind: TabKind::Data(d),
             ..
@@ -368,6 +409,7 @@ impl App {
             }
         });
         d.query.asked_with = settings;
+        d.loads.number += 1;
         d.loads.said_before = said_before;
         d.loads.asked = asked.clone();
         let doing = d.next_load();

@@ -178,7 +178,7 @@ impl SecretStore for MemorySecrets {
 
 /// Hands out a [`FakeDatabase`], or refuses every connection.
 pub struct FakeConnector {
-    database: Option<Arc<FakeDatabase>>,
+    database: Mutex<Option<Arc<FakeDatabase>>>,
     /// The config of each connect, password included.
     pub connects: Mutex<Vec<ConnectionConfig>>,
 }
@@ -186,16 +186,21 @@ pub struct FakeConnector {
 impl FakeConnector {
     pub fn refusing() -> Self {
         Self {
-            database: None,
+            database: Mutex::default(),
             connects: Mutex::default(),
         }
     }
 
     pub fn to(database: Arc<FakeDatabase>) -> Self {
         Self {
-            database: Some(database),
+            database: Mutex::new(Some(database)),
             connects: Mutex::default(),
         }
+    }
+
+    /// From now on connects to another server, or refuses.
+    pub fn switch(&self, to: Option<Arc<FakeDatabase>>) {
+        *self.database.lock().unwrap() = to;
     }
 }
 
@@ -203,8 +208,8 @@ impl FakeConnector {
 impl Connector for FakeConnector {
     async fn connect(&self, cfg: &ConnectionConfig) -> Result<Arc<dyn Database>, DbError> {
         self.connects.lock().unwrap().push(cfg.clone());
-        match &self.database {
-            Some(db) => Ok(db.clone()),
+        match self.database.lock().unwrap().clone() {
+            Some(db) => Ok(db),
             None => Err(DbError::Unreachable("No server in tests".into())),
         }
     }

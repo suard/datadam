@@ -483,7 +483,10 @@ impl FromBefore {
 /// the time their rows come.
 #[derive(Default)]
 pub(super) struct Loads {
-    /// The last one that was sent.
+    /// That of the last one that was sent. An answer with another one is late:
+    /// the app gave that load up.
+    pub number: u64,
+    /// What the last one is for.
     pub asked: Asked,
     /// The one that the rows are from.
     pub shown: Asked,

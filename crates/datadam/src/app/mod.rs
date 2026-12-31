@@ -95,7 +95,7 @@ pub mod updates;
 
 use grid::{TakeAt, reset_grid_scroll, scroll_grid_to_top};
 use keys::shortcut;
-use leaving::{ExportsOut, Leaving};
+use leaving::{ABOUT_TO_CLOSE, ExportsOut, Leaving};
 use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
 
@@ -456,6 +456,11 @@ impl App {
                 asked_with,
                 response,
             } => self.structure_answered(conn, asked_with, response),
+            Message::RowsAnswered {
+                tab,
+                number,
+                response,
+            } => self.rows_answered(tab, number, response),
             Message::EditAnswered { label, response } => self.edit_answered(label, response),
             Message::PasswordAnswered {
                 number,

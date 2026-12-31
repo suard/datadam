@@ -157,6 +157,19 @@ impl App {
                     }
                 })
             }
+            // A load that is not the last one of its tab does not wait for a
+            // connection any more, so this is the number of the last one.
+            Request::SelectTable { tab, .. } => {
+                let tab = *tab;
+                let number = self.data_tab(tab).map_or(0, |d| d.loads.number);
+                Task::perform(self.worker.run(req), move |response| {
+                    Message::RowsAnswered {
+                        tab,
+                        number,
+                        response,
+                    }
+                })
+            }
             Request::ApplyEdit { conn, edit, .. } => {
                 let label = self.edit_label(*conn, edit);
                 Task::perform(self.worker.run(req), move |response| {
@@ -179,9 +192,11 @@ impl App {
     }
 
     /// Disconnects. What still has to be read before it runs does not run any
-    /// more: that would connect again.
+    /// more, and a load that waits does not start: that would connect again.
     pub(super) fn disconnect(&mut self, id: ConnId) {
-        self.forget_runs(Some(id), "The connection was closed.");
+        let why = "The connection was closed.";
+        self.forget_runs(Some(id), why);
+        self.forget_loads(Some(id), why);
         let state = self.conns.entry(id).or_default();
         if !std::mem::replace(&mut state.closing, true) {
             self.send(Request::Disconnect(id));
@@ -189,7 +204,8 @@ impl App {
     }
 
     /// The connection has settings that need a new session. What the user asked
-    /// to run before was meant for what they saw then, so it does not run.
+    /// to run or to load before was meant for what they saw then, so it does not
+    /// happen.
     fn settings_changed(&mut self, id: ConnId) {
         *self.settings_changes.entry(id).or_default() += 1;
         let why = format!(
@@ -198,6 +214,13 @@ impl App {
         );
         if self.fail_runs(id, &why) {
             self.toast(ToastKind::Error, "Nothing was run", why);
+        }
+        let why = format!(
+            "The settings of {} changed before the rows were asked for.",
+            self.conn_name(id)
+        );
+        if self.forget_loads(Some(id), &why) {
+            self.toast(ToastKind::Error, "Nothing was loaded", why);
         }
     }
 
@@ -361,6 +384,7 @@ impl App {
     fn fail_running_tabs(&mut self, conn: ConnId, err: &str) {
         // What is still being read waits for the connection as well.
         self.fail_runs(conn, err);
+        self.forget_loads(Some(conn), err);
         let sql = Script::empty(self.dialect(conn));
         for tab in self.tabs.iter_mut().filter(|t| t.conn == conn) {
             if let TabKind::Data(d) = &mut tab.kind

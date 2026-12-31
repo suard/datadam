@@ -79,6 +79,13 @@ pub enum Message {
         asked_with: u64,
         response: Response,
     },
+    /// The answer to asking for the rows of a table.
+    RowsAnswered {
+        tab: TabId,
+        /// Which load of the tab this was.
+        number: u64,
+        response: Response,
+    },
     /// The answer to a change of a row.
     EditAnswered {
         /// The table and the connection, as they were called when it was sent.
