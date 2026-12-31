@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -272,6 +272,8 @@ pub struct FakeDatabase {
     pub database_questions: Arc<Mutex<usize>>,
     /// When set, closing never ends, as with a server that stopped answering.
     pub close_hangs: Arc<AtomicBool>,
+    /// How often the connection itself was closed.
+    pub closed: AtomicUsize,
     /// While set, `in_transaction` panics, as a bug in a driver would.
     pub probe_panics: Arc<AtomicBool>,
     /// While set, closing a session panics.
@@ -323,6 +325,7 @@ impl FakeDatabase {
             current_database: Arc::new(Mutex::new(Ok(None))),
             database_questions: Arc::default(),
             close_hangs: Arc::default(),
+            closed: AtomicUsize::default(),
             probe_panics: Arc::default(),
             close_panics: Arc::default(),
             relations: Arc::default(),
@@ -471,6 +474,7 @@ impl Database for FakeDatabase {
     }
 
     async fn close(&self) -> Result<(), DbError> {
+        self.closed.fetch_add(1, Ordering::SeqCst);
         hang_if(&self.close_hangs).await;
         Ok(())
     }

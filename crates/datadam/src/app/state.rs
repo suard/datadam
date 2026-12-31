@@ -51,6 +51,9 @@ pub struct ConnState {
     pub round: u64,
     /// Requests waiting for the connection to be established.
     pub(super) pending: Vec<Request>,
+    /// The last connect: the answers to those before it do not count. None has the
+    /// number 0.
+    pub(super) attempt: u64,
     /// A Disconnect is out. A second one would be answered at once, and then
     /// the first one's answer could end what was begun after a reconnect.
     /// The answer replaces the whole state.

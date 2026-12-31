@@ -35,10 +35,12 @@ use datadam_core::usecase::update;
 use futures_util::FutureExt;
 use futures_util::future::join_all;
 
+use conns::{Conns, Open};
 use jobs::Loaded;
 use saving::Saving;
 
 mod connector;
+mod conns;
 mod jobs;
 mod results;
 mod saving;
@@ -62,11 +64,20 @@ pub type TabId = u64;
 #[derive(Debug)]
 pub enum Request {
     /// Connects; with `from_keychain` the password is read from the keychain first.
+    /// `attempt` goes up with every one, for all connections together. A later one
+    /// ends those before it: what they open is closed again, in whatever order the
+    /// requests get here.
     Connect {
         cfg: ConnectionConfig,
         from_keychain: bool,
+        attempt: u64,
     },
-    Disconnect(ConnId),
+    /// Ends the connection, also one that is still being made: every attempt up to
+    /// this one.
+    Disconnect {
+        conn: ConnId,
+        up_to: u64,
+    },
     TestConnection {
         cfg: ConnectionConfig,
         from_keychain: bool,
@@ -454,12 +465,12 @@ fn freeing() -> Bin {
     bin
 }
 
-type ConnMap = Arc<Mutex<HashMap<ConnId, Arc<dyn Database>>>>;
-
 /// The session of a SQL tab.
 #[derive(Clone)]
 struct TabSession {
     conn: ConnId,
+    /// Which connect it is of.
+    attempt: u64,
     session: Arc<dyn Session>,
     /// What the server said last: a transaction is open.
     in_transaction: bool,
@@ -482,7 +493,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Owns the open connections. [`Worker::run`] turns a [`Request`] into a
 /// future that the UI runtime executes off the UI thread.
 pub struct Worker {
-    conns: ConnMap,
+    conns: Conns,
     sessions: SessionMap,
     connector: Arc<dyn Connector>,
     secrets: Arc<dyn SecretStore>,
@@ -498,7 +509,7 @@ pub struct Worker {
 /// What a request runs with.
 #[derive(Clone)]
 struct Env {
-    conns: ConnMap,
+    conns: Conns,
     sessions: SessionMap,
     connector: Arc<dyn Connector>,
     secrets: Arc<dyn SecretStore>,
@@ -514,7 +525,7 @@ struct Env {
 impl Worker {
     pub fn new(ports: Ports) -> Self {
         Self {
-            conns: ConnMap::default(),
+            conns: Conns::default(),
             sessions: SessionMap::default(),
             connector: ports.connector,
             secrets: ports.secrets,
@@ -607,22 +618,13 @@ fn err(e: DbError) -> String {
     e.to_string()
 }
 
-fn get(conns: &ConnMap, id: ConnId) -> Result<Arc<dyn Database>, String> {
-    conns
-        .lock()
-        .unwrap()
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| "Not connected".to_string())
-}
-
 /// The tab's session on `conn`, opened if it has none (or one on another
 /// connection, which is closed first). An idle session is checked first and
 /// quietly replaced when the server dropped it; one with an open transaction
 /// is used as it is, so losing it is reported. With `not_on_new` it is not
 /// replaced: that is then the error.
 async fn session(
-    conns: &ConnMap,
+    conns: &Conns,
     sessions: &SessionMap,
     conn: ConnId,
     tab: TabId,
@@ -645,7 +647,9 @@ async fn session(
     if sessions.lock().unwrap().closed.contains(&tab) {
         return Err(DbError::Other("The tab was closed".into()));
     }
-    let db = get(conns, conn).map_err(DbError::Unreachable)?;
+    let Some(Open { attempt, db }) = conns.open(conn) else {
+        return Err(DbError::Unreachable("Not connected".into()));
+    };
     if let Some(reason) = not_on_new {
         return Err(DbError::OnlyOnce(OnlyOnce::SessionClosed(reason)));
     }
@@ -653,13 +657,14 @@ async fn session(
     // The tab may have closed, or the connection gone, while it opened.
     let kept = {
         let mut map = sessions.lock().unwrap();
-        let current = conns.lock().unwrap().get(&conn).cloned();
-        let still = !map.closed.contains(&tab) && current.is_some_and(|c| Arc::ptr_eq(&c, &db));
+        let current = conns.open(conn);
+        let still = !map.closed.contains(&tab) && current.is_some_and(|o| o.attempt == attempt);
         if still {
             map.open.insert(
                 tab,
                 TabSession {
                     conn,
+                    attempt,
                     session: s.clone(),
                     in_transaction: false,
                 },
@@ -715,7 +720,7 @@ async fn transaction_state(sessions: &SessionMap, tab: TabId) -> Option<bool> {
 /// Where the tab's session is after a run in `chosen`. The server is only asked
 /// when nothing was chosen; else it is there, as far as the SQL can tell.
 async fn session_database(
-    conns: &ConnMap,
+    conns: &Conns,
     sessions: &SessionMap,
     (conn, tab): (ConnId, TabId),
     chosen: Option<&str>,
@@ -726,7 +731,7 @@ async fn session_database(
     let Some(open) = open else {
         return Some(SessionDatabase::FromSettings);
     };
-    let dialect = get(conns, conn).ok()?.server_info().flavor.dialect();
+    let dialect = conns.get(conn).ok()?.server_info().flavor.dialect();
     if dialect != Dialect::MySql {
         return None;
     }
@@ -745,13 +750,13 @@ async fn session_database(
 
 /// Closes and forgets the sessions `which` picks, all at the same time: a
 /// server that does not answer costs one time limit, not one for each.
-async fn close_sessions(sessions: &SessionMap, which: impl Fn(TabId, ConnId) -> bool) {
+async fn close_sessions(sessions: &SessionMap, which: impl Fn(TabId, &TabSession) -> bool) {
     let closing: Vec<Arc<dyn Session>> = {
         let mut map = sessions.lock().unwrap();
         let tabs: Vec<TabId> = map
             .open
             .iter()
-            .filter(|(t, s)| which(**t, s.conn))
+            .filter(|(t, s)| which(**t, s))
             .map(|(t, _)| *t)
             .collect();
         tabs.iter()
@@ -763,6 +768,29 @@ async fn close_sessions(sessions: &SessionMap, which: impl Fn(TabId, ConnId) -> 
         .iter()
         .map(|s| tokio::time::timeout(CLOSE_TIMEOUT, s.close()));
     join_all(closing).await;
+}
+
+/// Ends the connects up to this one, and closes what they opened. A driver that
+/// panics stops nothing here: there is somebody who waits for the answer.
+async fn end_connection(conns: &Conns, sessions: &SessionMap, id: ConnId, up_to: u64) {
+    // Forgotten first, so no session opens on it anymore.
+    let conn = conns.end(id, up_to);
+    let of_it = |_, s: &TabSession| s.conn == id && s.attempt <= up_to;
+    let close = async {
+        if let Some(conn) = conn {
+            close_connection(&*conn).await;
+        }
+    };
+    tokio::join!(caught(close_sessions(sessions, of_it)), close);
+}
+
+async fn close_connection(conn: &dyn Database) {
+    caught(tokio::time::timeout(CLOSE_TIMEOUT, conn.close())).await;
+}
+
+/// Waits for something of which only the end counts, also when that is a panic.
+async fn caught(what: impl Future) {
+    let _ = AssertUnwindSafe(what).catch_unwind().await;
 }
 
 async fn row_lookup(db: Result<Arc<dyn Database>, String>, lookup: &Lookup) -> Answer {
@@ -898,32 +926,38 @@ async fn handle(req: Request, env: Env) -> Response {
             let _ = updating(clean_up).await;
             Response::UpdateCleanedUp
         }
-        Request::Connect { cfg, from_keychain } => {
+        Request::Connect {
+            cfg,
+            from_keychain,
+            attempt,
+        } => {
             let id = cfg.id;
-            let cfg = match with_keychain_password(&secrets, cfg, from_keychain).await {
+            // The app does not wait for this answer any more.
+            let given_up = || Response::Connected(id, Err("The connection was closed".into()));
+            end_connection(&conns, &sessions, id, attempt.saturating_sub(1)).await;
+            let cfg = with_keychain_password(&secrets, cfg, from_keychain).await;
+            // A password does not go to a server that was given up.
+            if conns.is_over(id, attempt) {
+                return given_up();
+            }
+            let cfg = match cfg {
                 Ok(cfg) => cfg,
                 Err(e) => return Response::NeedPassword(id, e),
             };
-            let result = connector.connect(&cfg).await.map_err(err).map(|c| {
-                let info = c.server_info().clone();
-                conns.lock().unwrap().insert(cfg.id, c);
-                info
-            });
-            Response::Connected(cfg.id, result)
-        }
-        Request::Disconnect(id) => {
-            // Forget the connection first, so no session opens on it anymore.
-            let conn = conns.lock().unwrap().remove(&id);
-            let close = async {
-                if let Some(conn) = conn {
-                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, conn.close()).await;
-                }
+            let db = match connector.connect(&cfg).await {
+                Ok(db) => db,
+                Err(e) => return Response::Connected(id, Err(err(e))),
             };
-            let all = async { tokio::join!(close_sessions(&sessions, |_, c| c == id), close) };
-            // Answered also when a driver panics: the app sends no second
-            // Disconnect before it has the answer.
-            let _ = AssertUnwindSafe(all).catch_unwind().await;
-            Response::Disconnected(id)
+            if !conns.keep(id, attempt, &db) {
+                close_connection(&*db).await;
+                return given_up();
+            }
+            Response::Connected(id, Ok(db.server_info().clone()))
+        }
+        // Always answered: the app sends no second one before it has the answer.
+        Request::Disconnect { conn, up_to } => {
+            end_connection(&conns, &sessions, conn, up_to).await;
+            Response::Disconnected(conn)
         }
         Request::TestConnection { cfg, from_keychain } => {
             let cfg = match with_keychain_password(&secrets, cfg, from_keychain).await {
@@ -954,14 +988,14 @@ async fn handle(req: Request, env: Env) -> Response {
             .await
         }
         Request::ListDatabases(id) => {
-            let result = match get(&conns, id) {
+            let result = match conns.get(id) {
                 Ok(c) => c.list_databases().await.map_err(err),
                 Err(e) => Err(e),
             };
             Response::Databases(id, result)
         }
         Request::ListTables { conn, database } => {
-            let result = match get(&conns, conn) {
+            let result = match conns.get(conn) {
                 Ok(c) => c.list_tables(&database).await.map_err(err),
                 Err(e) => Err(e),
             };
@@ -973,7 +1007,7 @@ async fn handle(req: Request, env: Env) -> Response {
             database,
             table,
         } => {
-            let result = match get(&conns, conn) {
+            let result = match conns.get(conn) {
                 Ok(c) => c.table_structure(&database, &table).await.map_err(err),
                 Err(e) => Err(e),
             };
@@ -985,7 +1019,7 @@ async fn handle(req: Request, env: Env) -> Response {
             database,
             table,
         } => {
-            let result = match get(&conns, conn) {
+            let result = match conns.get(conn) {
                 Ok(c) => c
                     .table_properties(&database, &table)
                     .await
@@ -1001,7 +1035,7 @@ async fn handle(req: Request, env: Env) -> Response {
             database,
             table,
         } => {
-            let result = match get(&conns, conn) {
+            let result = match conns.get(conn) {
                 Ok(c) => c.count_rows(&database, &table).await.map_err(err),
                 Err(e) => Err(e),
             };
@@ -1215,7 +1249,7 @@ async fn handle(req: Request, env: Env) -> Response {
             limit,
             mode,
         } => {
-            let (sql, result) = match get(&conns, conn) {
+            let (sql, result) = match conns.get(conn) {
                 Ok(c) => {
                     let dialect = c.server_info().flavor.dialect();
                     let sql = c.select_table_sql(&database, &table, &filter, &order_by, limit);
@@ -1252,7 +1286,7 @@ async fn handle(req: Request, env: Env) -> Response {
             table,
             key,
         } => {
-            let result = match get(&conns, conn) {
+            let result = match conns.get(conn) {
                 Ok(c) => c.fetch_row(&database, &table, &key).await.map_err(err),
                 Err(e) => Err(e),
             };
@@ -1263,7 +1297,7 @@ async fn handle(req: Request, env: Env) -> Response {
             round,
             database,
         } => {
-            let result = match get(&conns, conn) {
+            let result = match conns.get(conn) {
                 Ok(c) => c.foreign_keys(&database).await.map_err(err),
                 Err(e) => Err(e),
             };
@@ -1279,7 +1313,7 @@ async fn handle(req: Request, env: Env) -> Response {
             round,
             database,
         } => {
-            let result = match get(&conns, conn) {
+            let result = match conns.get(conn) {
                 Ok(c) => load_schema(&*c, &database, &bin).await.map_err(err),
                 Err(e) => Err(e),
             };
@@ -1297,7 +1331,7 @@ async fn handle(req: Request, env: Env) -> Response {
             table,
             key,
         } => {
-            let result = match get(&conns, conn) {
+            let result = match conns.get(conn) {
                 Ok(c) => c
                     .fetch_referenced(&database, &table, &key, None)
                     .await
@@ -1312,7 +1346,7 @@ async fn handle(req: Request, env: Env) -> Response {
             round,
             lookup,
         } => {
-            let answer = row_lookup(get(&conns, conn), &lookup).await;
+            let answer = row_lookup(conns.get(conn), &lookup).await;
             Response::RowLookup {
                 conn,
                 tab,
@@ -1327,7 +1361,7 @@ async fn handle(req: Request, env: Env) -> Response {
             number,
             edit,
         } => {
-            let result = match get(&conns, conn) {
+            let result = match conns.get(conn) {
                 Ok(c) => c.apply_edit(&edit).await.map_err(err),
                 Err(e) => Err(e),
             };
@@ -1352,7 +1386,7 @@ mod tests {
         script,
     };
     use std::path::Path;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::Poll;
     use std::time::Instant;
 
@@ -1551,13 +1585,28 @@ mod tests {
         (worker, connector, secrets)
     }
 
+    fn connect_with(cfg: &ConnectionConfig, from_keychain: bool, attempt: u64) -> Request {
+        Request::Connect {
+            cfg: cfg.clone(),
+            from_keychain,
+            attempt,
+        }
+    }
+
+    static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+
+    fn next_attempt() -> u64 {
+        ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Ends every attempt so far.
+    fn disconnect(conn: ConnId) -> Request {
+        let up_to = ATTEMPTS.load(Ordering::SeqCst);
+        Request::Disconnect { conn, up_to }
+    }
+
     async fn connect(worker: &Worker, cfg: &ConnectionConfig) {
-        let resp = worker
-            .run(Request::Connect {
-                cfg: cfg.clone(),
-                from_keychain: false,
-            })
-            .await;
+        let resp = worker.run(connect_with(cfg, false, next_attempt())).await;
         assert!(matches!(resp, Response::Connected(_, Ok(_))), "{resp:?}");
     }
 
@@ -1567,8 +1616,7 @@ mod tests {
         let (worker, connector, secrets) = worker(&db);
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
         secrets.set(cfg.id, "from keychain").unwrap();
-        let from_keychain = true;
-        worker.run(Request::Connect { cfg, from_keychain }).await;
+        worker.run(connect_with(&cfg, true, 1)).await;
         assert_eq!(
             connector.connects.lock().unwrap()[0].password,
             "from keychain"
@@ -1599,7 +1647,7 @@ mod tests {
         assert_eq!(*db.sessions.lock().unwrap(), 3);
         db.close_hangs.store(true, Ordering::SeqCst);
         let start = Instant::now();
-        worker.run(Request::Disconnect(cfg.id)).await;
+        worker.run(disconnect(cfg.id)).await;
         let took = start.elapsed();
         assert!(took < CLOSE_TIMEOUT * 3 / 2, "{took:?}");
     }
@@ -1745,10 +1793,7 @@ mod tests {
         let db = Arc::new(FakeDatabase::default());
         let (worker, connector, secrets) = worker(&db);
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
-        let connect = || Request::Connect {
-            cfg: cfg.clone(),
-            from_keychain: true,
-        };
+        let connect = || connect_with(&cfg, true, next_attempt());
         let resp = worker.run(connect()).await;
         assert!(
             matches!(resp, Response::NeedPassword(id, NoPassword::NotFound) if id == cfg.id),
@@ -2092,7 +2137,7 @@ mod tests {
         let cfg = ConnectionConfig::new(DriverKind::MariaDb);
         connect(&worker, &cfg).await;
         worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
-        worker.run(Request::Disconnect(cfg.id)).await;
+        worker.run(disconnect(cfg.id)).await;
         assert_eq!(executed(&db).last().unwrap(), "CLOSE");
     }
 
@@ -2263,7 +2308,7 @@ mod tests {
             let mut run = std::pin::pin!(worker.run(execute(cfg.id, 1, &long, false)));
             let first = std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
             assert!(first.is_pending(), "it explains");
-            worker.run(Request::Disconnect(cfg.id)).await;
+            worker.run(disconnect(cfg.id)).await;
             if reconnect {
                 connect(&worker, &cfg).await;
             }
@@ -2327,7 +2372,7 @@ mod tests {
         // Leaves a session open on the tab.
         worker.run(export_all_of(cfg.id)).await;
         db.close_panics.store(true, Ordering::SeqCst);
-        let answer = worker.run(Request::Disconnect(cfg.id)).await;
+        let answer = worker.run(disconnect(cfg.id)).await;
         assert!(matches!(answer, Response::Disconnected(_)));
     }
 
@@ -2421,5 +2466,174 @@ mod tests {
         };
         assert_eq!(result.unwrap().path.as_ref(), Some(&path));
         assert_eq!(exports.saved.lock().unwrap()[&path], "[]\n");
+    }
+
+    /// Gives each connect the next database, when the test lets it.
+    struct Gated {
+        connects: Mutex<Vec<(Arc<FakeDatabase>, tokio::sync::oneshot::Receiver<()>)>>,
+        begun: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Connector for Gated {
+        async fn connect(&self, _: &ConnectionConfig) -> Result<Arc<dyn Database>, DbError> {
+            *self.begun.lock().unwrap() += 1;
+            let (db, gate) = self.connects.lock().unwrap().remove(0);
+            let _ = gate.await;
+            Ok(db)
+        }
+    }
+
+    /// Two connects to a server each, that both wait.
+    struct TwoConnects {
+        worker: Worker,
+        connector: Arc<Gated>,
+        cfg: ConnectionConfig,
+        old: Arc<FakeDatabase>,
+        new: Arc<FakeDatabase>,
+        /// To let the old and the new one go on.
+        go: [Option<tokio::sync::oneshot::Sender<()>>; 2],
+    }
+
+    impl TwoConnects {
+        fn new() -> Self {
+            let [old, new] = [(); 2].map(|()| Arc::new(FakeDatabase::default()));
+            let (go_old, old_gate) = tokio::sync::oneshot::channel();
+            let (go_new, new_gate) = tokio::sync::oneshot::channel();
+            let connects = vec![(old.clone(), old_gate), (new.clone(), new_gate)];
+            let connector = Arc::new(Gated {
+                connects: Mutex::new(connects),
+                begun: Mutex::default(),
+            });
+            Self {
+                worker: Worker::new(Ports {
+                    connector: connector.clone(),
+                    ..ports()
+                }),
+                connector,
+                cfg: ConnectionConfig::new(DriverKind::MariaDb),
+                old,
+                new,
+                go: [Some(go_old), Some(go_new)],
+            }
+        }
+
+        /// Starts a connect, up to where it waits for the server.
+        async fn start(&self, attempt: u64) -> tokio::task::JoinHandle<Response> {
+            let before = *self.connector.begun.lock().unwrap();
+            let request = connect_with(&self.cfg, false, attempt);
+            let connect = tokio::spawn(self.worker.run(request));
+            while *self.connector.begun.lock().unwrap() == before {
+                tokio::task::yield_now().await;
+            }
+            connect
+        }
+
+        async fn end(&self, up_to: u64) {
+            let conn = self.cfg.id;
+            self.worker.run(Request::Disconnect { conn, up_to }).await;
+        }
+
+        /// Runs SQL on the connection there is, and says which server got it.
+        async fn reaches(&self, tab: TabId) -> Option<&str> {
+            let sql = format!("SELECT {tab}");
+            self.worker
+                .run(execute(self.cfg.id, tab, &sql, false))
+                .await;
+            match (
+                executed(&self.old).contains(&sql),
+                executed(&self.new).contains(&sql),
+            ) {
+                (true, false) => Some("old"),
+                (false, true) => Some("new"),
+                (false, false) => None,
+                (true, true) => panic!("both"),
+            }
+        }
+    }
+
+    fn closed(db: &FakeDatabase) -> bool {
+        db.closed.load(Ordering::SeqCst) > 0
+    }
+
+    #[tokio::test]
+    async fn an_older_connect_does_not_replace_a_newer_connection() {
+        let mut two = TwoConnects::new();
+        let old = two.start(1).await;
+        let new = two.start(2).await;
+        two.go[1].take().unwrap().send(()).unwrap();
+        assert!(matches!(new.await.unwrap(), Response::Connected(_, Ok(_))));
+        two.go[0].take().unwrap().send(()).unwrap();
+        let answer = old.await.unwrap();
+        assert_eq!(two.reaches(1).await, Some("new"), "{answer:?}");
+        assert!(matches!(answer, Response::Connected(_, Err(_))));
+        assert!(closed(&two.old) && !closed(&two.new));
+    }
+
+    #[tokio::test]
+    async fn an_older_connect_is_closed_also_when_the_newer_one_is_still_out() {
+        let mut two = TwoConnects::new();
+        let old = two.start(1).await;
+        let new = two.start(2).await;
+        two.go[0].take().unwrap().send(()).unwrap();
+        assert!(matches!(old.await.unwrap(), Response::Connected(_, Err(_))));
+        assert_eq!(two.reaches(1).await, None);
+        assert!(closed(&two.old));
+        two.go[1].take().unwrap().send(()).unwrap();
+        assert!(matches!(new.await.unwrap(), Response::Connected(_, Ok(_))));
+        assert_eq!(two.reaches(2).await, Some("new"));
+    }
+
+    #[tokio::test]
+    async fn a_newer_connect_closes_the_connection_there_is() {
+        let mut two = TwoConnects::new();
+        two.go.iter_mut().for_each(|go| drop(go.take()));
+        two.start(1).await.await.unwrap();
+        assert_eq!(two.reaches(1).await, Some("old"));
+        two.start(2).await.await.unwrap();
+        assert!(closed(&two.old));
+        assert_eq!(executed(&two.old).last().unwrap(), "CLOSE");
+        // The tab gets a session on the new one.
+        two.worker
+            .run(execute(two.cfg.id, 1, "SELECT 5", false))
+            .await;
+        assert_eq!(executed(&two.new), ["SELECT 5"]);
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_ends_a_connect_that_is_still_out() {
+        let mut two = TwoConnects::new();
+        let old = two.start(1).await;
+        two.end(1).await;
+        two.go[0].take().unwrap().send(()).unwrap();
+        assert!(matches!(old.await.unwrap(), Response::Connected(_, Err(_))));
+        assert!(closed(&two.old));
+        assert_eq!(two.reaches(1).await, None);
+    }
+
+    /// The tasks run on several threads, so requests can come in another order than
+    /// they were sent in.
+    #[tokio::test]
+    async fn a_connect_that_comes_after_its_disconnect_is_not_made() {
+        let two = TwoConnects::new();
+        two.end(1).await;
+        let answer = two.worker.run(connect_with(&two.cfg, true, 1)).await;
+        assert!(
+            matches!(answer, Response::Connected(_, Err(_))),
+            "{answer:?}"
+        );
+        assert_eq!(*two.connector.begun.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_that_comes_after_a_newer_connect_leaves_that_alone() {
+        let mut two = TwoConnects::new();
+        two.go.iter_mut().for_each(|go| drop(go.take()));
+        two.start(2).await.await.unwrap();
+        assert_eq!(two.reaches(1).await, Some("old"));
+        two.end(1).await;
+        assert!(!closed(&two.old));
+        assert!(!executed(&two.old).contains(&"CLOSE".to_string()));
+        assert_eq!(two.reaches(2).await, Some("old"));
     }
 }

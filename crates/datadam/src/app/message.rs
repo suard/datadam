@@ -67,6 +67,8 @@ pub enum Message {
     /// The answer to a connect, with the settings that were sent with it.
     ConnectAnswered {
         sent: Box<ConnectionConfig>,
+        /// Which connect this was: the app can have given it up since.
+        attempt: u64,
         /// Whether to remember that the account has no password, when the server
         /// accepts this connect.
         no_password: bool,

@@ -160,6 +160,8 @@ pub struct App {
     /// How many times a connection's password was saved or removed: only the
     /// answer to the last time counts.
     password_changes: HashMap<ConnId, u64>,
+    /// How many connects there were, for all connections together.
+    connect_attempts: u64,
     /// How many times a connection got settings that need a new session.
     settings_changes: HashMap<ConnId, u64>,
     /// How many times a connection's sessions ended. An answer to what was
@@ -291,6 +293,7 @@ impl App {
             refused_prompts: Vec::new(),
             lost_passwords: HashSet::new(),
             password_changes: HashMap::new(),
+            connect_attempts: 0,
             settings_changes: HashMap::new(),
             sessions_ended: HashMap::new(),
             confirm_run: None,
@@ -458,9 +461,10 @@ impl App {
             Message::Worker(resp) => self.on_response(resp),
             Message::ConnectAnswered {
                 sent,
+                attempt,
                 no_password,
                 response,
-            } => self.connect_answered(&sent, no_password, response),
+            } => self.connect_answered(&sent, attempt, no_password, response),
             Message::StructureAnswered {
                 conn,
                 asked_with,

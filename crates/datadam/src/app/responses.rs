@@ -88,24 +88,27 @@ impl App {
     }
 
     /// Uses a new connection only when it was made with the settings that are
-    /// saved now: they can change, or go, while it is connecting.
+    /// saved now: they can change while it is connecting. The answer to a connect
+    /// that was given up says nothing: there can be a newer one by now, and the
+    /// worker closes what it opened.
     pub(super) fn connect_answered(
         &mut self,
         sent: &ConnectionConfig,
+        attempt: u64,
         no_password: bool,
         response: Response,
     ) -> Task<Message> {
         let id = sent.id;
+        let waits = |c: &ConnState| c.attempt == attempt && !c.closing;
+        if !self.conns.get(&id).is_some_and(waits) {
+            return Task::none();
+        }
         let connected = match &response {
             Response::Connected(_, Ok(info)) => Some(info),
             _ => None,
         };
         let Some(saved) = self.config.get(id) else {
-            // Deleted: nobody waits for it, or wants to hear about it.
-            return match connected {
-                Some(_) => Task::future(self.worker.run(Request::Disconnect(id))).discard(),
-                None => Task::none(),
-            };
+            return Task::none();
         };
         // A password that was typed and saved in the meantime is one of them.
         let outdated = saved.needs_new_session(sent);
@@ -133,15 +136,10 @@ impl App {
 
     /// The password for older settings could not be read, which says nothing
     /// about the ones saved now. Asking for it here would send what is typed,
-    /// and the SQL that waits, to another server. Only a connection that still
-    /// waits for the answer has to hear it: after a Disconnect there can be a
-    /// newer one.
+    /// and the SQL that waits, to another server.
     fn ignore_need(&mut self, id: ConnId, reason: String) {
         let now = self.motion.now;
         let state = self.conns.entry(id).or_default();
-        if !matches!(state.status, ConnStatus::Connecting) {
-            return;
-        }
         state.set_status(ConnStatus::Disconnected, now);
         self.not_connected(id, reason);
     }
@@ -212,7 +210,7 @@ impl App {
     fn refuse_connection(&mut self, id: ConnId, reason: String) {
         let now = self.motion.now;
         let state = self.conns.entry(id).or_default();
-        // It can be something else after a Disconnect.
+        // It can be something else already.
         state.set_status(ConnStatus::Connecting, now);
         self.not_connected(id, reason);
         self.disconnect(id);
@@ -369,6 +367,7 @@ impl App {
                 let waits = |c: &ConnState| {
                     matches!(c.status, ConnStatus::Connecting) || !c.pending.is_empty()
                 };
+                self.end_question(id);
                 if self.conns.get(&id).is_some_and(waits) {
                     self.fail_waiting(id, why);
                 }

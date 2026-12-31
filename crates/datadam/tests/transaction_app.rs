@@ -490,8 +490,8 @@ async fn only_one_disconnect_of_a_connection_is_under_way() {
     assert!(!app.conns[&conn].is_connected());
 }
 
-/// Disconnect does not stop a connect, so the connection can come before or
-/// after the answer to it. Either way Disconnect works on what there is then.
+/// The connection can come before or after the answer to Disconnect. Either way it
+/// ends, and Disconnect works again on the next one.
 #[tokio::test]
 async fn disconnecting_while_connecting_does_not_use_up_disconnect() {
     for connected_first in [false, true] {
@@ -510,7 +510,7 @@ async fn disconnecting_while_connecting_does_not_use_up_disconnect() {
         };
         answer_all(&mut app, one).await;
         answer_all(&mut app, other).await;
-        assert_eq!(app.conns[&conn].is_connected(), !connected_first);
+        assert!(!app.conns[&conn].is_connected(), "{connected_first}");
 
         let task = app.update(Message::Do(Action::Connect(conn)));
         answer_all(&mut app, task).await;

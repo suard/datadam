@@ -25,7 +25,7 @@ impl App {
             }
             Action::Connect(id) => {
                 self.expanded.insert(Node::Conn(id));
-                self.start_connect(id);
+                self.connect(id);
             }
             Action::Disconnect(id) => {
                 if !self.ask_before_discard(PendingDiscard::Disconnect(id)) {

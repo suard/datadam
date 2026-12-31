@@ -28,6 +28,10 @@ impl App {
             self.config.upsert(cfg.clone());
             let now = self.motion.now;
             let state = self.conns.entry(id).or_default();
+            if state.closing {
+                // What waits is told so when it is closed.
+                return Task::none();
+            }
             state.set_status(ConnStatus::Connecting, now);
             self.log(format!("Connecting to {}…", cfg.display_name()));
             self.send_connect(cfg, false, no_password);
@@ -44,6 +48,16 @@ impl App {
             self.fail_waiting(p.conn, "No password given");
         }
         Task::none()
+    }
+
+    /// Takes away the question for the password of a connection: it is not what that
+    /// connection waits for any more. Whatever waited is for the caller to tell.
+    pub(super) fn end_question(&mut self, id: ConnId) -> bool {
+        let asked = self.password_prompt.take_if(|p| p.conn == id).is_some();
+        if asked {
+            self.focus_below_prompt();
+        }
+        asked
     }
 
     /// The question for a password took the focus from what was below it. Gives
@@ -197,10 +211,18 @@ impl App {
         let why = "The connection was closed.";
         self.forget_runs(Some(id), why);
         self.forget_loads(Some(id), why);
+        self.end_question(id);
         let state = self.conns.entry(id).or_default();
         if !std::mem::replace(&mut state.closing, true) {
-            self.send(Request::Disconnect(id));
+            self.send(self.end_request(id));
         }
+    }
+
+    /// Asks the worker to end a connection, with every connect to it so far: one that
+    /// is still being made can't come after all.
+    pub(super) fn end_request(&self, conn: ConnId) -> Request {
+        let up_to = self.connect_attempts;
+        Request::Disconnect { conn, up_to }
     }
 
     /// The connection has settings that need a new session. What the user asked
@@ -222,6 +244,15 @@ impl App {
         if self.forget_loads(Some(id), &why) {
             self.toast(ToastKind::Error, "Nothing was loaded", why);
         }
+        if self.end_question(id) {
+            let why = format!(
+                "The settings of {} changed while it was asking for a password. \
+                 Nothing was run; connect again.",
+                self.conn_name(id)
+            );
+            self.log(why.clone());
+            self.fail_waiting(id, &why);
+        }
     }
 
     /// Sends a request for a connection; connects first if needed.
@@ -237,7 +268,19 @@ impl App {
         }
     }
 
+    /// Connects because the user asks for just that: a question for the password that
+    /// is there already belongs to an earlier connect.
+    pub(super) fn connect(&mut self, id: ConnId) {
+        self.password_prompt.take_if(|p| p.conn == id);
+        self.start_connect(id);
+    }
+
+    /// Connects for something that needs it. While the password is being asked for that
+    /// waits for the answer, and what is typed there stays.
     pub(super) fn start_connect(&mut self, id: ConnId) {
+        if matches!(&self.password_prompt, Some(p) if p.conn == id) {
+            return;
+        }
         let Some(cfg) = self.config.get(id).cloned() else {
             return;
         };
@@ -253,6 +296,11 @@ impl App {
             self.ask_password(id, reason.into(), false);
             return;
         }
+        let state = self.conns.entry(id).or_default();
+        if state.closing {
+            // The answer to that forgets a newer connect, and tells what waits.
+            return;
+        }
         state.set_status(ConnStatus::Connecting, self.motion.now);
         self.log(format!("Connecting to {}…", cfg.display_name()));
         let from_keychain = cfg.password.is_empty();
@@ -260,11 +308,19 @@ impl App {
     }
 
     fn send_connect(&mut self, cfg: ConnectionConfig, from_keychain: bool, no_password: bool) {
+        self.connect_attempts += 1;
+        let attempt = self.connect_attempts;
+        self.conns.entry(cfg.id).or_default().attempt = attempt;
         let sent = Box::new(cfg.clone());
-        let answer = self.worker.run(Request::Connect { cfg, from_keychain });
+        let answer = self.worker.run(Request::Connect {
+            cfg,
+            from_keychain,
+            attempt,
+        });
         self.tasks.push(Task::perform(answer, move |response| {
             Message::ConnectAnswered {
                 sent: sent.clone(),
+                attempt,
                 no_password,
                 response,
             }

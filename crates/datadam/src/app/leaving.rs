@@ -134,7 +134,7 @@ impl App {
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();
         let closing = ids
             .into_iter()
-            .map(Request::Disconnect)
+            .map(|conn| self.end_request(conn))
             .chain(install)
             .map(|req| Task::future(self.worker.run(req)).discard());
         Task::batch(closing).chain(Task::done(Message::Exit))

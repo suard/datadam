@@ -503,7 +503,7 @@ async fn a_change_the_server_does_not_see_keeps_the_new_connection() {
     assert!(s.is_connected() && s.in_transaction(tab));
 }
 
-/// Disconnect does not stop a connect, so its answer can come during the next.
+/// The answer to a connect that was given up can come during the next.
 #[tokio::test]
 async fn the_answer_of_an_older_connect_is_not_taken_for_the_new_one() {
     let mut s = setup();
@@ -902,6 +902,8 @@ impl Setup {
     async fn answer_without(&mut self, sent: &ConnectionConfig, why: NoPassword) {
         self.send(Message::ConnectAnswered {
             sent: Box::new(sent.clone()),
+            // Of the first connect in the test.
+            attempt: 1,
             no_password: false,
             response: Response::NeedPassword(sent.id, why),
         })
@@ -1011,7 +1013,7 @@ async fn waiting_sql_does_not_run_on_another_server_after_a_refusal() {
     }
 }
 
-/// Disconnect does not stop a connect, so there can be a newer one already.
+/// There can be a newer connection already when the answer comes.
 #[tokio::test]
 async fn a_late_loss_leaves_the_newer_connection_alone() {
     let mut s = setup();
@@ -1025,6 +1027,180 @@ async fn a_late_loss_leaves_the_newer_connection_alone() {
     assert_eq!(s.asked(), None);
     assert!(s.is_connected() && s.in_transaction(tab));
     assert_eq!(s.query_error(tab), None);
+}
+
+/// How an older connect can end, when its answer comes at last.
+#[derive(Debug, Clone, Copy)]
+enum Late {
+    Works,
+    Fails,
+    NeedsPassword,
+}
+
+impl Setup {
+    /// Shop is connected with its second connect, and the first one is still out. Gives
+    /// what that answers in the end. The settings are the same for both.
+    async fn with_an_older_connect(&mut self, late: Late) -> Vec<Message> {
+        let locked = SecretError::Unavailable("locked".into());
+        self.reading_fails(matches!(late, Late::NeedsPassword).then_some(locked));
+        if matches!(late, Late::Fails) {
+            self.connector.switch(None);
+        }
+        let first = self.app.update(Message::Do(Action::Connect(self.shop)));
+        let first = window::answers(first);
+        assert_eq!(first.len(), 1, "{first:?}");
+        self.reading_fails(None);
+        self.connector.switch(Some(self.database.clone()));
+        self.send(Message::Do(Action::Disconnect(self.shop))).await;
+        first
+    }
+
+    async fn tell(&mut self, answers: Vec<Message>) {
+        for answer in answers {
+            self.send(answer).await;
+        }
+    }
+
+    fn said(&self) -> (usize, usize) {
+        (self.app.log.len(), self.app.toasts.len())
+    }
+}
+
+const ALL_LATE: [Late; 3] = [Late::Works, Late::Fails, Late::NeedsPassword];
+
+#[tokio::test]
+async fn an_older_connect_leaves_the_newer_connection_alone() {
+    for late in ALL_LATE {
+        let mut s = setup();
+        let first = s.with_an_older_connect(late).await;
+        let tab = s.run(s.shop, UPDATE).await;
+        let said = s.said();
+        s.tell(first).await;
+        assert!(s.is_connected() && s.in_transaction(tab), "{late:?}");
+        assert_eq!(s.query_error(tab), None);
+        assert_eq!((s.asked(), s.said()), (None, said), "{late:?}");
+        // It is the newer one that is used, also by the worker.
+        let next = s.run(s.shop, "SELECT 2").await;
+        assert_eq!(s.query_error(next), None, "{late:?}");
+        assert!(s.sent("SELECT 2") && s.in_transaction(tab));
+    }
+}
+
+/// The SQL waits for the newer connect. The answer to the older one says nothing
+/// about it, and must not send it either.
+#[tokio::test]
+async fn an_older_connect_does_not_answer_for_the_one_that_is_out() {
+    for late in ALL_LATE {
+        let mut s = setup();
+        let first = s.with_an_older_connect(late).await;
+        let (tab, second) = run_while_connecting(&mut s, UPDATE);
+        let said = s.said();
+        s.tell(first).await;
+        assert!(
+            matches!(s.status(s.shop), ConnStatus::Connecting),
+            "{late:?}"
+        );
+        assert!(s.app.tab(tab).unwrap().kind.query().unwrap().running);
+        assert!(!s.sent(UPDATE), "{late:?}");
+        assert_eq!((s.asked(), s.said()), (None, said), "{late:?}");
+        s.settle(second).await;
+        assert!(s.is_connected() && s.in_transaction(tab), "{late:?}");
+        let ran = s.database.executed.lock().unwrap().clone();
+        assert_eq!(ran.iter().filter(|sql| *sql == UPDATE).count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_connect_that_was_given_up_changes_nothing() {
+    for late in ALL_LATE {
+        let mut s = setup();
+        let first = s.with_an_older_connect(late).await;
+        let said = s.said();
+        s.tell(first).await;
+        assert!(
+            matches!(s.status(s.shop), ConnStatus::Disconnected),
+            "{late:?}"
+        );
+        assert_eq!((s.asked(), s.said()), (None, said), "{late:?}");
+    }
+}
+
+/// Its settings changed, or another server answered, so the app refuses it. By then a
+/// Disconnect can be out already, that passed the connect on its way.
+#[tokio::test]
+async fn a_connection_that_is_refused_during_a_disconnect_does_not_stay_open() {
+    let mut s = setup();
+    let before = Arc::strong_count(&s.database);
+    let connect = Action::Connect(s.shop);
+    let connecting = s.app.update(Message::Do(connect));
+    let disconnecting = s.app.update(Message::Do(Action::Disconnect(s.shop)));
+    // The worker is done with it before the connection is there.
+    let disconnected = window::answers(disconnecting);
+    s.edit(&[DialogMessage::Host("db2.example".into())]).await;
+    s.save().await;
+    s.settle(connecting).await;
+    s.tell(disconnected).await;
+    assert_eq!(Arc::strong_count(&s.database), before, "still open");
+    assert!(matches!(s.status(s.shop), ConnStatus::Disconnected));
+}
+
+/// The question for a password is that of the last connect. A newer one that works
+/// ends it: what is typed there would connect again.
+#[tokio::test]
+async fn a_newer_connect_ends_the_question_of_an_older_one() {
+    let mut s = setup();
+    s.lose(s.shop);
+    s.connect(s.shop).await;
+    assert!(s.asked().is_some());
+    s.secrets.lost.lock().unwrap().clear();
+    s.connect(s.shop).await;
+    assert!(s.is_connected());
+    assert_eq!(s.asked(), None);
+}
+
+#[tokio::test]
+async fn a_disconnect_ends_the_question_for_a_password() {
+    let mut s = setup();
+    s.lose(s.shop);
+    // The run waits as well, and what connects then does not run it after all.
+    s.run(s.shop, UPDATE).await;
+    assert!(s.asked().is_some());
+    s.send(Message::Do(Action::Disconnect(s.shop))).await;
+    assert_eq!(s.asked(), None);
+    s.connect(s.shop).await;
+    s.answer("typed").await;
+    assert!(s.is_connected() && !s.sent(UPDATE));
+}
+
+/// What is typed would go to the other server, with the SQL that waits.
+#[tokio::test]
+async fn other_settings_end_the_question_for_a_password() {
+    let mut s = setup();
+    s.lose(s.shop);
+    let tab = s.run(s.shop, UPDATE).await;
+    s.edit(&[DialogMessage::Host("db2.example".into())]).await;
+    s.save().await;
+    assert_eq!(s.asked(), None);
+    assert!(s.query_error(tab).is_some());
+    s.connect(s.shop).await;
+    s.answer("typed").await;
+    assert!(s.is_connected() && !s.sent(UPDATE));
+}
+
+/// Something else that needs the connection waits for the password as well.
+#[tokio::test]
+async fn what_is_typed_as_a_password_stays_when_more_waits_for_it() {
+    let mut s = setup();
+    s.lose(s.shop);
+    let tab = s.run(s.shop, UPDATE).await;
+    s.send(Message::PromptInput("half".into())).await;
+    s.send(Message::Do(Action::RefreshDatabases(s.shop))).await;
+    let second = s.run(s.shop, "SELECT 2").await;
+    assert_eq!(s.asked(), Some((s.shop, "half")));
+    s.answer("typed").await;
+    assert!(s.is_connected() && s.in_transaction(tab));
+    assert!(s.sent("SELECT 2"));
+    assert_eq!(s.query_error(second), None);
 }
 
 /// The question of another connection comes while the form is scrolled down.
