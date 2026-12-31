@@ -270,7 +270,12 @@ async fn closing_at_the_very_end_is_told_as_it_is() {
             // The answer, held back.
             let answer = loop {
                 match desk.work.next().await.expect("an answer") {
-                    Effect::Output(m @ Message::Worker(Response::Exported { .. })) => break m,
+                    Effect::Output(
+                        m @ Message::Answered {
+                            response: Response::Exported { .. },
+                            ..
+                        },
+                    ) => break m,
                     Effect::Output(message) => desk.send(message),
                     _ => {}
                 }

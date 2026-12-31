@@ -215,6 +215,7 @@ impl App {
     /// The connection's sessions are gone, and their transactions with them.
     pub(super) fn end_transactions_of(&mut self, conn: ConnId) {
         for t in self.tabs.iter_mut().filter(|t| t.conn == conn) {
+            self.waiting.remove(&(Wait::Ending, t.id));
             if let TabKind::Sql(s) = &mut t.kind {
                 s.tx.end();
                 s.began = false;

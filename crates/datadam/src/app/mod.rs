@@ -79,6 +79,7 @@ mod grid;
 mod history;
 mod keys;
 mod large_copy;
+mod late;
 mod message;
 mod navigator;
 mod peek;
@@ -93,6 +94,7 @@ pub mod updates;
 
 use grid::{TakeAt, reset_grid_scroll, scroll_grid_to_top};
 use keys::shortcut;
+use late::Wait;
 use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
 
@@ -102,6 +104,7 @@ pub use connections::password_prompt_id;
 pub use data::{loaded_before, outdated_reason};
 pub use grid::{grid_body_id, grid_header_id};
 pub use large_copy::LargeCopy;
+pub use late::Sent;
 pub use message::*;
 pub use query::{Again, NotAgain};
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
@@ -132,6 +135,10 @@ pub struct App {
     /// into view, also when it is the active one.
     pub(crate) tab_shown: u64,
     next_tab_id: TabId,
+    /// How much the tabs asked for so far.
+    asked: u64,
+    /// The number of what each tab waits for: see [`late`].
+    waiting: HashMap<(late::Wait, TabId), u64>,
     pub dialog: Option<ConnectionDialog>,
     pub row_editor: Option<RowEditor>,
     pub row_editor_opened: Option<Instant>,
@@ -254,6 +261,8 @@ impl App {
             updates,
             exports: ports.exports.clone(),
             on_clipboard: 0,
+            asked: 0,
+            waiting: HashMap::new(),
             whole_copies: HashMap::new(),
             whole_exports: HashMap::new(),
             stoppable: Vec::new(),
@@ -445,12 +454,7 @@ impl App {
                 no_password,
                 response,
             } => self.connect_answered(&sent, no_password, response),
-            Message::StructureAnswered {
-                conn,
-                asked_with,
-                response,
-            } => self.structure_answered(conn, asked_with, response),
-            Message::EditAnswered { label, response } => self.edit_answered(label, response),
+            Message::Answered { sent, response } => self.answered(*sent, response),
             Message::PasswordAnswered {
                 number,
                 name,

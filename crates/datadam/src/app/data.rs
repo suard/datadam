@@ -296,22 +296,6 @@ impl App {
         }
     }
 
-    /// Uses the structure of a table, unless it was asked for with older
-    /// settings: a data tab needs that of the server its rows are from.
-    pub(super) fn structure_answered(
-        &mut self,
-        conn: ConnId,
-        asked_with: u64,
-        response: Response,
-    ) -> Task<Message> {
-        let for_rows =
-            matches!(&response, Response::Structure(tab, _) if self.data_tab(*tab).is_some());
-        if for_rows && asked_with != self.settings_number(conn) {
-            return Task::none();
-        }
-        self.on_response(response)
-    }
-
     /// Text for the context menu of a result cell: (value, row as TSV).
     pub fn data_tab(&self, tab: TabId) -> Option<&DataTab> {
         match &self.tab(tab)?.kind {
@@ -339,14 +323,16 @@ impl App {
             mode,
         )
         .with_caution(self.mode(conn).confirms_writes());
-        if let Some(key) = editor.fetch_key() {
-            let req = Request::FetchRow {
-                conn,
-                tab,
-                database: d.database.clone(),
-                table: d.table.clone(),
-                key: key.clone(),
-            };
+        let fetch = editor.fetch_key().map(|key| Request::FetchRow {
+            conn,
+            tab,
+            database: d.database.clone(),
+            table: d.table.clone(),
+            key: key.clone(),
+        });
+        // An editor that was closed can have left something.
+        self.stop_waiting(Wait::Row, tab);
+        if let Some(req) = fetch {
             self.dispatch(conn, req);
         }
         self.row_editor = Some(editor);

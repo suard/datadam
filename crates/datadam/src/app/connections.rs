@@ -111,29 +111,14 @@ impl App {
     /// Queues a request for the worker; it runs when `update` returns.
     pub(super) fn send(&mut self, req: Request) {
         // What is only known now goes with the answer.
-        let task = match &req {
-            Request::LoadStructure { conn, .. } => {
-                let conn = *conn;
-                let asked_with = self.settings_number(conn);
-                Task::perform(self.worker.run(req), move |response| {
-                    Message::StructureAnswered {
-                        conn,
-                        asked_with,
-                        response,
-                    }
-                })
-            }
-            Request::ApplyEdit { conn, edit, .. } => {
-                let label = self.edit_label(*conn, edit);
-                Task::perform(self.worker.run(req), move |response| {
-                    Message::EditAnswered {
-                        label: label.clone(),
-                        response,
-                    }
-                })
-            }
-            _ => Task::perform(self.worker.run(req), Message::Worker),
-        };
+        let sent = self.number(&req).map(Box::new);
+        let task = Task::perform(self.worker.run(req), move |response| match &sent {
+            Some(sent) => Message::Answered {
+                sent: sent.clone(),
+                response,
+            },
+            None => Message::Worker(response),
+        });
         self.tasks.push(task);
     }
 
@@ -276,6 +261,7 @@ impl App {
         self.fail_row_edits(conn, reason);
         self.fail_running_tabs(conn, reason);
         self.fail_row_lookups(conn, reason);
+        self.give_up(conn);
     }
 
     fn fail_row_edits(&mut self, conn: ConnId, err: &str) {

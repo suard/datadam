@@ -651,7 +651,7 @@ async fn a_changed_row_is_told_with_the_connection() {
             let logged = format!("[public.klant · Production] {what}");
             assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
 
-            let _ = app.update(done(Err("no rights".into())));
+            let _ = app.update(done(Err(DbError::Other("no rights".into()))));
             let toast = app.toasts.last().unwrap();
             let title = match edit {
                 RowEdit::Delete { .. } => "Delete failed",
@@ -1717,8 +1717,8 @@ async fn a_changed_row_is_told_with_the_name_it_was_sent_with() {
         let app = &window.app;
         let said = format!("public.klant · Test: {what}");
         let toasts: Vec<_> = app.toasts.iter().map(|t| &t.body).collect();
-        assert!(toasts.contains(&&said), "{toasts:?}");
-        let logged = format!("[public.klant · Test] {what}");
+        assert!(toasts.iter().any(|t| t.starts_with(&said)), "{toasts:?}");
+        let logged = format!("[public.klant · Test] Saved: {what}");
         assert!(app.log.iter().any(|l| l.contains(&logged)), "{:?}", app.log);
     }
 }

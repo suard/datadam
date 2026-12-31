@@ -270,7 +270,7 @@ pub enum Response {
         conn: ConnId,
         tab: TabId,
         edit: RowEdit,
-        result: Result<u64, String>,
+        result: Result<u64, DbError>,
     },
     UpdateChecked(Result<Release, UpdateError>),
     UpdatePrepared(Result<(), UpdateError>),
@@ -316,6 +316,14 @@ struct TabSession {
 struct Sessions {
     open: HashMap<TabId, TabSession>,
     closed: HashSet<TabId>,
+}
+
+impl Sessions {
+    /// The sessions of these tabs, which have none any more.
+    fn take(&mut self, which: impl Fn(TabId, ConnId) -> bool) -> Vec<Arc<dyn Session>> {
+        let taken = self.open.extract_if(|tab, s| which(*tab, s.conn));
+        taken.map(|(_, s)| s.session).collect()
+    }
 }
 
 type SessionMap = Arc<Mutex<Sessions>>;
@@ -460,7 +468,8 @@ fn get(conns: &ConnMap, id: ConnId) -> Result<Arc<dyn Database>, String> {
 /// connection, which is closed first). An idle session is checked first and
 /// quietly replaced when the server dropped it; one with an open transaction
 /// is used as it is, so losing it is reported. With `not_on_new` it is not
-/// replaced: that is then the error.
+/// replaced: that is then the error. A new one is on the connection that was
+/// there at the start: a later one can be to another server.
 async fn session(
     conns: &ConnMap,
     sessions: &SessionMap,
@@ -468,12 +477,13 @@ async fn session(
     tab: TabId,
     not_on_new: Option<String>,
 ) -> Result<Arc<dyn Session>, DbError> {
+    let db = get(conns, conn);
     let existing = sessions.lock().unwrap().open.get(&tab).cloned();
     match existing {
         Some(t) if t.conn == conn && t.in_transaction => return Ok(t.session),
         Some(t) if t.conn == conn => match t.session.in_transaction().await {
             Ok(open) => {
-                set_in_transaction(sessions, tab, open);
+                set_in_transaction(sessions, tab, &t.session, open);
                 return Ok(t.session);
             }
             Err(DbError::Unreachable(_)) => forget(sessions, tab, &t.session).await,
@@ -485,7 +495,7 @@ async fn session(
     if sessions.lock().unwrap().closed.contains(&tab) {
         return Err(DbError::Other("The tab was closed".into()));
     }
-    let db = get(conns, conn).map_err(DbError::Unreachable)?;
+    let db = db.map_err(DbError::Unreachable)?;
     if let Some(reason) = not_on_new {
         return Err(DbError::OnlyOnce(OnlyOnce::SessionClosed(reason)));
     }
@@ -516,8 +526,21 @@ async fn session(
     Ok(s)
 }
 
-fn set_in_transaction(sessions: &SessionMap, tab: TabId, open: bool) {
-    if let Some(t) = sessions.lock().unwrap().open.get_mut(&tab) {
+fn session_of(sessions: &SessionMap, tab: TabId) -> Option<Arc<dyn Session>> {
+    let map = sessions.lock().unwrap();
+    map.open.get(&tab).map(|t| t.session.clone())
+}
+
+/// Whether `session` is still the one of the tab: it can be closed, and another
+/// one opened, while something runs on it.
+fn is_current(sessions: &SessionMap, tab: TabId, session: &Arc<dyn Session>) -> bool {
+    session_of(sessions, tab).is_some_and(|open| Arc::ptr_eq(&open, session))
+}
+
+fn set_in_transaction(sessions: &SessionMap, tab: TabId, session: &Arc<dyn Session>, open: bool) {
+    if let Some(t) = sessions.lock().unwrap().open.get_mut(&tab)
+        && Arc::ptr_eq(&t.session, session)
+    {
         t.in_transaction = open;
     }
 }
@@ -537,33 +560,37 @@ async fn forget(sessions: &SessionMap, tab: TabId, session: &Arc<dyn Session>) {
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, session.close()).await;
 }
 
-/// Asks the server whether the tab's session has a transaction open after a
-/// run or an ending. No session means none; a failing check means unknown.
-async fn transaction_state(sessions: &SessionMap, tab: TabId) -> Option<bool> {
-    let s = sessions
-        .lock()
-        .unwrap()
-        .open
-        .get(&tab)
-        .map(|t| t.session.clone());
-    let s = s?;
-    let open = s.in_transaction().await.ok()?;
-    set_in_transaction(sessions, tab, open);
-    Some(open)
+/// Asks the server whether a transaction is open on `session` after a run or an
+/// ending. A session that is closed has none; a failing check means unknown.
+async fn transaction_state(
+    sessions: &SessionMap,
+    tab: TabId,
+    session: &Arc<dyn Session>,
+) -> Option<bool> {
+    if is_current(sessions, tab, session)
+        && let Ok(open) = session.in_transaction().await
+    {
+        set_in_transaction(sessions, tab, session, open);
+        return Some(open);
+    }
+    (!is_current(sessions, tab, session)).then_some(false)
 }
 
 /// Where the tab's session is after a run in `chosen`. The server is only asked
 /// when nothing was chosen; else it is there, as far as the SQL can tell.
+/// `used` is the session that it ran on, if it came that far.
 async fn session_database(
     conns: &ConnMap,
     sessions: &SessionMap,
     (conn, tab): (ConnId, TabId),
+    used: Option<&Arc<dyn Session>>,
     chosen: Option<&str>,
     sql: &str,
     ok: bool,
 ) -> Option<SessionDatabase> {
     let open = sessions.lock().unwrap().open.get(&tab).cloned();
-    let Some(open) = open else {
+    let its_own = |t: &TabSession| used.is_none_or(|used| Arc::ptr_eq(&t.session, used));
+    let Some(open) = open.filter(its_own) else {
         return Some(SessionDatabase::FromSettings);
     };
     let dialect = get(conns, conn).ok()?.server_info().flavor.dialect();
@@ -586,19 +613,11 @@ async fn session_database(
 /// Closes and forgets the sessions `which` picks, all at the same time: a
 /// server that does not answer costs one time limit, not one for each.
 async fn close_sessions(sessions: &SessionMap, which: impl Fn(TabId, ConnId) -> bool) {
-    let closing: Vec<Arc<dyn Session>> = {
-        let mut map = sessions.lock().unwrap();
-        let tabs: Vec<TabId> = map
-            .open
-            .iter()
-            .filter(|(t, s)| which(**t, s.conn))
-            .map(|(t, _)| *t)
-            .collect();
-        tabs.iter()
-            .filter_map(|t| map.open.remove(t))
-            .map(|t| t.session)
-            .collect()
-    };
+    let closing = sessions.lock().unwrap().take(which);
+    close_all(closing).await;
+}
+
+async fn close_all(closing: Vec<Arc<dyn Session>>) {
     let closing = closing
         .iter()
         .map(|s| tokio::time::timeout(CLOSE_TIMEOUT, s.close()));
@@ -650,22 +669,24 @@ async fn row_lookup(db: Result<Arc<dyn Database>, String>, lookup: &Lookup) -> A
 }
 
 /// Whether the session was lost in a run, which closes it, and whether a
-/// transaction is open on it now.
+/// transaction is open on it now. `used` is the session that it ran on, if it
+/// came that far.
 async fn after_run<T>(
     sessions: &SessionMap,
     tab: TabId,
+    used: Option<Arc<dyn Session>>,
     result: &Result<T, DbError>,
 ) -> (bool, Option<bool>) {
-    let is_open = || sessions.lock().unwrap().open.contains_key(&tab);
-    if matches!(result, Err(DbError::Unreachable(_))) && is_open() {
-        close_sessions(sessions, |t, _| t == tab).await;
+    let ran = used.is_some();
+    let Some(session) = used.or_else(|| session_of(sessions, tab)) else {
+        return (false, Some(false));
+    };
+    if ran && matches!(result, Err(DbError::Unreachable(_))) && is_current(sessions, tab, &session)
+    {
+        forget(sessions, tab, &session).await;
         return (true, Some(false));
     }
-    let in_transaction = match transaction_state(sessions, tab).await {
-        None if !is_open() => Some(false),
-        state => state,
-    };
-    (false, in_transaction)
+    (false, transaction_state(sessions, tab, &session).await)
 }
 
 /// A session that is lost while its query runs again gives the same reason as
@@ -740,7 +761,15 @@ async fn handle(req: Request, env: Env) -> Response {
             };
             let result = connector.connect(&cfg).await.map_err(err).map(|c| {
                 let info = c.server_info().clone();
+                // A tab never goes on in a session of the one it replaces. In
+                // the order of `session`, which can be opening one.
+                let mut open = sessions.lock().unwrap();
                 conns.lock().unwrap().insert(cfg.id, c);
+                let older = open.take(|_, conn| conn == cfg.id);
+                drop(open);
+                if !older.is_empty() {
+                    tokio::spawn(close_all(older));
+                }
                 info
             });
             Response::Connected(cfg.id, result)
@@ -849,8 +878,10 @@ async fn handle(req: Request, env: Env) -> Response {
             not_on_new,
             first,
         } => {
+            let mut used = None;
             let result = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new.clone()).await?;
+                used = Some(s.clone());
                 if again {
                     return s.run_again(&sql, database.as_deref(), max_rows).await;
                 }
@@ -860,12 +891,14 @@ async fn handle(req: Request, env: Env) -> Response {
                 s.run(&sql, database.as_deref(), max_rows, &first).await
             }
             .await;
-            let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
+            let (lost_session, in_transaction) =
+                after_run(&sessions, tab, used.clone(), &result).await;
             let result = result.map_err(|e| say_closed(e, not_on_new.filter(|_| again)));
             let session_database = session_database(
                 &conns,
                 &sessions,
                 (conn, tab),
+                used.as_ref(),
                 database.as_deref(),
                 &sql,
                 result.is_ok(),
@@ -887,15 +920,21 @@ async fn handle(req: Request, env: Env) -> Response {
             not_on_new,
             keep_session,
         } => {
+            let before = session_of(&sessions, tab);
+            let mut used = None;
             let export = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new.clone()).await?;
+                used = Some(s.clone());
                 export_all(&*s, &*exports, &job).await
             };
             let result = match job.stop.unless_stopped(export).await {
                 Some(result) if !job.stop.is_stopped() => result,
-                // Its session is no use any more: closing it ends the query.
+                // Its session is no use any more: closing it ends the query, or
+                // the question whether it still works.
                 _ => {
-                    close_sessions(&sessions, |t, _| t == tab).await;
+                    if let Some(used) = used.as_ref().or(before.as_ref()) {
+                        forget(&sessions, tab, used).await;
+                    }
                     return Response::Exported {
                         tab,
                         sql: job.sql,
@@ -905,9 +944,10 @@ async fn handle(req: Request, env: Env) -> Response {
                     };
                 }
             };
-            let (lost_session, in_transaction) = after_run(&sessions, tab, &result).await;
-            if !keep_session {
-                close_sessions(&sessions, |t, _| t == tab).await;
+            let (lost_session, in_transaction) =
+                after_run(&sessions, tab, used.clone(), &result).await;
+            if let Some(used) = used.filter(|_| !keep_session && !lost_session) {
+                forget(&sessions, tab, &used).await;
             }
             let result = result.map_err(|e| say_closed(e, not_on_new));
             Response::Exported {
@@ -919,12 +959,7 @@ async fn handle(req: Request, env: Env) -> Response {
             }
         }
         Request::EndTransaction { tab, commit } => {
-            let s = sessions
-                .lock()
-                .unwrap()
-                .open
-                .get(&tab)
-                .map(|t| t.session.clone());
+            let s = session_of(&sessions, tab);
             let result = match &s {
                 Some(s) if commit => s.commit().await,
                 Some(s) => s.rollback().await,
@@ -932,14 +967,7 @@ async fn handle(req: Request, env: Env) -> Response {
                     "No open transaction: the tab has no session".into(),
                 )),
             };
-            let lost_session = matches!(result, Err(DbError::Unreachable(_)));
-            if lost_session {
-                close_sessions(&sessions, |t, _| t == tab).await;
-            }
-            let in_transaction = match transaction_state(&sessions, tab).await {
-                None if !sessions.lock().unwrap().open.contains_key(&tab) => Some(false),
-                state => state,
-            };
+            let (lost_session, in_transaction) = after_run(&sessions, tab, s, &result).await;
             Response::TransactionEnded {
                 tab,
                 commit,
@@ -1062,8 +1090,8 @@ async fn handle(req: Request, env: Env) -> Response {
         }
         Request::ApplyEdit { conn, tab, edit } => {
             let result = match get(&conns, conn) {
-                Ok(c) => c.apply_edit(&edit).await.map_err(err),
-                Err(e) => Err(e),
+                Ok(c) => c.apply_edit(&edit).await,
+                Err(e) => Err(DbError::Other(e)),
             };
             Response::EditDone {
                 conn,
@@ -1332,6 +1360,195 @@ mod tests {
         worker.run(Request::Disconnect(cfg.id)).await;
         let took = start.elapsed();
         assert!(took < CLOSE_TIMEOUT * 3 / 2, "{took:?}");
+    }
+
+    /// A worker on two servers. The session on the first one stops at `at`,
+    /// and stays there until it `fails`.
+    async fn on_two_servers(
+        at: &str,
+    ) -> (
+        Worker,
+        ConnectionConfig,
+        Arc<FakeDatabase>,
+        Arc<FakeDatabase>,
+    ) {
+        let (first, second) = (
+            Arc::new(FakeDatabase::default()),
+            Arc::new(FakeDatabase::default()),
+        );
+        *first.stops_at.lock().unwrap() = Some(at.into());
+        let hosts = [
+            ("first".into(), first.clone()),
+            ("second".into(), second.clone()),
+        ];
+        let worker = Worker::new(
+            Arc::new(FakeConnector::to_hosts(hosts.into())),
+            Arc::new(MemorySecrets::default()),
+            Arc::new(FakeReleases::default()),
+            Arc::new(FakeInstaller::default()),
+            Arc::new(MemoryExports::default()),
+        );
+        let mut cfg = ConnectionConfig::new(DriverKind::MariaDb);
+        cfg.host = "first".into();
+        connect(&worker, &cfg).await;
+        (worker, cfg, first, second)
+    }
+
+    async fn move_to_second(worker: &Worker, cfg: &mut ConnectionConfig) {
+        worker.run(Request::Disconnect(cfg.id)).await;
+        cfg.host = "second".into();
+        connect(worker, cfg).await;
+    }
+
+    /// The transaction there is not the one of the older run.
+    #[tokio::test]
+    async fn a_run_that_ends_late_leaves_the_newer_session_alone() {
+        let all_rows = |conn, stop: &Arc<datadam_core::usecase::stop::Stop>| Request::ExportAll {
+            conn,
+            tab: 1,
+            job: ExportJob {
+                stop: stop.clone(),
+                ..json("t.json")
+            },
+            not_on_new: None,
+            keep_session: false,
+        };
+        for how in ["run", "export", "stopped", "commit"] {
+            let at = match how {
+                "run" => "SELECT 1",
+                "commit" => "COMMIT",
+                _ => "again: SELECT 1",
+            };
+            let (worker, mut cfg, first, second) = on_two_servers(at).await;
+            let stop = Arc::default();
+            if how == "commit" {
+                worker.run(execute(cfg.id, 1, "UPDATE a", true)).await;
+            }
+            let older = match how {
+                "run" => execute(cfg.id, 1, "SELECT 1", false),
+                "commit" => Request::EndTransaction {
+                    tab: 1,
+                    commit: true,
+                },
+                _ => all_rows(cfg.id, &stop),
+            };
+            let older = tokio::spawn(worker.run(older));
+            while first.stops_at.lock().unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
+            move_to_second(&worker, &mut cfg).await;
+            worker.run(execute(cfg.id, 1, "UPDATE b", true)).await;
+
+            if how == "stopped" {
+                stop.stop();
+            } else {
+                first.fails.store(true, Ordering::SeqCst);
+            }
+            let (lost, open) = match older.await.unwrap() {
+                Response::QueryDone {
+                    lost_session,
+                    in_transaction,
+                    ..
+                }
+                | Response::Exported {
+                    lost_session,
+                    in_transaction,
+                    ..
+                }
+                | Response::TransactionEnded {
+                    lost_session,
+                    in_transaction,
+                    ..
+                } => (lost_session, in_transaction),
+                other => panic!("another answer: {other:?}"),
+            };
+            // Its own session was closed by then.
+            assert_eq!((lost, open), (false, Some(false)), "{how}");
+            let did = second.executed.lock().unwrap().clone();
+            assert_eq!(did, ["START TRANSACTION", "UPDATE b"], "{how}");
+        }
+    }
+
+    /// The question about it is still on its way.
+    #[tokio::test]
+    async fn a_session_that_is_checked_when_its_export_stops_is_closed() {
+        let (worker, cfg, first, _) = on_two_servers("in_transaction").await;
+        first.stops_at.lock().unwrap().take();
+        worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
+        assert!(worker.sessions.lock().unwrap().open.contains_key(&1));
+        *first.stops_at.lock().unwrap() = Some("in_transaction".into());
+        let job = json("t.json");
+        let stop = job.stop.clone();
+        let export = tokio::spawn(worker.run(Request::ExportAll {
+            conn: cfg.id,
+            tab: 1,
+            job,
+            not_on_new: None,
+            keep_session: true,
+        }));
+        while first.stops_at.lock().unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+        stop.stop();
+        export.await.unwrap();
+        assert!(!worker.sessions.lock().unwrap().open.contains_key(&1));
+    }
+
+    /// It waits for its session on the first server when the user goes on to
+    /// the second one.
+    #[tokio::test]
+    async fn a_run_never_goes_on_to_another_server() {
+        let (worker, mut cfg, first, second) = on_two_servers("in_transaction").await;
+        // The question whether the session still works comes after a run too.
+        first.stops_at.lock().unwrap().take();
+        worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
+        *first.stops_at.lock().unwrap() = Some("in_transaction".into());
+        let older = tokio::spawn(worker.run(execute(cfg.id, 1, "DELETE FROM a", false)));
+        while first.stops_at.lock().unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+        move_to_second(&worker, &mut cfg).await;
+        first.fails.store(true, Ordering::SeqCst);
+        let Response::QueryDone { result, .. } = older.await.unwrap() else {
+            panic!("another answer");
+        };
+        assert!(result.is_err());
+        assert_eq!(second.executed.lock().unwrap().len(), 0);
+        let did = first.executed.lock().unwrap().join(", ");
+        assert!(!did.contains("DELETE"), "{did}");
+    }
+
+    /// Whatever the app thinks: no Disconnect came before the second Connect.
+    #[tokio::test]
+    async fn a_connect_closes_the_sessions_of_the_connection_it_replaces() {
+        let (worker, mut cfg, first, second) = on_two_servers("nothing").await;
+        worker.run(execute(cfg.id, 1, "UPDATE a", true)).await;
+        let mut other = ConnectionConfig::new(DriverKind::MariaDb);
+        other.id = cfg.id + 1;
+        other.host = "first".into();
+        connect(&worker, &other).await;
+        worker.run(execute(other.id, 2, "UPDATE c", true)).await;
+        first.close_hangs.store(true, Ordering::SeqCst);
+        cfg.host = "second".into();
+        let start = std::time::Instant::now();
+        connect(&worker, &cfg).await;
+        assert!(
+            start.elapsed() < CLOSE_TIMEOUT,
+            "it waits for the older one"
+        );
+        let open: Vec<TabId> = worker
+            .sessions
+            .lock()
+            .unwrap()
+            .open
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(open, [2], "only those of the same connection");
+        worker.run(execute(cfg.id, 1, "UPDATE b", false)).await;
+        assert_eq!(second.executed.lock().unwrap()[..], ["UPDATE b"]);
+        let did = first.executed.lock().unwrap().clone();
+        assert!(!did.contains(&"UPDATE b".to_string()), "{did:?}");
     }
 
     #[tokio::test]

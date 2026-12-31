@@ -148,10 +148,13 @@ impl App {
         }
     }
 
-    /// Closes a connection, and what still reads from it.
+    /// Closes a connection, and what still reads from it. For the app it is
+    /// closed at once: when the worker is ready there can be a newer one.
     pub(super) fn disconnect(&mut self, conn: ConnId) {
         self.stop_exports(|_, c| c == conn);
-        self.send(Request::Disconnect(conn));
+        let closing = self.worker.run(Request::Disconnect(conn));
+        self.tasks.push(Task::future(closing).discard());
+        self.disconnected(conn);
     }
 
     pub(super) fn open_export_dialog(&mut self, tab: TabId) -> Task<Message> {
@@ -721,7 +724,8 @@ mod tests {
                 false => Action::CloseTab(tab),
             };
             let _ = app.update(Message::Do(close));
-            assert!(app.toasts.is_empty(), "nothing ran yet");
+            let stopped = app.toasts.iter().any(|t| t.title.contains("stopped"));
+            assert!(!stopped, "nothing ran yet");
 
             // Loaded rows, which need no server.
             let saved = export(3).write(&DiskExports, &path, &loaded);

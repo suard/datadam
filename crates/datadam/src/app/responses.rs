@@ -20,23 +20,19 @@ impl App {
         self.label(&format!("{database}.{table}"), conn)
     }
 
-    /// Tells about a change of a row with the name that its connection had when
-    /// it was sent: that can be another server by now.
-    pub(super) fn edit_answered(&mut self, label: String, response: Response) -> Task<Message> {
-        match response {
-            Response::EditDone {
-                tab, edit, result, ..
-            } => {
-                self.edit_done(&label, tab, &edit, result);
-                Task::none()
-            }
-            other => self.on_response(other),
-        }
-    }
-
-    fn edit_done(&mut self, label: &str, tab: TabId, edit: &RowEdit, result: Result<u64, String>) {
+    /// `label` is as it was called when it was sent: that can be another server
+    /// by now.
+    pub(super) fn edit_done(
+        &mut self,
+        label: &str,
+        tab: TabId,
+        edit: &RowEdit,
+        result: Result<u64, String>,
+    ) {
         let now = self.motion.now;
         let was_delete = matches!(edit, RowEdit::Delete { .. });
+        // The one that asked can be closed, and another one opened.
+        let saving = |e: &&mut RowEditor| e.tab == tab && matches!(e.status, Status::Saving);
         match result {
             Ok(_) => {
                 let summary = edit.describe();
@@ -44,7 +40,7 @@ impl App {
                 if was_delete {
                     self.confirm_delete = None;
                     self.deleting = false;
-                } else if self.row_editor.as_ref().is_some_and(|e| e.tab == tab) {
+                } else if self.row_editor.as_mut().filter(saving).is_some() {
                     self.row_editor = None;
                 }
                 self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
@@ -61,10 +57,8 @@ impl App {
                     self.confirm_delete = None;
                     self.deleting = false;
                 }
-                match &mut self.row_editor {
-                    Some(editor) if !was_delete && editor.tab == tab => {
-                        editor.save_failed(e, now);
-                    }
+                match self.row_editor.as_mut().filter(saving) {
+                    Some(editor) if !was_delete => editor.save_failed(e, now),
                     _ => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
                 }
             }
@@ -179,6 +173,44 @@ impl App {
             _ => self.set_password_lost(id, false),
         }
         Task::none()
+    }
+
+    /// A connection is closed, with all that ran on it or was asked of it.
+    pub(super) fn disconnected(&mut self, id: ConnId) {
+        for tab in self.tabs.iter_mut().filter(|t| t.conn == id) {
+            if let TabKind::Data(d) = &mut tab.kind {
+                d.loads.again = None;
+                if d.query.running && matches!(d.query.doing, Doing::Reload { .. }) {
+                    // What was asked for does not come: the fields say more
+                    // than the rows.
+                    d.loads.asked = d.loads.shown.clone();
+                }
+            }
+            // The rows in view stay.
+            if let Some(q) = tab.kind.query_mut()
+                && q.running
+                && matches!(
+                    q.doing,
+                    Doing::Reload { .. } | Doing::More | Doing::Export(_)
+                )
+            {
+                q.running = false;
+                q.doing = Doing::Run;
+            }
+        }
+        self.fail_waiting(id, "The connection was closed; connect again");
+        self.end_transactions_of(id);
+        let name = self.conn_name(id);
+        self.log(format!("Disconnected from {name}"));
+        self.toast(ToastKind::Info, "Disconnected", name);
+        let state = self.conns.entry(id).or_default();
+        *state = ConnState {
+            round: state.round + 1,
+            ..ConnState::default()
+        };
+        self.expanded.retain(|n| match n {
+            Node::Conn(c) | Node::Db(c, _) | Node::Table(c, ..) => *c != id,
+        });
     }
 
     fn refuse_dialect(&mut self, id: ConnId, info: &ServerInfo) {
@@ -330,29 +362,8 @@ impl App {
                 self.transaction_ended(tab, commit, result, in_transaction, lost_session);
             }
             Response::SessionClosed(_) => {}
-            Response::Disconnected(id) => {
-                // A refused connection: what was asked of it while it closed
-                // is still queued.
-                if matches!(
-                    self.conns.get(&id).map(|c| &c.status),
-                    Some(ConnStatus::Connecting)
-                ) {
-                    self.fail_waiting(id, "The connection was closed; connect again");
-                }
-                self.fail_row_lookups(id, "Disconnected");
-                self.end_transactions_of(id);
-                let name = self.conn_name(id);
-                self.log(format!("Disconnected from {name}"));
-                self.toast(ToastKind::Info, "Disconnected", name);
-                let state = self.conns.entry(id).or_default();
-                *state = ConnState {
-                    round: state.round + 1,
-                    ..ConnState::default()
-                };
-                self.expanded.retain(|n| match n {
-                    Node::Conn(c) | Node::Db(c, _) | Node::Table(c, ..) => *c != id,
-                });
-            }
+            // A connection that was refused, which kept a newer one away.
+            Response::Disconnected(id) => self.disconnected(id),
             Response::TestResult(result) => {
                 if let Some(dialog) = &mut self.dialog {
                     dialog.tested_at = Some(self.motion.now);
@@ -476,7 +487,7 @@ impl App {
                 result,
             } => {
                 let label = self.edit_label(conn, &edit);
-                self.edit_done(&label, tab, &edit, result);
+                self.edit_done(&label, tab, &edit, result.map_err(|e| e.to_string()));
             }
             Response::Exported {
                 tab,
