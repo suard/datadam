@@ -96,7 +96,6 @@ pub mod updates;
 use grid::{TakeAt, reset_grid_scroll, scroll_grid_to_top};
 use keys::shortcut;
 use leaving::{ABOUT_TO_CLOSE, ExportsOut, Leaving};
-use navigator::parent_of;
 use updates::{UpdateMessage, Updates};
 
 pub use clause::{Clause, ClauseEdit, ClauseText};
@@ -106,6 +105,7 @@ pub use data::{loaded_before, outdated_reason};
 pub(crate) use edit_history::EditHistory;
 pub use grid::{grid_body_id, grid_header_id};
 pub use message::*;
+pub use navigator::{NavigatorScroll, Run, Said};
 pub use query::{Again, NotAgain};
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
 pub use state::*;
@@ -204,6 +204,7 @@ pub struct App {
     /// When each tree node was last opened or closed (arrow rotation).
     pub toggled: HashMap<Node, Instant>,
     pub selected_at: Option<Instant>,
+    pub navigator_scroll: NavigatorScroll,
     pub dialog_opened: Option<Instant>,
     pub copied: Option<(CopyTarget, Instant)>,
     /// The suggestions at the caret of the SQL editor.
@@ -312,6 +313,7 @@ impl App {
             next_toast_id: 1,
             toggled: HashMap::new(),
             selected_at: None,
+            navigator_scroll: NavigatorScroll::default(),
             dialog_opened: None,
             copied: None,
             completion: None,
@@ -557,6 +559,7 @@ impl App {
             Message::SplitResized(tab, e) => self.resize_split(tab, e),
             Message::GridHeaderScrolled(tab, x) => self.grid_header_scrolled(tab, x),
             Message::GridScrolled(tab, viewport) => self.grid_scrolled(tab, viewport),
+            Message::NavigatorScrolled(viewport) => self.navigator_scrolled(viewport),
             Message::Dialog(msg) => self.dialog_message(msg),
             Message::Relations(tab, msg) => self.relations_message(tab, msg),
             Message::Update(msg) => self.update_message(msg),

@@ -1,33 +1,52 @@
 //! Database Navigator: connections → databases → tables/views.
-//! Everything is loaded lazily when you expand a node.
+//! Everything is loaded lazily when you expand a node. Only the lines in view
+//! are built.
 
-use std::sync::LazyLock;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::mem::discriminant;
 use std::time::Instant;
 
 use iced::mouse::Interaction;
 use iced::widget::{
     button, column, container, mouse_area, responsive, row, rule, scrollable, space, text, tooltip,
 };
-use iced::{Alignment, Element, Fill};
+use iced::{Alignment, Element, Fill, Padding, Size};
 
-use crate::app::{Action, App, ConnState, ConnStatus, Load, Menu, Message, Node};
+use crate::app::{Action, App, ConnState, ConnStatus, Menu, Message, Node, Run, Said};
 use crate::ui::anim::{self, Dot};
 use crate::ui::driver_icon::driver_icon;
+use crate::ui::in_view::{self, Item};
 use crate::ui::place::one_line;
 use crate::ui::style;
-use crate::ui::text_width::shorten_middle;
-use datadam_core::domain::{ConnId, ConnectionMode, DriverKind};
+use crate::ui::text_width::{measure, shorten_middle};
+use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode};
 use datadam_core::domain::{TableInfo, TableKind};
 
 const INDENT: f32 = 16.0;
-const ROW_HEIGHT: f32 = 24.0;
+pub(crate) const ROW_HEIGHT: f32 = 24.0;
+/// Lines built above and below those in view, so fast scrolling looks smooth.
+const LINES_AROUND: usize = 10;
+/// Around all lines.
+const PADDING: Padding = Padding {
+    top: 0.0,
+    right: 10.0,
+    bottom: 10.0,
+    left: 0.0,
+};
+/// Around a note or an error: above and below, and at each side.
+const NOTE_PADDING: [f32; 2] = [2.0, 20.0];
+const BUSY_PADDING: [f32; 2] = [3.0, 18.0];
+const TRY_AGAIN_PADDING: [f32; 2] = [5.0, 10.0];
+const SPINNER: f32 = 14.0;
+const NO_TABLES: &str = "(no tables)";
+/// Texts whose height is remembered. With more it starts again.
+const MAX_MEASURED: usize = 20_000;
 /// Delay between rows when a freshly loaded list fades in.
 const STAGGER_MS: u64 = 18;
 /// After this many rows the rest of the list appears at once.
 const STAGGER_ROWS: usize = 25;
-
-/// State shown for connections that were never opened.
-static EMPTY: LazyLock<ConnState> = LazyLock::new(ConnState::default);
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let header = row![
@@ -61,47 +80,168 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .into();
     }
 
-    let mut tree = column![];
-    for cfg in &app.config.connections {
-        let state = app.conns.get(&cfg.id).unwrap_or(&EMPTY);
-        tree = tree.extend(connection_rows(
-            app,
-            cfg.id,
-            cfg.display_name(),
-            cfg.driver,
-            state,
-        ));
-    }
-
-    column![
-        header,
-        progress,
-        scrollable(tree.padding(iced::Padding::ZERO.right(10).bottom(10)))
+    // The lines are made at the layout, when the size is known.
+    let lines = responsive(move |size| {
+        scrollable(lines_in_view(app, size))
             .id(scroll_id())
+            .on_scroll(Message::NavigatorScrolled)
             .height(Fill)
-            .width(Fill),
-    ]
-    .spacing(4)
-    .into()
+            .width(Fill)
+            .into()
+    });
+    column![header, progress, lines].spacing(4).into()
 }
 
-fn connection_rows<'a>(
+/// The lines in view with some around them, each at its place among all lines.
+fn lines_in_view(app: &App, size: Size) -> Element<'_, Message> {
+    let runs = app.navigator_runs();
+    let heights: Vec<f32> = runs.iter().map(|run| run_height(run, size.width)).collect();
+    let all: f32 = heights.iter().sum();
+    // The scrollable does not tell a new place when everything fits, so the end
+    // is looked at here too.
+    let end = (all + PADDING.bottom - size.height).max(0.0);
+    let y = app.navigator_scroll.y.min(end);
+    let around = LINES_AROUND as f32 * ROW_HEIGHT;
+    let (from, to) = (y - around, y + size.height + around);
+
+    let mut items = Vec::new();
+    let mut top = 0.0;
+    for (run, height) in runs.iter().zip(heights) {
+        let (start, end) = (top, top + height);
+        top = end;
+        if end <= from || start >= to {
+            continue;
+        }
+        let first = ((from - start) / ROW_HEIGHT).max(0.0) as usize;
+        let last = ((to - start) / ROW_HEIGHT).ceil() as usize;
+        for line in first.min(run.lines() - 1)..last.min(run.lines()) {
+            let (key, content) = line_of_run(app, run, line, size.width);
+            items.push(Item {
+                key,
+                at: start + line as f32 * ROW_HEIGHT,
+                content,
+            });
+        }
+    }
+    let lines = container(in_view::lines(all, items)).width(Fill);
+    lines.padding(PADDING).into()
+}
+
+/// A line, and what tells it from the others.
+fn line_of_run<'a>(
     app: &'a App,
-    id: ConnId,
-    name: String,
-    driver: DriverKind,
-    state: &'a ConnState,
-) -> Vec<Element<'a, Message>> {
+    run: &Run<'a>,
+    line: usize,
+    width: f32,
+) -> (u64, Element<'a, Message>) {
+    match *run {
+        Run::Connection(cfg) => (key_of(&cfg.id), connection_row(app, cfg)),
+        Run::Status {
+            conn,
+            database,
+            status,
+        } => {
+            let key = key_of(&(conn, database, discriminant(&status)));
+            (
+                key,
+                status_line(app, conn, run_depth(database), status, width),
+            )
+        }
+        Run::Databases {
+            conn,
+            first,
+            names,
+            open,
+            loaded,
+        } => {
+            let name = &names[line];
+            let open = open && line + 1 == names.len();
+            let row = database_row(app, conn, name, open, (loaded, first + line));
+            (key_of(&(conn, name)), row)
+        }
+        Run::Tables {
+            conn,
+            database,
+            tables,
+            loaded,
+        } => {
+            let table = &tables[line];
+            let row = table_row(app, conn, database, table, loaded, line);
+            (key_of(&(conn, database, &table.name)), row)
+        }
+    }
+}
+
+fn key_of(line: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    line.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// How high the lines of a run are together, in a view of this width.
+pub(crate) fn run_height(run: &Run<'_>, width: f32) -> f32 {
+    match run {
+        Run::Status {
+            database, status, ..
+        } => status_height(*status, run_depth(*database), width),
+        run => run.lines() as f32 * ROW_HEIGHT,
+    }
+}
+
+/// How far a line that only says something is indented.
+fn run_depth(database: Option<&str>) -> usize {
+    1 + usize::from(database.is_some())
+}
+
+/// A status line is as high as its text needs.
+fn status_height(status: Said<'_>, depth: usize, width: f32) -> f32 {
+    let one_line = style::size::SMALL * 1.3;
+    match status {
+        Said::Connecting | Said::LoadingDatabases | Said::LoadingTables => {
+            SPINNER.max(one_line) + 2.0 * BUSY_PADDING[0]
+        }
+        Said::TryAgain => one_line + 2.0 * TRY_AGAIN_PADDING[0],
+        Said::ConnectFailed(text, _)
+        | Said::DatabasesFailed(text, _)
+        | Said::TablesFailed(text, _) => text_height(text, depth, width),
+        Said::Server(info) => text_height(&info.label(), depth, width),
+        Said::NoTables => text_height(NO_TABLES, depth, width),
+    }
+}
+
+/// The height of a note or an error, which can take more than one line.
+fn text_height(text: &str, depth: usize, width: f32) -> f32 {
+    thread_local! {
+        /// Of the texts measured for one width: each frame asks for all of them.
+        static MEASURED: RefCell<(f32, HashMap<u64, f32>)> = RefCell::default();
+    }
+    let beside = PADDING.right + depth as f32 * INDENT + 2.0 * NOTE_PADDING[1];
+    let room = (width - beside).max(0.0);
+    MEASURED.with_borrow_mut(|(of, heights)| {
+        if *of != width || heights.len() > MAX_MEASURED {
+            *of = width;
+            heights.clear();
+        }
+        *heights.entry(key_of(&(depth, text))).or_insert_with(|| {
+            let size = measure(text, style::size::SMALL, style::SANS, room);
+            size.height + 2.0 * NOTE_PADDING[0]
+        })
+    })
+}
+
+fn connection_row<'a>(app: &'a App, cfg: &ConnectionConfig) -> Element<'a, Message> {
+    let (id, driver) = (cfg.id, cfg.driver);
     let node = Node::Conn(id);
     let open = app.expanded.contains(&node);
-    let dot = match &state.status {
-        ConnStatus::Disconnected => Dot::Disconnected,
-        ConnStatus::Connecting => Dot::Connecting,
-        ConnStatus::Connected(_) => Dot::Connected,
-        ConnStatus::Failed(_) => Dot::Failed,
+    let state = app.conns.get(&id);
+    let dot = match state.map(|s| &s.status) {
+        None | Some(ConnStatus::Disconnected) => Dot::Disconnected,
+        Some(ConnStatus::Connecting) => Dot::Connecting,
+        Some(ConnStatus::Connected(_)) => Dot::Connected,
+        Some(ConnStatus::Failed(_)) => Dot::Failed,
     };
     let mut label = row![
-        anim::status_dot(dot, state.since, app.motion),
+        anim::status_dot(dot, state.and_then(|s| s.since), app.motion),
         explained(
             app,
             driver_icon(driver),
@@ -136,7 +276,7 @@ fn connection_rows<'a>(
     }
     // Last, and shortened when it is too long: a second line would run into
     // the next row, and the mark has to stay visible.
-    let name = one_line(&name);
+    let name = one_line(&cfg.display_name());
     let name = responsive(move |room| {
         let size = style::size::BODY;
         let (name, _) = shorten_middle(&name, 1, room.width, size, style::BOLD);
@@ -146,7 +286,7 @@ fn connection_rows<'a>(
     });
     label = label.push(name.height(ROW_HEIGHT));
 
-    let mut rows = vec![tree_row(
+    tree_row(
         app,
         node.clone(),
         0,
@@ -156,84 +296,59 @@ fn connection_rows<'a>(
         None,
         Menu::Conn(id),
         None,
-    )];
-    if !open {
-        return rows;
-    }
-
-    match &state.status {
-        ConnStatus::Disconnected => {}
-        ConnStatus::Connecting => rows.push(busy(app, 1, "Connecting…")),
-        ConnStatus::Failed(e) => {
-            rows.push(error(app, 1, e, state.since));
-            rows.push(indent(
-                1,
-                button(text("Try again").size(style::size::SMALL))
-                    .style(style::secondary)
-                    .on_press(Message::Do(Action::Connect(id)))
-                    .into(),
-            ));
-        }
-        ConnStatus::Connected(info) => {
-            rows.push(note(1, &info.label()));
-            rows.extend(database_rows(app, id, state));
-        }
-    }
-    rows
+    )
 }
 
-fn database_rows<'a>(
+/// `appear` is as in [`tree_row`].
+fn database_row<'a>(
     app: &'a App,
     conn: ConnId,
-    state: &'a ConnState,
-) -> Vec<Element<'a, Message>> {
-    let dbs = match &state.databases {
-        Load::Idle | Load::Loading => return vec![busy(app, 1, "Loading databases…")],
-        Load::Failed(e) => return vec![error(app, 1, e, state.databases_loaded)],
-        Load::Ready(dbs) => dbs,
+    name: &'a str,
+    open: bool,
+    appear: (Option<Instant>, usize),
+) -> Element<'a, Message> {
+    let node = Node::Db(conn, name.into());
+    tree_row(
+        app,
+        node.clone(),
+        1,
+        Some(open),
+        row![text("▣").size(style::size::SMALL), text(name)]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+        Message::Toggle(node),
+        None,
+        Menu::Db(conn, name.into()),
+        Some(appear),
+    )
+}
+
+/// As high as [`status_height`] says.
+fn status_line<'a>(
+    app: &App,
+    conn: ConnId,
+    depth: usize,
+    status: Said<'a>,
+    width: f32,
+) -> Element<'a, Message> {
+    let line = match status {
+        Said::Connecting => busy(app, "Connecting…"),
+        Said::LoadingDatabases => busy(app, "Loading databases…"),
+        Said::LoadingTables => busy(app, "Loading tables…"),
+        Said::ConnectFailed(e, since)
+        | Said::DatabasesFailed(e, since)
+        | Said::TablesFailed(e, since) => error(app, e, since),
+        Said::TryAgain => button(text("Try again").size(style::size::SMALL))
+            .style(style::secondary)
+            .padding(TRY_AGAIN_PADDING)
+            .on_press(Message::Do(Action::Connect(conn)))
+            .into(),
+        Said::Server(info) => note(info.label()),
+        Said::NoTables => note(NO_TABLES),
     };
-    let mut rows = Vec::new();
-    for (i, db) in dbs.iter().enumerate() {
-        let node = Node::Db(conn, db.clone());
-        let open = app.expanded.contains(&node);
-        rows.push(tree_row(
-            app,
-            node.clone(),
-            1,
-            Some(open),
-            row![text("▣").size(style::size::SMALL), text(db)]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .into(),
-            Message::Toggle(node),
-            None,
-            Menu::Db(conn, db.clone()),
-            Some((state.databases_loaded, i)),
-        ));
-        if open {
-            rows.extend(table_rows(app, conn, db, state));
-        }
-    }
-    rows
-}
-
-fn table_rows<'a>(
-    app: &'a App,
-    conn: ConnId,
-    db: &'a str,
-    state: &'a ConnState,
-) -> Vec<Element<'a, Message>> {
-    let loaded = state.tables_loaded.get(db).copied();
-    match state.tables.get(db) {
-        None | Some(Load::Idle) | Some(Load::Loading) => vec![busy(app, 2, "Loading tables…")],
-        Some(Load::Failed(e)) => vec![error(app, 2, e, loaded)],
-        Some(Load::Ready(list)) if list.is_empty() => vec![note(2, "(no tables)")],
-        Some(Load::Ready(list)) => list
-            .iter()
-            .enumerate()
-            .map(|(i, t)| table_row(app, conn, db, t, loaded, i))
-            .collect(),
-    }
+    let line = container(indent(depth, line));
+    line.height(status_height(status, depth, width)).into()
 }
 
 fn table_row<'a>(
@@ -325,11 +440,7 @@ fn tree_row<'a>(
 
     let selected = app.selected.as_ref() == Some(&node);
     let highlight = app.motion.progress(app.selected_at, 180);
-    let mut line = container(content);
-    if selected {
-        line = line.id(selected_id());
-    }
-    let line = line
+    let line = container(content)
         .padding([0, 4])
         .height(ROW_HEIGHT)
         .width(Fill)
@@ -359,57 +470,45 @@ fn indent(depth: usize, content: Element<'_, Message>) -> Element<'_, Message> {
     row![space().width(depth as f32 * INDENT), content].into()
 }
 
-fn note<'a>(depth: usize, msg: &str) -> Element<'a, Message> {
-    indent(
-        depth,
-        container(
-            text(msg.to_string())
-                .size(style::size::SMALL)
-                .style(style::weak_text),
-        )
-        .padding([2, 20])
-        .into(),
-    )
+fn note<'a>(msg: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+    let msg = text(msg).size(style::size::SMALL).style(style::weak_text);
+    let msg = msg.wrapping(text::Wrapping::WordOrGlyph);
+    container(msg).padding(NOTE_PADDING).into()
 }
 
 /// "Working on it" line: a spinner with a gently pulsing label.
-fn busy<'a>(app: &App, depth: usize, msg: &str) -> Element<'a, Message> {
+fn busy<'a>(app: &App, msg: &'a str) -> Element<'a, Message> {
     let pulse = app.motion.pulse(1200);
-    indent(
-        depth,
-        container(
-            row![
-                anim::spinner(14.0, app.motion),
-                text(msg.to_string())
-                    .size(style::size::SMALL)
-                    .style(move |t| style::faded(style::weak_text(t), 0.6 + 0.4 * pulse)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding([3, 18])
-        .into(),
+    container(
+        row![
+            anim::spinner(SPINNER, app.motion),
+            text(msg)
+                .size(style::size::SMALL)
+                .wrapping(text::Wrapping::None)
+                .style(move |t| style::faded(style::weak_text(t), 0.6 + 0.4 * pulse)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
     )
+    .padding(BUSY_PADDING)
+    .into()
 }
 
 /// An error line that shakes when it appears.
-fn error<'a>(app: &App, depth: usize, msg: &str, since: Option<Instant>) -> Element<'a, Message> {
+fn error<'a>(app: &App, msg: &'a str, since: Option<Instant>) -> Element<'a, Message> {
     let shake = app.motion.shake(since, 500);
-    indent(
-        depth,
-        container(
-            text(msg.to_string())
-                .size(style::size::SMALL)
-                .style(style::error_text),
-        )
-        .padding(iced::Padding {
-            top: 2.0,
-            bottom: 2.0,
-            left: 20.0 + shake,
-            right: 20.0 - shake,
+    let msg = text(msg).size(style::size::SMALL).style(style::error_text);
+    // A name in it can be one very long word.
+    let msg = msg.wrapping(text::Wrapping::WordOrGlyph);
+    let [above, beside] = NOTE_PADDING;
+    container(msg)
+        .padding(Padding {
+            top: above,
+            bottom: above,
+            left: beside + shake,
+            right: beside - shake,
         })
-        .into(),
-    )
+        .into()
 }
 
 /// Content with a tooltip, but not while a menu or a dialog is open: a tooltip
@@ -436,18 +535,13 @@ pub fn tip<'a, M: 'a>(content: impl text::IntoFragment<'a>) -> Element<'a, M> {
         .into()
 }
 
-fn scroll_id() -> iced::widget::Id {
+pub(crate) fn scroll_id() -> iced::widget::Id {
     iced::widget::Id::from("navigator-scroll")
-}
-
-/// The selected row, so [`reveal_selected`] can find it.
-fn selected_id() -> iced::widget::Id {
-    iced::widget::Id::from("navigator-selected")
 }
 
 /// Where a view (from `view_top`, `view_height` high) must start to show a
 /// row from `top` to `bottom`; `None` when it shows the row already.
-pub(super) fn scroll_to_show(
+pub(crate) fn scroll_to_show(
     top: f32,
     bottom: f32,
     view_top: f32,
@@ -460,65 +554,6 @@ pub(super) fn scroll_to_show(
     } else {
         None
     }
-}
-
-/// Scrolls the navigator so the selected row is in view.
-pub fn reveal_selected<T: Send + 'static>() -> iced::Task<T> {
-    use iced::advanced::widget::Operation;
-    use iced::advanced::widget::operation::{Outcome, Scrollable, scrollable};
-    use iced::widget::operation::AbsoluteOffset;
-    use iced::{Rectangle, Vector};
-
-    #[derive(Default)]
-    struct Reveal {
-        /// The view's height, and the content's top and scroll offset.
-        view: Option<(f32, f32, f32)>,
-        row: Option<Rectangle>,
-    }
-
-    impl<T: 'static> Operation<T> for Reveal {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
-            operate(self);
-        }
-
-        fn scrollable(
-            &mut self,
-            id: Option<&iced::widget::Id>,
-            bounds: Rectangle,
-            content_bounds: Rectangle,
-            translation: Vector,
-            _state: &mut dyn Scrollable,
-        ) {
-            if id == Some(&scroll_id()) {
-                self.view = Some((bounds.height, content_bounds.y, translation.y));
-            }
-        }
-
-        fn container(&mut self, id: Option<&iced::widget::Id>, bounds: Rectangle) {
-            if id == Some(&selected_id()) {
-                self.row = Some(bounds);
-            }
-        }
-
-        fn finish(&self) -> Outcome<T> {
-            let (Some((height, content_top, offset)), Some(row)) = (self.view, self.row) else {
-                return Outcome::None;
-            };
-            let top = row.y - content_top;
-            match scroll_to_show(top, top + row.height, offset, height) {
-                Some(y) => Outcome::Chain(Box::new(scrollable::scroll_to(
-                    scroll_id(),
-                    AbsoluteOffset {
-                        x: None,
-                        y: Some(y),
-                    },
-                ))),
-                None => Outcome::None,
-            }
-        }
-    }
-
-    iced::advanced::widget::operate(Reveal::default())
 }
 
 #[cfg(test)]

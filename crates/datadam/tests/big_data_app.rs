@@ -3,11 +3,11 @@
 
 mod window;
 
-use datadam::app::{Action, App, GridSelection, Message, QueryState, grid_body_id};
+use datadam::app::{Action, App, GridSelection, Message, Node, QueryState, grid_body_id};
 use datadam::worker::Response;
 use datadam_core::domain::{
     Cell, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, ResultSet, ServerError,
-    ServerInfo, Sort,
+    ServerInfo, Sort, TableInfo, TableKind,
 };
 use datadam_core::testing::script;
 use iced::keyboard::key::Named;
@@ -382,4 +382,183 @@ fn a_database_can_be_chosen_from_the_list() {
         }
         assert_eq!(pick(&mut window, 0), None);
     }
+}
+
+// --- The navigator ----------------------------------------------------------
+
+fn table(name: String) -> TableInfo {
+    TableInfo {
+        name,
+        kind: TableKind::Table,
+        engine: None,
+        rows_estimate: None,
+        comment: String::new(),
+    }
+}
+
+fn navigator_id() -> Id {
+    Id::from("navigator-scroll")
+}
+
+/// The navigator with the databases `names` of a connection.
+fn databases(names: Vec<String>) -> (Window, ConnId) {
+    let (mut window, conn, _) = window();
+    let app = &mut window.app;
+    let _ = app.update(Message::Toggle(Node::Conn(conn)));
+    let _ = app.update(Message::Worker(Response::Databases(conn, Ok(names))));
+    frame(&mut window);
+    (window, conn)
+}
+
+/// Opens a database, with tables from "t0" on.
+fn open(window: &mut Window, conn: ConnId, database: &str, tables: Result<usize, &str>) {
+    let node = Node::Db(conn, database.into());
+    let _ = window.app.update(Message::Toggle(node));
+    let tables = match tables {
+        Ok(count) => Ok((0..count).map(|i| table(format!("t{i}"))).collect()),
+        Err(e) => Err(e.to_string()),
+    };
+    let answer = Response::Tables(conn, database.into(), tables);
+    let _ = window.app.update(Message::Worker(answer));
+    frame(window);
+}
+
+fn table_node(conn: ConnId, name: &str) -> Node {
+    Node::Table(conn, "a".into(), name.into())
+}
+
+/// How many texts there are at the top, halfway and at the end of `lines` lines.
+fn drawn(window: &mut Window, lines: usize) -> [usize; 3] {
+    let places = [0.0, (lines / 2) as f32 * ROW_HEIGHT, 1.0e6];
+    places.map(|y| {
+        scroll_to(window, navigator_id(), 0.0, y);
+        window.texts().len()
+    })
+}
+
+#[test]
+fn the_navigator_draws_the_same_for_any_number_of_tables() {
+    let tables = |count| {
+        let (mut window, conn) = databases(vec!["a".into()]);
+        open(&mut window, conn, "a", Ok(count));
+        drawn(&mut window, count)
+    };
+    assert_eq!(tables(100), tables(10_000));
+    let names = |count| {
+        let names = (0..count).map(|i| format!("d{i}")).collect();
+        drawn(&mut databases(names).0, count)
+    };
+    assert_eq!(names(100), names(10_000));
+}
+
+fn press(window: &mut Window, key: Named) {
+    wait_for(window.update(Message::NavKey { key, shift: false }));
+}
+
+#[test]
+fn an_arrow_reaches_the_last_table() {
+    let (mut window, conn) = databases(vec!["a".into(), "b".into()]);
+    open(&mut window, conn, "a", Ok(10_000));
+    let log = at(&mut window, "Database Navigator");
+    window.app.selected = Some(table_node(conn, "t9997"));
+    for name in ["t9998", "t9999", "b", "b"] {
+        press(&mut window, Named::ArrowDown);
+        let line = at(&mut window, name);
+        assert!(
+            line.height > 12.0 && line.y > log.y + log.height,
+            "{line:?}"
+        );
+    }
+    assert_eq!(window.app.selected, Some(Node::Db(conn, "b".into())));
+    press(&mut window, Named::ArrowUp);
+    assert_eq!(window.app.selected, Some(table_node(conn, "t9999")));
+    // Its database is far above it.
+    press(&mut window, Named::ArrowLeft);
+    assert_eq!(window.app.selected, Some(Node::Db(conn, "a".into())));
+    assert!(at(&mut window, "a").height > 12.0);
+    // It stays in view when its tables go and come back.
+    press(&mut window, Named::ArrowLeft);
+    assert!(window.visible("b").is_some());
+    press(&mut window, Named::ArrowRight);
+    assert!(window.visible("a").is_some() && window.visible("t0").is_some());
+}
+
+#[test]
+fn an_error_above_the_tables_is_shown_in_full() {
+    let error = "Access denied for user 'reader'@'%' to database 'a', \
+                 ask_the_owner_of_this_database_with_a_very_long_name_for_it to give you rights";
+    let (mut window, conn) = databases(vec!["b".into(), "a".into(), "c".into()]);
+    open(&mut window, conn, "b", Err(error));
+    open(&mut window, conn, "a", Ok(10_000));
+    let (above, text, below) = (
+        at(&mut window, "b"),
+        at(&mut window, error),
+        at(&mut window, "a"),
+    );
+    assert!(text.height > 3.0 * 15.0, "on some lines: {text:?}");
+    // Not over the lines around it, and with no gap.
+    let before = text.y - (above.y + above.height);
+    let after = below.y - (text.y + text.height);
+    assert!((0.0..8.0).contains(&before), "{before}");
+    assert!((0.0..8.0).contains(&after), "{after}");
+
+    // The place of what is below it is right too.
+    window.app.selected = Some(table_node(conn, "t9998"));
+    for (key, name) in [(Named::ArrowDown, "t9999"), (Named::ArrowDown, "c")] {
+        press(&mut window, key);
+        assert!(at(&mut window, name).height > 12.0, "{name}");
+    }
+    frame(&mut window);
+    let last = at(&mut window, "c");
+    scroll_to(&mut window, navigator_id(), 0.0, 1.0e6);
+    let room = last.y - at(&mut window, "c").y;
+    assert!((0.0..12.0).contains(&room), "below the last line: {room}");
+}
+
+#[test]
+fn a_click_after_scrolling_selects_that_table() {
+    let (mut window, conn) = databases(vec!["a".into()]);
+    open(&mut window, conn, "a", Ok(10_000));
+    let over = at(&mut window, "t3").center();
+    window.move_to(over);
+    wheel(&mut window, 0.0, 5_000.0 * ROW_HEIGHT);
+    let table = at(&mut window, "t5005").center();
+    window.click_at(table);
+    assert_eq!(window.app.selected, Some(table_node(conn, "t5005")));
+}
+
+/// The first click is on another line than the second: together they are no
+/// double click.
+#[test]
+fn two_clicks_on_different_tables_open_none() {
+    let (mut window, conn) = databases(vec!["a".into()]);
+    open(&mut window, conn, "a", Ok(300));
+    let over = at(&mut window, "t3").center();
+    window.move_to(over);
+    // Where the lines above the view are all built.
+    wheel(&mut window, 0.0, 100.0 * ROW_HEIGHT);
+    let tabs = window.app.tabs.len();
+    window.send(iced_test::simulator::click().collect());
+    wheel(&mut window, 0.0, ROW_HEIGHT);
+    window.send(iced_test::simulator::click().collect());
+    assert_eq!(window.app.tabs.len(), tabs);
+    window.send(iced_test::simulator::click().collect());
+    assert_eq!(window.app.tabs.len(), tabs + 1, "on the same one it does");
+}
+
+/// The scrollable remembers where it was while there are fewer lines.
+#[test]
+fn tables_that_come_back_are_drawn_at_once() {
+    let (mut window, conn) = databases(vec!["a".into()]);
+    open(&mut window, conn, "a", Ok(10_000));
+    scroll_to(&mut window, navigator_id(), 0.0, 5_000.0 * ROW_HEIGHT);
+    let node = || Message::Toggle(Node::Db(conn, "a".into()));
+    let before = at(&mut window, "t5005");
+    wait_for(window.update(node()));
+    assert!(window.visible("a").is_some());
+    for _ in 0..2 {
+        frame(&mut window);
+    }
+    wait_for(window.update(node()));
+    assert_eq!(at(&mut window, "t5005"), before);
 }
