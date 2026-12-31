@@ -20,9 +20,16 @@ pub fn start_of(start: &str, chars: usize) -> String {
     format!("{start}… ({} characters)", thousands(chars as u64))
 }
 
-/// A text of at most `max` characters, or as many of its first ones.
+/// Of a text with more bytes the characters are not counted: that reads all of it.
+const COUNTED: usize = 200_000;
+
+/// A text of at most `max` characters, or as many of its first ones and how long it
+/// is.
 pub fn cut(s: &str, max: usize) -> Cow<'_, str> {
     match s.char_indices().nth(max) {
+        Some((end, _)) if s.len() > COUNTED => {
+            format!("{}… ({})", &s[..end], human_size(s.len() as u64)).into()
+        }
         Some((end, _)) => start_of(&s[..end], s.chars().count()).into(),
         None => s.into(),
     }
@@ -77,6 +84,12 @@ mod tests {
         assert_eq!(cut("één", 3), "één");
         assert_eq!(cut("drie", 3), "dri… (4 characters)");
         assert_eq!(cut(&"é".repeat(1204), 1), "é… (1,204 characters)");
+    }
+
+    #[test]
+    fn of_a_very_long_text_the_size_is_said() {
+        assert_eq!(cut(&"a".repeat(100_000), 1), "a… (100,000 characters)");
+        assert_eq!(cut(&"é".repeat(1024 * 1024), 1), "é… (2.0 MiB)");
     }
 
     #[test]

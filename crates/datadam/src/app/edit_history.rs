@@ -377,11 +377,17 @@ impl Step {
     }
 }
 
+/// Does not read all of a long paste.
+fn is_one_letter(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|c| c != '\n') && chars.next().is_none()
+}
+
 fn kind(edit: &Edit) -> Kind {
     match edit {
         Edit::Insert(_) => Kind::Typing,
         // An input method gives a letter such as "é" this way.
-        Edit::Paste(text) if text.chars().count() == 1 && !text.contains('\n') => Kind::Typing,
+        Edit::Paste(text) if is_one_letter(text) => Kind::Typing,
         Edit::Backspace | Edit::Delete => Kind::Erasing,
         Edit::Paste(_) | Edit::Enter | Edit::Indent | Edit::Unindent => Kind::Whole,
     }

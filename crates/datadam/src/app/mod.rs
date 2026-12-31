@@ -595,15 +595,19 @@ impl App {
     }
 }
 
+/// The most characters that [`one_line`] reads.
+const READ_FOR_A_LINE: usize = 10_000;
+
 /// `s` on one line, cut to about `max` characters.
 pub fn one_line(s: &str, max: usize) -> String {
     let mut line = String::new();
     let mut left = max;
     let mut space = false;
-    // It can be a script of megabytes: only its start is read.
-    for c in s.trim_start().chars() {
+    // It can be a script of megabytes: only its start is read, also of blanks.
+    let mut chars = s.chars();
+    for c in chars.by_ref().take(READ_FOR_A_LINE) {
         if c.is_whitespace() {
-            space = true;
+            space = !line.is_empty();
             continue;
         }
         let space = std::mem::take(&mut space).then_some(' ');
@@ -615,6 +619,9 @@ pub fn one_line(s: &str, max: usize) -> String {
             left -= 1;
             line.push(c);
         }
+    }
+    if chars.next().is_some() {
+        line.push('…');
     }
     line
 }
@@ -636,5 +643,13 @@ mod tests {
         ] {
             assert_eq!(one_line(text, max), expect, "{text:?}");
         }
+    }
+
+    #[test]
+    fn many_blanks_are_not_all_read() {
+        let blanks = " \n".repeat(1_000_000);
+        assert_eq!(one_line(&format!("{blanks}SELECT 1"), 9), "…");
+        assert_eq!(one_line(&format!("a{blanks}b"), 9), "a…");
+        assert_eq!(one_line(&format!("{}b", &blanks[..1_000]), 9), "b");
     }
 }
