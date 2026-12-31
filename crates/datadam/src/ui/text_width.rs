@@ -14,7 +14,7 @@ const MEASURED: f32 = 100.0;
 thread_local! {
     /// The width of a character as a part of the size of the text. A drawing
     /// asks for every value on every frame, so each is measured only once.
-    static WIDTHS: RefCell<HashMap<(char, Font), f32>> = RefCell::default();
+    static WIDTHS: RefCell<HashMap<(char, Font), f64>> = RefCell::default();
 }
 
 #[cfg(test)]
@@ -29,17 +29,18 @@ pub const SHAPED: f32 = 1.02;
 
 /// How wide `s` is on one line.
 pub fn text_width(s: &str, size: f32, font: Font) -> f32 {
-    // In an `f32` the rounding of a long text adds up.
-    let widths = s.chars().map(|c| f64::from(char_width(c, font)));
+    let widths = s.chars().map(|c| char_width(c, font));
     (widths.sum::<f64>() * f64::from(size)) as f32
 }
 
 /// The same for a text that may be far wider than `room`: it stops measuring
 /// there, with a width that is just over it.
 pub fn width_within(s: &str, room: f32, size: f32, font: Font) -> f32 {
+    let mut sum = 0.0;
     let mut width = 0.0;
     for c in s.chars() {
-        width += char_width(c, font) * size;
+        sum += char_width(c, font);
+        width = (sum * f64::from(size)) as f32;
         if width > room {
             break;
         }
@@ -47,7 +48,9 @@ pub fn width_within(s: &str, room: f32, size: f32, font: Font) -> f32 {
     width
 }
 
-fn char_width(c: char, font: Font) -> f32 {
+/// For a text of size 1. Not an `f32`: the rounding of a long text would add up,
+/// and then two sums of the same text differ.
+fn char_width(c: char, font: Font) -> f64 {
     #[cfg(test)]
     LOOKED_UP.set(LOOKED_UP.get() + 1);
     WIDTHS.with_borrow_mut(|widths| {
@@ -59,7 +62,7 @@ fn char_width(c: char, font: Font) -> f32 {
             } else {
                 width(c.encode_utf8(&mut [0; 4]))
             };
-            width / MEASURED
+            f64::from(width / MEASURED)
         })
     })
 }
@@ -89,9 +92,8 @@ pub fn shorten(s: &str, room: f32, size: f32, font: Font) -> (String, bool) {
 /// The same for a text that wraps between words, and within one that is wider
 /// than a line.
 pub fn shorten_lines(s: &str, lines: usize, room: f32, size: f32, font: Font) -> (String, bool) {
-    // A sum of parts can come out a hair wider than the room it was made for.
-    let room = room / size + 0.0001;
-    let cut_room = room / SHAPED;
+    let room = room_of_size_1(room, size);
+    let cut_room = room / f64::from(SHAPED);
     let room = if lines > 1 { cut_room } else { room };
     let dots = char_width('…', font);
     let mut line = 1;
@@ -133,8 +135,8 @@ pub fn shorten_middle(s: &str, lines: usize, room: f32, size: f32, font: Font) -
     if !shorten_lines(s, lines, room, size, font).1 {
         return (s.to_string(), false);
     }
-    let line = room / size / SHAPED;
-    let mut all = line * lines as f32;
+    let line = f64::from(room / size / SHAPED);
+    let mut all = line * lines as f64;
     loop {
         let shown = both_ends(s, all, font);
         // A wrap can leave a part of a line empty, also at the "…".
@@ -145,6 +147,12 @@ pub fn shorten_middle(s: &str, lines: usize, room: f32, size: f32, font: Font) -
     }
 }
 
+/// Room as a part of the size of the text. A width that was rounded, or is the
+/// sum of parts, can be a hair less than the text it was made for.
+fn room_of_size_1(room: f32, size: f32) -> f64 {
+    f64::from(room) / f64::from(size) * (1.0 + 1e-6) + 0.0001
+}
+
 /// How many lines `s` takes when it wraps within `room`.
 fn wrapped(s: &str, room: f32, size: f32, font: Font) -> usize {
     let height = |s: &str| measure(s, size, font, room).height;
@@ -153,9 +161,9 @@ fn wrapped(s: &str, room: f32, size: f32, font: Font) -> usize {
 
 /// The start and the end of `s` with an "…" between them, within `room` for a
 /// text of size 1.
-fn both_ends(s: &str, room: f32, font: Font) -> String {
+fn both_ends(s: &str, room: f64, font: Font) -> String {
     let room = (room - char_width('…', font)).max(0.0);
-    let port = text_width(port(s), 1.0, font) + 0.0001;
+    let port = room_of_size_1(text_width(port(s), 1.0, font), 1.0);
     let end_room = (room / 2.0).max(port).min(room);
     let mut end = s.len();
     let mut end_width = 0.0;
@@ -248,6 +256,24 @@ mod tests {
             assert!(more * SHAPED >= room, "{shown}: {more} in {room}");
         }
         assert_eq!(shorten("", 100.0, 12.0, style::SANS).0, "");
+    }
+
+    #[test]
+    fn a_long_text_fits_in_its_own_width() {
+        fonts();
+        for font in [style::SANS, style::BOLD, style::MONO] {
+            for size in [12.0, 14.0] {
+                for count in [100, 270, 1_000, 10_000, 100_000] {
+                    let s: String = TEXTS.concat().chars().cycle().take(count).collect();
+                    let width = text_width(&s, size, font);
+                    assert!(!shorten(&s, width, size, font).1, "{count} at {size}");
+                    assert_eq!(width_within(&s, width, size, font), width);
+                    let less = width - 2.0;
+                    assert!(shorten(&s, less, size, font).1, "{count} at {size}");
+                    assert!(width_within(&s, less, size, font) > less);
+                }
+            }
+        }
     }
 
     #[test]
