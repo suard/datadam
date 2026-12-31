@@ -601,10 +601,6 @@ async fn with_keychain_password(
     Ok(cfg)
 }
 
-fn unreachable<T>(result: &Result<T, DbError>) -> bool {
-    matches!(result, Err(DbError::Unreachable(_)))
-}
-
 fn err(e: DbError) -> String {
     e.to_string()
 }
@@ -839,8 +835,21 @@ async fn close_connection(conn: &dyn Database) {
 
 /// Asks a driver something. When it panics, that is the error.
 async fn asked<T>(question: impl Future<Output = Result<T, DbError>>) -> Result<T, DbError> {
-    let answer = AssertUnwindSafe(question).catch_unwind().await;
-    answer.unwrap_or_else(|_| Err(DbError::Other(PANICKED.into())))
+    finished(question).await.0
+}
+
+/// Like [`asked`]. Also says for [`after_run`] whether the server was unreachable,
+/// and `None` when it panicked.
+async fn finished<T>(
+    what: impl Future<Output = Result<T, DbError>>,
+) -> (Result<T, DbError>, Option<bool>) {
+    match AssertUnwindSafe(what).catch_unwind().await {
+        Ok(result) => {
+            let unreachable = matches!(result, Err(DbError::Unreachable(_)));
+            (result, Some(unreachable))
+        }
+        Err(_) => (Err(DbError::Other(PANICKED.into())), None),
+    }
 }
 
 /// Waits for something of which only the end counts, also when that is a panic.
@@ -1140,9 +1149,7 @@ async fn handle(req: Request, env: Env) -> Response {
                 };
                 Ok(Results::from(for_app(sets, &bin)))
             };
-            let run = AssertUnwindSafe(run).catch_unwind().await.ok();
-            let unreachable = run.as_ref().map(unreachable);
-            let result = run.unwrap_or_else(|| Err(DbError::Other(PANICKED.into())));
+            let (result, unreachable) = finished(run).await;
             let ok = result.is_ok();
             // The app knew of a transaction on the session that was gone. (What runs
             // again never does so in one.)
@@ -1234,9 +1241,7 @@ async fn handle(req: Request, env: Env) -> Response {
             };
             // The app counts the exports that are out, also for quitting: there
             // is an answer also when the driver panics.
-            let export = AssertUnwindSafe(export).catch_unwind().await.ok();
-            let unreachable = export.as_ref().map(unreachable);
-            let result = export.unwrap_or_else(|| Err(DbError::Other(PANICKED.into())));
+            let (result, unreachable) = finished(export).await;
             let (lost_session, in_transaction) =
                 after_run(&sessions, tab, used.as_ref(), unreachable).await;
             Response::Exported {
@@ -1264,9 +1269,7 @@ async fn handle(req: Request, env: Env) -> Response {
                     )),
                 }
             };
-            let end = AssertUnwindSafe(end).catch_unwind().await.ok();
-            let unreachable = end.as_ref().map(unreachable);
-            let result = end.unwrap_or_else(|| Err(DbError::Other(PANICKED.into())));
+            let (result, unreachable) = finished(end).await;
             let (lost_session, in_transaction) =
                 after_run(&sessions, tab, s.as_ref(), unreachable).await;
             Response::TransactionEnded {
