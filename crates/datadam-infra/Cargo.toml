@@ -9,6 +9,7 @@ datadam-core.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 directories.workspace = true
+flate2.workspace = true
 keyring.workspace = true
 ring.workspace = true
 rustls.workspace = true

@@ -4,6 +4,7 @@
 
 mod window;
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -14,12 +15,13 @@ use datadam::ui::connection_dialog::DialogMessage;
 use datadam::worker::{Response, TabId};
 use datadam_core::domain::export::{Format, Options};
 use datadam_core::domain::{Cell, ColumnMeta, ConnId, ConnectionConfig, DriverKind, ResultSet};
-use datadam_core::ports::{Connector, Ports};
+use datadam_core::ports::{Connector, ExportFiles, Ports};
 use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryExports};
 use datadam_core::usecase::export_all::ExportJob;
 use datadam_infra::DiskExports;
 use datadam_mysql::MySqlConnector;
 use datadam_postgres::PgConnector;
+use flate2::read::GzDecoder;
 use iced::Task;
 use iced::futures::StreamExt;
 use iced::futures::stream::{BoxStream, SelectAll};
@@ -180,6 +182,15 @@ const ALL: [How; 4] = [How::Tab, How::Disconnect, How::Delete, How::Settings];
 
 /// A server on which every query gives the first two rows of more.
 async fn fake() -> (Desk, Arc<FakeDatabase>, Arc<MemoryExports>) {
+    let exports = Arc::new(MemoryExports::default());
+    let path = PathBuf::from("t.csv");
+    exports.saved.lock().unwrap().insert(path, "old".into());
+    let (desk, db) = fake_with(exports.clone()).await;
+    (desk, db, exports)
+}
+
+/// The same, with exports that go here.
+async fn fake_with(exports: Arc<dyn ExportFiles>) -> (Desk, Arc<FakeDatabase>) {
     let mut db = FakeDatabase::with_flavor(DriverKind::MySql);
     db.result = ResultSet {
         columns: vec![ColumnMeta {
@@ -191,18 +202,16 @@ async fn fake() -> (Desk, Arc<FakeDatabase>, Arc<MemoryExports>) {
         truncated: true,
         ..ResultSet::default()
     };
-    let (db, exports) = (Arc::new(db), Arc::new(MemoryExports::default()));
-    let path = PathBuf::from("t.csv");
-    exports.saved.lock().unwrap().insert(path, "old".into());
+    let db = Arc::new(db);
     let ports = Ports {
         connector: Arc::new(FakeConnector::to(db.clone())),
-        exports: exports.clone(),
+        exports,
         ..datadam_core::testing::ports()
     };
     let mut cfg = ConnectionConfig::new(DriverKind::MySql);
     cfg.password = "secret".into();
     cfg.save_password = false;
-    (Desk::new(ports, cfg).await, db, exports)
+    (Desk::new(ports, cfg).await, db)
 }
 
 fn saved(exports: &MemoryExports) -> String {
@@ -259,6 +268,53 @@ async fn closing_stops_what_still_runs() {
 }
 
 /// All rows were read, but the app did not hear it yet.
+/// A compressed file of all rows is whole, or it is not there.
+#[tokio::test]
+async fn a_compressed_file_is_never_half() {
+    let dir = std::env::temp_dir().join(format!("datadam-all-gz-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.csv.gz");
+    let ends = ALL.map(Some).into_iter().chain([None]);
+    for how in ends {
+        std::fs::write(&path, "old").unwrap();
+        let (mut desk, db) = fake_with(Arc::new(DiskExports)).await;
+        let tab = open(&mut desk, false).await;
+        db.reading_hangs.store(true, Ordering::SeqCst);
+        desk.export_to(tab, path.to_str().unwrap());
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        desk.until("writing", |_| files() == 2).await;
+        match how {
+            Some(how) => desk.close(how, tab),
+            None => {
+                desk.send(Message::CloseRequested);
+                desk.send(Message::QuitAnyway);
+            }
+        }
+        desk.until("stopped", |_| files() == 1).await;
+        desk.rest(Duration::from_secs(1)).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old", "{how:?}");
+        assert_eq!(files(), 1, "{how:?}");
+    }
+
+    // And when nothing stops it, also while Datadam quits.
+    for quits in [false, true] {
+        std::fs::write(&path, "old").unwrap();
+        let (mut desk, _) = fake_with(Arc::new(DiskExports)).await;
+        let tab = open(&mut desk, false).await;
+        desk.export_to(tab, path.to_str().unwrap());
+        if quits {
+            desk.send(Message::CloseRequested);
+        }
+        desk.until("exported", |d| !d.busy(tab)).await;
+        let mut text = String::new();
+        let file = std::fs::File::open(&path).unwrap();
+        GzDecoder::new(file).read_to_string(&mut text).unwrap();
+        assert_eq!(text, "id\n1\n2\n", "{quits}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn closing_at_the_very_end_is_told_as_it_is() {
     for how in ALL {

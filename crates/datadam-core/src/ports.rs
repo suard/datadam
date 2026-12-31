@@ -266,8 +266,8 @@ pub trait Installer: Send + Sync {
 /// Where exports are written. Calls may block, but not for long: they only
 /// write to a local file, a part at a time.
 pub trait ExportFiles: Send + Sync {
-    /// Starts the file at `path`. One that is there already stays until
-    /// [`ExportFile::finish`].
+    /// Starts the file at `path`, compressed when its name ends in `.gz`. One
+    /// that is there already stays until [`ExportFile::finish`].
     fn create(&self, path: &Path) -> Result<Box<dyn ExportFile>, ExportError>;
 }
 

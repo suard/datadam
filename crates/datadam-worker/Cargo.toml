@@ -13,3 +13,4 @@ tokio.workspace = true
 [dev-dependencies]
 datadam-core = { workspace = true, features = ["test-support"] }
 datadam-infra.workspace = true
+flate2.workspace = true

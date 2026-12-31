@@ -1,4 +1,5 @@
-//! The files that exports are written to, wherever the user chose.
+//! The files that exports are written to, wherever the user chose. One whose
+//! name ends in `.gz` is compressed.
 
 use std::fs::File;
 #[cfg(unix)]
@@ -8,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use datadam_core::error::ExportError;
 use datadam_core::ports::{ExportFile, ExportFiles};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 
 pub struct DiskExports;
 
@@ -28,8 +31,52 @@ impl ExportFiles for DiskExports {
             part,
             #[cfg(unix)]
             old,
-            file: Some(BufWriter::new(file)),
+            file: Some(Writer::new(file, is_gz(path))),
         }))
+    }
+}
+
+/// Whether the name asks for a compressed file. The name decides, and not the
+/// dialog, because the user can still change it when saving: what is in a file
+/// is then always what its name says.
+fn is_gz(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"))
+}
+
+enum Writer {
+    Plain(BufWriter<File>),
+    Gz(GzEncoder<BufWriter<File>>),
+}
+
+impl Writer {
+    fn new(file: File, gz: bool) -> Self {
+        let file = BufWriter::new(file);
+        if gz {
+            Self::Gz(GzEncoder::new(file, Compression::default()))
+        } else {
+            Self::Plain(file)
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> IoResult<()> {
+        match self {
+            Self::Plain(file) => file.write_all(bytes),
+            Self::Gz(file) => file.write_all(bytes),
+        }
+    }
+
+    /// Writes what is still in memory, and the end of a compressed file.
+    fn end(&mut self) -> IoResult<&File> {
+        let file = match self {
+            Self::Plain(file) => file,
+            Self::Gz(file) => {
+                file.try_finish()?;
+                file.get_mut()
+            }
+        };
+        file.flush()?;
+        Ok(file.get_ref())
     }
 }
 
@@ -90,7 +137,7 @@ struct PartFile {
     #[cfg(unix)]
     old: Option<Permissions>,
     /// `None` once it is finished.
-    file: Option<BufWriter<File>>,
+    file: Option<Writer>,
 }
 
 /// Only when they differ: not every disk lets you change them.
@@ -115,12 +162,14 @@ impl ExportFile for PartFile {
         let Some(file) = &mut self.file else {
             return Ok(());
         };
-        file.flush().map_err(|e| failed(&self.path, e))?;
+        let file = file.end().map_err(|e| failed(&self.path, e))?;
+        #[cfg(not(unix))]
+        let _ = file;
         // On Windows this is only whether it is read-only, which would be in the
         // way of the new name.
         #[cfg(unix)]
         if let Some(old) = self.old.take() {
-            set_permissions(file.get_ref(), old).map_err(|e| failed(&self.path, e))?;
+            set_permissions(file, old).map_err(|e| failed(&self.path, e))?;
         }
         std::fs::rename(&self.part, &self.target).map_err(|e| failed(&self.path, e))?;
         self.file = None;
@@ -229,17 +278,19 @@ mod tests {
 
     #[test]
     fn a_failed_export_leaves_nothing() {
-        let dir = TempDir::new();
-        let path = dir.path().join("t.csv");
-        std::fs::create_dir(&path).unwrap();
-        assert!(export(&path, "text").is_err(), "a folder has that name");
-        assert_eq!(names(dir.path()), ["t.csv"]);
-        // The same when that is only found out at the end.
-        std::fs::remove_dir(&path).unwrap();
-        let file = DiskExports.create(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        assert!(file.finish().is_err());
-        assert_eq!(names(dir.path()), ["t.csv"]);
+        for name in ["t.csv", "t.csv.gz"] {
+            let dir = TempDir::new();
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            assert!(export(&path, "text").is_err(), "a folder has that name");
+            assert_eq!(names(dir.path()), [name]);
+            // The same when that is only found out at the end.
+            std::fs::remove_dir(&path).unwrap();
+            let file = DiskExports.create(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            assert!(file.finish().is_err());
+            assert_eq!(names(dir.path()), [name]);
+        }
     }
 
     /// Otherwise the one that is done first gives its name to a file that the
@@ -263,16 +314,18 @@ mod tests {
     #[test]
     fn a_file_that_may_not_be_written_stays() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new();
-        let path = dir.path().join("t.csv");
-        std::fs::write(&path, "old").unwrap();
-        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o400)).unwrap();
-        if std::fs::File::options().write(true).open(&path).is_ok() {
-            return; // Root may write to everything.
+        for name in ["t.csv", "t.csv.gz"] {
+            let dir = TempDir::new();
+            let path = dir.path().join(name);
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o400)).unwrap();
+            if std::fs::File::options().write(true).open(&path).is_ok() {
+                return; // Root may write to everything.
+            }
+            assert!(export(&path, "new").is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+            assert_eq!(names(dir.path()), [name]);
         }
-        assert!(export(&path, "new").is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
-        assert_eq!(names(dir.path()), ["t.csv"]);
     }
 
     /// A folder of its own for a test.
@@ -295,6 +348,35 @@ mod tests {
 
     fn count(folder: &Path) -> usize {
         std::fs::read_dir(folder).unwrap().count()
+    }
+
+    #[test]
+    fn a_name_that_ends_in_gz_gives_a_compressed_file() {
+        use std::io::Read;
+        let folder = folder("gz");
+        let text = "id,name\n1,Ada é\n".repeat(10_000);
+        for name in ["t.csv.gz", "T.CSV.GZ"] {
+            let path = folder.join(name);
+            save(&path, &text);
+            let packed = std::fs::read(&path).unwrap();
+            assert!(packed.len() < text.len() / 10, "{}", packed.len());
+            let mut back = String::new();
+            let mut unpack = flate2::read::GzDecoder::new(&packed[..]);
+            unpack.read_to_string(&mut back).unwrap();
+            assert!(back == text);
+            std::fs::remove_file(&path).unwrap();
+        }
+        save(&folder.join("gz"), "plain");
+        assert_eq!(read(&folder.join("gz")), "plain");
+
+        // Stopped halfway, the file that was there is still what it was.
+        let path = folder.join("old.csv.gz");
+        std::fs::write(&path, "old").unwrap();
+        let mut file = DiskExports.create(&path).unwrap();
+        file.write(&text).unwrap();
+        drop(file);
+        assert_eq!((read(&path), count(&folder)), ("old".into(), 2));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

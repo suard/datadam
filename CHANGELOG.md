@@ -6,6 +6,8 @@ shows it as plain text, so Markdown such as `**bold**` or a link appears as you 
 
 ## 0.9.0
 
+- Export has a new layout: the formats are in a list, and nothing jumps when you choose another one. It only asks which rows when you selected some. (by Tim Fennis)
+- Export can compress the file it saves: check Compress (.gz). A file whose name ends in .gz is always compressed. (by Tim Fennis)
 - The progress of an export is easier to read: "exporting… 1,234,567 rows · 12.5 s". The text no longer moves while the numbers count. (by Tim Fennis)
 - Datadam says "1 row" or "2 rows", and no longer "row(s)". (by Tim Fennis)
 - The note at the right above the rows of a table is no longer squeezed in a window that is just too narrow. (by Tim Fennis)

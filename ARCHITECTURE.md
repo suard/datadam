@@ -14,7 +14,8 @@ add a crate, a dependency or a new kind of I/O.
 - `datadam-infra`: `SecretStore` (OS keychain, and on macOS a file of
   encrypted passwords), `ConfigStore` and `SettingsStore` (JSON files),
   `ReleaseSource` and `Installer` (updating Datadam itself), and `ExportFiles`
-  (exports, each in a temporary file until it is whole).
+  (exports, each in a temporary file until it is whole, and compressed when the
+  name ends in `.gz`).
 - `datadam-worker`: the worker. It owns the ports, does the app's I/O and its
   long jobs on results off the UI thread (`Request` in, `Response` out) and
   reads what the app starts with.

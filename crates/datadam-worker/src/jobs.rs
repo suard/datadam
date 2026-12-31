@@ -476,18 +476,18 @@ mod tests {
     }
 
     /// A folder on the disk with the older file that an export replaces.
-    struct Folder(PathBuf);
+    struct Folder(PathBuf, &'static str);
 
     impl Folder {
-        fn new(name: &str) -> Self {
+        fn new(name: &str, file: &'static str) -> Self {
             let dir = std::env::temp_dir().join(format!("datadam-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("t.csv"), "old").unwrap();
-            Self(dir)
+            std::fs::write(dir.join(file), "old").unwrap();
+            Self(dir, file)
         }
 
         fn file(&self) -> PathBuf {
-            self.0.join("t.csv")
+            self.0.join(self.1)
         }
 
         fn has_only_the_old_file(&self) {
@@ -548,25 +548,27 @@ mod tests {
 
     #[tokio::test]
     async fn loaded_rows_do_not_replace_a_file_after_closing() {
-        let folder = Folder::new("closed");
-        // The last piece too: after that there is nothing left to stop.
-        for closed_at in 1.. {
-            let stop = Arc::<Stop>::default();
-            let files = ClosedAt(closed_at, stop.clone());
-            let saved = export_to_disk(files, &folder, 3_000, stop.clone()).await;
-            if !stop.is_stopped() {
-                assert!(closed_at > 3 && saved.is_ok(), "{closed_at}");
-                break;
+        for name in ["t.csv", "t.csv.gz"] {
+            let folder = Folder::new("closed", name);
+            // The last piece too: after that there is nothing left to stop.
+            for closed_at in 1.. {
+                let stop = Arc::<Stop>::default();
+                let files = ClosedAt(closed_at, stop.clone());
+                let saved = export_to_disk(files, &folder, 3_000, stop.clone()).await;
+                if !stop.is_stopped() {
+                    assert!(closed_at > 3 && saved.is_ok(), "{name} {closed_at}");
+                    break;
+                }
+                assert_eq!(saved, Err(STOPPED.into()), "{name} {closed_at}");
+                folder.has_only_the_old_file();
             }
-            assert_eq!(saved, Err(STOPPED.into()), "{closed_at}");
-            folder.has_only_the_old_file();
         }
     }
 
     /// The file is chosen, and the tab or its connection closed meanwhile.
     #[tokio::test]
     async fn a_file_chosen_too_late_is_not_written() {
-        let folder = Folder::new("late");
+        let folder = Folder::new("late", "t.csv");
         let stop = Arc::<Stop>::default();
         stop.stop();
         let saved = export_to_disk(DiskExports, &folder, 3, stop).await;

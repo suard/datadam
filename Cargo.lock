@@ -841,6 +841,7 @@ dependencies = [
  "datadam-mysql",
  "datadam-postgres",
  "datadam-worker",
+ "flate2",
  "iced",
  "iced_test",
  "iced_winit",
@@ -870,6 +871,7 @@ dependencies = [
  "base64 0.22.1",
  "datadam-core",
  "directories",
+ "flate2",
  "keyring",
  "libc",
  "ring",
@@ -926,6 +928,7 @@ dependencies = [
  "async-trait",
  "datadam-core",
  "datadam-infra",
+ "flate2",
  "futures-util",
  "tokio",
 ]

@@ -1,5 +1,6 @@
 //! Exporting loaded rows to a real file.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use datadam_core::ports::{ExportFile, ExportFiles, Ports};
 use datadam_core::testing;
 use datadam_infra::DiskExports;
 use datadam_worker::{LoadedExport, Request, Response, TextOf, Worker};
+use flate2::read::GzDecoder;
 
 fn result(rows: usize) -> Arc<ResultSet> {
     let rows: Vec<_> = (0..rows)
@@ -96,6 +98,23 @@ async fn a_saved_file_has_the_same_text_as_a_copy() {
     );
 }
 
+#[tokio::test]
+async fn a_compressed_file_has_the_same_text_as_a_copy() {
+    let dir = std::env::temp_dir().join(format!("datadam-export-gz-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.csv.gz");
+    for rows in [0, 3, 120_000] {
+        let result = result(rows);
+        save(DiskExports, &result, &path).await.unwrap();
+        let mut text = String::new();
+        let file = std::fs::File::open(&path).unwrap();
+        // It checks the end of the file too.
+        GzDecoder::new(file).read_to_string(&mut text).unwrap();
+        assert!(text == copy(&result).await, "{rows}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The disk is full after the first piece.
 struct FullDisk;
 
@@ -123,12 +142,14 @@ impl ExportFile for FullFile {
 #[tokio::test]
 async fn a_failing_export_of_loaded_rows_leaves_the_old_file() {
     let dir = std::env::temp_dir().join(format!("datadam-full-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("t.csv");
-    std::fs::write(&path, "old").unwrap();
-    let failed = save(FullDisk, &result(120_000), &path).await;
-    assert!(failed.unwrap_err().contains("the disk is full"));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-    std::fs::remove_dir_all(&dir).unwrap();
+    for name in ["t.csv", "t.csv.gz"] {
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, "old").unwrap();
+        let failed = save(FullDisk, &result(120_000), &path).await;
+        assert!(failed.unwrap_err().contains("the disk is full"), "{name}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

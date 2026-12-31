@@ -9,6 +9,7 @@ use datadam_core::error::DbError;
 use datadam_core::usecase::stop::STOPPED;
 
 use super::*;
+use crate::ui::export_dialog::COMPRESSED;
 use crate::ui::format::count;
 
 /// Asks where to save an export. `None`: cancelled.
@@ -16,11 +17,15 @@ fn ask_file(
     file_name: &str,
     format: export::Format,
 ) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
+    let dialog = rfd::AsyncFileDialog::new().set_file_name(file_name);
+    // Only the last extension: not every system knows one of two parts.
+    let dialog = if file_name.ends_with(COMPRESSED) {
+        dialog.add_filter(format!("{}, compressed", format.label()), &["gz"])
+    } else {
+        dialog.add_filter(format.label(), &[format.extension()])
+    };
     // Opened here: macOS wants that on the main thread.
-    let file = rfd::AsyncFileDialog::new()
-        .set_file_name(file_name)
-        .add_filter(format.label(), &[format.extension()])
-        .save_file();
+    let file = dialog.save_file();
     async { Some(file.await?.path().to_path_buf()) }
 }
 
