@@ -100,6 +100,25 @@ impl App {
         (id, ended.copied().unwrap_or_default())
     }
 
+    /// What to keep with something that is asked now on the session of a tab.
+    pub(super) fn sent_run(&self, conn: ConnId, tab: TabId) -> SentRun {
+        SentRun {
+            sessions: self.sessions_of(conn),
+            tab,
+            number: self.query_number(tab),
+        }
+    }
+
+    fn query_number(&self, tab: TabId) -> u64 {
+        let query = self.tab(tab).and_then(|t| t.kind.query());
+        query.map_or(0, |q| q.number)
+    }
+
+    /// Whether a tab began something else since this was sent.
+    pub(super) fn is_overtaken(&self, run: SentRun) -> bool {
+        self.query_number(run.tab) != run.number
+    }
+
     pub fn mode(&self, id: ConnId) -> ConnectionMode {
         self.config.get(id).map(|c| c.mode).unwrap_or_default()
     }
@@ -171,11 +190,11 @@ impl App {
                     }
                 })
             }
-            // A load that is not the last one of its tab does not wait for a
-            // connection any more, so this is the number of the last one.
+            // A load or a run that is not the last one of its tab does not wait for
+            // a connection any more, so this is the number of the last one.
             Request::SelectTable { tab, .. } => {
                 let tab = *tab;
-                let number = self.data_tab(tab).map_or(0, |d| d.loads.number);
+                let number = self.query_number(tab);
                 Task::perform(self.worker.run(req), move |response| {
                     Message::RowsAnswered {
                         tab,
@@ -193,10 +212,10 @@ impl App {
                     }
                 })
             }
-            Request::Execute { conn, .. } | Request::ExportAll { conn, .. } => {
-                let sessions = self.sessions_of(*conn);
+            Request::Execute { conn, tab, .. } | Request::ExportAll { conn, tab, .. } => {
+                let run = self.sent_run(*conn, *tab);
                 Task::perform(self.worker.run(req), move |response| Message::RunAnswered {
-                    sessions,
+                    run,
                     response,
                 })
             }

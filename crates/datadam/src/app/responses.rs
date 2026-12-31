@@ -241,15 +241,52 @@ impl App {
         self.handle_answer(resp, true);
     }
 
-    /// The answer to a run; `sessions` is what `sessions_of` said when it was
-    /// sent.
-    pub(super) fn run_answered(
-        &mut self,
-        sessions: (ConnId, u64),
-        resp: Response,
-    ) -> Task<Message> {
-        self.handle_answer(resp, self.sessions_of(sessions.0) == sessions);
+    /// Whether the sessions there were when something was sent are still those.
+    pub(super) fn is_current(&self, run: SentRun) -> bool {
+        self.sessions_of(run.sessions.0) == run.sessions && !self.is_overtaken(run)
+    }
+
+    /// The answer to a run, or to an export of all rows to the clipboard.
+    pub(super) fn run_answered(&mut self, run: SentRun, resp: Response) -> Task<Message> {
+        if self.is_overtaken(run) {
+            self.overtaken(run.tab, resp);
+        } else {
+            self.handle_answer(resp, self.is_current(run));
+        }
         self.go_on_leaving()
+    }
+
+    /// An answer to a run that the app gave up, in a tab that began something else
+    /// since. Its rows and errors are not those of the tab any more. But it did run,
+    /// so the log says how it ended.
+    fn overtaken(&mut self, tab: TabId, resp: Response) {
+        match resp {
+            Response::QueryDone { sql, result, .. } => {
+                self.follow_transaction(tab, &sql, result.is_ok(), None);
+                if let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) {
+                    self.log(match &result {
+                        Ok(results) => {
+                            let n = results.sets.len();
+                            format!(
+                                "[{label}] An earlier run ended after all: \
+                                 {n} statement(s) executed"
+                            )
+                        }
+                        Err(failure) => {
+                            format!("[{label}] An earlier run failed: {}", failure.summary())
+                        }
+                    });
+                }
+                self.worker.free(result);
+            }
+            Response::Exported {
+                sql, copy, result, ..
+            } => {
+                self.follow_transaction(tab, &sql, result.is_ok(), None);
+                self.exported(copy, result, false);
+            }
+            other => self.handle_response(other),
+        }
     }
 
     /// `current`: what the answer says of a session still holds.
@@ -549,7 +586,8 @@ impl App {
             } => {
                 let session = current.then_some((lost_session, in_transaction));
                 self.follow_transaction(tab, &sql, result.is_ok(), session);
-                self.exported(tab, copy, result, false);
+                self.export_ended(tab, &result);
+                self.exported(copy, result, false);
             }
             Response::Sorted {
                 tab,

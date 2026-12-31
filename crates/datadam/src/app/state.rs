@@ -144,6 +144,9 @@ const QUIET_LOAD: Duration = Duration::from_millis(250);
 #[derive(Default)]
 pub struct QueryState {
     pub running: bool,
+    /// That of the last run, load, or anything else that made it busy. An answer with
+    /// another number is late: the app gave that up, and began something else.
+    pub(super) number: u64,
     pub started: Option<Instant>,
     /// Where the run puts its first rows.
     pub(super) first: Option<Arc<FirstRows>>,
@@ -237,6 +240,7 @@ pub(super) fn next_sort(current: Option<Sort>, column: usize) -> Option<Sort> {
 impl QueryState {
     pub(super) fn start(&mut self) {
         self.running = true;
+        self.number += 1;
         self.started = Some(Instant::now());
         self.error = None;
         self.first = None;
@@ -289,6 +293,7 @@ impl QueryState {
     /// Starts a run that keeps the results.
     pub(super) fn start_beside(&mut self, doing: Doing) {
         self.running = true;
+        self.number += 1;
         self.started = Some(Instant::now());
         self.first = None;
         self.doing = doing;
@@ -544,9 +549,6 @@ impl FromBefore {
 /// the time their rows come.
 #[derive(Default)]
 pub(super) struct Loads {
-    /// That of the last one that was sent. An answer with another one is late:
-    /// the app gave that load up.
-    pub number: u64,
     /// What the last one is for.
     pub asked: Asked,
     /// The one that the rows are from.

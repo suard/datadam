@@ -535,10 +535,10 @@ impl App {
             Message::ExportLoadedTo(export) => self.export_loaded(export),
             Message::ExportAnswered {
                 stop,
-                sessions,
+                run,
                 response,
-            } => self.export_answered(&stop, sessions, response),
-            Message::RunAnswered { sessions, response } => self.run_answered(sessions, response),
+            } => self.export_answered(&stop, run, response),
+            Message::RunAnswered { run, response } => self.run_answered(run, response),
             Message::QuitAnyway => self.quit_anyway(),
             Message::PaneResized(e) => self.resize_panes(e),
             Message::Toggle(node) => self.on_toggle(node),

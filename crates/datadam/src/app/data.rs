@@ -407,7 +407,7 @@ impl App {
         number: u64,
         response: Response,
     ) -> Task<Message> {
-        let awaited = |d: &DataTab| d.query.running && d.loads.number == number;
+        let awaited = |d: &DataTab| d.query.running && d.query.number == number;
         if self.data_tab(tab).is_some_and(awaited) {
             return self.on_response(response);
         }
@@ -466,7 +466,6 @@ impl App {
             }
         });
         d.query.asked_with = settings;
-        d.loads.number += 1;
         d.loads.said_before = said_before;
         d.loads.asked = asked.clone();
         let doing = d.next_load();

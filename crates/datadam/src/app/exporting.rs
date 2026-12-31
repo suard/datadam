@@ -131,7 +131,7 @@ impl App {
         });
         Task::perform(answer, move |response| Message::ExportAnswered {
             stop: stop.clone(),
-            sessions: None,
+            run: None,
             response,
         })
     }
@@ -141,7 +141,7 @@ impl App {
     pub(super) fn export_answered(
         &mut self,
         stop: &AtomicBool,
-        sessions: Option<(ConnId, u64)>,
+        run: Option<SentRun>,
         response: Response,
     ) -> Task<Message> {
         let stopped = stop.load(Ordering::Relaxed);
@@ -155,10 +155,14 @@ impl App {
                 lost_session,
                 in_transaction,
             } => {
-                let current = sessions.is_some_and(|s| self.sessions_of(s.0) == s);
+                let overtaken = run.is_some_and(|run| self.is_overtaken(run));
+                let current = run.is_some_and(|run| self.is_current(run));
                 let session = current.then_some((lost_session, in_transaction));
                 self.follow_transaction(tab, &sql, result.is_ok(), session);
-                self.exported(tab, copy, result, stopped);
+                if !overtaken {
+                    self.export_ended(tab, &result);
+                }
+                self.exported(copy, result, stopped);
             }
             other => self.handle_response(other),
         }
@@ -393,27 +397,33 @@ impl App {
             return Task::none();
         }
         let stop = self.exports.started();
-        let sessions = Some(self.sessions_of(conn));
+        let run = Some(self.sent_run(conn, tab));
         let answer = self.worker.run(request);
         Task::perform(answer, move |response| Message::ExportAnswered {
             stop: stop.clone(),
-            sessions,
+            run,
             response,
         })
+    }
+
+    /// The tab is done with an export of all its rows, and did not begin anything else.
+    pub(super) fn export_ended(&mut self, tab: TabId, result: &Result<Exported, DbError>) {
+        if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
+            q.running = false;
+            q.doing = Doing::Run;
+        }
+        if let Err(DbError::OnlyOnce(why)) = result {
+            self.remember_refusal(tab, Some(why.clone()));
+        }
     }
 
     /// The answer to [`Self::export_all`]; `copy` is `None` for a file.
     pub(super) fn exported(
         &mut self,
-        tab: TabId,
         copy: Option<u64>,
         result: Result<Exported, DbError>,
         stopped: bool,
     ) {
-        if let Some(q) = self.tab_mut(tab).and_then(|t| t.kind.query_mut()) {
-            q.running = false;
-            q.doing = Doing::Run;
-        }
         if copy.is_none() {
             self.exports.ended();
         }
@@ -439,9 +449,6 @@ impl App {
             }
             Err(e) => {
                 let said = e.to_string();
-                if let DbError::OnlyOnce(why) = e {
-                    self.remember_refusal(tab, Some(why));
-                }
                 if copy.is_some() {
                     self.copy_failed(said);
                 } else if stopped {
