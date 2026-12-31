@@ -74,7 +74,10 @@ fn fetched(number: u64, cells: Vec<Cell>) -> Message {
 }
 
 fn loads(window: &Window) -> bool {
-    matches!(editor(&window.app).status, Status::Loading)
+    matches!(
+        editor(&window.app).status,
+        Status::Loading | Status::Filling
+    )
 }
 
 /// What Save would write.

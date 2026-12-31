@@ -41,6 +41,9 @@ fn first_laid_out(text: &str) -> usize {
 
 pub enum Status {
     Loading,
+    /// The row is there, and its large values still go into their fields: those have to
+    /// be in the view for that.
+    Filling,
     /// Fetching the row failed: nothing can be saved.
     LoadFailed(String),
     Ready,
@@ -70,8 +73,6 @@ pub struct RowEditor {
     /// The last field that had the focus. It stays in the list when it is not in view.
     focused: Option<usize>,
     pub status: Status,
-    /// The answer with the row is there.
-    fetched: bool,
     /// See [`RowEditor::preview`].
     preview: Option<String>,
     /// When the last error appeared (it shakes).
@@ -188,7 +189,6 @@ impl RowEditor {
             } else {
                 Status::Ready
             },
-            fetched: false,
             preview: None,
             failed_at: None,
             cautious: false,
@@ -223,7 +223,7 @@ impl RowEditor {
     /// Fills the fields with the fetched row. Large values follow in pieces: see
     /// [`RowEditor::next_fill`]. Does nothing when the row is already there.
     pub fn loaded(&mut self, result: Result<Vec<Cell>, String>, now: Instant) {
-        if self.fetched {
+        if !matches!(self.status, Status::Loading | Status::LoadFailed(_)) {
             return;
         }
         let cells = match result {
@@ -237,8 +237,7 @@ impl RowEditor {
                 return;
             }
         };
-        self.fetched = true;
-        self.status = Status::Loading;
+        self.status = Status::Filling;
         let duplicate = matches!(self.mode, Mode::Insert { .. });
         let mut counted = 0;
         for ((field, spec), cell) in self.fields.iter_mut().zip(&mut self.specs).zip(cells) {
@@ -344,7 +343,7 @@ impl RowEditor {
             self.start_large_ones();
         }
         if self.next_fill().is_none() {
-            if matches!(self.status, Status::Loading) {
+            if matches!(self.status, Status::Filling) {
                 self.status = Status::Ready;
             }
             self.make_preview();
@@ -498,7 +497,7 @@ impl RowEditor {
 
     /// The edit with these values, of the fields that [`RowEditor::changed`] tells.
     fn build(&self, value: impl Fn(&Field) -> EditValue) -> Option<RowEdit> {
-        if matches!(self.status, Status::Loading) || self.is_filling() {
+        if matches!(self.status, Status::Loading | Status::Filling) || self.is_filling() {
             return None;
         }
         let updates = matches!(self.mode, Mode::Edit(_));
@@ -698,13 +697,10 @@ impl RowEditor {
         // In a small window the buttons have to stay in view.
         let fit = FIELDS_FIT.min(window - AROUND_FIELDS);
         let body: Element<'_, RowEditorMessage> = match &self.status {
-            // The fields are there while large values go in: that needs a frame.
-            Status::Loading if !self.fetched => {
-                row![anim::spinner(16.0, motion), text("Loading row…")]
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .into()
-            }
+            Status::Loading => row![anim::spinner(16.0, motion), text("Loading row…")]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
             Status::LoadFailed(_) => space().height(0).into(),
             // When the fields don't fit, the list takes the room the title,
             // preview and buttons leave; otherwise it is as tall as it is.
@@ -732,12 +728,10 @@ impl RowEditor {
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into(),
-            Status::Loading if self.fetched => {
-                row![anim::spinner(14.0, motion), text("Loading row…")]
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .into()
-            }
+            Status::Filling => row![anim::spinner(14.0, motion), text("Loading row…")]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
             _ => space().height(0).into(),
         };
 
@@ -1611,7 +1605,7 @@ mod tests {
         let large = LINE.repeat(30_000);
         let mut e = texts_editor(&[large.clone(), "small".into()]);
         for _ in 0..2 {
-            assert!(matches!(e.status, Status::Loading));
+            assert!(matches!(e.status, Status::Filling));
             assert!(matches!(
                 e.update(RowEditorMessage::Save),
                 RowEditorAction::None
