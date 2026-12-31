@@ -293,7 +293,8 @@ impl From<SecretError> for NoPassword {
     }
 }
 
-/// Why a change of a row was not done, as far as that is known.
+/// Why a change of a row, or a Commit or Rollback, was not done, as far as that is
+/// known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditError {
     /// Nothing was changed.
@@ -378,7 +379,7 @@ pub enum Response {
     TransactionEnded {
         tab: TabId,
         commit: bool,
-        result: Result<(), String>,
+        result: Result<(), EditError>,
         /// As in `QueryDone`, after the commit or rollback.
         in_transaction: Option<bool>,
         /// As in `QueryDone`.
@@ -1270,12 +1271,20 @@ async fn handle(req: Request, env: Env) -> Response {
                 }
             };
             let (result, unreachable) = finished(end).await;
+            // The server can have committed before it was gone. What it did not
+            // commit it rolls back.
+            let unknown = commit && unreachable != Some(false);
+            let result = result.map_err(err).map_err(if unknown {
+                EditError::Unknown
+            } else {
+                EditError::Failed
+            });
             let (lost_session, in_transaction) =
                 after_run(&sessions, tab, s.as_ref(), unreachable).await;
             Response::TransactionEnded {
                 tab,
                 commit,
-                result: result.map_err(err),
+                result,
                 in_transaction,
                 lost_session,
             }
@@ -2947,13 +2956,40 @@ mod tests {
         else {
             panic!("another answer");
         };
-        assert_eq!(result, Err(WRONG.into()));
+        assert_eq!(result, Err(EditError::Unknown(WRONG.into())));
         assert_eq!((in_transaction, lost_session), (Some(false), true));
         db.close_panics.store(true, Ordering::SeqCst);
         db.panics.store(false, Ordering::SeqCst);
         worker.run(execute(cfg.id, 2, "SELECT 1", false)).await;
         let answer = worker.run(Request::CloseSession(2)).await;
         assert!(matches!(answer, Response::SessionClosed(2)));
+    }
+
+    /// Only a commit can have been done before the connection broke.
+    #[tokio::test]
+    async fn a_commit_without_an_answer_is_not_said_to_have_failed() {
+        let gone = || DbError::Unreachable("broken pipe".into());
+        let deadlock = || DbError::Other("deadlock".into());
+        for (commit, error, unknown) in [
+            (true, gone(), true),
+            (true, deadlock(), false),
+            (false, gone(), false),
+        ] {
+            let (db, worker, cfg) = connected().await;
+            worker.run(execute(cfg.id, 1, "BEGIN", false)).await;
+            let said = error.to_string();
+            *db.session_error.lock().unwrap() = Some(error);
+            let end = Request::EndTransaction { tab: 1, commit };
+            let Response::TransactionEnded { result, .. } = worker.run(end).await else {
+                panic!("another answer");
+            };
+            let expected = if unknown {
+                EditError::Unknown(said)
+            } else {
+                EditError::Failed(said)
+            };
+            assert_eq!(result, Err(expected));
+        }
     }
 
     /// Everything else that a window waits for.

@@ -31,6 +31,7 @@ Also better:
 - After you disconnect, Datadam no longer connects again by itself because a table was still loading.
 - A late answer to a save no longer closes the editor of another row.
 - When the connection breaks while a row is saved or deleted, Datadam no longer says that it failed. It says that it does not know, and to look at the table first. Else you could add a row twice.
+- The same goes for Commit, and for a script that commits. Datadam used to say that the transaction was rolled back.
 - You can close the question about deleting a row while the server is still busy with it. A notification tells how it ended.
 - Cancel stops a save that still waits for a connection. Before, the row was added after all, and twice if you saved it again.
 - When a row was saved but the connection is closed, the table says that its rows are from before the change.

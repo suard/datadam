@@ -87,7 +87,7 @@ impl App {
         &mut self,
         tab: TabId,
         commit: bool,
-        result: Result<(), String>,
+        result: Result<(), EditError>,
         in_transaction: Option<bool>,
         lost_session: bool,
     ) {
@@ -109,7 +109,8 @@ impl App {
                 self.log(format!("[{label}] {verb}"));
                 self.toast(ToastKind::Success, verb, label);
             }
-            Err(e) => {
+            Err(EditError::Unknown(e)) => self.maybe_not_committed(&label, &format!(" ({e})")),
+            Err(EditError::Failed(e)) => {
                 let what = if commit {
                     "Commit failed"
                 } else {
@@ -132,18 +133,32 @@ impl App {
         }
     }
 
+    /// The connection broke while the server had a commit to do.
+    fn maybe_not_committed(&mut self, label: &str, why: &str) {
+        let what = "Maybe not committed";
+        let body = format!(
+            "It is not known whether the changes were committed. Look at the data before \
+             you make them again.{why}"
+        );
+        self.log(format!("[{label}] {what}: {body}"));
+        self.toast(ToastKind::Error, what, format!("{label}: {body}"));
+    }
+
     /// The answer to a Commit or Rollback on a session that ended meanwhile: it says
     /// nothing about the transaction that the tab has now.
     pub(super) fn earlier_transaction_ended(
         &mut self,
         tab: TabId,
         commit: bool,
-        result: Result<(), String>,
+        result: Result<(), EditError>,
     ) {
         let what = if commit { "commit" } else { "rollback" };
         let how = match result {
             Ok(()) => format!("An earlier {what} was done after all"),
-            Err(e) => format!("An earlier {what} failed: {e}"),
+            Err(EditError::Failed(e)) => format!("An earlier {what} failed: {e}"),
+            Err(EditError::Unknown(e)) => {
+                format!("An earlier {what} may or may not have been done: {e}")
+            }
         };
         self.log_in(tab, &how);
     }
@@ -187,7 +202,9 @@ impl App {
         };
         self.reload_changed_names(tab);
         // The connection broke, or something went wrong in Datadam.
-        if lost && was_open {
+        if lost && was_open && script.commits() {
+            self.maybe_not_committed(&label, "");
+        } else if lost && was_open {
             self.log(format!(
                 "[{label}] The session was closed: the open transaction was rolled back"
             ));

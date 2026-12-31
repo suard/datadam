@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use datadam::app::{Action, App, Message, SqlTab, TabKind};
-use datadam::worker::{Response, TabId};
+use datadam::worker::{EditError, Response, TabId};
 use datadam_core::domain::{
     ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, ServerInfo,
 };
@@ -66,6 +66,12 @@ fn set_editor(app: &mut App, tab: u64, text: &str) {
     for edit in window::retype(text) {
         let _ = app.update(Message::Editor(tab, edit));
     }
+}
+
+/// The text of the notification with this title.
+fn toast<'a>(app: &'a App, title: &str) -> &'a str {
+    let toast = app.toasts.iter().find(|t| t.title == title);
+    &toast.expect(title).body
 }
 
 /// A tab whose last run opened a transaction with one write.
@@ -196,6 +202,64 @@ fn a_lost_session_ends_the_transaction() {
         "{:?}",
         app.log
     );
+}
+
+#[test]
+fn a_session_lost_in_a_rollback_kept_nothing() {
+    let (mut app, tab) = open_transaction();
+    set_editor(&mut app, tab, "ROLLBACK");
+    let _ = window::run_sql(&mut app, tab, true);
+    let _ = app.update(Message::Worker(Response::QueryDone {
+        tab,
+        sql: script(Dialect::MySql, "ROLLBACK"),
+        result: Err(failure(&script(Dialect::MySql, ""), "connection lost")),
+        lost_session: true,
+        in_transaction: Some(false),
+        session_database: None,
+    }));
+    assert!(toast(&app, "Transaction rolled back").contains("nothing of it was kept"));
+}
+
+/// The server can have done the commit before the connection broke.
+#[test]
+fn a_session_lost_in_a_script_that_commits_is_not_said_to_be_rolled_back() {
+    for commits in ["COMMIT", "ALTER TABLE t ADD c INT"] {
+        let (mut app, tab) = open_transaction();
+        set_editor(&mut app, tab, commits);
+        let _ = window::run_sql(&mut app, tab, true);
+        let _ = app.update(Message::Worker(Response::QueryDone {
+            tab,
+            sql: script(Dialect::MySql, commits),
+            result: Err(failure(&script(Dialect::MySql, ""), "connection lost")),
+            lost_session: true,
+            in_transaction: Some(false),
+            session_database: None,
+        }));
+        assert!(!sql(&app, tab).tx.open);
+        let body = toast(&app, "Maybe not committed");
+        assert!(body.contains("It is not known"), "{body}");
+        let said = app.log.iter().any(|l| l.contains("rolled back"));
+        assert!(!said, "{commits}: {:?}", app.log);
+    }
+}
+
+#[test]
+fn a_commit_without_an_answer_is_not_said_to_have_failed() {
+    let (mut app, tab) = open_transaction();
+    let _ = app.update(Message::EndTransaction { tab, commit: true });
+    let _ = app.update(Message::Worker(Response::TransactionEnded {
+        tab,
+        commit: true,
+        result: Err(EditError::Unknown("broken pipe".into())),
+        in_transaction: Some(false),
+        lost_session: true,
+    }));
+    assert!(!sql(&app, tab).tx.open);
+    let body = toast(&app, "Maybe not committed");
+    assert!(body.contains("It is not known"), "{body}");
+    assert!(body.contains("broken pipe"), "{body}");
+    let wrong = |l: &String| l.contains("rolled back") || l.contains("Commit failed");
+    assert!(!app.log.iter().any(wrong), "{:?}", app.log);
 }
 
 #[test]

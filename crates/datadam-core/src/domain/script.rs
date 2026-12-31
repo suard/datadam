@@ -39,6 +39,8 @@ pub(crate) struct TxSummary {
     pub implicit_commit: Option<usize>,
     /// It has a `COMMIT` or `ROLLBACK`.
     pub ends_one: bool,
+    /// It has a statement that commits, implicitly or not.
+    pub commits: bool,
 }
 
 /// A transaction after a script that ran in full.
@@ -73,6 +75,7 @@ impl TxSummary {
             followed: [false, true].map(|open| Followed::of(dialect, statements, open)),
             implicit_commit: effect(|e| e == TxEffect::ImplicitCommit),
             ends_one: effect(|e| matches!(e, TxEffect::Commit | TxEffect::Rollback)).is_some(),
+            commits: effect(|e| matches!(e, TxEffect::Commit | TxEffect::ImplicitCommit)).is_some(),
         }
     }
 
@@ -206,6 +209,11 @@ impl Script {
     pub(crate) fn can_read_again(&self, server: DriverKind) -> bool {
         let mut all = DriverKind::ALL.iter().zip(self.can_read_again);
         all.any(|(s, again)| *s == server && again)
+    }
+
+    /// Whether it has a statement that commits, implicitly or not.
+    pub fn commits(&self) -> bool {
+        self.transaction().commits
     }
 
     pub(crate) fn transaction(&self) -> &TxSummary {
