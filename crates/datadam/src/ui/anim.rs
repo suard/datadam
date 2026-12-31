@@ -242,7 +242,7 @@ pub enum Dot {
 
 /// The room of a [`status_badge`]: the icon at the left, and the dot with its
 /// ring over its bottom right corner. As high as its row.
-const BADGE: f32 = ROW;
+pub const BADGE: f32 = ROW;
 const DOT: f32 = 8.0;
 const RING: f32 = 2.0;
 /// The middle of the dot. The last pixel of the ring would be below the row,

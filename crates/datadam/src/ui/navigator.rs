@@ -28,10 +28,11 @@ use crate::ui::rows_at::{LineAt, RowAt, rows_at};
 use crate::ui::stays::{Tell, stays};
 use crate::ui::style;
 use crate::ui::text_width::{measure, shorten, shorten_lines, shorten_middle};
+use crate::ui::text_width::{text_width, width_within};
 use crate::ui::thin_scroll::thin_scroll;
 use crate::ui::tip::{Side, Tip};
 use datadam_core::domain::{ConnId, ConnectionMode, DriverKind};
-use datadam_core::domain::{TableInfo, TableKind};
+use datadam_core::domain::{ServerInfo, TableInfo, TableKind};
 
 const INDENT: f32 = 12.0;
 const ARROW: f32 = 12.0;
@@ -230,7 +231,7 @@ fn row_key(row: &TreeRow<'_>) -> u64 {
 fn tree_row<'a>(app: &'a App, row: &TreeRow<'a>, width: f32) -> Element<'a, Message> {
     let x = icon_x(row.depth);
     match row.kind {
-        RowKind::Node(NodeRef::Conn(id)) => connection_row(app, id),
+        RowKind::Node(NodeRef::Conn(id)) => connection_row(app, id, width),
         RowKind::Node(NodeRef::Db(conn, db)) => database_row(app, conn, db.into()),
         RowKind::Node(NodeRef::Table(conn, db, table)) => table_row(app, conn, db, table),
         RowKind::Busy(what) => busy(app, x, what),
@@ -263,7 +264,7 @@ fn failed_at(app: &App, node: Option<NodeRef<'_>>) -> Option<Instant> {
     }
 }
 
-fn connection_row(app: &App, id: ConnId) -> Element<'_, Message> {
+fn connection_row(app: &App, id: ConnId, width: f32) -> Element<'_, Message> {
     let Some(config) = app.config.get(id) else {
         return space().into();
     };
@@ -284,15 +285,6 @@ fn connection_row(app: &App, id: ConnId) -> Element<'_, Message> {
     );
     let mut label =
         row![row![badge, name_of(app, None, &name, style::BOLD, String::new())].spacing(BADGE_GAP)];
-    if let ConnStatus::Connected(info) = &state.status {
-        let (version, _) = shorten(
-            &one_line(info.number()),
-            VERSION_WIDTH,
-            style::size::SMALL,
-            style::SANS,
-        );
-        label = label.push(aside(version));
-    }
     // Only the icon here, where room is short; the tooltip says what it means.
     let mode = match app.mode(id) {
         ConnectionMode::ReadOnly => Some((
@@ -302,6 +294,11 @@ fn connection_row(app: &App, id: ConnId) -> Element<'_, Message> {
         ConnectionMode::Cautious => Some((Icon::Caution, "Cautious: asks before changing data")),
         ConnectionMode::Normal => None,
     };
+    if let ConnStatus::Connected(info) = &state.status {
+        let mark = if mode.is_some() { NAME_GAP + ICON } else { 0.0 };
+        let room = width - CONNECTION_X - anim::BADGE - BADGE_GAP - mark - RIGHT;
+        label = label.push(version_beside(&name, info, room).map(aside));
+    }
     if let Some((mark, explanation)) = mode {
         label = label.push(app.pane_tips().hint(
             icon(mark, ICON, 1.0),
@@ -322,6 +319,18 @@ fn connection_row(app: &App, id: ConnId) -> Element<'_, Message> {
             menu: Menu::Conn(id),
         },
     )
+}
+
+/// The version of a server, when it fits in `room` beside the whole name of its
+/// connection. Names can differ in one letter; the tooltip of the icon has the
+/// version too.
+fn version_beside(name: &str, info: &ServerInfo, room: f32) -> Option<String> {
+    let size = style::size::SMALL;
+    let (version, _) = shorten(&one_line(info.number()), VERSION_WIDTH, size, style::SANS);
+    // The row rounds the widths of its parts.
+    let taken = NAME_GAP + text_width(&version, size, style::SANS).ceil() + 1.0;
+    let name = width_within(&one_line(name), room, style::size::BODY, style::BOLD);
+    (name + taken <= room).then_some(version)
 }
 
 /// What the tooltip of the icon says, so the status does not depend on colour.

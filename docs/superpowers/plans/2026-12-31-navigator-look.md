@@ -28,7 +28,7 @@ position lives in `App`, as it does for the result grid.
 - A refresh, or a disconnect, while the user is scrolled far down: the view shows rows, never an empty panel. (Task 4)
 - Two databases with the same name in two connections: folding, lines and rows at the top stay apart. (Task 3)
 - A list that arrives while its database was closed again: it stays closed. (Task 3)
-- A name longer than the panel, in the narrowest panel: it is shortened, and the version, count and mark stay whole. (Task 2)
+- A name longer than the panel, in the narrowest panel: it is shortened, the count and mark stay whole, and the version is left out. (Task 2)
 - A filter with spaces around it, or with `%` and `_`: trimmed, and taken as plain text. (Task 6)
 
 ---
@@ -76,7 +76,7 @@ position lives in `App`, as it does for the result grid.
   - `a_database_counts_its_tables_and_views_once_loaded`
   - `the_tooltip_of_the_icon_names_type_version_and_status`, for all four statuses
   - `each_level_is_12_further_in`, on the x of the icons, with a table 8 px right of its database's icon
-  - `a_long_name_keeps_the_version_and_the_mark_whole`, in the smallest window; this replaces the mark's part of
+  - `a_long_name_keeps_the_count_and_the_mark_whole_and_not_the_version`, in the smallest window; this replaces the mark's part of
     `a_long_name_stays_on_its_row_and_keeps_the_mark_visible`, as the mark is now at the right
   - `the_selection_spans_the_row`, on pixels at the left edge
 - [ ] Implement, and remove the version line, `▣`, `▦`, `◫` and the 16 px `INDENT`. Marks in `ui/place.rs` stay as they are.

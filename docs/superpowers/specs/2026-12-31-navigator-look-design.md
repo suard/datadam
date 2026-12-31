@@ -22,7 +22,8 @@ fine-tune them in screenshots.
   that is open, its own line.
 - A connection row: arrow, icon, name, and at the right the version and the mark of its mode.
   The version is only the number; the tooltip of the icon gives the type and the version. The separate
-  version line goes away. A long name is shortened before the version is.
+  version line goes away. The name wins: the version is only there when the whole name fits beside it.
+  The mark of the mode is always there.
 - A database row has its number of tables and views at the right, once they are loaded.
 
 ### Icons

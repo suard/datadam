@@ -104,7 +104,7 @@ fn each_level_is_12_further_in() {
 }
 
 #[test]
-fn a_long_name_keeps_the_version_and_the_mark_whole() {
+fn a_long_name_keeps_the_count_and_the_mark_whole_and_not_the_version() {
     let long = "Shop production EU west 1, the replica for the monthly reports";
     for (mode, mark) in [
         (ConnectionMode::Normal, None),
@@ -126,20 +126,59 @@ fn a_long_name_keeps_the_version_and_the_mark_whole() {
         });
         // Those of the connection and of the database.
         assert_eq!(names.len(), 2, "{mode:?}");
-        for (name, label) in names.into_iter().zip(["8.0.42", "3"]) {
-            let all = window.bounds(label).expect("the text at the right");
-            let seen = window.visible(label).expect("it is on screen");
-            assert!((all.width - seen.width).abs() < 0.1, "{all:?}, {seen:?}");
-            assert!((all.center_y() - name.center_y()).abs() < 2.0, "{label}");
-            assert!(name.width > 20.0, "{label}: {name:?}");
-            assert!(name.x + name.width <= all.x, "{label}: {name:?}, {all:?}");
-            assert!(all.x + all.width < end, "{label}: {all:?}");
-        }
+        assert!(!window.shows("8.0.42"), "{mode:?}");
+        let connection = names[0];
+        let (name, label) = (names[1], "3");
+        let all = window.bounds(label).expect("the text at the right");
+        let seen = window.visible(label).expect("it is on screen");
+        assert!((all.width - seen.width).abs() < 0.1, "{all:?}, {seen:?}");
+        assert!((all.center_y() - name.center_y()).abs() < 2.0, "{label}");
+        assert!(name.width > 20.0, "{label}: {name:?}");
+        assert!(name.x + name.width <= all.x, "{label}: {name:?}, {all:?}");
+        assert!(all.x + all.width < end, "{label}: {all:?}");
         let Some(mark) = mark else { continue };
         let mark = icon(&mut window, mark);
-        let version = window.bounds("8.0.42").unwrap();
-        assert!(version.x + version.width <= mark.x, "{version:?}, {mark:?}");
+        let name_end = connection.x + connection.width;
+        assert!(name_end <= mark.x, "{connection:?}, {mark:?}");
         assert!(mark.width > 10.0 && mark.x + mark.width < end, "{mark:?}");
+    }
+}
+
+/// Two names that differ in the middle, in windows from narrow to wide.
+#[test]
+fn the_version_never_takes_room_from_the_name_of_its_connection() {
+    let names = ["Shop production EU", "Shop acceptance EU"];
+    let window = |status: fn() -> ConnStatus, mode, width: f32| {
+        let mut app = app();
+        for name in names {
+            let id = add(&mut app, name, mode);
+            app.conns.entry(id).or_default().status = status();
+        }
+        Window::new(app, (width, 800.0))
+    };
+    let shown = |window: &Window| {
+        let texts = window.texts().into_iter();
+        texts.filter(|t| t.starts_with("Sho")).collect::<Vec<_>>()
+    };
+    for mode in [ConnectionMode::Normal, ConnectionMode::Cautious] {
+        let mut versions = 0;
+        for width in (800..=1500).step_by(10) {
+            let what = format!("{mode:?}, {width}");
+            let on = window(|| ConnStatus::Connected(info()), mode, width as f32);
+            let off = window(|| ConnStatus::Disconnected, mode, width as f32);
+            let names_on = shown(&on);
+            // The name is the same with every status.
+            assert_eq!(names_on, shown(&off), "{what}");
+            if width >= 900 {
+                assert_ne!(names_on[0], names_on[1], "{what}");
+            }
+            let with = on.texts().iter().filter(|t| *t == "8.0.42").count();
+            let whole = names_on.iter().filter(|n| names.contains(&n.as_str()));
+            assert!(with <= whole.count(), "{what}: {names_on:?}");
+            assert!(with >= versions, "{what}: it went away in a wider window");
+            versions = with;
+        }
+        assert_eq!(versions, 2, "{mode:?}");
     }
 }
 
