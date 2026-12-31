@@ -198,7 +198,7 @@ impl App {
 
     pub(super) fn delete_confirmed(&mut self) -> Task<Message> {
         if let Some((tab, key, _)) = &self.confirm_delete
-            && !self.deleting
+            && self.deleting.is_none()
             && let Some(t) = self.tab(*tab)
             && let TabKind::Data(d) = &t.kind
         {
@@ -209,13 +209,13 @@ impl App {
                 key: key.clone(),
             };
             let tab = *tab;
-            self.deleting = true;
             self.edits += 1;
-            self.delete_number = self.edits;
+            let number = self.edits;
+            self.deleting = Some(number);
             let request = Request::ApplyEdit {
                 conn,
                 tab,
-                number: self.delete_number,
+                number,
                 edit,
             };
             self.dispatch(conn, request);
@@ -227,8 +227,8 @@ impl App {
     /// notification says so. A delete that was not sent yet does not happen.
     pub(super) fn delete_cancelled(&mut self) -> Task<Message> {
         self.confirm_delete = None;
-        if std::mem::take(&mut self.deleting) {
-            self.drop_waiting_edit(self.delete_number);
+        if let Some(number) = self.deleting.take() {
+            self.drop_waiting_edit(number);
         }
         Task::none()
     }

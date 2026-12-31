@@ -61,7 +61,7 @@ impl App {
         } else if self.fk_peek.is_some() {
             self.fk_peek = None;
         } else if self.confirm_delete.is_some() {
-            if !self.deleting {
+            if self.deleting.is_none() {
                 self.confirm_delete = None;
             }
         } else if self.confirm_run.is_some() {

@@ -575,20 +575,23 @@ impl Desk {
     fn ask_to_delete(&mut self) {
         let ask = Message::Do(Action::DeleteRow(self.tab, 0));
         let _ = self.app.update(ask);
-        assert!(self.app.confirm_delete.is_some() && !self.app.deleting);
+        assert!(self.app.confirm_delete.is_some() && self.app.deleting.is_none());
     }
 
     /// Agrees to that. The app does not know the answer yet.
     fn slow_delete(&mut self) -> Vec<Message> {
         let late = answers(self.app.update(Message::ConfirmDelete));
         assert_eq!(late.len(), 1, "{late:?}");
-        assert!(self.app.deleting);
+        assert!(self.app.deleting.is_some());
         late
     }
 
     /// Whether the question is there, and whether it waits for the server.
     fn question(&self) -> (bool, bool) {
-        (self.app.confirm_delete.is_some(), self.app.deleting)
+        (
+            self.app.confirm_delete.is_some(),
+            self.app.deleting.is_some(),
+        )
     }
 
     /// From now on the server is gone.
@@ -640,7 +643,7 @@ async fn the_question_of_a_delete_can_be_closed_while_that_runs() {
     let late = desk.slow_delete();
     let mut window = window::Window::new(desk.app, (1200.0, 800.0));
     window.click("Close");
-    assert!(window.app.confirm_delete.is_none() && !window.app.deleting);
+    assert!(window.app.confirm_delete.is_none() && window.app.deleting.is_none());
     desk.app = window.app;
     desk.tell(late).await;
     assert_eq!(desk.toast().0, "Saved");

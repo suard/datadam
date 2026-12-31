@@ -191,12 +191,15 @@ fn no_other_request_stays_waiting() {
     }));
     let structure = app.active_tab.unwrap();
     let _ = app.update(Message::CountRows(structure));
-    assert!(app.deleting);
+    assert!(app.deleting.is_some());
 
     let _ = change_to_postgres(&mut app, id);
     let _ = answer(&mut app, id, DriverKind::MySql);
 
-    assert!(!app.deleting && app.confirm_delete.is_none(), "the delete");
+    assert!(
+        app.deleting.is_none() && app.confirm_delete.is_none(),
+        "the delete"
+    );
     let editor = app.row_editor.as_ref().expect("stays open, to show why");
     let Status::LoadFailed(e) = &editor.status else {
         panic!("the row editor still loads");

@@ -438,9 +438,9 @@ impl App {
     fn fail_row_edits(&mut self, conn: ConnId, pending: &[Request], err: &str) {
         let now = self.motion.now;
         let waited = |change: u64| pending.iter().any(|r| is_edit(r, change));
-        if self.deleting && waited(self.delete_number) {
+        if self.deleting.is_some_and(waited) {
             self.confirm_delete = None;
-            self.deleting = false;
+            self.deleting = None;
         }
         let on_conn = |tab: TabId| self.tabs.iter().any(|t| t.id == tab && t.conn == conn);
         if let Some(editor) = self.row_editor.as_mut() {

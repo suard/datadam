@@ -149,10 +149,8 @@ pub struct App {
     pub export_opened: Option<Instant>,
     /// A delete waiting for confirmation: tab, row key, and when it was asked.
     pub confirm_delete: Option<(TabId, RowKey, Instant)>,
-    /// A delete that is running.
-    pub deleting: bool,
-    /// The number of the change that it is about.
-    delete_number: u64,
+    /// The number of the change that deletes it, while that is running.
+    pub deleting: Option<u64>,
     /// How many changes of rows there were.
     edits: u64,
     /// Asks for a connection's password when the keychain can't provide it.
@@ -295,8 +293,7 @@ impl App {
             peek_opened: None,
             export_opened: None,
             confirm_delete: None,
-            deleting: false,
-            delete_number: 0,
+            deleting: None,
             edits: 0,
             launched: false,
             password_prompt: None,

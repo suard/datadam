@@ -325,7 +325,7 @@ fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> El
         place::on_connection(before, app.named(tab.conn), ".", room)
     });
     let cautious = tab.is_some_and(|t| app.mode(t.conn) == ConnectionMode::Cautious);
-    let busy = app.deleting;
+    let busy = app.deleting.is_some();
     let delete_label: Element<'a, Message> = if busy {
         row![anim::spinner(14.0, app.motion), text("Deleting…")]
             .spacing(6)

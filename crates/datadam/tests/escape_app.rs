@@ -148,12 +148,12 @@ fn escape_does_not_reach_below_a_busy_window() {
     let (mut app, conn, tab) = app();
     let _ = app.update(Message::Do(Action::EditConnection(conn)));
     app.confirm_delete = delete_row(tab);
-    app.deleting = true;
+    app.deleting = Some(1);
     let _ = app.update(Message::Escape);
     assert!(app.confirm_delete.is_some() && app.dialog.is_some());
 
     app.confirm_delete = None;
-    app.deleting = false;
+    app.deleting = None;
     let mut editor = add_row();
     editor.status = Status::Saving;
     app.row_editor = Some(editor);

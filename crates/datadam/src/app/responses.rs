@@ -50,9 +50,9 @@ impl App {
     ) {
         let now = self.motion.now;
         let was_delete = matches!(edit, RowEdit::Delete { .. });
-        if was_delete && self.deleting && self.delete_number == number {
+        if self.deleting == Some(number) {
             self.confirm_delete = None;
-            self.deleting = false;
+            self.deleting = None;
         }
         let editor = self.row_editor.as_mut();
         let editor = editor.filter(|e| e.save_number == number);
@@ -638,133 +638,142 @@ impl App {
             } => {
                 let session = current.then_some((lost_session, in_transaction));
                 self.follow_transaction(tab, &sql, result.is_ok(), session);
-                let session_database = session_database.filter(|_| current);
-                let now = self.motion.now;
-                let active = self.active_tab == Some(tab);
-                let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
-                    return;
-                };
-                let server = self.tab(tab).map(|t| self.server(t.conn));
-                let Some(t) = self.tab_mut(tab) else {
-                    return;
-                };
-                t.unseen = !active;
-                if let TabKind::Data(d) = &mut t.kind {
-                    d.loads.shown = d.loads.asked.clone();
-                    d.loads.changed_since = false;
-                }
-                let ran = t.kind.query_mut().and_then(|q| q.ran.as_mut());
-                if let (Some(ran), Some(server)) = (ran, server) {
-                    ran.confirm(server);
-                }
-                if let (TabKind::Sql(s), Some(now)) = (&mut t.kind, session_database) {
-                    s.session_database = now;
-                    self.load_names(tab);
-                }
-                let Some(t) = self.tab_mut(tab) else {
-                    return;
-                };
-                if matches!(t.kind.query(), Some(q) if matches!(q.doing, Doing::More)) {
-                    t.unseen = false;
-                    self.more_rows(tab, result);
-                    return;
-                }
-                // A data tab in view shows its new rows itself (e.g. after a
-                // sort click), so a success toast would only be noise.
-                let quiet = active && matches!(t.kind, TabKind::Data(_));
-                let is_table = matches!(t.kind, TabKind::Data(_));
-                let Some(query) = t.kind.query_mut() else {
-                    return;
-                };
-                query.running = false;
-                query.first = None;
-                // The user may be looking at the first rows already: they stay
-                // where they are, with the others below them.
-                let doing = std::mem::take(&mut query.doing);
-                let seen = matches!(doing, Doing::Rest) && result.is_ok();
-                // The table was in view already: that is not worth an animation,
-                // and the user goes on at the same columns. With the same rows
-                // also at the same height.
-                let reloaded = match doing {
-                    Doing::Reload { same } if result.is_ok() => Some(same),
-                    _ => None,
-                };
-                let selection = query.selection.filter(|_| seen);
-                if let Some(same) = reloaded {
-                    if !same {
-                        query.scroll.y = 0.0;
-                    }
-                } else if !seen {
-                    // The rows of a table just appear: opening one is no news.
-                    let opened = matches!(doing, Doing::Load) && result.is_ok();
-                    query.finished = (!opened).then_some(now);
-                    query.scroll = GridScroll::default();
-                }
-                let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
-                let ms = elapsed.as_millis();
-                let (line, toast) = match result {
-                    Ok(results) => {
-                        query.selected = results.shown;
-                        let summary = if results.has_rows {
-                            let first = if results.truncated { "first " } else { "" };
-                            format!("{first}{} row(s)", thousands(results.rows as u64))
-                        } else {
-                            format!("{} row(s) affected", results.affected)
-                        };
-                        let n = results.sets.len();
-                        query.set_results(results);
-                        query.selection = selection;
-                        query.error = None;
-                        let line = if is_table {
-                            // Nobody typed this query, so say what it was.
-                            let after = format!(" · {summary} in {ms} ms");
-                            log_line(&format!("[{label}] "), sql.text(), &after)
-                        } else {
-                            format!("[{label}] {n} statement(s) executed in {ms} ms")
-                        };
-                        (
-                            line,
-                            (
-                                ToastKind::Success,
-                                format!("Done: {label}"),
-                                format!("{n} statement(s) · {summary} · {ms} ms"),
-                            ),
-                        )
-                    }
-                    Err(failure) => {
-                        let line = format!("[{label}] {}", failure.full_text());
-                        let summary = failure.summary();
-                        query.error = Some(*failure);
-                        query.set_results(Results::default());
-                        (
-                            log_line("", &line, ""),
-                            (ToastKind::Error, format!("Failed: {label}"), summary),
-                        )
-                    }
-                };
-                match reloaded {
-                    Some(true) => {}
-                    Some(false) => self.tasks.push(scroll_grid_to_top(tab)),
-                    None if seen => {}
-                    None => self.tasks.push(reset_grid_scroll(tab)),
-                }
-                // A menu of a cell is about the row that was there.
-                let of_cell =
-                    |m: &OpenMenu| matches!(m.menu, Menu::Cell { tab: t, .. } if t == tab);
-                if !seen && self.menu.as_ref().is_some_and(of_cell) {
-                    self.menu = None;
-                }
-                self.log_cut(line);
-                if quiet && toast.0 == ToastKind::Success {
-                    // The rows are the news, not the line about them.
-                    self.log_at = None;
-                } else {
-                    self.toast(toast.0, toast.1, toast.2);
-                }
-                self.animate(1200);
-                self.load_fks_for_tab(tab);
-                self.load_again(tab);
+                self.query_done(tab, &sql, result, session_database.filter(|_| current));
             }
         }
+    }
+
+    /// What a run or a load gave. `session_database` is where the session of the tab is
+    /// now, when that is known.
+    fn query_done(
+        &mut self,
+        tab: TabId,
+        sql: &Script,
+        result: Result<Results, Box<Failure>>,
+        session_database: Option<SessionDatabase>,
+    ) {
+        let now = self.motion.now;
+        let active = self.active_tab == Some(tab);
+        let Some(t) = self.tab(tab) else {
+            return;
+        };
+        let (label, server) = (self.tab_label(t), self.server(t.conn));
+        let Some(t) = self.tab_mut(tab) else {
+            return;
+        };
+        t.unseen = !active;
+        if let TabKind::Data(d) = &mut t.kind {
+            d.loads.shown = d.loads.asked.clone();
+            d.loads.changed_since = false;
+        }
+        if let Some(ran) = t.kind.query_mut().and_then(|q| q.ran.as_mut()) {
+            ran.confirm(server);
+        }
+        if let (TabKind::Sql(s), Some(now)) = (&mut t.kind, session_database) {
+            s.session_database = now;
+            self.load_names(tab);
+        }
+        let Some(t) = self.tab_mut(tab) else {
+            return;
+        };
+        if matches!(t.kind.query(), Some(q) if matches!(q.doing, Doing::More)) {
+            t.unseen = false;
+            self.more_rows(tab, result);
+            return;
+        }
+        // A data tab in view shows its new rows itself (e.g. after a
+        // sort click), so a success toast would only be noise.
+        let is_table = matches!(t.kind, TabKind::Data(_));
+        let quiet = active && is_table;
+        let Some(query) = t.kind.query_mut() else {
+            return;
+        };
+        query.running = false;
+        query.first = None;
+        // The user may be looking at the first rows already: they stay
+        // where they are, with the others below them.
+        let doing = std::mem::take(&mut query.doing);
+        let seen = matches!(doing, Doing::Rest) && result.is_ok();
+        // The table was in view already: that is not worth an animation,
+        // and the user goes on at the same columns. With the same rows
+        // also at the same height.
+        let reloaded = match doing {
+            Doing::Reload { same } if result.is_ok() => Some(same),
+            _ => None,
+        };
+        let selection = query.selection.filter(|_| seen);
+        if let Some(same) = reloaded {
+            if !same {
+                query.scroll.y = 0.0;
+            }
+        } else if !seen {
+            // The rows of a table just appear: opening one is no news.
+            let opened = matches!(doing, Doing::Load) && result.is_ok();
+            query.finished = (!opened).then_some(now);
+            query.scroll = GridScroll::default();
+        }
+        let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
+        let ms = elapsed.as_millis();
+        let (line, toast) = match result {
+            Ok(results) => {
+                query.selected = results.shown;
+                let summary = if results.has_rows {
+                    let first = if results.truncated { "first " } else { "" };
+                    format!("{first}{} row(s)", thousands(results.rows as u64))
+                } else {
+                    format!("{} row(s) affected", results.affected)
+                };
+                let n = results.sets.len();
+                query.set_results(results);
+                query.selection = selection;
+                query.error = None;
+                let line = if is_table {
+                    // Nobody typed this query, so say what it was.
+                    let after = format!(" · {summary} in {ms} ms");
+                    log_line(&format!("[{label}] "), sql.text(), &after)
+                } else {
+                    format!("[{label}] {n} statement(s) executed in {ms} ms")
+                };
+                (
+                    line,
+                    (
+                        ToastKind::Success,
+                        format!("Done: {label}"),
+                        format!("{n} statement(s) · {summary} · {ms} ms"),
+                    ),
+                )
+            }
+            Err(failure) => {
+                let line = format!("[{label}] {}", failure.full_text());
+                let summary = failure.summary();
+                query.error = Some(*failure);
+                query.set_results(Results::default());
+                (
+                    log_line("", &line, ""),
+                    (ToastKind::Error, format!("Failed: {label}"), summary),
+                )
+            }
+        };
+        match reloaded {
+            Some(true) => {}
+            Some(false) => self.tasks.push(scroll_grid_to_top(tab)),
+            None if seen => {}
+            None => self.tasks.push(reset_grid_scroll(tab)),
+        }
+        // A menu of a cell is about the row that was there.
+        let of_cell = |m: &OpenMenu| matches!(m.menu, Menu::Cell { tab: t, .. } if t == tab);
+        if !seen && self.menu.as_ref().is_some_and(of_cell) {
+            self.menu = None;
+        }
+        self.log_cut(line);
+        if quiet && toast.0 == ToastKind::Success {
+            // The rows are the news, not the line about them.
+            self.log_at = None;
+        } else {
+            self.toast(toast.0, toast.1, toast.2);
+        }
+        self.animate(1200);
+        self.load_fks_for_tab(tab);
+        self.load_again(tab);
     }
 }
