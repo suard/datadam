@@ -86,14 +86,19 @@ it goes in the list of known limits below, with its number and its cause.
 | going through all rows, or reading all of the SQL, in `update` or `view` | the compiler: that needs an `&OffUi` |
 | making an `OffUi` in the app | clippy, `disallowed-methods` |
 | `std::fs`, `File`, `thread::sleep`, a thread, process or socket, `block_on` or `Content::with_text` in the app | clippy, in `crates/datadam/clippy.toml` |
-| a loop with `Rows::row` or `Rows::cell` | `no_message_reads_more_of_a_bigger_result`, which counts the cells that are read |
+| a loop with `Rows::row` or `Rows::cell` | `no_message_reads_more_of_a_bigger_result`, which counts the cells that are read, for the messages in its lists |
 | leaving `Rows::widest` to the app | `rows_come_with_their_widest_values` in the worker |
 | more widgets for more rows, columns, tables or lines | the tests named `…_draws_the_same_for_any_number_of_…` |
 | anything else that got slow | `tests/budget.rs`, which you run by hand |
 
-A new message on results belongs in the lists of that counting test
-(`tests/big_data_app.rs`), and a new view of something that can be long gets a test like
-the others.
+That counting test (`tests/big_data_app.rs`) does the same on 1,000 and on 100,000 rows, and
+wants as many cells to be read. So a loop that stops before the 1,000th row passes. It does
+not see what goes through rows without `Rows::row` or `Rows::cell`, or through something
+else that is long. Its `in_the_lists!` names every message: a new one does not compile there
+until you say that it is in the lists, or why it does not touch rows. The test fails when one
+that is said to be in the lists is not sent.
+
+A new view of something that can be long gets a test like the others.
 
 ### How it works
 
@@ -166,8 +171,8 @@ the others.
    too late to `Worker::free`.
 4. Say on screen that it is busy when it can take long, and think of what the user can do
    meanwhile: close the tab, disconnect, ask for something else, quit.
-5. Add the message to the lists in `tests/big_data_app.rs`, and to `tests/budget.rs` when it
-   can get slow.
+5. Say in `tests/big_data_app.rs` whether the message touches rows, and add it to the lists
+   there when it does. Add it to `tests/budget.rs` when it can get slow.
 
 ### Measuring
 
@@ -176,30 +181,30 @@ cargo test --release -p datadam --test budget -- --ignored --nocapture
 ```
 
 This prints how long each case takes, and fails when one takes longer than 4 ms: the longest
-of five for an `update`, the median of five for a frame in which something changes, and the
-median of fifteen for one in which nothing does. A frame is the view, its layout and what
-the widgets say, not the drawing of the pixels. It takes about half a minute. Nothing else
-may be busy on the computer, and a debug build says nothing.
+of five for an `update`, and the median of fifteen for a frame. A few cases that can't be
+repeated are measured once, or three times. A frame is the view, its layout and what the
+widgets say, not the drawing of the pixels. It takes about a minute. Nothing else may be
+busy on the computer, and a debug build says nothing.
 
 ### Known limits
 
-These are printed as "not checked". Measured on 2026-12-31 on Linux, in ms.
+These are printed as "not checked". The longest of six runs on 2026-12-31 on Linux, in ms.
 
 | Case | Takes | Because |
 |---|---|---|
-| one line of 1 MB in the SQL editor: a letter / Enter / undo | 480 / 570 / 500 | iced lays out a line as a whole |
-| a value of 1 MB on one line: opening the row | 124 | the same |
-| a `WHERE` or `ORDER BY` of 8 kB / 60 kB: a letter or a paste | 6 / 45 | the same; 4 kB takes 3.3 |
-| 5 MB of SQL: a letter at the start / at the end | 4.9 / 13 | the undo history copies and compares the whole text after each edit; at the end the suggestions also read all of it |
-| 5 MB of SQL: Enter / undo at the start | 5.8 / 6.8 | the undo history, and all lines below it move |
-| one statement of 1 MB: a letter | 16 | the suggestions look at the whole statement |
-| a paste of 64 kB at the end of 3 / 4 / 5 MB of SQL | 4.9 / 6.2 / 6.5 | the undo history; at 2 MB it takes up to 3.6 |
-| a paste of 256 kB at the end of 1 / 2 / 5 MB of SQL | 4.2 / 6.5 / 8.7 | the same |
+| one line of 1 MB in the SQL editor: a letter / Enter / undo | 470 / 520 / 480 | iced lays out a line as a whole |
+| a value of 1 MB on one line: opening the row | 123 | the same |
+| a `WHERE` or `ORDER BY` of 8 kB / 60 kB: a letter or a paste | 6 / 45 | the same; 4 kB takes 3.1 |
+| 5 MB of SQL: a letter at the start / at the end | 5.1 / 15 | the undo history copies and compares the whole text after each edit; at the end the suggestions also read all of it |
+| 5 MB of SQL: Enter / undo at the start | 5.8 / 7.4 | the undo history, and all lines below it move |
+| one statement of 1 MB: a letter | 18 | the suggestions look at the whole statement |
+| a paste of 64 kB at the end of 3 / 4 / 5 MB of SQL | 6.3 / 6.6 / 8.0 | the undo history; at 2 MB it takes 3.2 |
+| a paste of 256 kB at the end of 2 / 3 / 5 MB of SQL | 4.0 / 5.7 / 8.2 | the same |
 | a paste of 5 MB in an empty editor | 4.2 | the text is copied and compared |
-| a grid with long text in every cell, 1280 / 2560 wide: a jump | 3.7 / 7.6 | each cell in view is laid out: depends on the window, not on the data |
-| the row editor with a value of 10 MB: opening / Save | 8.3 / 10 | the list of its lines moves in memory; the value is copied. With 5 MB it takes 2.8 / 4.1 |
-| 200 blocks of related rows: they arrive / nothing changes | 9.5 / 4.8 | all blocks are built, also those out of view |
-| another width of the window, with a log full of Japanese | 7.7 | the width of each character is looked up. When all are as wide it takes 2 |
+| a grid with long text in every cell, 1280 / 2560 wide: a jump | 3.8 / 7.6 | each cell in view is laid out: depends on the window, not on the data |
+| the row editor with a value of 10 MB: opening / Save | 3.5 / 8.6 | the list of its lines moves in memory, which took 8.3 when that memory was new; the value is copied. With 5 MB it takes 2.9 / 4.3 |
+| 200 blocks of related rows: they arrive / nothing changes | 8.6 / 4.0 | all blocks are built, also those out of view |
+| another width of the window, with a log full of Japanese | 7.9 | the width of each character is looked up. When all are as wide it takes 2 |
 
 After a line of 1 MB was laid out, each text that is new on the screen takes 0.1 ms longer
 until Datadam stops: the text engine keeps its large buffers. That is why the cases with one

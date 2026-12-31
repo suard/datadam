@@ -21,7 +21,7 @@ Some things work in another way now:
 
 - SQL of more than 64 kB has no colours.
 - A script that gives more than 20 results shows the buttons around the one you look at.
-- A line in the log is cut after 2,000 characters. All of an error is still above the results.
+- A line in the log is cut after 2,000 characters. Copy in the error above the results gives all of it.
 - In the editor for a new row, or a copy of one, a long INSERT is cut on the screen. All of it is saved.
 - An export to a file that is write-protected is refused. It used to replace that file.
 - When you quit, Datadam first finishes the exports to a file, and says so. Choose Quit anyway to stop them.

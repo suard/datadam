@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use datadam::app::{
-    Action, App, Clause, ClauseEdit, LoadedExport, Message, Node, RelationsMessage, Spot,
+    Action, App, Clause, ClauseEdit, Doing, LoadedExport, Message, Node, RelationsMessage, Spot,
     StructureView, TabKind, grid_body_id,
 };
 use datadam::ui::export_dialog::ExportMessage;
@@ -82,10 +82,9 @@ impl Budget {
         }
     }
 
-    /// The longest of all updates, and the median of the longest frames.
+    /// The longest of five updates, and the median of the longest frames.
     fn all(&mut self, name: &str, runs: &[Longest], is: Is) {
-        let update = runs.iter().map(|r| r.update).max().unwrap();
-        self.line(name, "update", update, is);
+        self.updates(name, &runs[..runs.len().min(5)], is);
         self.frames(name, runs, is);
     }
 
@@ -118,9 +117,14 @@ fn redraw(window: &mut Window) -> Duration {
     start.elapsed()
 }
 
-/// Five times the same.
-fn five(mut run: impl FnMut() -> Longest) -> Vec<Longest> {
-    (0..5).map(|_| run()).collect()
+/// For an `update` alone.
+fn five(run: impl FnMut() -> Longest) -> Vec<Longest> {
+    std::iter::repeat_with(run).take(5).collect()
+}
+
+/// For the frames that follow from something. Of the updates the first five count.
+fn fifteen(run: impl FnMut() -> Longest) -> Vec<Longest> {
+    std::iter::repeat_with(run).take(15).collect()
 }
 
 /// Handles a message and all that follows from it, with a frame after each round.
@@ -353,25 +357,48 @@ fn many_rows(budget: &mut Budget) {
         let took = send(&mut window, done(tab, &big));
         (window, tab, took)
     };
-    budget.all(&name("a result"), &five(|| new().2), Checked);
+    budget.all(&name("a result"), &fifteen(|| new().2), Checked);
 
     let (mut window, tab, _) = new();
     let window = &mut window;
     budget.still(&name("the grid"), window, Checked);
     let middle = 500_000.0 * 24.0;
     let mut at = 0.0;
-    let jumps = five(|| {
-        at += middle / 4.0;
+    let jumps = fifteen(|| {
+        at += middle / 8.0;
         jump(window, grid_body_id(tab), 0.0, at)
     });
     budget.frames(&name("a jump"), &jumps, Checked);
-    let more = five(|| send(window, done(tab, &big)));
-    budget.all(&name("the same again, or with more rows"), &more, Checked);
+    let more = fifteen(|| send(window, done(tab, &big)));
+    budget.all(&name("the same again"), &more, Checked);
 
-    let mut sorts = five(|| only_update(window, Message::SortColumn(tab, 1)));
+    let fewer = set(500_000, 10, |r, c| format!("r{r}c{c}"));
+    let more = fifteen(|| {
+        let (mut window, _, tab) = new_window(SMALL, "SELECT 1");
+        send(&mut window, done(tab, &fewer));
+        let _ = window.app.update(Message::SelectAll);
+        let tabs = &mut window.app.tabs;
+        let shown = tabs.iter_mut().find(|t| t.id == tab).unwrap();
+        let TabKind::Sql(sql) = &mut shown.kind else {
+            panic!("an SQL tab");
+        };
+        let query = &mut sql.query;
+        // As when somebody scrolls to the end of them.
+        query.running = true;
+        query.doing = Doing::More;
+        let took = send(&mut window, done(tab, &big));
+        let query = window.app.tab(tab).unwrap().kind.query().unwrap();
+        assert_eq!(query.selected_result().unwrap().rows.len(), 1_000_000);
+        assert!(query.selection.is_some(), "it goes on from what was there");
+        took
+    });
+    budget.all(&name("more rows after the first half"), &more, Checked);
+
+    let clicks = five(|| only_update(window, Message::SortColumn(tab, 1)));
+    budget.updates(&name("asking for a sort"), &clicks, Checked);
     // It asked for one sort at a time, and wants no order now.
     let _ = send(window, done(tab, &big));
-    sorts.extend(five(|| {
+    let sorts = fifteen(|| {
         let _ = send(window, done(tab, &big));
         let asked = only_update(window, Message::SortColumn(tab, 1));
         let query = window.app.tab(tab).unwrap().kind.query().unwrap();
@@ -386,7 +413,7 @@ fn many_rows(budget: &mut Budget) {
             update: asked.update.max(took.update),
             ..took
         }
-    }));
+    });
     budget.all(&name("a sort"), &sorts, Checked);
 
     let _ = window.app.update(Message::SelectAll);
@@ -450,7 +477,7 @@ fn many_columns(budget: &mut Budget) {
     for (size, is) in [(SMALL, Checked), (LARGE, Checked)] {
         let name = |what: &str| format!("1,000 x 1,000, {} wide: {what}", size.0);
         let mut last = None;
-        let results = five(|| {
+        let results = fifteen(|| {
             let (mut window, _, tab) = new_window(size, "SELECT 1");
             let took = send(&mut window, done(tab, &wide));
             last = Some((window, tab));
@@ -460,14 +487,14 @@ fn many_columns(budget: &mut Budget) {
         let (window, tab) = &mut last.unwrap();
         budget.still(&name("the grid"), window, is);
         let mut x = 0.0;
-        let jumps = five(|| {
-            x += 15_000.0;
+        let jumps = fifteen(|| {
+            x = (x + 15_000.0) % 85_000.0;
             jump(window, grid_body_id(*tab), x, x / 5.0)
         });
         budget.frames(&name("a jump"), &jumps, is);
         let _ = window.app.update(Message::SelectAll);
         let key = |key| Message::NavKey { key, shift: false };
-        let arrows = five(|| send(window, key(Named::ArrowRight)));
+        let arrows = fifteen(|| send(window, key(Named::ArrowRight)));
         budget.all(&name("an arrow"), &arrows, is);
     }
 }
@@ -484,7 +511,7 @@ fn long_values(budget: &mut Budget) {
         for size in [SMALL, LARGE] {
             let name = |then: &str| format!("{what}, {} wide: {then}", size.0);
             let mut last = None;
-            let results = five(|| {
+            let results = fifteen(|| {
                 let (mut window, _, tab) = new_window(size, "SELECT 1");
                 let took = send(&mut window, done(tab, &cells));
                 last = Some((window, tab));
@@ -494,8 +521,8 @@ fn long_values(budget: &mut Budget) {
             let (window, tab) = &mut last.unwrap();
             budget.still(&name("the grid"), window, Checked);
             let mut y = 0.0;
-            let jumps = five(|| {
-                y += 4_000.0;
+            let jumps = fifteen(|| {
+                y = (y + 4_000.0) % 23_000.0;
                 jump(window, grid_body_id(*tab), 5_000.0, y)
             });
             budget.frames(&name("a jump"), &jumps, Known);
@@ -523,8 +550,8 @@ fn many_names(budget: &mut Budget) {
     let moves = |budget: &mut Budget, name: &str, window: &mut Window| {
         budget.still(&format!("{name}: the navigator"), window, Checked);
         let mut y = 0.0;
-        let jumps = five(|| {
-            y += 20_000.0;
+        let jumps = fifteen(|| {
+            y = (y + 20_000.0) % 110_000.0;
             jump(window, navigator(), 0.0, y)
         });
         budget.frames(&format!("{name}: a jump"), &jumps, Checked);
@@ -535,12 +562,12 @@ fn many_names(budget: &mut Budget) {
             key: Named::ArrowDown,
             shift: false,
         };
-        let arrows = five(|| send(window, key.clone()));
+        let arrows = fifteen(|| send(window, key.clone()));
         budget.all(&format!("{name}: an arrow"), &arrows, Checked);
     };
 
     let mut last = None;
-    let tables = five(|| {
+    let tables = fifteen(|| {
         let (mut window, conn, _) = databases(1);
         let answer = open(&mut window, conn, "database_0", 10_000);
         let took = send(&mut window, answer);
@@ -551,7 +578,7 @@ fn many_names(budget: &mut Budget) {
     moves(budget, "10,000 tables", &mut last.unwrap());
 
     let mut last = None;
-    let names = five(|| {
+    let names = fifteen(|| {
         let (window, conn, took) = databases(5_000);
         last = Some((window, conn));
         took
@@ -570,7 +597,7 @@ fn many_names(budget: &mut Budget) {
 fn much_sql(budget: &mut Budget) {
     let large = sql(5 * MB);
     let mut last = None;
-    let opened = five(|| {
+    let opened = fifteen(|| {
         let (mut window, conn, _) = new_window(SMALL, "");
         let took = send(&mut window, open_sql(conn, &large));
         last = Some(window);
@@ -596,7 +623,7 @@ fn much_sql(budget: &mut Budget) {
             session_database: None,
         })
     };
-    let errors = five(|| send(window, refused(&read)));
+    let errors = fifteen(|| send(window, refused(&read)));
     budget.all("5 MB of SQL: it is refused", &errors, Checked);
     budget.still("5 MB of SQL: the error", window, Checked);
 
@@ -610,7 +637,7 @@ fn much_sql(budget: &mut Budget) {
         let text = sql(size * MB);
         let name = |what: &str| format!("{size} MB of SQL: {what}");
         let mut last = None;
-        let pastes = five(|| {
+        let pastes = fifteen(|| {
             let (mut window, _, tab) = new_window(SMALL, "");
             let took = send(&mut window, editor(tab, paste(&text)));
             last = Some((window, tab));
@@ -619,20 +646,28 @@ fn much_sql(budget: &mut Budget) {
         budget.all(&name("a paste in an empty editor"), &pastes, is);
         let (window, tab) = &mut last.unwrap();
         let undo = |redo| Message::UndoEdit { tab: *tab, redo };
-        let undos = five(|| {
+        let undos = fifteen(|| {
             let took = send(window, undo(false));
             send(window, undo(true));
             took
         });
         budget.all(&name("undo of that"), &undos, is);
-        let redos = five(|| {
+        let redos = fifteen(|| {
             send(window, undo(false));
             send(window, undo(true))
         });
         budget.all(&name("redo of that"), &redos, is);
-        let pastes = five(|| send(window, editor(*tab, paste(&sql(MB / 16)))));
+        let pastes = fifteen(|| {
+            let took = send(window, editor(*tab, paste(&sql(MB / 16))));
+            send(window, undo(false));
+            took
+        });
         budget.all(&name("a paste of 64 kB at the end"), &pastes, is);
-        let pastes = five(|| send(window, editor(*tab, paste(&sql(MB / 4)))));
+        let pastes = fifteen(|| {
+            let took = send(window, editor(*tab, paste(&sql(MB / 4))));
+            send(window, undo(false));
+            took
+        });
         budget.all(&name("a paste of 256 kB at the end"), &pastes, Known);
     }
 
@@ -654,11 +689,11 @@ fn typing(budget: &mut Budget, what: &str, text: &str, is: Is) {
     ] {
         send(window, editor(tab, Edits::Move(to)));
         let name = |key: &str| format!("{what}, at its {place}: {key}");
-        let letters = five(|| send(window, editor(tab, letter('a'))));
+        let letters = fifteen(|| send(window, editor(tab, letter('a'))));
         budget.all(&name("a letter"), &letters, is);
-        let enters = five(|| send(window, editor(tab, Edits::Edit(Edit::Enter))));
+        let enters = fifteen(|| send(window, editor(tab, Edits::Edit(Edit::Enter))));
         budget.all(&name("Enter"), &enters, is);
-        let undos = five(|| send(window, Message::UndoEdit { tab, redo: false }));
+        let undos = fifteen(|| send(window, Message::UndoEdit { tab, redo: false }));
         budget.all(&name("undo"), &undos, is);
     }
 }
@@ -681,7 +716,7 @@ fn suggestions(budget: &mut Budget) {
     let (mut window, conn, tab) = new_window(SMALL, "SELECT * FROM ");
     let window = &mut window;
     let round = window.app.conns[&conn].round;
-    let names = five(|| {
+    let names = fifteen(|| {
         let names = Response::SchemaLoaded {
             conn,
             round,
@@ -693,7 +728,16 @@ fn suggestions(budget: &mut Budget) {
     budget.all("10,000 tables of 20 columns: the names", &names, Checked);
     send(window, editor(tab, Edits::Move(Motion::DocumentEnd)));
     let mut letters = "order".chars();
-    let typed = five(|| send(window, editor(tab, letter(letters.next().unwrap()))));
+    let typed = fifteen(|| {
+        let next = letters.next().unwrap_or_else(|| {
+            for _ in 0.."order".len() {
+                send(window, editor(tab, Edits::Edit(Edit::Backspace)));
+            }
+            letters = "order".chars();
+            letters.next().unwrap()
+        });
+        send(window, editor(tab, letter(next)))
+    });
     assert!(window.app.completion.is_some(), "there are suggestions");
     budget.all("10,000 tables: a letter after FROM", &typed, Checked);
 }
@@ -733,7 +777,7 @@ fn a_large_value(budget: &mut Budget) {
         let value = "Some words of a text that somebody wrote.\n".repeat(mb * MB / 42);
         let columns = [info(0, "int"), info(1, "longtext")];
         let mut last = None;
-        let opened = five(|| {
+        let opened = fifteen(|| {
             let mut window = row_editor(&columns, edit());
             let took = send(&mut window, fetched(vec![text("7"), text(value.clone())]));
             last = Some(window);
@@ -744,7 +788,7 @@ fn a_large_value(budget: &mut Budget) {
         let window = &mut window;
         budget.still(&name("the row"), window, Checked);
         let edit = |action| Message::RowEditor(RowEditorMessage::Editor(1, action));
-        let letters = five(|| send(window, edit(letter('a'))));
+        let letters = fifteen(|| send(window, edit(letter('a'))));
         budget.all(&name("a letter"), &letters, Checked);
         let save = send(window, Message::RowEditor(RowEditorMessage::Save));
         budget.all(&name("Save"), &[save], Known);
@@ -757,7 +801,7 @@ fn many_columns_of_a_table(budget: &mut Budget) {
     let texts: Vec<_> = (0..COUNT).map(|i| info(i, "text")).collect();
 
     let mut last = None;
-    let opened = five(|| {
+    let opened = fifteen(|| {
         let (mut window, conn, _) = new_window(SMALL, "SELECT 1");
         let open = Action::OpenStructure {
             conn,
@@ -783,11 +827,11 @@ fn many_columns_of_a_table(budget: &mut Budget) {
         TabKind::Structure(_)
     ));
     budget.still("1,000 columns: the Structure tab", &mut window, Checked);
-    let steps = five(|| {
+    let steps = fifteen(|| {
         window.move_to(Point::new(800.0, 400.0));
         let delta = mouse::ScrollDelta::Pixels {
             x: 0.0,
-            y: -3_000.0,
+            y: -1_500.0,
         };
         window.send(vec![Event::Mouse(mouse::Event::WheelScrolled { delta })]);
         follow(&mut window, Vec::new())
@@ -797,12 +841,22 @@ fn many_columns_of_a_table(budget: &mut Budget) {
         &steps,
         Checked,
     );
-    let ddl = Message::StructureView(tab, StructureView::Ddl);
-    let took = send(&mut window, ddl);
-    budget.all("1,000 columns: the DDL", &[took], Checked);
+    let ddl = fifteen(|| {
+        send(
+            &mut window,
+            Message::StructureView(tab, StructureView::Columns),
+        );
+        send(&mut window, Message::StructureView(tab, StructureView::Ddl))
+    });
+    budget.all("1,000 columns: the DDL", &ddl, Checked);
 
     let short = |i: usize| text(format!("value {i}"));
     let long = |i: usize| text(format!("{i} some text of a line\n").repeat(8));
+    // The large ones take all the room at first, and the others come after them.
+    let mixed = |i: usize| match i {
+        1..=16 => text(LINE.repeat(MB / 4 / LINE.len())),
+        _ => short(i),
+    };
     type Value<'a> = &'a dyn Fn(usize) -> Cell;
     let copy = || Mode::Insert {
         from: Some(key("7")),
@@ -815,6 +869,12 @@ fn many_columns_of_a_table(budget: &mut Budget) {
             edit(),
         ),
         ("a row of 1,000 texts", &texts, &long as Value<'_>, edit()),
+        (
+            "4 MB in 16 of 1,000 texts",
+            &texts,
+            &mixed as Value<'_>,
+            edit(),
+        ),
         (
             "a copy of a row of 1,000",
             &columns,
@@ -830,7 +890,7 @@ fn many_columns_of_a_table(budget: &mut Budget) {
     ] {
         let name = |then: &str| format!("{what}: {then}");
         let mut last = None;
-        let opened = five(|| {
+        let opened = fifteen(|| {
             let mut window = row_editor(columns, mode.clone());
             let cells = (0..COUNT).map(value).collect();
             let took = send(&mut window, fetched(cells));
@@ -841,7 +901,7 @@ fn many_columns_of_a_table(budget: &mut Budget) {
         let mut window = last.unwrap();
         budget.still(&name("the dialog"), &mut window, Checked);
         let mut n = 0;
-        let typed = five(|| {
+        let typed = fifteen(|| {
             n += 1;
             let message = if what.ends_with("texts") {
                 RowEditorMessage::Editor(1, letter('a'))
@@ -854,7 +914,7 @@ fn many_columns_of_a_table(budget: &mut Budget) {
     }
 
     let mut last = None;
-    let opened = five(|| {
+    let opened = fifteen(|| {
         let (mut window, conn, _) = new_window(SMALL, "SELECT 1");
         let at = Point::new(300.0, 200.0);
         let (peek, id) = FkPeek::open(conn, at, "shop".into(), "orders".into(), key("7"));
@@ -962,7 +1022,7 @@ fn many_blocks(budget: &mut Budget) {
     assert_eq!(blocks(window).len(), MAX_BLOCKS);
     budget.all("related rows, 200 blocks: they arrive", &arrive[7..], Known);
     budget.still("related rows, 200 blocks: the drawing", window, Known);
-    let clicks = five(|| send(window, press(first, Spot::Block)));
+    let clicks = fifteen(|| send(window, press(first, Spot::Block)));
     budget.all("related rows, 200 blocks: a click", &clicks, Known);
 }
 
@@ -972,13 +1032,18 @@ fn many_tabs(budget: &mut Budget) {
         let _ = window.app.update(open_sql(conn, &format!("SELECT {i}")));
     }
     follow(&mut window, Vec::new());
-    let opened = five(|| send(&mut window, open_sql(conn, "SELECT 1")));
+    let opened = fifteen(|| {
+        let took = send(&mut window, open_sql(conn, "SELECT 1"));
+        let tab = window.app.active_tab.unwrap();
+        send(&mut window, Message::Do(Action::CloseTab(tab)));
+        took
+    });
     budget.all("200 tabs: one more", &opened, Checked);
     budget.still("200 tabs: the strip", &mut window, Checked);
     let ids: Vec<u64> = window.app.tabs.iter().map(|t| t.id).collect();
     let mut at = 0;
-    let shown = five(|| {
-        at += 37;
+    let shown = fifteen(|| {
+        at = (at + 37) % ids.len();
         send(&mut window, Message::Do(Action::ActivateTab(ids[at])))
     });
     budget.all("200 tabs: another one", &shown, Checked);
@@ -991,26 +1056,31 @@ fn long_filters(budget: &mut Budget) {
 
 fn a_filter(budget: &mut Budget, kb: usize, is: Is) {
     let name = |what: &str| format!("a filter of {kb} kB: {what}");
-    let (mut window, conn, _) = new_window(SMALL, "SELECT 1");
-    let _ = window.app.update(Message::Do(Action::OpenData {
-        conn,
-        database: "shop".into(),
-        table: "orders".into(),
-    }));
-    let tab = window.app.active_tab.unwrap();
     let small = set(20, 3, |r, c| format!("r{r}c{c}"));
-    send(&mut window, done(tab, &small));
-    let window = &mut window;
-    let edit = |edit| Message::Clause {
+    let text = "id = 123456 OR ".repeat(kb * 1024 / 15);
+    let edit = |tab, edit| Message::Clause {
         tab,
         clause: Clause::Where,
         edit: ClauseEdit::Do(edit),
     };
-    let text = "id = 123456 OR ".repeat(kb * 1024 / 15);
-    let pasted = send(window, edit(paste(&text)));
-    budget.all(&name("a paste"), &[pasted], is);
+    let mut last = None;
+    let pasted = fifteen(|| {
+        let (mut window, conn, _) = new_window(SMALL, "SELECT 1");
+        let _ = window.app.update(Message::Do(Action::OpenData {
+            conn,
+            database: "shop".into(),
+            table: "orders".into(),
+        }));
+        let tab = window.app.active_tab.unwrap();
+        send(&mut window, done(tab, &small));
+        let took = send(&mut window, edit(tab, paste(&text)));
+        last = Some((window, tab));
+        took
+    });
+    budget.all(&name("a paste"), &pasted, is);
+    let (window, tab) = &mut last.unwrap();
     budget.still(&name("the field"), window, is);
-    let letters = five(|| send(window, edit(letter('a'))));
+    let letters = fifteen(|| send(window, edit(*tab, letter('a'))));
     budget.all(&name("a letter"), &letters, is);
 }
 
@@ -1039,7 +1109,7 @@ fn long_log(budget: &mut Budget) {
         let name = |then: &str| format!("a full log{what}: {then}");
         budget.still(&name("the panel"), &mut window, Checked);
         let mut wide = SMALL.0;
-        let sizes = five(|| {
+        let sizes = fifteen(|| {
             wide += 30.0;
             window.size.width = wide;
             follow(&mut window, Vec::new())
