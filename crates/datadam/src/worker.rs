@@ -518,12 +518,15 @@ async fn session(
     Ok(s)
 }
 
+fn session_of(sessions: &SessionMap, tab: TabId) -> Option<Arc<dyn Session>> {
+    let map = sessions.lock().unwrap();
+    map.open.get(&tab).map(|t| t.session.clone())
+}
+
 /// Whether `session` is still the one of the tab: it can be closed, and another
 /// one opened, while something runs on it.
 fn is_current(sessions: &SessionMap, tab: TabId, session: &Arc<dyn Session>) -> bool {
-    let map = sessions.lock().unwrap();
-    let open = map.open.get(&tab);
-    open.is_some_and(|t| Arc::ptr_eq(&t.session, session))
+    session_of(sessions, tab).is_some_and(|open| Arc::ptr_eq(&open, session))
 }
 
 fn set_in_transaction(sessions: &SessionMap, tab: TabId, session: &Arc<dyn Session>, open: bool) {
@@ -674,12 +677,8 @@ async fn after_run<T>(
     used: Option<Arc<dyn Session>>,
     result: &Result<T, DbError>,
 ) -> (bool, Option<bool>) {
-    let of_tab = || {
-        let map = sessions.lock().unwrap();
-        map.open.get(&tab).map(|t| t.session.clone())
-    };
     let ran = used.is_some();
-    let Some(session) = used.or_else(of_tab) else {
+    let Some(session) = used.or_else(|| session_of(sessions, tab)) else {
         return (false, Some(false));
     };
     if ran && matches!(result, Err(DbError::Unreachable(_))) && is_current(sessions, tab, &session)
@@ -913,6 +912,7 @@ async fn handle(req: Request, env: Env) -> Response {
             not_on_new,
             keep_session,
         } => {
+            let before = session_of(&sessions, tab);
             let mut used = None;
             let export = async {
                 let s = session(&conns, &sessions, conn, tab, not_on_new.clone()).await?;
@@ -921,9 +921,10 @@ async fn handle(req: Request, env: Env) -> Response {
             };
             let result = match job.stop.unless_stopped(export).await {
                 Some(result) if !job.stop.is_stopped() => result,
-                // Its session is no use any more: closing it ends the query.
+                // Its session is no use any more: closing it ends the query, or
+                // the question whether it still works.
                 _ => {
-                    if let Some(used) = &used {
+                    if let Some(used) = used.as_ref().or(before.as_ref()) {
                         forget(&sessions, tab, used).await;
                     }
                     return Response::Exported {
@@ -950,12 +951,7 @@ async fn handle(req: Request, env: Env) -> Response {
             }
         }
         Request::EndTransaction { tab, commit } => {
-            let s = sessions
-                .lock()
-                .unwrap()
-                .open
-                .get(&tab)
-                .map(|t| t.session.clone());
+            let s = session_of(&sessions, tab);
             let result = match &s {
                 Some(s) if commit => s.commit().await,
                 Some(s) => s.rollback().await,
@@ -1463,6 +1459,31 @@ mod tests {
             let did = second.executed.lock().unwrap().clone();
             assert_eq!(did, ["START TRANSACTION", "UPDATE b"], "{how}");
         }
+    }
+
+    /// The question about it is still on its way.
+    #[tokio::test]
+    async fn a_session_that_is_checked_when_its_export_stops_is_closed() {
+        let (worker, cfg, first, _) = on_two_servers("in_transaction").await;
+        first.stops_at.lock().unwrap().take();
+        worker.run(execute(cfg.id, 1, "SELECT 1", false)).await;
+        assert!(worker.sessions.lock().unwrap().open.contains_key(&1));
+        *first.stops_at.lock().unwrap() = Some("in_transaction".into());
+        let job = json("t.json");
+        let stop = job.stop.clone();
+        let export = tokio::spawn(worker.run(Request::ExportAll {
+            conn: cfg.id,
+            tab: 1,
+            job,
+            not_on_new: None,
+            keep_session: true,
+        }));
+        while first.stops_at.lock().unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+        stop.stop();
+        export.await.unwrap();
+        assert!(!worker.sessions.lock().unwrap().open.contains_key(&1));
     }
 
     /// It waits for its session on the first server when the user goes on to
