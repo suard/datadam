@@ -61,6 +61,20 @@ pub fn set_app_icon() {
     }
 }
 
+/// Whether there is text on the clipboard. Asks only which kinds of content it
+/// has: macOS can warn the user about an app that reads the content. Must run on
+/// the main thread.
+#[cfg(target_os = "macos")]
+pub fn clipboard_has_text() -> bool {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+
+    let kinds = NSPasteboard::generalPasteboard().types();
+    // SAFETY: a constant of AppKit, which is there as long as the app runs.
+    let text = unsafe { NSPasteboardTypeString };
+    // Without an answer there may be text.
+    kinds.is_none_or(|kinds| kinds.containsObject(text))
+}
+
 /// Where [`should_quit`] sends that macOS wants Datadam to quit.
 #[cfg(target_os = "macos")]
 static QUIT: Mutex<Option<UnboundedSender<Option<Logout>>>> = Mutex::new(None);

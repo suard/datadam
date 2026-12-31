@@ -97,6 +97,12 @@ page, put it in Applications, and do step 3 as well.
   active too). In the grid the arrow keys move the selected cell and Shift+arrow grows the
   block. In the navigator Up and Down move, Right expands, Left collapses or goes up, and
   Enter opens a table. In the SQL editor Tab indents; Esc leaves the editor.
+- **Paste a database URL** to fill in a new connection: copy it and press *Paste URL* in the
+  connection dialog, or `Ctrl+V` (`Cmd+V` on macOS). It takes `postgres://`, `mysql://` and
+  `mariadb://`, also as `jdbc:`, with a library (`postgresql+psycopg2://`) or as a line of an `.env`
+  file, and `host=… user=…` or `user:password@host/database` without a scheme. In a field `Ctrl+V`
+  only does this for text with such a scheme, and in the password field never. Nothing is saved
+  until you do. A URL never turns on "Accept invalid certificates".
 - **Connection modes**: *Read only* refuses writing SQL (before anything is sent) and row
   edits, and makes every session read-only on the server too (`SET SESSION TRANSACTION READ
   ONLY`, or `default_transaction_read_only` in PostgreSQL) so it refuses what slips through.

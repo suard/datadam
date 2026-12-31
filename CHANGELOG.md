@@ -4,6 +4,10 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.10.0
+
+- Paste URL in the connection dialog fills in all fields from a database URL on the clipboard. Ctrl+V (Cmd+V on macOS) does too. (by Tim Fennis)
+
 ## 0.9.0
 
 - Export has a new layout: the formats are in a list, and nothing jumps when you choose another one. It only asks which rows when you selected some. (by Tim Fennis)

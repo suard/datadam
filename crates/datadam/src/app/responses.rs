@@ -375,15 +375,15 @@ impl App {
             // For the app it was closed already: see `disconnect`.
             Response::Disconnected(_) => {}
             Response::TestResult(result) => {
-                if let Some(dialog) = &mut self.dialog {
-                    dialog.tested_at = Some(self.motion.now);
-                    self.animate_until = self
-                        .animate_until
-                        .max(self.motion.now + Duration::from_millis(600));
+                // Without a test that runs, it is about what the fields were
+                // before a URL filled them in.
+                let testing = |d: &&mut ConnectionDialog| matches!(d.test, TestState::Running);
+                if let Some(dialog) = self.dialog.as_mut().filter(testing) {
                     dialog.test = match result {
                         Ok(info) => TestState::Ok(info.label()),
                         Err(e) => TestState::Failed(e),
                     };
+                    self.show_dialog_result();
                 }
             }
             Response::Databases(id, _) | Response::Tables(id, ..)
