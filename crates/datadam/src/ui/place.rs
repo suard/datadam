@@ -1,6 +1,7 @@
 //! Which connection, database and server something is on: the bar above every
 //! tab, the text of a tab, and the line in the windows that change data.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -110,6 +111,27 @@ impl App {
                 .map(|c| c.address())
                 .unwrap_or_default(),
             mode: self.mode(tab.conn),
+        }
+    }
+
+    /// The title of a tab in the tab bar: a table has its database only when a
+    /// table with the same name is open from another one.
+    fn bar_title<'a>(&self, tab: &'a Tab) -> Cow<'a, str> {
+        let Some((database, table)) = tab.kind.table() else {
+            return Cow::Borrowed(&tab.title);
+        };
+        let elsewhere = |(d, t): (&str, &str)| t == table && d != database;
+        if self
+            .tabs
+            .iter()
+            .filter_map(|t| t.kind.table())
+            .any(elsewhere)
+        {
+            return Cow::Borrowed(&tab.title);
+        }
+        match &tab.kind {
+            TabKind::Structure(_) => Cow::Owned(format!("⚙ {table}")),
+            _ => Cow::Borrowed(table),
         }
     }
 
@@ -338,7 +360,7 @@ pub fn tab_button<'a>(app: &'a App, tab: &'a Tab) -> Element<'a, Message> {
         );
     }
     let size = style::size::BODY;
-    let title = one_line(&tab.title);
+    let title = one_line(&app.bar_title(tab));
     let name = one_line(&format!("· {}", app.conn_name(tab.conn)));
     let (title, _) = shorten(&title, TITLE_WIDTH, size, style::SANS);
     let (name, _) = shorten_middle(&name, 1, NAME_WIDTH, size, style::SANS);
