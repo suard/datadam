@@ -4,6 +4,7 @@
 mod window;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use datadam::app::{Action, App, Clause, ClauseEdit, Message};
 use datadam::ui::export_dialog::ExportMessage;
@@ -281,4 +282,19 @@ async fn a_copy_of_all_rows_says_that_they_are_from_before() {
             assert_eq!(body.contains(NOT_APPLIED), typed, "{body}");
         }
     }
+}
+
+#[tokio::test]
+async fn an_export_first_only_says_that_it_goes_on() {
+    let mut t = Table::plain().await;
+    t.update(Message::CopyResult(t.tab));
+    let started = Instant::now();
+    let says = |t: &Table| {
+        let texts = t.window.texts().into_iter();
+        let texts: Vec<_> = texts.filter(|s| s.starts_with("exporting all")).collect();
+        texts
+    };
+    assert_eq!(says(&t), ["exporting all…"]);
+    t.update(Message::Frame(started + Duration::from_millis(1500)));
+    assert_eq!(says(&t), ["exporting all, 0 so far… 1 s"]);
 }
