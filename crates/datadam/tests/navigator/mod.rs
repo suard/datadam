@@ -33,6 +33,10 @@ pub fn add(app: &mut App, name: &str, mode: ConnectionMode) -> ConnId {
     connection.name = name.into();
     connection.password = "secret".into();
     connection.mode = mode;
+    // It comes from the clock, which can say the same twice.
+    while app.config.get(connection.id).is_some() {
+        connection.id += 1;
+    }
     let id = connection.id;
     app.config.upsert(connection);
     id
