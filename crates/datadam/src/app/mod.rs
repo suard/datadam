@@ -453,6 +453,7 @@ impl App {
                 | Message::CopyResult(_)
                 | Message::OpenExport(_)
                 | Message::CopySelection
+                | Message::CopyBlock(_)
                 | Message::PeekCell { .. }
                 | Message::ToggleAnimations
                 | Message::ToggleMonoGrid
@@ -531,6 +532,7 @@ impl App {
             Message::CopySelection if self.modal_open() => Task::none(),
             Message::SelectAll => self.select_all(),
             Message::CopySelection => self.copy_selection(),
+            Message::CopyBlock(tab) => self.copy_block(tab),
             Message::Do(action) => self.on_action(action),
             Message::ShowMenu(menu) => self.show_menu(menu),
             Message::ShowMenuAt(menu, at) => self.show_menu_at(menu, at),

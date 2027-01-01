@@ -284,11 +284,16 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable<'_> {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<State>();
         match event {
+            // A right click takes the selection with it, as it does in the rows.
+            Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left | mouse::Button::Right,
+            )) if !cursor.is_over(bounds) => {
+                if self.active {
+                    shell.publish(Message::LogSelect(LogSelect::Leave));
+                }
+            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let Some(mouse) = cursor.position_over(bounds) else {
-                    if self.active {
-                        shell.publish(Message::LogSelect(LogSelect::Leave));
-                    }
                     return;
                 };
                 // The scrollbar uses it.

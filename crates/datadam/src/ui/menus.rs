@@ -272,7 +272,7 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
                 .selection_block(*tab)
                 .is_some_and(|b| b.rows.len() * b.cols.len() > 1)
             {
-                items.insert(1, entry("Copy selection (TSV)", Message::CopySelection));
+                items.insert(1, entry("Copy selection (TSV)", Message::CopyBlock(*tab)));
             }
             if app.data_tab(*tab).is_some() {
                 let show = Message::Do(Action::ShowRelations(*tab, *row));

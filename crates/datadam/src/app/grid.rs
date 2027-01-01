@@ -187,9 +187,13 @@ impl App {
         if let Some(text) = self.selected_in_log() {
             return self.copy(text, "Log");
         }
-        let Some(tab) = self.active_tab else {
-            return Task::none();
-        };
+        match self.active_tab {
+            Some(tab) => self.copy_block(tab),
+            None => Task::none(),
+        }
+    }
+
+    pub(super) fn copy_block(&mut self, tab: TabId) -> Task<Message> {
         let Some(block) = self.selection_block(tab) else {
             return Task::none();
         };

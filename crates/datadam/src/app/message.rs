@@ -250,6 +250,8 @@ pub enum Message {
     SelectAll,
     /// Cmd/Ctrl+C outside text fields: copy the selection as TSV.
     CopySelection,
+    /// The cells that are selected in this tab, whatever was clicked last.
+    CopyBlock(TabId),
     /// Shows the row a foreign key cell refers to.
     PeekCell {
         tab: TabId,

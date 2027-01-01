@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use datadam::app::Message;
+use datadam::app::{Action, Menu, Message};
+use datadam_core::domain::{Cell, DriverKind, ResultSet};
+use datadam_core::testing::column_meta;
 use iced::{Event, Point, Rectangle, Theme, mouse, window};
 
-use crate::window::{Window, app_with, run, wait_for};
+use crate::window::{Window, app_with, connected, query_done, run, wait_for};
 
 /// A log with only these lines.
 fn log(lines: impl IntoIterator<Item = String>) -> Window {
@@ -31,11 +33,14 @@ fn before(window: &mut Window, line: &str, at: usize) -> Point {
 }
 
 fn button(window: &mut Window, press: bool) {
-    let left = mouse::Button::Left;
+    press_or_release(window, mouse::Button::Left, press);
+}
+
+fn press_or_release(window: &mut Window, button: mouse::Button, press: bool) {
     window.send(vec![Event::Mouse(if press {
-        mouse::Event::ButtonPressed(left)
+        mouse::Event::ButtonPressed(button)
     } else {
-        mouse::Event::ButtonReleased(left)
+        mouse::Event::ButtonReleased(button)
     })]);
 }
 
@@ -196,4 +201,110 @@ fn the_selection_is_drawn_behind_its_text() {
             assert!(plain.part(same) == marked.part(same));
         }
     }
+}
+
+/// Two rows in an SQL tab, of which the first column is selected with the mouse. Then
+/// the last line of the log is.
+fn rows_and_log() -> (Window, u64) {
+    let mut app = app_with(datadam_core::testing::ports());
+    app.motion.enabled = false;
+    let conn = connected(&mut app, DriverKind::MySql);
+    let _ = app.update(Message::Do(Action::OpenSql {
+        conn,
+        database: None,
+        sql: String::new(),
+    }));
+    let tab = app.active_tab.unwrap();
+    let row = |a: &str, b: &str| vec![Cell::Text(a.into()), Cell::Text(b.into())];
+    let result = ResultSet {
+        columns: vec![column_meta("id", "text"), column_meta("name", "text")],
+        rows: vec![row("one", "Ann"), row("two", "Bob")].into(),
+        ..ResultSet::default()
+    };
+    let _ = app.update(query_done(tab, "", Ok(vec![result])));
+    app.log = vec!["Connected to acc".into()];
+    app.log_view.logged = 1;
+    app.toasts.clear();
+    let mut window = Window::new(app, (1000.0, 700.0));
+    let (one, two) = (
+        window.visible("one").unwrap(),
+        window.visible("two").unwrap(),
+    );
+    drag(&mut window, one.center(), two.center());
+    window.tell(Message::MouseReleased);
+    select_log(&mut window);
+    (window, tab)
+}
+
+fn select_log(window: &mut Window) {
+    let from = before(window, "Connected to acc", 9);
+    let to = before(window, "Connected to acc", 0);
+    // The second time at once would be a double click.
+    window.click_at(Point::new(from.x + 60.0, from.y));
+    drag(window, from, to);
+    assert_eq!(copied(window).as_deref(), Some("Connected"));
+    window.app.toasts.clear();
+}
+
+fn right_click(window: &mut Window, label: &str) {
+    window.hover(label);
+    for press in [true, false] {
+        press_or_release(window, mouse::Button::Right, press);
+    }
+}
+
+/// What a click on an entry of the open menu puts on the clipboard.
+fn chosen(window: &mut Window, entry: &str) -> Option<String> {
+    window.tasks.clear();
+    window.click(entry);
+    let mut copied = Vec::new();
+    for task in std::mem::take(&mut window.tasks) {
+        let done = wait_for(run(task));
+        copied.extend(done.copied);
+        for message in done.messages {
+            copied.extend(wait_for(run(window.app.update(message))).copied);
+        }
+    }
+    copied.pop()
+}
+
+/// What Ctrl+C copies, when that is made in the background.
+fn copied_rows(window: &mut Window) -> Option<String> {
+    let done = wait_for(run(window.app.update(Message::CopySelection)));
+    let mut copied = done.copied;
+    for message in done.messages {
+        copied.extend(wait_for(run(window.app.update(message))).copied);
+    }
+    copied.pop()
+}
+
+#[test]
+fn the_menu_of_the_rows_copies_the_rows_and_not_the_log() {
+    let (mut window, tab) = rows_and_log();
+    right_click(&mut window, "two");
+    let entry = "Copy selection (TSV)";
+    assert_eq!(chosen(&mut window, entry).as_deref(), Some("one\ntwo\n"));
+
+    // Also when the log is what Ctrl+C copies.
+    select_log(&mut window);
+    window.tell(Message::ShowMenu(Menu::Cell {
+        tab,
+        row: 1,
+        col: 0,
+    }));
+    assert!(window.app.log_view.selection.is_some());
+    assert_eq!(chosen(&mut window, entry).as_deref(), Some("one\ntwo\n"));
+}
+
+#[test]
+fn a_right_click_outside_the_log_ends_its_selection() {
+    let (mut window, _) = rows_and_log();
+    right_click(&mut window, "Bob");
+    window.tell(Message::CloseMenu);
+    assert_eq!(copied_rows(&mut window).as_deref(), Some("Bob\n"));
+
+    // In the log itself it stays.
+    select_log(&mut window);
+    right_click(&mut window, "Connected to acc");
+    assert_eq!(copied(&mut window).as_deref(), Some("Connected"));
 }
