@@ -15,6 +15,7 @@
 //! - `row_graph`: the drawing of a row and the rows related to it
 //! - `history`: the back and forward buttons of the mouse
 //! - `peek`: foreign keys and the peek window; `exporting`: the export dialog
+//! - `large_copy`: asking first before a very large copy
 //! - `updates`: updating Datadam itself
 //! - `leaving`: what quitting and restarting wait for
 //! - `responses`: worker responses; `actions`: menu and button actions
@@ -86,7 +87,7 @@ mod filter;
 mod grid;
 mod history;
 mod keys;
-mod large_copy;
+pub(crate) mod large_copy;
 mod late;
 mod leaving;
 mod message;
@@ -115,7 +116,7 @@ use data::is_edit;
 pub use data::{loaded_before, outdated_reason};
 pub(crate) use edit_history::EditHistory;
 pub use grid::{grid_body_id, grid_header_id};
-pub use large_copy::LargeCopy;
+pub use large_copy::{LargeCopy, LargeCopyMessage};
 pub use late::Sent;
 pub use message::*;
 use navigator::parent_of;
@@ -609,8 +610,7 @@ impl App {
             Message::ConfirmDiscard => self.discard_confirmed(),
             Message::CancelDiscard => self.discard_cancelled(),
             Message::CancelRun => self.run_cancelled(),
-            Message::ConfirmLargeCopy => self.large_copy_confirmed(),
-            Message::CancelLargeCopy => self.large_copy_cancelled(),
+            Message::LargeCopy(msg) => self.large_copy_message(msg),
             Message::SortColumn(tab, column) => self.sort_column(tab, column),
             Message::StructureView(tab, view) => self.set_structure_view(tab, view),
             Message::SplitResized(tab, e) => self.resize_split(tab, e),

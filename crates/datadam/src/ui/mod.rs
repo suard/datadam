@@ -25,6 +25,7 @@ pub mod navigator;
 pub mod pane_click;
 pub mod place;
 pub mod query_error;
+pub(crate) mod question;
 pub mod results;
 pub mod row_editor;
 mod row_field;
@@ -48,15 +49,17 @@ use std::time::Instant;
 
 use iced::widget::{
     button, center, column, container, float, hover, mouse_area, opaque, pane_grid, pin, row, rule,
-    scrollable, space, stack, text,
+    space, stack, text,
 };
 use iced::{Alignment, Element, Fill, Point, Vector};
 
+use crate::app::large_copy;
 use crate::app::{
-    Action, ActivePane, App, FillTarget, LargeCopy, MainPane, Menu, Message, OpenMenu,
-    PendingDiscard, PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
+    Action, ActivePane, App, FillTarget, MainPane, Menu, Message, OpenMenu, PendingDiscard,
+    PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
 };
 use crate::ui::driver_icon::driver_icon;
+use crate::ui::question::{QUESTION_PADDING, caution_note, on_table, question};
 use crate::ui::row_editor::RowEditorMessage;
 use datadam_core::domain::{ConnectionMode, DriverKind};
 
@@ -135,7 +138,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         layers = layers.push(modal(password_prompt(prompt), shown));
     }
     if let Some(asked) = &app.large_copy {
-        layers = layers.push(modal(confirm_large_copy(app, asked), 1.0));
+        layers = layers.push(modal(large_copy::view(app, asked), 1.0));
     }
     if let Some(run) = &app.confirm_run {
         let shown = app.motion.progress(Some(run.asked), 220);
@@ -319,24 +322,14 @@ fn password_prompt(prompt: &crate::app::PasswordPrompt) -> Element<'_, Message> 
 fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> Element<'a, Message> {
     const WIDTH: f32 = 420.0;
     let room = WIDTH - 2.0 * QUESTION_PADDING;
-    let limited = |s: &str| place::limited(s, 2, room, style::size::BODY, style::SANS);
     let tab = app
         .confirm_delete
         .as_ref()
         .and_then(|(tab, ..)| app.tab(*tab));
     let sentence = tab.map(|tab| {
-        let table = match &tab.kind {
-            crate::app::TabKind::Data(d) => format!("{}.{}", d.database, d.table),
-            _ => String::new(),
-        };
-        // In parts, so that a long one does not take the room of the others.
-        let before = vec![
-            limited(&format!("Row {}", key.label())),
-            text("will be deleted from"),
-            limited(&table),
-            text("on"),
-        ];
-        place::on_connection(before, app.named(tab.conn), ".", room)
+        let row = format!("Row {}", key.label());
+        let row = place::limited(&row, 2, room, style::size::BODY, style::SANS);
+        on_table(app, tab, vec![row, text("will be deleted from")], WIDTH)
     });
     let cautious = tab.is_some_and(|t| app.mode(t.conn) == ConnectionMode::Cautious);
     let busy = app.deleting.is_some();
@@ -374,36 +367,6 @@ fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> El
     ]
     .spacing(8);
     question(app, body.into(), buttons.into(), WIDTH)
-}
-
-const QUESTION_PADDING: f32 = 16.0;
-
-/// A question before data changes. What does not fit in the window scrolls, so
-/// the buttons are always in view.
-fn question<'a>(
-    app: &App,
-    body: Element<'a, Message>,
-    buttons: Element<'a, Message>,
-    width: f32,
-) -> Element<'a, Message> {
-    // The buttons, the space around them and some of the window around it.
-    const BUTTONS: f32 = 100.0;
-    let window = app.pointer.bounds().height;
-    let body = container(scrollable(body).spacing(8)).max_height((window - BUTTONS).max(BUTTONS));
-    container(column![body, buttons].spacing(10))
-        .padding(QUESTION_PADDING)
-        .width(width)
-        .style(style::popup)
-        .into()
-}
-
-/// An orange "you are about to change data" note.
-fn caution_note<'a, M: 'a>(message: String) -> Element<'a, M> {
-    container(text(format!("⚠ {message}")))
-        .padding(8)
-        .width(Fill)
-        .style(style::caution_box)
-        .into()
 }
 
 /// How many writing statements the run confirmation lists.
@@ -498,56 +461,6 @@ fn statement_list<'a>(statements: &'a [String]) -> Element<'a, Message> {
         .width(Fill)
         .style(style::pane)
         .into()
-}
-
-/// Asks before all rows of a very large table go to the clipboard.
-fn confirm_large_copy<'a>(app: &'a App, asked: &LargeCopy) -> Element<'a, Message> {
-    const WIDTH: f32 = 560.0;
-    let room = WIDTH - 2.0 * QUESTION_PADDING;
-    let rows = format::thousands(asked.rows);
-    let rows = match asked.filtered {
-        true => format!("Up to about {rows} rows of"),
-        false => format!("About {rows} rows of"),
-    };
-    let sentence = app.tab(asked.tab).map(|tab| {
-        let table = match &tab.kind {
-            crate::app::TabKind::Data(d) => format!("{}.{}", d.database, d.table),
-            _ => String::new(),
-        };
-        let table = place::limited(&table, 2, room, style::size::BODY, style::SANS);
-        let before = vec![text(rows), table, text("on")];
-        place::on_connection(before, app.named(tab.conn), ".", room)
-    });
-    let body = column![
-        text("Copy all rows?")
-            .size(style::size::TITLE)
-            .font(style::BOLD),
-        sentence,
-        text(
-            "They all go through the memory of this computer to the clipboard. \
-             Export… to a file is lighter."
-        ),
-    ]
-    .spacing(10);
-    let buttons = row![
-        space().width(Fill),
-        focus::button(
-            button("Copy all")
-                .style(style::primary)
-                .on_press(Message::ConfirmLargeCopy),
-            Some(Message::ConfirmLargeCopy),
-        ),
-        // Enter by habit must not fill the memory.
-        focus::default_button(
-            button("Cancel")
-                .style(style::secondary)
-                .on_press(Message::CancelLargeCopy),
-            Message::CancelLargeCopy,
-        ),
-    ]
-    .spacing(8);
-    let dialog = question(app, body.into(), buttons.into(), WIDTH);
-    focus::question(dialog, app.questions_asked)
 }
 
 /// Asks before closing a tab, disconnecting, deleting or changing a connection,
