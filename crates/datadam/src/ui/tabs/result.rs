@@ -1,17 +1,20 @@
 //! Results, shared by the SQL editor and the data viewer.
 
 use std::ops::Range;
+use std::time::Instant;
 
 use iced::widget::{button, center, column, container, responsive, row, rule, space, text};
 use iced::{Alignment, Element, Fill, Font};
 
 use crate::app::{App, Doing, FromBefore, Message, QueryState};
+use crate::ui::anim::{self, Motion};
 use crate::ui::results::{ROW_HEIGHT, result_grid};
 use crate::ui::text_width::{shorten, text_width};
 use crate::ui::tip::{Side, Tip, Tips};
-use crate::ui::{anim, format, query_error, style};
+use crate::ui::{format, query_error, style};
 use crate::worker::TabId;
-use datadam_core::domain::Sort;
+use datadam_core::domain::failure::Failure;
+use datadam_core::domain::{ResultSet, Sort};
 
 /// The line above a grid.
 const RESULT_BAR: f32 = 28.0;
@@ -174,6 +177,29 @@ struct AboutResult {
     took: String,
 }
 
+impl AboutResult {
+    /// With numbers that have counted up to `count`, from 0 to 1. `about_more`
+    /// is what there is to say when these are not all rows.
+    fn new(rs: &ResultSet, about_more: &str, count: f32) -> Self {
+        let rows = rs.has_rows().then(|| {
+            // A part does not count up: more of it comes while scrolling. And
+            // "0 rows" is wider than "1 row".
+            let still = rs.truncated || rs.rows.len() == 1;
+            let count = if still { 1.0 } else { count };
+            let shown = (rs.rows.len() as f32 * count).round() as u64;
+            let rows = format::count(shown, "row");
+            if rs.truncated {
+                format!("First {rows}{about_more}")
+            } else {
+                rows
+            }
+        });
+        let took = (rs.elapsed.as_millis() as f32 * count).round() as u64;
+        let took = format!("{took} ms");
+        Self { rows, took }
+    }
+}
+
 /// The buttons for one of several results.
 #[derive(Clone, Copy)]
 struct ResultChoice {
@@ -323,47 +349,10 @@ pub(super) fn query_results<'a>(
 ) -> Element<'a, Message> {
     let motion = app.motion;
     if !q.shows_rows() {
-        if !q.shows_busy(motion.now) {
-            return empty_grid();
-        }
-        // A big, calm "working" panel, so it is obvious the query runs.
-        let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
-        let pulse = motion.pulse(1400);
-        let target = database
-            .map(|d| format!("on {d}"))
-            .unwrap_or_else(|| "without a default database".into());
-        return center(
-            column![
-                anim::spinner(36.0, motion),
-                text("Running query…").size(style::size::HEADING),
-                text(format!("{:.1} s", elapsed.as_secs_f32()))
-                    .size(style::size::TITLE)
-                    .font(style::MONO),
-                text(target)
-                    .size(style::size::SMALL)
-                    .style(move |t| style::faded(style::weak_text(t), 0.6 + 0.4 * pulse)),
-            ]
-            .spacing(8)
-            .align_x(Alignment::Center),
-        )
-        .into();
+        return no_rows_yet(q, database, motion);
     }
-
-    // Everything below animates relative to the moment the query finished.
-    let appear = motion.progress(q.finished, 350);
-    let flash = 1.0 - motion.progress(q.finished, 1200);
-
     if let Some(e) = &q.error {
-        let shake = motion.shake(q.finished, 500);
-        let error_flash = 1.0 - motion.progress(q.finished, 900);
-        return container(query_error::view(e, error_flash))
-            .padding(iced::Padding {
-                top: 0.0,
-                bottom: 0.0,
-                left: 8.0 + shake,
-                right: 8.0 - shake,
-            })
-            .into();
+        return failed(e, q.finished, motion);
     }
     let Some(rs) = q.selected_result() else {
         return text("No results yet. Run a query to see its results here.")
@@ -371,113 +360,180 @@ pub(super) fn query_results<'a>(
             .into();
     };
 
-    let with_grid = move |bar: Element<'a, Message>| -> Element<'a, Message> {
-        let bar = container(bar)
-            .height(RESULT_BAR)
-            .align_y(Alignment::Center)
-            .padding([0, 6])
-            .width(Fill)
-            .style(style::flash(flash));
-
-        // The grid fades in and rises a few pixels.
-        let scroll = q.scroll;
-        let selection = app.selection_block(id);
-        let font = app.grid_font();
-        let sorting = q.sort_takes_long(motion.now).then_some(motion);
-        let tips = app.pane_tips();
-        let grid = container(responsive(move |size| {
-            result_grid(
-                id,
-                rs,
-                q.columns(),
-                scroll,
-                sort,
-                sorting,
-                editable,
-                selection.clone(),
-                q.links(),
-                font,
-                size,
-                &tips,
-            )
-        }))
-        .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
-        .style(style::fade_in(appear));
-
-        column![bar, grid].spacing(4).into()
+    let bar = if q.shows_busy(motion.now) {
+        busy_bar(q, rs, table, motion)
+    } else {
+        about_bar(app, id, q, rs, table)
     };
+    with_grid(app, id, q, rs, sort, editable, bar)
+}
 
-    // `parts` can be asked for more than once: with every new width.
-    let bar_of = move |parts: Box<dyn Fn() -> Vec<Part<'a>> + 'a>| -> Element<'a, Message> {
-        match table {
-            Some(table) => responsive(move |size| table.view(size.width, parts())).into(),
-            None => row(parts().into_iter().map(|p| p.view))
-                .spacing(BAR_GAP)
-                .align_y(Alignment::Center)
-                .into(),
-        }
-    };
-
-    // The numbers count up from zero, which makes a fresh result stand out.
-    let count = motion.progress(q.finished, 600);
-    if q.shows_busy(motion.now) {
-        let elapsed = q.started.map(|s| motion.now.saturating_duration_since(s));
-        let elapsed = elapsed.unwrap_or_default();
-        let since = |doing: &str| format!("{doing}… {:.1} s", elapsed.as_secs_f32());
-        let doing = match &q.doing {
-            // "0 rows" tells nothing.
-            Doing::Export(export) if export.rows == 0 => since("exporting"),
-            Doing::Export(export) => format!(
-                "exporting… {} · {:.1} s",
-                format::count(export.rows, "row"),
-                elapsed.as_secs_f32()
-            ),
-            Doing::Reload { .. } => since("loading"),
-            _ => since("loading more"),
-        };
-        // A table tab has all that was asked for.
-        let part = if matches!(q.doing, Doing::Reload { .. }) {
-            ""
-        } else {
-            "First "
-        };
-        let count = format!("{part}{}", format::count(rs.rows.len() as u64, "row"));
-        let counts = matches!(&q.doing, Doing::Export(e) if e.rows > 0);
-        return with_grid(bar_of(Box::new(move || {
-            vec![
-                Part {
-                    width: 14.0,
-                    needed: true,
-                    view: anim::spinner(14.0, motion),
-                },
-                Part::text(count.clone(), true, true),
-                if counts {
-                    Part::counting(&doing)
-                } else {
-                    Part::text(doing.clone(), false, false)
-                },
-            ]
-        })));
+/// The place of the rows while there are none: with a sign that the query runs
+/// when that takes a while.
+fn no_rows_yet<'a>(q: &QueryState, database: Option<&str>, motion: Motion) -> Element<'a, Message> {
+    if !q.shows_busy(motion.now) {
+        return empty_grid();
     }
-    let about_more = app.about_more(id);
-    let about = move |count: f32| {
-        let rows = rs.has_rows().then(|| {
-            // A part does not count up: more of it comes while scrolling. And
-            // "0 rows" is wider than "1 row".
-            let still = rs.truncated || rs.rows.len() == 1;
-            let count = if still { 1.0 } else { count };
-            let shown = (rs.rows.len() as f32 * count).round() as u64;
-            let rows = format::count(shown, "row");
-            if rs.truncated {
-                format!("First {rows}{about_more}")
-            } else {
-                rows
-            }
-        });
-        let took = (rs.elapsed.as_millis() as f32 * count).round() as u64;
-        let took = format!("{took} ms");
-        AboutResult { rows, took }
+    // A big, calm "working" panel, so it is obvious the query runs.
+    let elapsed = q.started.map(|s| s.elapsed()).unwrap_or_default();
+    let pulse = motion.pulse(1400);
+    let target = database
+        .map(|d| format!("on {d}"))
+        .unwrap_or_else(|| "without a default database".into());
+    center(
+        column![
+            anim::spinner(36.0, motion),
+            text("Running query…").size(style::size::HEADING),
+            text(format!("{:.1} s", elapsed.as_secs_f32()))
+                .size(style::size::TITLE)
+                .font(style::MONO),
+            text(target)
+                .size(style::size::SMALL)
+                .style(move |t| style::faded(style::weak_text(t), 0.6 + 0.4 * pulse)),
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center),
+    )
+    .into()
+}
+
+/// What went wrong. It shakes for a moment after the query `finished`.
+fn failed(e: &Failure, finished: Option<Instant>, motion: Motion) -> Element<'_, Message> {
+    let shake = motion.shake(finished, 500);
+    let error_flash = 1.0 - motion.progress(finished, 900);
+    container(query_error::view(e, error_flash))
+        .padding(iced::Padding {
+            top: 0.0,
+            bottom: 0.0,
+            left: 8.0 + shake,
+            right: 8.0 - shake,
+        })
+        .into()
+}
+
+/// The rows, with `bar` above them.
+fn with_grid<'a>(
+    app: &'a App,
+    id: TabId,
+    q: &'a QueryState,
+    rs: &'a ResultSet,
+    sort: Option<Sort>,
+    editable: bool,
+    bar: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let motion = app.motion;
+    // Everything here animates relative to the moment the query finished.
+    let appear = motion.progress(q.finished, 350);
+    let flash = 1.0 - motion.progress(q.finished, 1200);
+
+    let bar = container(bar)
+        .height(RESULT_BAR)
+        .align_y(Alignment::Center)
+        .padding([0, 6])
+        .width(Fill)
+        .style(style::flash(flash));
+
+    // The grid fades in and rises a few pixels.
+    let scroll = q.scroll;
+    let selection = app.selection_block(id);
+    let font = app.grid_font();
+    let sorting = q.sort_takes_long(motion.now).then_some(motion);
+    let tips = app.pane_tips();
+    let grid = container(responsive(move |size| {
+        result_grid(
+            id,
+            rs,
+            q.columns(),
+            scroll,
+            sort,
+            sorting,
+            editable,
+            selection.clone(),
+            q.links(),
+            font,
+            size,
+            &tips,
+        )
+    }))
+    .padding(iced::Padding::ZERO.top(anim::lerp(10.0, 0.0, appear)))
+    .style(style::fade_in(appear));
+
+    column![bar, grid].spacing(4).into()
+}
+
+/// The line above the grid with these parts. They can be asked for more than
+/// once: with every new width.
+fn bar_of<'a>(
+    table: Option<TableBar>,
+    parts: impl Fn() -> Vec<Part<'a>> + 'a,
+) -> Element<'a, Message> {
+    match table {
+        Some(table) => responsive(move |size| table.view(size.width, parts())).into(),
+        None => row(parts().into_iter().map(|p| p.view))
+            .spacing(BAR_GAP)
+            .align_y(Alignment::Center)
+            .into(),
+    }
+}
+
+/// That line while the query does something with the rows that are there.
+fn busy_bar<'a>(
+    q: &QueryState,
+    rs: &ResultSet,
+    table: Option<TableBar>,
+    motion: Motion,
+) -> Element<'a, Message> {
+    let elapsed = q.started.map(|s| motion.now.saturating_duration_since(s));
+    let elapsed = elapsed.unwrap_or_default();
+    let since = |doing: &str| format!("{doing}… {:.1} s", elapsed.as_secs_f32());
+    let doing = match &q.doing {
+        // "0 rows" tells nothing.
+        Doing::Export(export) if export.rows == 0 => since("exporting"),
+        Doing::Export(export) => format!(
+            "exporting… {} · {:.1} s",
+            format::count(export.rows, "row"),
+            elapsed.as_secs_f32()
+        ),
+        Doing::Reload { .. } => since("loading"),
+        _ => since("loading more"),
     };
+    // A table tab has all that was asked for.
+    let part = if matches!(q.doing, Doing::Reload { .. }) {
+        ""
+    } else {
+        "First "
+    };
+    let count = format!("{part}{}", format::count(rs.rows.len() as u64, "row"));
+    let counts = matches!(&q.doing, Doing::Export(e) if e.rows > 0);
+    bar_of(table, move || {
+        vec![
+            Part {
+                width: 14.0,
+                needed: true,
+                view: anim::spinner(14.0, motion),
+            },
+            Part::text(count.clone(), true, true),
+            if counts {
+                Part::counting(&doing)
+            } else {
+                Part::text(doing.clone(), false, false)
+            },
+        ]
+    })
+}
+
+/// That line when nothing goes on: what there is to say of the result, and the
+/// buttons for the others.
+fn about_bar<'a>(
+    app: &App,
+    id: TabId,
+    q: &QueryState,
+    rs: &'a ResultSet,
+    table: Option<TableBar>,
+) -> Element<'a, Message> {
+    // The numbers count up from zero, which makes a fresh result stand out.
+    let count = app.motion.progress(q.finished, 600);
+    let about_more = app.about_more(id);
     if q.results.len() > 1 {
         let choice = ResultChoice {
             tab: id,
@@ -485,13 +541,14 @@ pub(super) fn query_results<'a>(
             selected: q.selected.min(q.results.len() - 1),
         };
         let tips = app.pane_tips();
-        let bar = responsive(move |size| choice.view(size.width, about(count), &about(1.0), &tips));
-        return with_grid(bar.into());
+        let about = move |count| AboutResult::new(rs, about_more, count);
+        return responsive(move |size| choice.view(size.width, about(count), &about(1.0), &tips))
+            .into();
     }
     let in_table = table.and_then(|t| t.in_table).filter(|_| rs.has_rows());
     let in_table = in_table.map(|n| format!("· ≈ {} in table", format::thousands(n)));
-    with_grid(bar_of(Box::new(move || {
-        let AboutResult { rows, took } = about(count);
+    bar_of(table, move || {
+        let AboutResult { rows, took } = AboutResult::new(rs, about_more, count);
         let has_rows = rows.is_some();
         let mut parts = Vec::new();
         parts.extend(rows.map(|s| Part::text(s, true, true)));
@@ -503,7 +560,7 @@ pub(super) fn query_results<'a>(
             view: export_button(id),
         }));
         parts
-    })))
+    })
 }
 
 #[cfg(test)]
