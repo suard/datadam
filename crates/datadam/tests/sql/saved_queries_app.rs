@@ -675,7 +675,7 @@ async fn on_another_connection_only_the_text_is_saved() {
     // It has to read only on both kinds of server.
     for text in [
         "SELECT nextval('a')",
-        "SELECT 1 /*! INTO OUTFILE '/tmp/x' */",
+        "SELECT a /*! INTO OUTFILE 'x' */ FROM t",
     ] {
         type_sql(&mut app, id, text);
         tell(&mut app, Query::Save).await;
