@@ -1334,7 +1334,8 @@ async fn it_takes_the_tab_in_view_when_nothing_was_done_with_that() {
     });
     assert!(!sql(&app, empty).has_unsaved_query());
 
-    let in_use: [(&str, ConnId, fn(&mut App, TabId)); 5] = [
+    type Use = fn(&mut App, TabId);
+    let in_use: [(&str, ConnId, Use); 5] = [
         ("another connection", other, |_, _| {}),
         ("text", conn, |app, tab| type_sql(app, tab, "SELECT 1")),
         ("text that undo brings back", conn, |app, tab| {
