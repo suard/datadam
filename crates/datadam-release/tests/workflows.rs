@@ -148,7 +148,8 @@ fn mac_job(changes: Value) -> Value {
     let job = json!({
         "id": 70, "name": "test", "head_sha": SHA, "labels": ["macos-26"],
         "status": "completed", "conclusion": "success", "runner_id": 1_000_000_160,
-        "steps": [step("Set up job"), step("Test"), step("Clippy")],
+        "steps": [step("Set up job"), step("Test"), step("Random walk"), step("Time limit"),
+            step("Clippy")],
     });
     with(job, changes)
 }
@@ -239,16 +240,26 @@ mod tested {
 
     #[test]
     fn a_run_without_the_tests_does_not_count() {
-        let step = |test: &str| {
-            json!([{ "name": "Test", "conclusion": test },
-                   { "name": "Clippy", "conclusion": "success" }])
+        let without = |skipped: &str| {
+            let steps = ["Test", "Random walk", "Time limit", "Clippy"].map(|name| {
+                let conclusion = if name == skipped {
+                    "skipped"
+                } else {
+                    "success"
+                };
+                json!({ "name": name, "conclusion": conclusion })
+            });
+            json!({ "steps": steps })
         };
         for change in [
             json!({ "conclusion": "skipped" }),
             json!({ "name": "other" }),
             json!({ "labels": ["ubuntu-24.04-arm"] }),
             json!({ "head_sha": "01c25be0000000000000000000000000000000000" }),
-            json!({ "steps": step("skipped") }),
+            without("Test"),
+            without("Random walk"),
+            without("Time limit"),
+            without("Clippy"),
             json!({ "steps": [] }),
         ] {
             let answers = [runs(&[mac_run(json!({}))])];
@@ -522,6 +533,10 @@ fn the_workflows_know_each_other() {
         "\n    runs-on: macos-26\n",
         "- name: Test\n        run: cargo test --workspace --locked\n",
         "- name: Clippy\n        run: cargo clippy --workspace --all-targets --locked -- -D warnings\n",
+        "- name: Random walk\n",
+        "run: cargo test --workspace --locked --test random_walk\n",
+        "- name: Time limit\n",
+        "run: cargo test --release -p datadam --locked --test budget -- --ignored --nocapture\n",
     ] {
         assert!(mac.contains(line), "{line}");
     }
@@ -532,4 +547,32 @@ fn the_workflows_know_each_other() {
     assert!(workflow("crates.yml").contains("\n  workflow_call:\n"));
     assert!(release.contains("\n  release:\n    needs: build\n"));
     assert!(workflow("no-mac.yml").contains("workflows: [Release, macOS]\n"));
+}
+
+/// A test that skips itself without a server looks as if it passed. So each
+/// program with such tests has to be in the script that starts the servers.
+#[test]
+fn all_tests_with_a_server_run_in_ci() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = std::fs::read_to_string(root.join("scripts/test-servers.sh")).unwrap();
+    assert!(script.contains("DATADAM_TEST_NO_SKIP=1"));
+    assert!(workflow("ci.yml").contains("run: scripts/test-servers.sh\n"));
+
+    let mut programs = 0;
+    for name in std::fs::read_dir(root.join("crates")).unwrap() {
+        let Ok(tests) = std::fs::read_dir(name.unwrap().path().join("tests")) else {
+            continue;
+        };
+        for test in tests.map(|test| test.unwrap().path()) {
+            let Ok(text) = std::fs::read_to_string(&test) else {
+                continue;
+            };
+            if text.contains("\nmod server;\n") {
+                let line = format!("--test {}\n", test.file_stem().unwrap().to_str().unwrap());
+                assert!(script.contains(&line), "{line}");
+                programs += 1;
+            }
+        }
+    }
+    assert_eq!(script.matches("    --test ").count(), programs);
 }

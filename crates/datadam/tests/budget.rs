@@ -7,6 +7,9 @@
 //! cargo test --release -p datadam --test budget -- --ignored --nocapture
 //! ```
 //!
+//! `DATADAM_TEST_LIMIT_MS` can only make the limit wider, for a slower computer such
+//! as the one in `macos.yml`.
+//!
 //! A case that gets too slow has to be made faster: the limit stays. What is known
 //! to take longer is not here, but in `ARCHITECTURE.md`.
 //!
@@ -53,17 +56,24 @@ struct Longest {
     frame: Duration,
 }
 
-#[derive(Default)]
+/// [`LIMIT`], or a wider one for a slower computer.
+fn limit() -> Duration {
+    let wider = std::env::var("DATADAM_TEST_LIMIT_MS").ok();
+    let wider = wider.map(|ms| Duration::from_millis(ms.parse().expect("a number of ms")));
+    wider.map_or(LIMIT, |wider| wider.max(LIMIT))
+}
+
 struct Budget {
+    limit: Duration,
     over: Vec<String>,
 }
 
 impl Budget {
     fn line(&mut self, name: &str, what: &str, took: Duration) {
         let ms = took.as_secs_f64() * 1_000.0;
-        let verdict = if took <= LIMIT { "ok" } else { "TOO LONG" };
+        let verdict = if took <= self.limit { "ok" } else { "TOO LONG" };
         println!("{name:<58} {what:<7} {ms:>8.2}  {verdict}");
-        if took > LIMIT {
+        if took > self.limit {
             self.over.push(format!("{name}, {what}: {ms:.2} ms"));
         }
     }
@@ -296,7 +306,10 @@ fn no_update_and_no_frame_takes_longer_than_4_ms() {
     }
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _inside = runtime.enter();
-    let budget = &mut Budget::default();
+    let budget = &mut Budget {
+        limit: limit(),
+        over: Vec::new(),
+    };
     many_rows(budget);
     many_columns(budget);
     long_values(budget);
