@@ -44,6 +44,7 @@ use crate::ui::fill::{Editor, Then};
 use crate::ui::fk_peek::{FkPeek, PeekState};
 use crate::ui::highlight::Colours;
 use crate::ui::log::LogView;
+use crate::ui::log_selection::LogSelect;
 use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
 use crate::ui::tip::Tips;
 use crate::ui::widgets::Pointer;
@@ -617,6 +618,7 @@ impl App {
             Message::GridHeaderScrolled(tab, x) => self.grid_header_scrolled(tab, x),
             Message::GridScrolled(tab, viewport) => self.grid_scrolled(tab, viewport),
             Message::LogScrolled(from_end) => self.log_scrolled(from_end),
+            Message::LogSelect(select) => self.log_select(select),
             Message::StructureScrolled(tab, y) => self.structure_scrolled(tab, y),
             Message::PeekScrolled(y) => self.peek_scrolled(y),
             Message::Dialog(msg) => self.dialog_message(msg),

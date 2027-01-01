@@ -4,6 +4,10 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## Unreleased
+
+- You can select text in the log with the mouse and copy it with Ctrl+C, or Cmd+C on a Mac. Two clicks select a word or a path, three a line, and Ctrl+A everything. (by Tim Fennis)
+
 ## 0.11.1
 
 - Rows with many emoji scroll more smoothly. (by Tim Fennis)

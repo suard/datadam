@@ -10,6 +10,7 @@ mod navigator;
 mod window;
 
 mod connection_app;
+mod log_selection_app;
 mod menu_bar_app;
 mod navigator_app;
 mod navigator_filter_app;

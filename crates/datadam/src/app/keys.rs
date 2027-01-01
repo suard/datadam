@@ -213,6 +213,8 @@ impl App {
     }
 
     pub(super) fn nav_key(&mut self, key: key::Named, shift: bool) -> Task<Message> {
+        // The keys are for the panes, and so is a copy after them.
+        self.log_view.selection = None;
         match key {
             key::Named::Tab => match self.active_tab {
                 // Only the widgets know whether a field has the focus.

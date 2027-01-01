@@ -6,6 +6,8 @@ use iced::Font;
 
 use super::*;
 use crate::ui::format::cut;
+use crate::ui::log::{self, numbered};
+use crate::ui::log_selection::{Selection, Unit};
 use crate::ui::style;
 
 /// The largest part of the width for the navigator. In the smallest window the
@@ -83,6 +85,8 @@ impl App {
             }
         } else if self.dialog.is_some() {
             self.dialog = None;
+        } else if self.log_view.selection.is_some_and(|s| !s.is_empty()) {
+            self.log_view.selection = None;
         } else if self.active_pane() == ActivePane::Grid
             && let Some(q) = self.active_query_mut()
         {
@@ -370,6 +374,40 @@ impl App {
     pub(super) fn log_scrolled(&mut self, from_end: f32) -> Task<Message> {
         self.log_view.from_end = from_end;
         Task::none()
+    }
+
+    pub(super) fn log_select(&mut self, select: LogSelect) -> Task<Message> {
+        let lines = numbered(self);
+        let mut selection = self.log_view.selection;
+        let mut scroll = None;
+        match (select, &mut selection) {
+            (LogSelect::Leave, _) => selection = None,
+            (LogSelect::Press(at, Unit::Character), Some(old)) if self.modifiers.shift() => {
+                old.extend(lines, at);
+            }
+            (LogSelect::Press(at, unit), _) => {
+                selection = Some(Selection::new(lines, at, unit));
+                self.completion = None;
+            }
+            (LogSelect::Drag(to, from_end), Some(selection)) => {
+                selection.extend(lines, to);
+                scroll = from_end;
+            }
+            (LogSelect::Drag(..), None) => {}
+        }
+        self.log_view.selection = selection;
+        let Some(from_end) = scroll else {
+            return Task::none();
+        };
+        self.log_view.from_end = from_end;
+        let y = Some(from_end);
+        operation::scroll_to(log::scroll_id(), AbsoluteOffset { x: None, y })
+    }
+
+    /// What is selected in the log, when that was clicked last.
+    pub(super) fn selected_in_log(&self) -> Option<String> {
+        let text = self.log_view.selection?.text(numbered(self));
+        (!text.is_empty()).then_some(text)
     }
 
     pub(super) fn open_menu(&mut self, menu: Menu, at: Point) {
