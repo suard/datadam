@@ -25,6 +25,7 @@ pub mod navigator;
 pub mod pane_click;
 pub mod place;
 pub mod query_error;
+mod question;
 pub mod results;
 pub mod row_editor;
 mod row_field;
@@ -48,7 +49,7 @@ use std::time::Instant;
 
 use iced::widget::{
     button, center, column, container, float, hover, mouse_area, opaque, pane_grid, pin, row, rule,
-    scrollable, space, stack, text,
+    space, stack, text,
 };
 use iced::{Alignment, Element, Fill, Point, Vector};
 
@@ -57,6 +58,7 @@ use crate::app::{
     PendingDiscard, PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
 };
 use crate::ui::driver_icon::driver_icon;
+use crate::ui::question::{QUESTION_PADDING, caution_note, question};
 use crate::ui::row_editor::RowEditorMessage;
 use datadam_core::domain::{ConnectionMode, DriverKind};
 
@@ -374,36 +376,6 @@ fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> El
     ]
     .spacing(8);
     question(app, body.into(), buttons.into(), WIDTH)
-}
-
-const QUESTION_PADDING: f32 = 16.0;
-
-/// A question before data changes. What does not fit in the window scrolls, so
-/// the buttons are always in view.
-fn question<'a>(
-    app: &App,
-    body: Element<'a, Message>,
-    buttons: Element<'a, Message>,
-    width: f32,
-) -> Element<'a, Message> {
-    // The buttons, the space around them and some of the window around it.
-    const BUTTONS: f32 = 100.0;
-    let window = app.pointer.bounds().height;
-    let body = container(scrollable(body).spacing(8)).max_height((window - BUTTONS).max(BUTTONS));
-    container(column![body, buttons].spacing(10))
-        .padding(QUESTION_PADDING)
-        .width(width)
-        .style(style::popup)
-        .into()
-}
-
-/// An orange "you are about to change data" note.
-fn caution_note<'a, M: 'a>(message: String) -> Element<'a, M> {
-    container(text(format!("⚠ {message}")))
-        .padding(8)
-        .width(Fill)
-        .style(style::caution_box)
-        .into()
 }
 
 /// How many writing statements the run confirmation lists.
