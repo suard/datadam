@@ -160,6 +160,22 @@ fn a_field_that_was_not_run_says_so_there_and_at_the_rows() {
 }
 
 #[test]
+fn the_notes_are_readable() {
+    let (mut window, tab) = window(SIZE);
+    window.app.motion.enabled = false;
+    update(&mut window, write(tab, Clause::Where, "id = 4"));
+    for words in [FIELD, PRESS, LOADING] {
+        if words == LOADING {
+            update(&mut window, reload(tab));
+        }
+        for theme in [Theme::Light, Theme::Dark] {
+            let contrast = window.contrast(&theme, words, 0.0);
+            assert!(contrast >= 4.5, "{words}, {theme}: {contrast}");
+        }
+    }
+}
+
+#[test]
 fn an_answer_without_rows_counts_and_an_error_does_not() {
     let (mut window, tab) = window(SIZE);
     let mut none = rows("");

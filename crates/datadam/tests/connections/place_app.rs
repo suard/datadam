@@ -1136,24 +1136,6 @@ fn the_badges_in_the_toolbars_are_gone() {
     }
 }
 
-/// The most contrast in a part of the window with what is behind it.
-fn contrast(window: &mut Window, theme: &Theme, label: &str, skip: f32) -> f32 {
-    let mut bounds = window.bounds(label).unwrap_or_else(|| panic!("no {label}"));
-    bounds.x += skip;
-    bounds.width -= skip;
-    let mut pixels = window.pixels(theme, 3.0).part(bounds);
-    pixels.sort_unstable();
-    let behind = pixels
-        .chunk_by(|a, b| a == b)
-        .max_by_key(|same| same.len())
-        .unwrap()[0];
-    let color = |[r, g, b]: [u8; 3]| iced::Color::from_rgb8(r, g, b);
-    pixels
-        .iter()
-        .map(|pixel| color(*pixel).relative_contrast(color(behind)))
-        .fold(0.0, f32::max)
-}
-
 #[test]
 fn the_bar_and_the_tabs_are_readable() {
     for mode in MODES {
@@ -1171,7 +1153,7 @@ fn the_bar_and_the_tabs_are_readable() {
             // Not the mark in front of it, which can be a picture.
             texts.extend(mode_text(mode).map(|text| (text, 24.0)));
             for (text, skip) in texts {
-                let contrast = contrast(&mut window, &theme, text, skip);
+                let contrast = window.contrast(&theme, text, skip);
                 assert!(contrast >= 4.5, "{text}, {mode:?}, {theme}: {contrast}");
             }
         }
@@ -1179,8 +1161,38 @@ fn the_bar_and_the_tabs_are_readable() {
         let tab = window.app.tabs[0].id;
         let _ = window.app.update(Message::Do(Action::CloseTab(tab)));
         for theme in [Theme::Light, Theme::Dark] {
-            let contrast = contrast(&mut window, &theme, "· Bob-db", 0.0);
+            let contrast = window.contrast(&theme, "· Bob-db", 0.0);
             assert!(contrast >= 4.5, "{mode:?}, {theme}: {contrast}");
+        }
+    }
+}
+
+#[test]
+fn orange_text_is_readable() {
+    let (mut app, conn) = with(MySql, "Bob-db", Normal);
+    transaction(&mut app, conn);
+    let mut open = Window::new(app, SIZE);
+
+    let (mut app, conn) = with(MySql, "Bob-db", Normal);
+    open_rows(&mut app, conn, "shop", "klant", 2);
+    for message in [
+        Message::Do(Action::EditConnection(conn)),
+        Message::Dialog(DialogMessage::Host("production.example.com".into())),
+        Message::Dialog(DialogMessage::Save),
+    ] {
+        let _ = app.update(message);
+    }
+    let mut old = Window::new(app, SIZE);
+    for (window, text) in [
+        (&mut open, "Uncommitted: 1"),
+        (
+            &mut old,
+            "Loaded before the settings of Bob-db changed; refresh first",
+        ),
+    ] {
+        for theme in [Theme::Light, Theme::Dark] {
+            let contrast = window.contrast(&theme, text, 0.0);
+            assert!(contrast >= 4.5, "{text}, {theme}: {contrast}");
         }
     }
 }

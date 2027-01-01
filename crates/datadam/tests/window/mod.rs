@@ -546,6 +546,25 @@ impl Window {
         self.draw(theme, 1.0, Instant::now(), self.cursor)
     }
 
+    /// The most contrast in a text with what is behind it, as it is drawn. The first
+    /// `skip` points do not count: a sign such as ⚠ can be a picture.
+    pub fn contrast(&mut self, theme: &iced::Theme, label: &str, skip: f32) -> f32 {
+        let mut bounds = self.bounds(label).unwrap_or_else(|| panic!("no {label}"));
+        bounds.x += skip;
+        bounds.width -= skip;
+        let mut pixels = self.pixels(theme, 3.0).part(bounds);
+        pixels.sort_unstable();
+        let behind = pixels
+            .chunk_by(|a, b| a == b)
+            .max_by_key(|same| same.len())
+            .unwrap()[0];
+        let color = |[r, g, b]: [u8; 3]| iced::Color::from_rgb8(r, g, b);
+        pixels
+            .iter()
+            .map(|pixel| color(*pixel).relative_contrast(color(behind)))
+            .fold(0.0, f32::max)
+    }
+
     fn draw(
         &mut self,
         theme: &iced::Theme,

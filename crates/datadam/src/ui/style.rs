@@ -714,15 +714,20 @@ pub fn mistake(theme: &Theme) -> container::Style {
     }
 }
 
-/// Orange for cautious connections and their confirmations.
+/// Orange for cautious connections and their confirmations. Not for text: see
+/// [`caution_text`].
 pub fn caution_color() -> Color {
     iced::color!(0xd9731a)
 }
 
-pub fn caution_text(_theme: &Theme) -> text::Style {
-    text::Style {
-        color: Some(caution_color()),
-    }
+/// All orange text. It is darker or lighter than [`caution_color`], which is hard to
+/// read on the background.
+pub fn caution_text(theme: &Theme) -> text::Style {
+    let color = match theme.extended_palette().is_dark {
+        true => iced::color!(0xf8a860),
+        false => iced::color!(0x9c4a08),
+    };
+    text::Style { color: Some(color) }
 }
 
 /// Box around a "you are about to change data" warning. Its text has the normal
@@ -943,6 +948,25 @@ mod tests {
             check(block_error_text(&theme).color.unwrap(), base, "error");
             let hovered = link(&theme, button::Status::Hovered);
             check(hovered.text_color, color(hovered.background), "hovered");
+        }
+    }
+
+    /// On the background, a bar and every other row. In the tab in front there is
+    /// only the sign ⚠, for which 3 is enough.
+    #[test]
+    fn orange_text_is_readable_in_both_themes() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let palette = theme.extended_palette();
+            let orange = caution_text(&theme).color.unwrap();
+            for (behind, least) in [
+                (palette.background.base, 4.5),
+                (palette.background.weakest, 4.5),
+                (palette.background.weak, 4.5),
+                (palette.primary.weak, 3.0),
+            ] {
+                let contrast = behind.color.relative_contrast(orange);
+                assert!(contrast >= least, "{theme}, {behind:?}: {contrast}");
+            }
         }
     }
 
