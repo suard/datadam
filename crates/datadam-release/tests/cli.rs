@@ -75,6 +75,8 @@ fn a_private_key_is_never_printed() {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod bundle {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -152,6 +154,12 @@ mod bundle {
         let unpacked = dir.path().join("unpacked");
         system("/usr/bin/ditto", &["-x", "-k", text(&zip), text(&unpacked)]);
         verify(&unpacked.join("Datadam.app"));
+        // Nobody can change it by accident, which would break the signature.
+        for app in [&app, &unpacked.join("Datadam.app")] {
+            let file = app.join("Contents/Resources/Licenses.txt");
+            let mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o444, "{}", file.display());
+        }
         let program = unpacked.join("Datadam.app/Contents/MacOS/datadam");
         let message = failure(Command::new(program).output().unwrap());
         assert!(message.contains("Usage"), "the packed program runs");
@@ -184,6 +192,11 @@ mod bundle {
         let again = std::fs::read_to_string(&made[1]).unwrap();
         assert!(licenses == again, "two runs give the same file");
 
+        // A library that Rust links, and leaves out on its first page.
+        assert!(licenses.contains("\naddr2line 0."));
+        assert!(licenses.contains("Copyright (c) 2016-2018 The gimli Developers"));
+
+        std::fs::remove_file(&made[0]).unwrap();
         std::fs::write(&made[0], licenses + "x").unwrap();
         let app = dir.path().join("a/Datadam.app");
         let args = ["--verify", "--strict", text(&app)];

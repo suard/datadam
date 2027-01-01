@@ -1,7 +1,7 @@
 //! The licenses of Rust's standard library, which is in every Rust program.
 //! Rust itself comes with a page about them. That page also has the crates
-//! that are only for tests or other systems, so the libraries that are there to
-//! link with decide what is in the app.
+//! that are only for tests or other systems, and it can miss one. So the
+//! libraries that are there to link with decide what is in the app.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -27,15 +27,16 @@ pub(super) fn parts(root: &Path) -> Result<Vec<Part>> {
         .context("rustc did not tell its version")?;
     let doc = PathBuf::from(rustc(&["--print", "sysroot"])?.trim()).join(DOC);
     let libraries = rustc(&["--print", "target-libdir", "--target", TARGET])?;
-    let linked: BTreeSet<String> = names(Path::new(libraries.trim()))?
-        .iter()
-        .filter_map(|file| library(file))
-        .collect();
-
-    let page = doc.join("COPYRIGHT-library.html");
-    let page = std::fs::read_to_string(&page)
-        .with_context(|| format!("Reading {} failed", page.display()))?;
-    let (own, others) = read_page(&page)?;
+    let libraries = names(Path::new(libraries.trim()))?;
+    let page = |name: &str| {
+        let page = doc.join(name);
+        let page = std::fs::read_to_string(&page)
+            .with_context(|| format!("Reading {} failed", page.display()))?;
+        read_page(&page)
+    };
+    let (own, others) = page("COPYRIGHT-library.html")?;
+    // The page about all of Rust, with the compiler.
+    let others = linked(&libraries, others, || Ok(page("COPYRIGHT.html")?.1))?;
     let mut texts = vec![Text::new(&own)];
     for id in licenses(&own) {
         texts.push(Text::read(&doc.join(format!("licenses/{id}.txt")))?);
@@ -46,11 +47,7 @@ pub(super) fn parts(root: &Path) -> Result<Vec<Part>> {
         about: vec!["Source: https://github.com/rust-lang/rust".into()],
         texts,
     }];
-    let others = others
-        .into_iter()
-        .filter(|other| linked.contains(&other.name.replace('-', "_")));
-    let before = parts.len();
-    parts.extend(others.map(|other| Part {
+    parts.extend(others.into_iter().map(|other| Part {
         name: format!(
             "{} {} (in Rust's standard library)",
             other.name, other.version
@@ -62,12 +59,66 @@ pub(super) fn parts(root: &Path) -> Result<Vec<Part>> {
         license: other.license,
         texts: other.texts,
     }));
-    ensure!(
-        parts.len() > before,
-        "No crate of Rust's standard library was found in {}",
-        doc.display()
-    );
     Ok(parts)
+}
+
+/// The libraries that are Rust's own code. The files of these are on the page.
+const OWN: [&str; 15] = [
+    "alloc",
+    "compiler_builtins",
+    "core",
+    "panic_abort",
+    "panic_unwind",
+    "proc_macro",
+    "profiler_builtins",
+    "rustc_std_workspace_alloc",
+    "rustc_std_workspace_core",
+    "rustc_std_workspace_std",
+    "std",
+    "std_detect",
+    "sysroot",
+    "test",
+    "unwind",
+];
+
+/// The crates of others in `files`, the libraries to link with. `page` has
+/// them, or else `more`, which takes longer. One that neither has is an error:
+/// otherwise nobody would see that its license is missing.
+fn linked(
+    files: &[String],
+    page: Vec<Other>,
+    more: impl FnOnce() -> Result<Vec<Other>>,
+) -> Result<Vec<Other>> {
+    let mut wanted: BTreeSet<String> = files.iter().filter_map(|file| library(file)).collect();
+    ensure!(
+        wanted.contains("std"),
+        "The standard library of Rust for {TARGET} is not installed"
+    );
+    wanted.retain(|name| !OWN.contains(&&**name));
+    // A part of `compiler_builtins`, with a license of its own.
+    wanted.insert("libm".into());
+    let crate_name = |other: &Other| other.name.replace('-', "_");
+    let missing = |found: &[Other]| {
+        let mut missing = wanted.clone();
+        missing.retain(|name| !found.iter().any(|other| crate_name(other) == *name));
+        missing
+    };
+    let mut found = page;
+    found.retain(|other| wanted.contains(&crate_name(other)));
+    let left = missing(&found);
+    if !left.is_empty() {
+        let more = more()?.into_iter();
+        found.extend(more.filter(|other| left.contains(&crate_name(other))));
+    }
+    let left = Vec::from_iter(missing(&found));
+    ensure!(
+        left.is_empty(),
+        "Rust links {} into the app, and has no license for it on its pages. Is it Rust's own \
+         code? Then add it to OWN in licenses/rust.rs of datadam-release. Otherwise add its \
+         license there",
+        left.join(", ")
+    );
+    Ok(found)
 }
 
 /// `cfg_if`, for `libcfg_if-1c79bfb7a853ce95.rlib`.
@@ -243,6 +294,36 @@ Copyright &#60;a@example.test&#62; &#34;A&#34; &amp; B
     fn a_page_with_another_form_is_an_error() {
         assert!(read_page("<h1>Copyright</h1>").is_err());
         assert!(read_page(&PAGE.replace("pre>", "div>")).is_err());
+    }
+
+    fn others(names: &[&str]) -> Vec<Other> {
+        let other = |name: &&str| Other {
+            name: (*name).into(),
+            version: "1.0.0".into(),
+            license: "MIT".into(),
+            texts: vec![Text::new("MIT")],
+        };
+        names.iter().map(other).collect()
+    }
+
+    #[test]
+    fn each_library_that_is_linked_has_a_license() {
+        let files = ["libstd-1a.rlib", "libcore-1a.rlib", "libcfg_if-1a.rlib"];
+        let mut files: Vec<String> = files.map(String::from).to_vec();
+        let page = || others(&["cfg-if", "libm", "only-for-tests"]);
+        let names = |found: Vec<Other>| Vec::from_iter(found.into_iter().map(|other| other.name));
+
+        let found = linked(&files, page(), || panic!("all are on the first page"));
+        assert_eq!(names(found.unwrap()), ["cfg-if", "libm"]);
+
+        files.push("libaddr2line-1a.rlib".into());
+        let found = linked(&files, page(), || Ok(others(&["addr2line", "cfg-if"])));
+        assert_eq!(names(found.unwrap()), ["cfg-if", "libm", "addr2line"]);
+
+        let error = linked(&files, page(), || Ok(others(&["cfg-if"]))).err();
+        let error = error.unwrap().to_string();
+        assert!(error.starts_with("Rust links addr2line into"), "{error}");
+        assert!(linked(&[], page(), || Ok(Vec::new())).is_err());
     }
 
     #[test]

@@ -45,7 +45,7 @@ random walk and the time limit of the UI thread. Two tests never run there, as t
 without `DATADAM_TEST_UPDATE`: a whole update (see below) and starting the app again after one.
 
 One test reads the licenses of the crates in the app, and never downloads them. With `cargo test` on
-Linux, first run `cargo fetch --locked --target aarch64-apple-darwin`; `scripts/test.sh` does that itself.
+Linux, first run `cargo fetch --locked`; `scripts/test.sh` downloads what it needs itself.
 
 The tests on real servers are skipped without one. This starts MariaDB, MySQL and PostgreSQL in
 Docker, runs them all, and removes the servers again:

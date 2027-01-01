@@ -28,12 +28,15 @@ struct Crate {
     /// Whether it comes from crates.io. If not, it is in `vendor/`.
     published: bool,
     repository: String,
-    texts: Vec<Text>,
+    /// The license of the crate itself.
+    own: Vec<Text>,
+    /// Those of code that it took over from others.
+    taken: Vec<Text>,
 }
 
 impl Crate {
     fn has_text(&self) -> bool {
-        self.texts.iter().any(|Text(text)| text.len() >= SHORTEST)
+        self.own.iter().any(|Text(text)| text.len() >= SHORTEST)
     }
 
     /// Where its source is. The MPL asks to tell it, for the others it is nice
@@ -70,13 +73,14 @@ pub(super) fn parts(root: &Path) -> Result<Vec<Part>> {
             && let Some(found) = found.iter().find(|found| found.crates.contains(&each.name))
         {
             about.extend(found.about.iter().cloned());
-            each.texts.extend(found.texts.iter().cloned());
+            each.own.extend(found.texts.iter().cloned());
         }
+        each.own.append(&mut each.taken);
         Part {
             name: format!("{} {}", each.name, each.version),
             license: each.license,
             about,
-            texts: each.texts,
+            texts: each.own,
         }
     };
     Ok(crates.into_iter().map(part).collect())
@@ -127,12 +131,10 @@ fn in_app(root: &Path) -> Result<Vec<Crate>> {
             // No test uses the internet.
             command.arg("--offline");
         }
-        output(&mut command).with_context(|| {
-            format!(
-                "Reading which crates are in the app failed. When one is not downloaded yet, \
-                 `cargo fetch --locked --target {TARGET}` does that"
-            )
-        })
+        output(&mut command).context(
+            "Reading which crates are in the app failed. When one is not downloaded yet, \
+                 `cargo fetch --locked` does that",
+        )
     };
     // What cargo builds. `metadata` has no such list: it also has the crates
     // that no feature of ours turns on.
@@ -184,13 +186,15 @@ fn in_app(root: &Path) -> Result<Vec<Crate>> {
         let dir = Path::new(text("manifest_path"))
             .parent()
             .context("A crate without a folder")?;
+        let (own, taken) = texts(dir)?;
         crates.push(Crate {
             name: id.0.to_owned(),
             version: id.1.to_owned(),
             license: text("license").to_owned(),
             published: !package["source"].is_null(),
             repository: text("repository").to_owned(),
-            texts: texts(dir)?,
+            own,
+            taken,
         });
     }
     let missing: Vec<_> = built.difference(&known).collect();
@@ -201,12 +205,27 @@ fn in_app(root: &Path) -> Result<Vec<Crate>> {
     Ok(crates)
 }
 
-/// The license files of the crate in `dir`. Also those of code of others that
-/// it took over, in folders of their own.
-fn texts(dir: &Path) -> Result<Vec<Text>> {
+/// The license files of the crate in `dir`, and then those of code of others
+/// that it took over, which are deeper in it.
+fn texts(dir: &Path) -> Result<(Vec<Text>, Vec<Text>)> {
     let mut files = Vec::new();
     look_in(dir, &mut files)?;
-    files.iter().map(|file| Text::read(file)).collect()
+    let (own, taken): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| {
+        let place = file.parent();
+        place == Some(dir)
+            || place.is_some_and(|place| place.parent() == Some(dir) && has_licenses(place))
+    });
+    let read = |files: Vec<PathBuf>| -> Result<Vec<Text>> {
+        files.iter().map(|file| Text::read(file)).collect()
+    };
+    Ok((read(own)?, read(taken)?))
+}
+
+/// Whether all files in `dir` are licenses, by its name.
+fn has_licenses(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("licenses") || name.eq_ignore_ascii_case("licences")
+    })
 }
 
 fn look_in(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
@@ -214,19 +233,13 @@ fn look_in(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     const LEFT_OUT: [&str; 8] = [
         "tests", "test", "benches", "examples", "scripts", "docs", "fuzz", "target",
     ];
-    let in_licenses = dir.file_name().is_some_and(|name| {
-        matches!(
-            &*name.to_ascii_lowercase().to_string_lossy(),
-            "licenses" | "licences"
-        )
-    });
     for name in names(dir)? {
         let path = dir.join(&name);
         // Not through a link, which can lead to anywhere.
         let kind = path.symlink_metadata()?.file_type();
         if kind.is_dir() && !name.starts_with('.') && !LEFT_OUT.contains(&&*name) {
             look_in(&path, files)?;
-        } else if kind.is_file() && (in_licenses || is_license(&name)) {
+        } else if kind.is_file() && (has_licenses(dir) || is_license(&name)) {
             files.push(path);
         }
     }
@@ -237,16 +250,19 @@ fn look_in(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
 fn is_license(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let code = [".rs", ".toml", ".json", ".html", ".py", ".sh", ".c", ".h"];
+    // Anywhere in it, for `DRUID_LICENSE`.
+    let has = ["license", "licence"];
     let starts = [
-        "license",
-        "licence",
-        "unlicense",
         "copying",
         "copyright",
         "notice",
         "authors",
+        "attribution",
+        "third_party",
+        "third-party",
+        "thirdparty",
     ];
-    starts.iter().any(|start| name.starts_with(start))
+    (has.iter().any(|word| name.contains(word)) || starts.iter().any(|word| name.starts_with(word)))
         && !code.iter().any(|end| name.ends_with(end))
 }
 
@@ -368,6 +384,11 @@ mod tests {
         has("option-ext", "Mozilla Public License");
         has("webpki-roots", "Community Data License Agreement");
         has("regex-syntax", "UNICODE");
+        // Code that they took over from others.
+        has("glam", "Copyright (c) 2005 - G-Truc Creation");
+        has("security-framework", "APPLE PUBLIC SOURCE LICENSE");
+        has("iced_core", "Apache License");
+        has("iced_core", "Copyright 2019 H");
         has("malloc_buf", "Copyright (c) 2020 Steven Sheldon");
         let ours = part("cosmic-text");
         assert!(ours.about[0].ends_with("with changes by Datadam"));
@@ -386,7 +407,8 @@ mod tests {
             license: "MIT".into(),
             published: true,
             repository: format!("https://example.test/{name}"),
-            texts: vec![Text::new(text)],
+            own: vec![Text::new(text)],
+            taken: Vec::new(),
         }
     }
 
@@ -432,6 +454,10 @@ mod tests {
             "UNLICENSE",
             "NOTICE.md",
             "AUTHORS",
+            "ATTRIBUTION.md",
+            "THIRD_PARTY",
+            "third-party.txt",
+            "DRUID_LICENSE",
         ] {
             assert!(is_license(name), "{name}");
         }
@@ -453,10 +479,12 @@ mod tests {
         ] {
             write(path);
         }
-        let texts = texts(dir.path()).unwrap();
-        let ends: Vec<_> = texts.iter().map(|Text(text)| text.as_str()).collect();
-        assert_eq!(ends.len(), 3, "{ends:?}");
-        assert!(ends[2].ends_with("src/taken/LICENSE"));
+        let (own, taken) = texts(dir.path()).unwrap();
+        assert_eq!(own.len(), 2, "{own:?}");
+        let [Text(taken)] = &taken[..] else {
+            panic!("{taken:?}")
+        };
+        assert!(taken.ends_with("src/taken/LICENSE"));
     }
 
     #[test]
