@@ -129,6 +129,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
         let shown = app.motion.progress(app.export_opened, 260);
         layers = layers.push(modal(dialog.view().map(Message::Export), shown));
     }
+    if let Some(finding) = &app.queries.finding {
+        let shown = app.motion.progress(Some(finding.opened), 220);
+        layers = layers.push(modal(saved_queries::finding(app, finding), shown));
+    }
     if let Some(naming) = &app.queries.naming {
         let shown = app.motion.progress(Some(naming.opened), 220);
         layers = layers.push(modal(saved_queries::name_window(app, naming), shown));

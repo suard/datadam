@@ -4,19 +4,21 @@
 use std::sync::Arc;
 
 use datadam::app::{
-    Action, App, DbChoice, Message, SavedIn, SavedQueryMessage as Query, SqlTab, Tab, TabKind,
+    Action, ActivePane, App, ConnStatus, DbChoice, FindMessage as Find, FindStep, Menu, Message,
+    SavedIn, SavedQueryMessage as Query, SqlTab, Tab, TabKind,
 };
 use datadam::worker::{Response, SessionDatabase, TabId};
 use datadam_core::domain::{
-    ConnId, ConnectionConfig, Dialect, DriverKind, QueryChange, SavedQuery,
+    ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, QueryChange, QueryHome,
+    SavedQuery,
 };
-use datadam_core::testing::{MemoryQueries, script};
+use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryQueries, script};
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers, key};
 use iced::widget::text_editor::{Action as Edit, Edit as Change};
 use iced::{Event, Task};
 
-use crate::window::{Window, logged, retype, settle, settle_task};
+use crate::window::{Window, answers, logged, retype, settle, settle_task};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const DOT: &str = "•";
@@ -28,9 +30,14 @@ fn app() -> (App, ConnId) {
 
 /// With what it saves the queries in.
 fn app_on(driver: DriverKind) -> (App, ConnId, Arc<MemoryQueries>) {
+    app_to(driver, FakeConnector::to(Arc::default()))
+}
+
+fn app_to(driver: DriverKind, connector: FakeConnector) -> (App, ConnId, Arc<MemoryQueries>) {
     let queries = Arc::new(MemoryQueries::default());
     let ports = datadam_core::ports::Ports {
         queries: queries.clone(),
+        connector: Arc::new(connector),
         ..datadam_core::testing::ports()
     };
     let mut app = crate::window::app_with(ports);
@@ -44,7 +51,10 @@ fn add_connection(app: &mut App, name: &str, driver: DriverKind) -> ConnId {
     let mut connection = ConnectionConfig::new(driver);
     connection.name = name.into();
     connection.password = "secret".into();
-    let id = connection.id;
+    // Made from the clock, two that are made at once can have the same.
+    let taken = app.config.connections.iter().map(|c| c.id).max();
+    let id = taken.unwrap_or_default() + 1;
+    connection.id = id;
     app.config.upsert(connection);
     id
 }
@@ -725,7 +735,7 @@ async fn a_query_without_its_connection_gets_that_of_the_tab() {
 async fn the_keys_work_in_the_editor_and_type_nothing() {
     let (mut app, conn) = app();
     let id = open(&mut app, conn, None, "SELECT 1");
-    let _ = app.update(Message::PaneClicked(datadam::app::ActivePane::Editor));
+    let _ = app.update(Message::PaneClicked(ActivePane::Editor));
     let mut window = Window::new(app, SIZE);
     let focus = iced::widget::operation::focus(datadam::ui::tabs::editor_id(id));
     window.finish(focus).await;
@@ -742,7 +752,7 @@ async fn the_keys_work_in_the_editor_and_type_nothing() {
 async fn escape_goes_back_and_the_editor_has_the_keyboard_again() {
     let (mut app, conn, _) = app_on(DriverKind::MariaDb);
     let id = open(&mut app, conn, None, "SELECT 1");
-    let _ = app.update(Message::PaneClicked(datadam::app::ActivePane::Editor));
+    let _ = app.update(Message::PaneClicked(ActivePane::Editor));
     let mut window = Window::new(app, SIZE);
     window.update(Message::SavedQueries(Query::Save)).await;
     window.send(vec![press("b", Modifiers::empty())]);
@@ -776,10 +786,7 @@ fn the_sql_menu_saves_the_tab_in_view() {
     let (mut app, conn) = app();
     let menu = |app: App| {
         let mut window = Window::new(app, SIZE);
-        window.tell(Message::ShowMenuAt(
-            datadam::app::Menu::Sql,
-            iced::Point::new(70.0, 32.0),
-        ));
+        window.tell(Message::ShowMenuAt(Menu::Sql, iced::Point::new(70.0, 32.0)));
         window
     };
     let window = menu(app);
@@ -810,4 +817,718 @@ async fn long_names_fit_in_the_smallest_window() {
     window.app.queries.naming.as_mut().unwrap().taken = Some(1);
     assert!(window.visible("Replace").unwrap().y < 480.0);
     window.picture("save-replace");
+}
+
+// ---------------------------------------------------------------------------
+// Finding
+// ---------------------------------------------------------------------------
+
+/// Saves a query as another window would; the last one was opened last.
+fn add_query(queries: &MemoryQueries, conn: ConnId, name: &str, database: Option<&str>) -> u64 {
+    let change = QueryChange::Add {
+        name: name.into(),
+        home: QueryHome {
+            conn,
+            conn_name: "An old name".into(),
+            driver: DriverKind::MariaDb,
+            database: database.map(Into::into),
+        },
+        sql: format!("SELECT '{name}'\nFROM t"),
+        replace: None,
+    };
+    change_elsewhere(queries, change);
+    saved(queries).last().unwrap().id
+}
+
+fn find(message: Find) -> Message {
+    Message::SavedQueries(Query::Finding(message))
+}
+
+/// The names in the list, from the top.
+fn names(app: &App) -> Vec<String> {
+    let finding = app.queries.finding.as_ref().unwrap();
+    let datadam::app::Load::Ready(all) = &finding.queries else {
+        panic!("no list");
+    };
+    let found = finding.list.found.iter();
+    found.map(|at| all[*at].name.clone()).collect()
+}
+
+fn chosen(app: &App) -> &str {
+    &app.queries.finding.as_ref().unwrap().chosen().unwrap().name
+}
+
+fn has_databases(app: &mut App, conn: ConnId, names: &[&str]) {
+    let names = names.iter().map(|name| name.to_string()).collect();
+    let _ = app.update(Message::Worker(Response::Databases(conn, Ok(names))));
+}
+
+#[tokio::test]
+async fn the_window_lists_the_queries_of_all_connections() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    let closed = add_connection(&mut app, "Production", DriverKind::MariaDb);
+    let mut config = app.config.get(closed).unwrap().clone();
+    config.mode = ConnectionMode::ReadOnly;
+    app.config.upsert(config);
+    add_query(&queries, conn, "Orders", Some("shop"));
+    add_query(&queries, closed, "Payments", Some("archive"));
+    let gone = add_query(&queries, 77, "Gone", None);
+    add_query(&queries, 78, "Unknown", None);
+    change_elsewhere(
+        &queries,
+        QueryChange::ConnectionDeleted {
+            conn: 77,
+            name: "Old shop".into(),
+            keep: true,
+        },
+    );
+    change_elsewhere(&queries, QueryChange::Opened { id: gone });
+    tell(&mut app, Query::Find).await;
+    assert_eq!(names(&app), ["Gone", "Unknown", "Payments", "Orders"]);
+
+    let mut window = Window::new(app, SIZE);
+    for text in [
+        "Orders",
+        "Shop",
+        "shop",
+        "Payments",
+        "Production",
+        "🔒",
+        "archive",
+        "Old shop",
+        "deleted",
+        "An old name",
+        "not found",
+        "SELECT 'Gone'\nFROM t",
+    ] {
+        assert!(window.visible(text).is_some(), "{text}");
+    }
+    window.picture("find-queries");
+    // It is the SQL of the chosen one.
+    window.update(find(Find::Move(FindStep::Down))).await;
+    assert!(window.shows("SELECT 'Unknown'\nFROM t"));
+}
+
+#[tokio::test]
+async fn each_word_has_to_be_in_the_name_the_connection_or_the_database() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    add_query(&queries, conn, "Orders", Some("archive"));
+    add_query(&queries, conn, "Payments", None);
+    tell(&mut app, Query::Find).await;
+    for (typed, found) in [
+        ("PAY", &["Payments"][..]),
+        // The name that the connection has now.
+        ("shop", &["Payments", "Orders"]),
+        ("arch ord", &["Orders"]),
+        ("arch pay", &[]),
+        // Not in the SQL.
+        ("select", &[]),
+        ("", &["Payments", "Orders"]),
+    ] {
+        settle(&mut app, find(Find::Typed(typed.into()))).await;
+        assert_eq!(names(&app), found, "{typed}");
+    }
+    settle(&mut app, find(Find::Typed("nothing".into()))).await;
+    // There is nothing to open.
+    settle(&mut app, find(Find::Open)).await;
+    let window = Window::new(app, SIZE);
+    assert!(window.shows("No saved query has all of this."));
+}
+
+#[tokio::test]
+async fn without_queries_it_says_how_to_save_one() {
+    let (mut app, _, queries) = app_on(DriverKind::MariaDb);
+    tell(&mut app, Query::Find).await;
+    let window = Window::new(app, SIZE);
+    let mut all = window.texts().into_iter();
+    assert!(all.any(|t| t.starts_with("There are no saved queries yet. Press ")));
+
+    let mut app = window.app;
+    let _ = app.update(Message::Escape);
+    *queries.error.lock().unwrap() = Some("line 3 is no JSON".into());
+    tell(&mut app, Query::Find).await;
+    let window = Window::new(app, SIZE);
+    assert!(window.shows("The saved queries could not be read: line 3 is no JSON"));
+}
+
+fn named_key(named: Named, modifiers: Modifiers) -> Event {
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(named),
+        modified_key: Key::Named(named),
+        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    })
+}
+
+/// With three queries, and the window to find them.
+async fn finding() -> (Window, ConnId, Arc<MemoryQueries>) {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    add_connection(&mut app, "Other", DriverKind::MariaDb);
+    has_databases(&mut app, conn, &["shop"]);
+    for name in ["c", "b", "a"] {
+        add_query(&queries, conn, name, Some("shop"));
+    }
+    let mut window = Window::new(app, SIZE);
+    window.update(Message::SavedQueries(Query::Find)).await;
+    (window, conn, queries)
+}
+
+#[tokio::test]
+async fn it_works_with_the_keyboard_alone() {
+    let (mut window, conn, _) = finding().await;
+    let none = Modifiers::empty();
+    // The field has the focus, and keeps it.
+    for (key, now) in [
+        (Named::ArrowDown, "b"),
+        (Named::ArrowDown, "c"),
+        (Named::ArrowDown, "c"),
+        (Named::ArrowUp, "b"),
+        (Named::PageDown, "c"),
+        (Named::PageUp, "a"),
+        (Named::ArrowDown, "b"),
+    ] {
+        window.send(vec![named_key(key, none)]);
+        assert_eq!(chosen(&window.app), now);
+    }
+    window.send(vec![press("c", none)]);
+    assert_eq!(names(&window.app), ["c"]);
+    window.send(vec![named_key(Named::Enter, none)]);
+    assert!(window.app.queries.finding.is_none());
+    let id = window.app.active_tab.unwrap();
+    assert_eq!(
+        (
+            tab(&window.app, id).title.as_str(),
+            tab(&window.app, id).conn
+        ),
+        ("c", conn)
+    );
+}
+
+#[tokio::test]
+async fn cmd_enter_asks_for_another_connection() {
+    let (mut window, conn, _) = finding().await;
+    window.send(vec![named_key(Named::Enter, Modifiers::COMMAND)]);
+    assert!(window.app.tabs.is_empty());
+    assert!(window.shows("Open on another connection"));
+    // Its own is not in the list.
+    // The navigator behind it has both.
+    assert_eq!(window.visible_all("Other").len(), 2);
+    assert_eq!(window.visible_all("Shop").len(), 1);
+    // Escape goes back to the list, and then closes it.
+    window.update(Message::Escape).await;
+    assert!(window.shows("Saved queries"));
+
+    window.click("Open on another connection…");
+    let tasks = std::mem::take(&mut window.tasks);
+    window.finish(Task::batch(tasks)).await;
+    window.send(vec![named_key(Named::Enter, Modifiers::empty())]);
+    let id = window.app.active_tab.unwrap();
+    assert_ne!(tab(&window.app, id).conn, conn);
+}
+
+#[tokio::test]
+async fn a_double_click_opens() {
+    let (mut window, _, _) = finding().await;
+    window.click("b");
+    assert_eq!(chosen(&window.app), "b");
+    assert!(window.app.tabs.is_empty());
+    window.click("b");
+    assert_eq!(tab(&window.app, window.app.active_tab.unwrap()).title, "b");
+}
+
+#[tokio::test]
+async fn it_opens_in_every_pane_but_not_over_another_window() {
+    let (mut app, conn, _) = app_on(DriverKind::MariaDb);
+    let id = open(&mut app, conn, None, "SELECT 1");
+    for pane in [ActivePane::Navigator, ActivePane::Editor, ActivePane::Grid] {
+        let _ = app.update(Message::PaneClicked(pane));
+        tell(&mut app, Query::Find).await;
+        assert!(app.queries.finding.is_some(), "{pane:?}");
+        // Nor does it save then.
+        tell(&mut app, Query::SaveAs).await;
+        assert!(app.queries.naming.is_none());
+        let _ = app.update(Message::Escape);
+        assert!(app.queries.finding.is_none());
+    }
+    let _ = app.update(Message::Do(Action::EditConnection(conn)));
+    tell(&mut app, Query::Find).await;
+    assert!(app.queries.finding.is_none());
+    let _ = app.update(Message::Escape);
+
+    // From the editor, which has the keyboard again after it.
+    let _ = app.update(Message::PaneClicked(ActivePane::Editor));
+    let mut window = Window::new(app, SIZE);
+    window.update(Message::SavedQueries(Query::Find)).await;
+    window.update(Message::Escape).await;
+    window.send(vec![press("x", Modifiers::empty())]);
+    assert_eq!(sql(&window.app, id).editor.text().trim(), "xSELECT 1");
+
+    window.tell(Message::ShowMenuAt(Menu::Sql, iced::Point::new(70.0, 32.0)));
+    window.click("Saved queries…");
+    assert!(window.app.queries.finding.is_some());
+}
+
+#[tokio::test]
+async fn the_list_is_read_each_time_and_a_late_one_is_not_used() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    let first = app.update(Message::SavedQueries(Query::Find));
+    let first = answers(first);
+    let _ = app.update(Message::Escape);
+    add_query(&queries, conn, "New", None);
+    let second = app.update(Message::SavedQueries(Query::Find));
+    for answer in first {
+        let _ = app.update(answer);
+    }
+    assert!(matches!(
+        app.queries.finding.as_ref().unwrap().queries,
+        datadam::app::Load::Loading
+    ));
+    settle_task(&mut app, second).await;
+    assert_eq!(names(&app), ["New"]);
+}
+
+#[tokio::test]
+async fn enter_waits_for_the_list() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    add_query(&queries, conn, "Orders", None);
+    add_query(&queries, conn, "Payments", None);
+    let list = app.update(Message::SavedQueries(Query::Find));
+    let _ = app.update(find(Find::Typed("ord".into())));
+    let _ = app.update(find(Find::Open));
+    assert!(app.tabs.is_empty());
+    settle_task(&mut app, list).await;
+    assert_eq!(tab(&app, app.active_tab.unwrap()).title, "Orders");
+}
+
+#[tokio::test]
+async fn a_query_gets_another_name_also_in_its_tabs() {
+    let (mut window, conn, queries) = finding().await;
+    settle(&mut window.app, find(Find::Open)).await;
+    let id = window.app.active_tab.unwrap();
+    let mut app = window.app;
+    // Its connection does not have to be open.
+    settle(&mut app, Message::Do(Action::Disconnect(conn))).await;
+    tell(&mut app, Query::Find).await;
+    settle(&mut app, find(Find::Rename)).await;
+    settle(&mut app, find(Find::RenameTo("B".into()))).await;
+    settle(&mut app, find(Find::SaveRename)).await;
+    let mut window = Window::new(app, SIZE);
+    let taken = "Not renamed: Another saved query of this connection has this name";
+    assert!(window.visible(taken).is_some());
+    let mut app = window.app;
+    settle(&mut app, find(Find::RenameTo(" Orders ".into()))).await;
+    settle(&mut app, find(Find::SaveRename)).await;
+    assert_eq!(names(&app), ["Orders", "b", "c"]);
+    assert_eq!(chosen(&app), "Orders");
+    assert_eq!(tab(&app, id).title, "Orders");
+    assert!(!sql(&app, id).has_unsaved_query());
+    assert!(matches!(app.conns[&conn].status, ConnStatus::Disconnected));
+
+    // The tab knows that this was its own change, so a save does not ask.
+    let _ = app.update(Message::Escape);
+    type_sql(&mut app, id, "SELECT 2");
+    tell(&mut app, Query::Save).await;
+    assert!(app.queries.question.is_none());
+    let query = saved(&queries).into_iter().find(|q| q.name == "Orders");
+    assert_eq!(query.unwrap().sql, "SELECT 2");
+}
+
+#[tokio::test]
+async fn a_rename_does_not_hide_a_change_from_elsewhere() {
+    let (mut window, _, queries) = finding().await;
+    settle(&mut window.app, find(Find::Open)).await;
+    let mut app = window.app;
+    let id = sql(&app, app.active_tab.unwrap())
+        .saved
+        .as_ref()
+        .unwrap()
+        .id;
+    change_elsewhere(
+        &queries,
+        QueryChange::Update {
+            id,
+            seen: None,
+            sql: "SELECT 'there'".into(),
+            home: None,
+        },
+    );
+    tell(&mut app, Query::Find).await;
+    settle(&mut app, find(Find::Rename)).await;
+    settle(&mut app, find(Find::RenameTo("Orders".into()))).await;
+    settle(&mut app, find(Find::SaveRename)).await;
+    let _ = app.update(Message::Escape);
+    tell(&mut app, Query::Save).await;
+    assert!(app.queries.question.is_some());
+}
+
+#[tokio::test]
+async fn deleting_asks_first_and_leaves_the_text_in_the_tab() {
+    let (mut window, _, queries) = finding().await;
+    settle(&mut window.app, find(Find::Open)).await;
+    let id = window.app.active_tab.unwrap();
+    window.update(Message::SavedQueries(Query::Find)).await;
+    window.click("Delete…");
+    assert!(window.shows("Delete the saved query?"));
+    // Enter by habit deletes nothing.
+    window.key(Named::Enter);
+    assert!(window.shows("Saved queries") && saved(&queries).len() == 3);
+    window.update(find(Find::Delete)).await;
+    window.update(find(Find::DeleteNow)).await;
+    let app = &window.app;
+    assert_eq!(names(app), ["b", "c"]);
+    assert_eq!(tab(app, id).title, "SQL");
+    assert!(sql(app, id).saved.is_none());
+    assert_eq!(sql(app, id).editor.text().trim(), "SELECT 'a'\nFROM t");
+
+    // What another window did already is no error.
+    let b = saved(&queries).iter().find(|q| q.name == "b").unwrap().id;
+    window.update(find(Find::Delete)).await;
+    change_elsewhere(&queries, QueryChange::Delete { id: b });
+    window.update(find(Find::DeleteNow)).await;
+    assert_eq!(names(&window.app), ["c"]);
+
+    *queries.error.lock().unwrap() = Some("Full".into());
+    window.update(find(Find::Delete)).await;
+    window.update(find(Find::DeleteNow)).await;
+    assert_eq!(notice(&window.app), "Query not deleted: Full");
+}
+
+#[tokio::test]
+async fn long_names_and_lists_fit_in_the_smallest_window() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    let mut config = app.config.get(conn).unwrap().clone();
+    config.name = "W".repeat(300);
+    app.config.upsert(config);
+    for i in 0..40 {
+        let name = format!("{i:02} {}", "N".repeat(90));
+        add_query(&queries, conn, &name, Some(&"D".repeat(200)));
+    }
+    let mut window = Window::new(app, (800.0, 500.0));
+    window.update(Message::SavedQueries(Query::Find)).await;
+    let last = "Enter: open    ";
+    let fits = |window: &mut Window, what: &str| {
+        let seen = window.visible_start(what).unwrap();
+        let fits = seen.x + seen.width <= 740.0 && seen.y + seen.height <= 500.0;
+        assert!(fits, "{what}: {seen:?}");
+    };
+    for what in [last, "Delete…", "Open on another connection…", "39 N"] {
+        fits(&mut window, what);
+    }
+    window.picture("find-long-names");
+    for _ in 0..39 {
+        window.send(vec![named_key(Named::ArrowDown, Modifiers::empty())]);
+    }
+    fits(&mut window, "00 N");
+    window.hover("Delete…");
+    // Over the list.
+    window.move_to(iced::Point::new(400.0, 200.0));
+    let delta = iced::mouse::ScrollDelta::Lines { x: 0.0, y: 100.0 };
+    window.send(vec![Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta,
+    })]);
+    fits(&mut window, "39 N");
+    for (message, buttons) in [
+        (Find::OpenElsewhere, &["Back"][..]),
+        (Find::Rename, &["Rename", "Cancel"]),
+        (Find::Delete, &["Delete", "Cancel"]),
+    ] {
+        window.update(find(message)).await;
+        for button in buttons {
+            fits(&mut window, button);
+        }
+        window.update(Message::Escape).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opening
+// ---------------------------------------------------------------------------
+
+/// Opens the query on top of the list.
+async fn open_first(app: &mut App) -> TabId {
+    tell(app, Query::Find).await;
+    settle(app, find(Find::Open)).await;
+    app.active_tab.unwrap()
+}
+
+/// Opens the query on top of the list on the only other connection, or the one
+/// with this name.
+async fn open_first_on(app: &mut App, name: &str) -> TabId {
+    tell(app, Query::Find).await;
+    settle(app, find(Find::OpenElsewhere)).await;
+    settle(app, find(Find::Typed(name.into()))).await;
+    settle(app, find(Find::Open)).await;
+    app.active_tab.unwrap()
+}
+
+#[tokio::test]
+async fn opening_never_runs_anything() {
+    let database = Arc::new(FakeDatabase::default());
+    let connector = FakeConnector::to(database.clone());
+    let (mut app, conn, queries) = app_to(DriverKind::MariaDb, connector);
+    has_databases(&mut app, conn, &["shop"]);
+    let other = add_connection(&mut app, "Other", DriverKind::MariaDb);
+    let query = add_query(&queries, conn, "Orders", Some("shop"));
+    open(&mut app, conn, None, "SELECT 9");
+    for _ in 0..3 {
+        let id = open_first(&mut app).await;
+        assert_eq!(tab(&app, id).conn, conn);
+        assert_eq!(tab(&app, id).title, "Orders");
+        let s = sql(&app, id);
+        assert_eq!(s.database.as_deref(), Some("shop"));
+        assert_eq!(s.editor.text().trim(), "SELECT 'Orders'\nFROM t");
+        assert!(!s.query.running && !s.is_analysing() && !s.has_unsaved_query());
+    }
+    let id = open_first_on(&mut app, "Other").await;
+    assert_eq!(tab(&app, id).conn, other);
+    assert!(app.conns[&other].is_connected());
+    assert_eq!(app.tabs.len(), 3);
+    assert!(database.executed.lock().unwrap().is_empty());
+    assert_eq!(*database.sessions.lock().unwrap(), 0);
+    let opened = queries.changes.lock().unwrap().clone();
+    assert_eq!(opened, vec![QueryChange::Opened { id: query }; 4]);
+}
+
+#[tokio::test]
+async fn it_takes_the_tab_in_view_when_nothing_was_done_with_that() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    has_databases(&mut app, conn, &["shop"]);
+    let other = add_connection(&mut app, "Other", DriverKind::MariaDb);
+    add_query(&queries, conn, "Orders", Some("shop"));
+    let empty = open(&mut app, conn, None, "");
+    assert_eq!(open_first(&mut app).await, empty);
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(
+        sql(&app, empty).editor.text().trim(),
+        "SELECT 'Orders'\nFROM t"
+    );
+    // Undo does not take the query away.
+    let _ = app.update(Message::UndoEdit {
+        tab: empty,
+        redo: false,
+    });
+    assert!(!sql(&app, empty).has_unsaved_query());
+
+    let in_use: [(&str, ConnId, fn(&mut App, TabId)); 5] = [
+        ("another connection", other, |_, _| {}),
+        ("text", conn, |app, tab| type_sql(app, tab, "SELECT 1")),
+        ("text that undo brings back", conn, |app, tab| {
+            type_sql(app, tab, "SELECT 1");
+            type_sql(app, tab, "");
+        }),
+        ("a session in another database", conn, |app, tab| {
+            ran(app, tab, SessionDatabase::In(Some("stock".into())));
+        }),
+        ("a transaction", conn, |app, tab| {
+            let t = app.tabs.iter_mut().find(|t| t.id == tab).unwrap();
+            if let TabKind::Sql(s) = &mut t.kind {
+                s.tx.open = true;
+            }
+        }),
+    ];
+    for (why, on, used) in in_use {
+        app.tabs.clear();
+        let id = open(&mut app, on, None, "");
+        used(&mut app, id);
+        assert_ne!(open_first(&mut app).await, id, "{why}");
+        assert_eq!(app.tabs.len(), 2, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn it_goes_to_the_tab_that_has_it_on_that_connection() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    has_databases(&mut app, conn, &["shop"]);
+    add_connection(&mut app, "Other", DriverKind::MariaDb);
+    add_query(&queries, conn, "Orders", Some("shop"));
+    let there = open_first_on(&mut app, "Other").await;
+    // That one does not count.
+    let here = open_first(&mut app).await;
+    assert!(here != there && tab(&app, here).conn == conn);
+    type_sql(&mut app, here, "SELECT 'changed'");
+    open(&mut app, conn, None, "");
+    assert_eq!(open_first(&mut app).await, here);
+    assert_eq!(sql(&app, here).editor.text().trim(), "SELECT 'changed'");
+    assert_eq!(open_first_on(&mut app, "Other").await, there);
+}
+
+#[tokio::test]
+async fn a_closed_connection_is_opened_and_a_failure_keeps_the_text() {
+    let (mut app, _, queries) = app_to(DriverKind::MariaDb, FakeConnector::refusing());
+    let closed = add_connection(&mut app, "Closed", DriverKind::MariaDb);
+    add_query(&queries, closed, "Orders", Some("shop"));
+    let id = open_first(&mut app).await;
+    assert!(matches!(app.conns[&closed].status, ConnStatus::Failed(_)));
+    let s = sql(&app, id);
+    assert_eq!(s.editor.text().trim(), "SELECT 'Orders'\nFROM t");
+    assert_eq!(s.database.as_deref(), Some("shop"));
+    assert!(!s.has_unsaved_query());
+}
+
+#[tokio::test]
+async fn a_password_that_is_not_saved_is_asked_for_with_the_text_there() {
+    let (mut app, _, queries) = app_on(DriverKind::MariaDb);
+    let closed = add_connection(&mut app, "Closed", DriverKind::MariaDb);
+    let mut config = app.config.get(closed).unwrap().clone();
+    (config.password, config.save_password) = (String::new(), false);
+    app.config.upsert(config);
+    add_query(&queries, closed, "Orders", None);
+    let mut window = Window::new(app, SIZE);
+    window.update(Message::SavedQueries(Query::Find)).await;
+    window.update(find(Find::Open)).await;
+    let id = window.app.active_tab.unwrap();
+    assert!(window.app.password_prompt.is_some());
+    // What is typed is the password, and not SQL.
+    window.send(vec![press("p", Modifiers::empty())]);
+    assert_eq!(window.app.password_prompt.as_ref().unwrap().input, "p");
+    assert!(!sql(&window.app, id).has_unsaved_query());
+    window.update(Message::Escape).await;
+    assert_eq!(tab(&window.app, id).title, "Orders");
+    // Then the editor has the keyboard.
+    window.send(vec![press("x", Modifiers::empty())]);
+    assert!(sql(&window.app, id).has_unsaved_query());
+}
+
+#[tokio::test]
+async fn a_database_that_is_gone_is_named_and_not_chosen() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    has_databases(&mut app, conn, &["shop"]);
+    add_query(&queries, conn, "Orders", Some("stock"));
+    tell(&mut app, Query::Find).await;
+    let _ = app.update(find(Find::Open));
+    let id = app.active_tab.unwrap();
+    // The list can be old, so it is read again first.
+    assert_eq!(sql(&app, id).database.as_deref(), Some("stock"));
+    has_databases(&mut app, conn, &["shop", "stock"]);
+    assert_eq!(sql(&app, id).database.as_deref(), Some("stock"));
+    // Later it is the user who knows.
+    has_databases(&mut app, conn, &["shop"]);
+    assert_eq!(sql(&app, id).database.as_deref(), Some("stock"));
+
+    app.tabs.clear();
+    has_databases(&mut app, conn, &["shop"]);
+    tell(&mut app, Query::Find).await;
+    let _ = app.update(find(Find::Open));
+    let id = app.active_tab.unwrap();
+    has_databases(&mut app, conn, &["shop"]);
+    assert_eq!(sql(&app, id).database, None);
+    assert_eq!(
+        notice(&app),
+        "The database is not there: Shop has no database stock any more. \
+         None is chosen in the tab."
+    );
+    // That is no change, and a save leaves the database of the query.
+    assert!(!sql(&app, id).has_unsaved_query());
+    type_sql(&mut app, id, "SELECT 2");
+    tell(&mut app, Query::Save).await;
+    assert_eq!(saved(&queries)[0].database.as_deref(), Some("stock"));
+}
+
+#[tokio::test]
+async fn a_database_stays_chosen_when_the_list_does_not_come() {
+    let (mut app, _, queries) = app_on(DriverKind::MariaDb);
+    let closed = add_connection(&mut app, "Closed", DriverKind::MariaDb);
+    add_query(&queries, closed, "Orders", Some("stock"));
+    tell(&mut app, Query::Find).await;
+    let _ = app.update(find(Find::Open));
+    let id = app.active_tab.unwrap();
+    let info = FakeDatabase::default();
+    let info = datadam_core::ports::Database::server_info(&info).clone();
+    let _ = app.update(Message::Worker(Response::Connected(closed, Ok(info))));
+    let failed = Response::Databases(closed, Err("No privilege".into()));
+    let _ = app.update(Message::Worker(failed));
+    assert_eq!(sql(&app, id).database.as_deref(), Some("stock"));
+}
+
+#[tokio::test]
+async fn without_a_database_it_opens_without_one() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    let mut config = app.config.get(conn).unwrap().clone();
+    config.database = Some("shop".into());
+    app.config.upsert(config);
+    add_query(&queries, conn, "Orders", None);
+    let id = open_first(&mut app).await;
+    assert_eq!(sql(&app, id).database, None);
+    assert!(!sql(&app, id).has_unsaved_query());
+}
+
+#[tokio::test]
+async fn on_another_connection_it_keeps_its_own() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    let other = add_connection(&mut app, "Warehouse", DriverKind::Postgres);
+    add_connection(&mut app, "Third", DriverKind::MySql);
+    add_query(&queries, conn, "Orders", Some("shop"));
+    let before = app.toasts.len();
+    let id = open_first_on(&mut app, "ware").await;
+    assert_eq!(tab(&app, id).conn, other);
+    // There a name of MySQL says nothing.
+    assert_eq!(sql(&app, id).database, None);
+    let told = app.toasts[before..].iter().any(|t| {
+        t.title == "Made for another kind of server"
+            && t.body == "Orders was saved for MariaDB. Its SQL may not work on PostgreSQL."
+    });
+    assert!(told);
+    type_sql(&mut app, id, "SELECT 2");
+    tell(&mut app, Query::Save).await;
+    let query = &saved(&queries)[0];
+    assert_eq!((query.conn, &*query.sql), (conn, "SELECT 2"));
+    assert_eq!(query.database.as_deref(), Some("shop"));
+
+    // MySQL and MariaDB are of one kind.
+    let before = app.toasts.len();
+    let id = open_first_on(&mut app, "third").await;
+    assert_eq!(sql(&app, id).saved.as_ref().unwrap().conn, conn);
+    let titles = app.toasts[before..].iter().map(|t| t.title.as_str());
+    assert!(!titles.into_iter().any(|t| t.starts_with("Made for")));
+}
+
+#[tokio::test]
+async fn another_kind_of_server_has_the_default_of_its_connection() {
+    let (mut app, conn, queries) = app_on(DriverKind::Postgres);
+    let other = add_connection(&mut app, "Other", DriverKind::MySql);
+    let mut config = app.config.get(other).unwrap().clone();
+    config.database = Some("stock".into());
+    app.config.upsert(config);
+    add_query(&queries, conn, "Orders", Some("public"));
+    queries.saved.lock().unwrap()[0].driver = DriverKind::Postgres;
+    // Its server lists no databases, but that is not about the query.
+    let id = open_first_on(&mut app, "other").await;
+    assert_eq!(sql(&app, id).database.as_deref(), Some("stock"));
+    assert!(!sql(&app, id).has_unsaved_query());
+}
+
+#[tokio::test]
+async fn without_its_connection_it_asks_for_another_one() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    let deleted = add_query(&queries, 77, "Deleted", None);
+    let unknown = add_query(&queries, 78, "Unknown", None);
+    change_elsewhere(
+        &queries,
+        QueryChange::ConnectionDeleted {
+            conn: 77,
+            name: "Old".into(),
+            keep: true,
+        },
+    );
+    for (id, name, then) in [(deleted, "Deleted", conn), (unknown, "Unknown", 78)] {
+        tell(&mut app, Query::Find).await;
+        settle(&mut app, find(Find::Typed(name.into()))).await;
+        settle(&mut app, find(Find::Open)).await;
+        assert!(app.queries.finding.is_some(), "{name}");
+        let window = Window::new(app, SIZE);
+        assert!(window.shows("Open on another connection") && window.shows("Shop"));
+        app = window.app;
+        settle(&mut app, find(Find::Open)).await;
+        let tab_id = app.active_tab.unwrap();
+        assert_eq!(tab(&app, tab_id).conn, conn);
+        type_sql(&mut app, tab_id, "SELECT 2");
+        tell(&mut app, Query::Save).await;
+        let all = saved(&queries);
+        let query = all.iter().find(|q| q.id == id).unwrap();
+        assert_eq!((query.conn, query.conn_deleted), (then, false), "{name}");
+        assert_eq!(query.sql, "SELECT 2");
+    }
 }

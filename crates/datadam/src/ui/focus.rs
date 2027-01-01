@@ -38,6 +38,8 @@ enum Role<'a, Message> {
     Paste(Message),
     /// Keeps Ctrl or Cmd with this letter from the field inside it.
     Without(char),
+    /// Sends something for a key before anything inside it sees that.
+    First(Box<dyn Fn(Named, Modifiers) -> Option<Message> + 'a>),
     /// Keeps key presses from what is below it.
     Trap,
 }
@@ -266,6 +268,15 @@ pub fn without_shortcut<'a, Message: Clone + 'a>(
     letter: char,
 ) -> Element<'a, Message> {
     Element::new(keys(field, Role::Without(letter)))
+}
+
+/// Asks `on_key` about each key first. What that gives a message for, nothing in
+/// `content` sees: such as Up and Down for a list while a field has the focus.
+pub fn keys_first<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    on_key: impl Fn(Named, Modifiers) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
+    Element::new(keys(content, Role::First(Box::new(on_key))))
 }
 
 #[derive(Default)]
@@ -688,6 +699,21 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
         {
             return;
         }
+        if let (
+            Role::First(on_key),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(key),
+                modifiers,
+                ..
+            }),
+        ) = (&self.role, event)
+            && !shell.is_event_captured()
+            && let Some(message) = on_key(*key, *modifiers)
+        {
+            shell.publish(message);
+            shell.capture_event();
+            return;
+        }
         let was_captured = shell.is_event_captured();
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -800,7 +826,7 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Keys<'_, M
         let held = *repeat && matches!(key, Named::Enter | Named::Space);
 
         match &self.role {
-            Role::Trap | Role::Paste(_) | Role::Without(_) => return,
+            Role::Trap | Role::Paste(_) | Role::Without(_) | Role::First(_) => return,
             Role::Stop { on_key, .. } => {
                 let state = tree.state.downcast_mut::<State>();
                 if !state.focused {

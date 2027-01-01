@@ -1,4 +1,5 @@
-//! Queries that are saved under a name: saving what is in a tab.
+//! Queries that are saved under a name: saving what is in a tab. `finding` has the
+//! window with all of them, and `opening` puts one in a tab.
 //!
 //! The rules are in `datadam_core::usecase::saved_queries`, and the worker reads
 //! and changes the file. No text of a query goes to the log.
@@ -11,7 +12,13 @@ use datadam_core::domain::{
 };
 use datadam_core::error::QueryError;
 
+mod finding;
+mod finding_view;
+mod opening;
 mod view;
+pub use finding::{FindMessage, FindStep, Finding};
+pub(crate) use finding_view::finding;
+pub(super) use opening::Loaded;
 pub(crate) use view::{name_window, question};
 
 #[derive(Debug, Clone)]
@@ -20,6 +27,10 @@ pub enum SavedQueryMessage {
     Save,
     /// Saves it as another query.
     SaveAs,
+    /// Opens the window to find one.
+    Find,
+    /// Something in that window.
+    Finding(FindMessage),
     /// The name in the window that asks for it.
     Name(String),
     /// Saves under that name.
@@ -47,6 +58,10 @@ pub enum AfterSave {
 pub struct SavedQueries {
     pub naming: Option<NameWindow>,
     pub question: Option<SaveQuestion>,
+    pub finding: Option<Finding>,
+    /// The tabs of which it is not known yet whether the database of their query is
+    /// still there.
+    unchecked: Vec<(TabId, String)>,
     /// The changes that were asked for and not answered yet.
     sent: HashMap<u64, Sending>,
 }
@@ -116,6 +131,11 @@ enum Sending {
         /// What was chosen in the tab then: see [`SavedIn::chosen`].
         chosen: Option<String>,
     },
+    /// To this name.
+    Rename(String),
+    Delete(QueryId),
+    /// The query with this name.
+    Opened(String),
 }
 
 pub fn query_name_id() -> Id {
@@ -127,6 +147,8 @@ impl App {
         match message {
             SavedQueryMessage::Save => self.save_active_query(false),
             SavedQueryMessage::SaveAs => self.save_active_query(true),
+            SavedQueryMessage::Find => self.open_finding(),
+            SavedQueryMessage::Finding(message) => self.find_message(message),
             SavedQueryMessage::Name(name) => {
                 if let Some(naming) = self.queries.naming.as_mut().filter(|n| !n.is_saving()) {
                     naming.name = name;
@@ -161,7 +183,9 @@ impl App {
 
     /// Whether one of their windows is open.
     pub(super) fn saved_query_window(&self) -> bool {
-        self.queries.naming.is_some() || self.queries.question.is_some()
+        self.queries.naming.is_some()
+            || self.queries.question.is_some()
+            || self.queries.finding.is_some()
     }
 
     /// Escape: closes their window on top. Says whether there was one.
@@ -170,6 +194,8 @@ impl App {
             self.cancel_save();
         } else if self.queries.naming.is_some() {
             self.leave_name_window();
+        } else if self.queries.finding.is_some() {
+            self.leave_finding();
         } else {
             return false;
         }
@@ -425,6 +451,18 @@ impl App {
                     }
                     Ok(None) => {}
                     Err(e) => self.save_failed(number, tab, &name, then, &e),
+                }
+            }
+            Some(Sending::Rename(name)) => {
+                self.query_renamed(number, &name, result.map(|changed| changed.query));
+            }
+            Some(Sending::Delete(id)) => {
+                self.query_deleted(id, result.map(|changed| changed.query));
+            }
+            Some(Sending::Opened(name)) => {
+                // Only its place in the list: no reason to disturb the user.
+                if let Err(e) = result {
+                    self.log(format!("When {name} was opened is not saved: {e}"));
                 }
             }
             None => {}

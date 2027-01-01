@@ -18,12 +18,17 @@ fn send(message: SavedQueryMessage) -> Message {
     Message::SavedQueries(message)
 }
 
-fn title<'a>(title: String) -> iced::widget::Text<'a> {
+pub(super) fn title<'a>(title: String) -> iced::widget::Text<'a> {
     text(title).size(style::size::TITLE).font(style::BOLD)
 }
 
+/// What went wrong.
+pub(super) fn failed<'a>(problem: &str, room: f32) -> iced::widget::Text<'a> {
+    limited(problem, 6, room, style::size::BODY, style::SANS).style(style::error_text)
+}
+
 /// A name of the user, in at most two lines.
-fn named<'a>(s: &str, room: f32) -> iced::widget::Text<'a> {
+pub(super) fn named<'a>(s: &str, room: f32) -> iced::widget::Text<'a> {
     limited(s, 2, room, style::size::BODY, style::SANS)
 }
 
@@ -53,9 +58,7 @@ pub(crate) fn name_window<'a>(app: &'a App, naming: &'a NameWindow) -> Element<'
         title("Save query".into()),
         row![label("Name"), input].align_y(Alignment::Center),
         row![label("For"), named(&place, ROOM - LABEL)],
-        problem.map(|problem| {
-            limited(&problem, 6, ROOM, style::size::BODY, style::SANS).style(style::error_text)
-        }),
+        problem.map(|problem| failed(&problem, ROOM)),
     ]
     .spacing(10);
     let save = naming.can_save().then(|| send(SavedQueryMessage::SaveName));
@@ -131,7 +134,7 @@ pub(crate) fn question<'a>(app: &'a App, asked: &'a SaveQuestion) -> Element<'a,
 
 /// A question with these buttons, and one to cancel, which has the focus: Enter by
 /// habit must not replace a query.
-fn choices<'a, const N: usize>(
+pub(super) fn choices<'a, const N: usize>(
     app: &'a App,
     body: Element<'a, Message>,
     buttons: [(&'a str, SavedQueryMessage); N],

@@ -312,6 +312,18 @@ fn full(place: &Place) -> String {
     lines.join("\n")
 }
 
+pub(crate) fn mode_sign(mode: ConnectionMode) -> Option<text::Text<'static>> {
+    match mode {
+        ConnectionMode::ReadOnly => Some(text("🔒").size(style::size::SMALL)),
+        ConnectionMode::Cautious => Some(
+            text("⚠")
+                .size(style::size::SMALL)
+                .style(style::caution_text),
+        ),
+        ConnectionMode::Normal => None,
+    }
+}
+
 fn mode_text(mode: ConnectionMode) -> Option<&'static str> {
     match mode {
         ConnectionMode::Normal => None,
@@ -344,12 +356,12 @@ fn share(room: f32, wanted: [f32; 3], server_least: f32) -> [f32; 3] {
     rooms
 }
 
-fn line<'a>(content: String, size: f32, font: Font) -> text::Text<'a> {
+pub(crate) fn line<'a>(content: String, size: f32, font: Font) -> text::Text<'a> {
     text(content).size(size).font(font).wrapping(Wrapping::None)
 }
 
 /// A name with a line break in it would be cut in the height.
-pub(super) fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.replace(|c: char| c.is_control(), " ")
 }
 
@@ -385,15 +397,7 @@ pub fn tab_button<'a>(app: &'a App, tab: &'a Tab) -> Element<'a, Message> {
         .push(line(title, size, style::SANS))
         .push(unsaved(tab).then(|| text("•").size(size)))
         .push(line(name, size, style::SANS).style(style::tab_name(active)));
-    label = match app.mode(tab.conn) {
-        ConnectionMode::ReadOnly => label.push(text("🔒").size(style::size::SMALL)),
-        ConnectionMode::Cautious => label.push(
-            text("⚠")
-                .size(style::size::SMALL)
-                .style(style::caution_text),
-        ),
-        ConnectionMode::Normal => label,
-    };
+    label = label.push(mode_sign(app.mode(tab.conn)));
     // The close button sits inside the tab.
     // The style of the tab, which is drawn first, tells whether the mouse is
     // over it.

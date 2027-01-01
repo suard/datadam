@@ -68,6 +68,11 @@ impl EditHistory {
         &self.text
     }
 
+    /// Nothing is in it, and nothing ever was.
+    pub fn is_untouched(&self) -> bool {
+        self.text.is_empty() && self.done.is_empty() && self.undone.is_empty()
+    }
+
     pub fn colours(&self) -> Colours {
         self.colours
     }

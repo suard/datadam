@@ -2,6 +2,7 @@
 
 use iced::Size;
 
+use super::saved_queries::Loaded;
 use super::tree::place_at_top;
 use super::*;
 use crate::ui::focus::scroll_to_show;
@@ -336,6 +337,7 @@ impl App {
                     app.keep_open(&Node::Conn(id));
                 });
                 self.load_open_databases(id);
+                self.check_databases(id, Loaded::Now);
             }
             Err(e) => {
                 self.hold_view(&Node::Conn(id), Change::Arrives);
@@ -344,6 +346,7 @@ impl App {
                 state.set_databases(Load::Failed(e));
                 state.databases_failed = Some(now);
                 self.animate(600);
+                self.check_databases(id, Loaded::Failed);
             }
         }
         self.refresh_completion(id);

@@ -38,7 +38,7 @@ impl Pointer {
     }
 }
 
-/// Cmd+S and Cmd+Shift+S (or with Ctrl) work wherever the focus is.
+/// Cmd+S, Cmd+Shift+S and Cmd+O (or with Ctrl) work wherever the focus is.
 pub fn saved_query_key(
     key: &Key,
     physical_key: keyboard::key::Physical,
@@ -52,6 +52,7 @@ pub fn saved_query_key(
     match (letter, modifiers.shift()) {
         ('s', false) => Some(SavedQueryMessage::Save),
         ('s', true) => Some(SavedQueryMessage::SaveAs),
+        ('o', false) => Some(SavedQueryMessage::Find),
         _ => None,
     }
 }

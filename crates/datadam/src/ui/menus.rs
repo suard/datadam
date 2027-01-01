@@ -128,6 +128,10 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
             vec![
                 Item::Entry("New SQL editor".into(), new),
                 Item::Separator,
+                entry(
+                    "Saved queries…",
+                    Message::SavedQueries(SavedQueryMessage::Find),
+                ),
                 Item::Entry("Save query".into(), save(SavedQueryMessage::Save)),
                 Item::Entry("Save query as…".into(), save(SavedQueryMessage::SaveAs)),
             ]

@@ -481,12 +481,15 @@ mod tests {
         assert_eq!(press("s", command, false), "Save");
         assert_eq!(press("s", command | shift, false), "SaveAs");
         assert_eq!(press("S", command | shift, false), "SaveAs");
+        assert_eq!(press("o", command, false), "Find");
+        assert_eq!(press("o", command | shift, false), "None");
         for (modifiers, repeat) in [
             (command, true),
             (shift, false),
             (command | keyboard::Modifiers::ALT, false),
         ] {
             assert_eq!(press("s", modifiers, repeat), "None");
+            assert_eq!(press("o", modifiers, repeat), "None");
         }
     }
 
