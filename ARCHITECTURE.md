@@ -253,6 +253,8 @@ see [vendor/README.md](vendor/README.md).
   `main.rs`; a program for each file would have to link the whole app. A file in `tests/` itself is a
   program of its own, for what a whole process shares or a server. It says why at the top. One file of a
   folder: `cargo test -p datadam --test rows copy_app::`.
+- Anything at any moment in the navigator, with late answers: `tests/random_walk.rs` there. Before a
+  release, or after a change in the navigator: `DATADAM_TEST_WALKS=100`, which takes about a minute.
 - How long the UI thread takes: `tests/budget.rs` there, by hand ([how](#measuring)).
 
 `cargo test --workspace`, `cargo clippy --workspace --all-targets` and
