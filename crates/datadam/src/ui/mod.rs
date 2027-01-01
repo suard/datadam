@@ -58,7 +58,7 @@ use crate::app::{
     PendingDiscard, PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
 };
 use crate::ui::driver_icon::driver_icon;
-use crate::ui::question::{QUESTION_PADDING, caution_note, question};
+use crate::ui::question::{QUESTION_PADDING, caution_note, on_table, question};
 use crate::ui::row_editor::RowEditorMessage;
 use datadam_core::domain::{ConnectionMode, DriverKind};
 
@@ -321,24 +321,14 @@ fn password_prompt(prompt: &crate::app::PasswordPrompt) -> Element<'_, Message> 
 fn confirm_delete<'a>(app: &'a App, key: &'a datadam_core::domain::RowKey) -> Element<'a, Message> {
     const WIDTH: f32 = 420.0;
     let room = WIDTH - 2.0 * QUESTION_PADDING;
-    let limited = |s: &str| place::limited(s, 2, room, style::size::BODY, style::SANS);
     let tab = app
         .confirm_delete
         .as_ref()
         .and_then(|(tab, ..)| app.tab(*tab));
     let sentence = tab.map(|tab| {
-        let table = match &tab.kind {
-            crate::app::TabKind::Data(d) => format!("{}.{}", d.database, d.table),
-            _ => String::new(),
-        };
-        // In parts, so that a long one does not take the room of the others.
-        let before = vec![
-            limited(&format!("Row {}", key.label())),
-            text("will be deleted from"),
-            limited(&table),
-            text("on"),
-        ];
-        place::on_connection(before, app.named(tab.conn), ".", room)
+        let row = format!("Row {}", key.label());
+        let row = place::limited(&row, 2, room, style::size::BODY, style::SANS);
+        on_table(app, tab, vec![row, text("will be deleted from")], WIDTH)
     });
     let cautious = tab.is_some_and(|t| app.mode(t.conn) == ConnectionMode::Cautious);
     let busy = app.deleting.is_some();
@@ -475,21 +465,14 @@ fn statement_list<'a>(statements: &'a [String]) -> Element<'a, Message> {
 /// Asks before all rows of a very large table go to the clipboard.
 fn confirm_large_copy<'a>(app: &'a App, asked: &LargeCopy) -> Element<'a, Message> {
     const WIDTH: f32 = 560.0;
-    let room = WIDTH - 2.0 * QUESTION_PADDING;
     let rows = format::thousands(asked.rows);
     let rows = match asked.filtered {
         true => format!("Up to about {rows} rows of"),
         false => format!("About {rows} rows of"),
     };
-    let sentence = app.tab(asked.tab).map(|tab| {
-        let table = match &tab.kind {
-            crate::app::TabKind::Data(d) => format!("{}.{}", d.database, d.table),
-            _ => String::new(),
-        };
-        let table = place::limited(&table, 2, room, style::size::BODY, style::SANS);
-        let before = vec![text(rows), table, text("on")];
-        place::on_connection(before, app.named(tab.conn), ".", room)
-    });
+    let sentence = app
+        .tab(asked.tab)
+        .map(|tab| on_table(app, tab, vec![text(rows)], WIDTH));
     let body = column![
         text("Copy all rows?")
             .size(style::size::TITLE)

@@ -1,10 +1,10 @@
 //! What the questions that wait for an answer have in common.
 
-use iced::widget::{column, container, scrollable, text};
+use iced::widget::{Text, column, container, scrollable, text};
 use iced::{Element, Fill};
 
-use super::style;
-use crate::app::{App, Message};
+use super::{place, style};
+use crate::app::{App, Message, Tab, TabKind};
 
 pub(super) const QUESTION_PADDING: f32 = 16.0;
 
@@ -25,6 +25,30 @@ pub(super) fn question<'a>(
         .width(width)
         .style(style::popup)
         .into()
+}
+
+/// "`before` database.table on **name** (server)." in a question that is this
+/// wide. In parts, so that a long one does not take the room of the others.
+pub(super) fn on_table<'a>(
+    app: &App,
+    tab: &Tab,
+    mut before: Vec<Text<'a>>,
+    width: f32,
+) -> Element<'a, Message> {
+    let table = match &tab.kind {
+        TabKind::Data(d) => format!("{}.{}", d.database, d.table),
+        _ => String::new(),
+    };
+    let room = width - 2.0 * QUESTION_PADDING;
+    before.push(place::limited(
+        &table,
+        2,
+        room,
+        style::size::BODY,
+        style::SANS,
+    ));
+    before.push(text("on"));
+    place::on_connection(before, app.named(tab.conn), ".", room)
 }
 
 /// An orange "you are about to change data" note.
