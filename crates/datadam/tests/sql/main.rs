@@ -21,5 +21,6 @@ mod late_runs_app;
 mod postgres_guard_app;
 mod query_error_app;
 mod run_guard_app;
+mod saved_queries_app;
 mod transaction_app;
 mod undo_app;

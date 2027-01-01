@@ -383,6 +383,7 @@ pub fn tab_button<'a>(app: &'a App, tab: &'a Tab) -> Element<'a, Message> {
     let (name, _) = shorten_middle(&name, 1, NAME_WIDTH, size, style::SANS);
     label = label
         .push(line(title, size, style::SANS))
+        .push(unsaved(tab).then(|| text("•").size(size)))
         .push(line(name, size, style::SANS).style(style::tab_name(active)));
     label = match app.mode(tab.conn) {
         ConnectionMode::ReadOnly => label.push(text("🔒").size(style::size::SMALL)),
@@ -414,6 +415,11 @@ pub fn tab_button<'a>(app: &'a App, tab: &'a Tab) -> Element<'a, Message> {
         .hint(label, Tip::titled(&tab_tip(app, tab)), Side::Below)
 }
 
+/// It has a saved query that is different now.
+fn unsaved(tab: &Tab) -> bool {
+    matches!(&tab.kind, TabKind::Sql(s) if s.has_unsaved_query())
+}
+
 fn tab_tip(app: &App, tab: &Tab) -> String {
     // The title of a tab with relations is cut.
     let title = match &tab.kind {
@@ -424,6 +430,9 @@ fn tab_tip(app: &App, tab: &Tab) -> String {
     let mut tip = format!("{title} · {}", named.name);
     if let Some(server) = named.server {
         tip += &format!("\n{server}");
+    }
+    if unsaved(tab) {
+        tip += "\nChanged since it was saved";
     }
     tip
 }
