@@ -20,7 +20,7 @@ use crate::sessions::{
 };
 use crate::{
     EditError, Env, NoPassword, Request, Response, Results, Saved, SessionDatabase, asked,
-    blocking, caught, downloading, err, finished, jobs, updating, version,
+    blocking, caught, downloading, err, finished, jobs, open_licenses, updating, version,
 };
 
 /// Fills in the password from the keychain. One that is not there is never
@@ -48,6 +48,7 @@ pub(super) async fn handle(req: Request, env: Env) -> Response {
         releases,
         installer,
         exports,
+        licenses,
         bin,
         saving,
         installing,
@@ -90,6 +91,7 @@ pub(super) async fn handle(req: Request, env: Env) -> Response {
             let _ = updating(installing, clean_up).await;
             Response::UpdateCleanedUp
         }
+        Request::OpenLicenses => Response::LicensesOpened(open_licenses(licenses).await),
         Request::Connect {
             cfg,
             from_keychain,

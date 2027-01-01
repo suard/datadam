@@ -34,6 +34,28 @@ impl SecretStore for NoKeychain {
     }
 }
 
+/// A file with licenses that panics when it is opened.
+struct BadLicenses;
+
+impl LicenseFile for BadLicenses {
+    fn is_there(&self) -> bool {
+        true
+    }
+    fn open(&self) -> Result<(), OpenError> {
+        panic!("on purpose")
+    }
+}
+
+#[tokio::test]
+async fn licenses_that_panic_give_an_answer() {
+    let worker = Worker::new(Ports {
+        licenses: Arc::new(BadLicenses),
+        ..ports()
+    });
+    let answer = worker.run(Request::OpenLicenses).await;
+    assert!(matches!(answer, Response::LicensesOpened(Err(e)) if e.0.contains(WRONG)));
+}
+
 /// What asks for something waits for the answer, for good if none comes.
 #[tokio::test]
 async fn a_keychain_that_panics_gives_an_answer() {

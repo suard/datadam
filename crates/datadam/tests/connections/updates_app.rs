@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use datadam::app::updates::UpdateMessage;
 use datadam::app::{Action, App, LoadedExport, Menu, Message, OpenMenu, PendingDiscard, TabKind};
@@ -14,11 +15,11 @@ use datadam_core::domain::{
     Blocked, ConnectionConfig, Dialect, DriverKind, Progress, Release, ResultSet, ServerInfo,
     UpdateSettings, Version,
 };
-use datadam_core::error::{ExportError, UpdateError};
+use datadam_core::error::{ExportError, OpenError, UpdateError};
 use datadam_core::ports::{Installer, Ports, ReleaseSource};
 use datadam_core::testing::{
-    FakeInstaller, FakeReleases, InstallerCall, MemoryExports, MemorySettings, column_meta, csv,
-    script,
+    FakeInstaller, FakeLicenses, FakeReleases, InstallerCall, MemoryExports, MemorySettings,
+    column_meta, csv, script,
 };
 use datadam_core::usecase::export_all::ExportJob;
 use datadam_core::usecase::update::State;
@@ -28,6 +29,7 @@ use iced_test::selector::Candidate;
 use crate::window::{add_connection, app_with, settle_task as settle};
 
 const NEW: &str = "99.0.0";
+const LICENSES: &str = "Licenses";
 
 fn new_version() -> Version {
     NEW.parse().unwrap()
@@ -632,6 +634,39 @@ async fn the_help_menu_changes_the_settings() {
     assert!(!saved.check_updates && saved.auto_update);
     help(&mut s.app);
     assert!(!is_checked(&s.app, "Check automatically"));
+}
+
+#[tokio::test]
+async fn the_help_menu_opens_the_licenses() {
+    let app_with_licenses = |there: bool| {
+        let licenses = Arc::new(FakeLicenses {
+            there,
+            ..FakeLicenses::default()
+        });
+        let mut app = app_with(Ports {
+            licenses: licenses.clone(),
+            ..datadam_core::testing::ports()
+        });
+        app.motion.enabled = false;
+        help(&mut app);
+        (app, licenses)
+    };
+    // A Datadam that someone built has no file.
+    let (app, _) = app_with_licenses(false);
+    assert!(!shows(&app, LICENSES));
+
+    let (mut app, licenses) = app_with_licenses(true);
+    press(&mut app, LICENSES).await;
+    assert!(app.menu.is_none());
+    assert_eq!(licenses.opened.load(Ordering::SeqCst), 1);
+    assert!(app.toasts.is_empty());
+
+    *licenses.error.lock().unwrap() = Some(OpenError("It is gone".into()));
+    help(&mut app);
+    press(&mut app, LICENSES).await;
+    assert_eq!(licenses.opened.load(Ordering::SeqCst), 2);
+    assert!(shows(&app, "Could not open the licenses"));
+    assert!(shows(&app, "It is gone"));
 }
 
 #[test]

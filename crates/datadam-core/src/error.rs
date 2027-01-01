@@ -83,6 +83,11 @@ pub enum ConfigError {
 #[error("{0}")]
 pub struct ExportError(pub String);
 
+/// A failure of the [`crate::ports::LicenseFile`] port.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("{0}")]
+pub struct OpenError(pub String);
+
 /// A failure of the [`crate::ports::ReleaseSource`] or
 /// [`crate::ports::Installer`] port. The texts leave out the technical
 /// details that some of them carry: those are for the log.

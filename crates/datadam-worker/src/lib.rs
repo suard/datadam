@@ -13,8 +13,10 @@ use std::time::Duration;
 
 use datadam_core::domain::Bin;
 use datadam_core::domain::Version;
-use datadam_core::error::{DbError, SecretError, UpdateError};
-use datadam_core::ports::{Connector, ExportFiles, Installer, Ports, ReleaseSource, SecretStore};
+use datadam_core::error::{DbError, OpenError, SecretError, UpdateError};
+use datadam_core::ports::{
+    Connector, ExportFiles, Installer, LicenseFile, Ports, ReleaseSource, SecretStore,
+};
 
 use futures_util::FutureExt;
 
@@ -80,6 +82,7 @@ struct Env {
     releases: Arc<dyn ReleaseSource>,
     installer: Arc<dyn Installer>,
     exports: Arc<dyn ExportFiles>,
+    licenses: Arc<dyn LicenseFile>,
     bin: Bin,
     saving: Saving,
     /// Held by the job that uses the update folder: one at a time, in order.
@@ -96,6 +99,7 @@ impl Worker {
             releases: ports.releases,
             installer: ports.installer,
             exports: ports.exports,
+            licenses: ports.licenses,
             bin: freeing(),
             saving: Saving::new(ports.config, ports.settings),
             installing: Arc::default(),
@@ -119,6 +123,12 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, SecretError> {
     let done = tokio::task::spawn_blocking(f).await;
     done.unwrap_or_else(|_| Err(SecretError::Other(PANICKED.into())))
+}
+
+/// Opens the file with the licenses. Always gives an answer, as [`blocking`].
+async fn open_licenses(licenses: Arc<dyn LicenseFile>) -> Result<(), OpenError> {
+    let done = tokio::task::spawn_blocking(move || licenses.open()).await;
+    done.unwrap_or_else(|_| Err(OpenError(PANICKED.into())))
 }
 
 /// Runs a blocking update call that changes the app on disk or starts it:

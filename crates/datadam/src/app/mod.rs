@@ -130,6 +130,8 @@ pub struct App {
     last_number: u64,
     pub config: AppConfig,
     pub updates: Updates,
+    /// This Datadam has a file with the licenses of the software in it.
+    pub has_licenses: bool,
     pub conns: HashMap<ConnId, ConnState>,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<TabId>,
@@ -284,6 +286,7 @@ impl App {
         let FoundSettings { settings, problem } = start.settings;
         let mut app = Self {
             updates,
+            has_licenses: start.licenses,
             on_clipboard: 0,
             waiting: HashMap::new(),
             whole_exports: HashMap::new(),
@@ -458,6 +461,7 @@ impl App {
                 | Message::ToggleAnimations
                 | Message::ToggleMonoGrid
                 | Message::SetTheme(_)
+                | Message::OpenLicenses
                 | Message::CloseRequested
                 | Message::QuitRequested(_)
                 | Message::Update(
@@ -543,6 +547,10 @@ impl App {
             Message::CloseSubmenu => self.close_submenu(),
             Message::OverMenuEntry { index, on } => self.over_menu_entry(index, on),
             Message::SetTheme(theme) => self.set_theme(theme),
+            Message::OpenLicenses => {
+                self.send(Request::OpenLicenses);
+                Task::none()
+            }
             Message::Copy(text, what) => self.copy(text, &what),
             Message::CountRows(tab) => self.count_rows(tab),
             Message::CopyDdl(tab) => self.copy_ddl(tab),

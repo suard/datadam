@@ -13,7 +13,7 @@ use crate::domain::{
     PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings,
     TableColumn, TableInfo, TableProps, TableRelations, TableStructure, Version,
 };
-use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
+use crate::error::{ConfigError, DbError, ExportError, OpenError, SecretError, UpdateError};
 
 /// An open connection to a database server.
 #[async_trait]
@@ -263,6 +263,14 @@ pub trait Installer: Send + Sync {
     fn clean_up(&self);
 }
 
+/// The file with the licenses of all software in the app.
+pub trait LicenseFile: Send + Sync {
+    /// Whether this Datadam has one. One that someone built has none.
+    fn is_there(&self) -> bool;
+    /// Opens it in the program that the system has for text. May block.
+    fn open(&self) -> Result<(), OpenError>;
+}
+
 /// Where exports are written. Calls may block, but not for long: they only
 /// write to a local file, a part at a time.
 pub trait ExportFiles: Send + Sync {
@@ -300,4 +308,5 @@ pub struct Ports {
     pub installer: Arc<dyn Installer>,
     pub settings: Arc<dyn SettingsStore>,
     pub exports: Arc<dyn ExportFiles>,
+    pub licenses: Arc<dyn LicenseFile>,
 }

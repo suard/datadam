@@ -18,6 +18,15 @@ impl App {
             Response::UpdateInstalled(result) => self.update_installed(result),
             Response::UpdateCleanedUp => self.update_cleaned_up(),
             Response::Saved { what, result } => self.saved(what, result),
+            Response::LicensesOpened(Ok(())) => {}
+            Response::LicensesOpened(Err(e)) => {
+                self.log(format!("Could not open the licenses: {e}"));
+                self.toast(
+                    ToastKind::Error,
+                    "Could not open the licenses",
+                    e.to_string(),
+                );
+            }
             // Can quit the app: see `on_response`.
             Response::UpdateRelaunched(_) => {}
             Response::ForeignKeys {

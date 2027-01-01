@@ -11,7 +11,7 @@ use datadam_core::domain::{
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect};
 use datadam_core::domain::{Progress, Release, Version};
-use datadam_core::error::{DbError, SecretError, UpdateError};
+use datadam_core::error::{DbError, OpenError, SecretError, UpdateError};
 use datadam_core::usecase::complete::TableClause;
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::row_graph::{Answer, Lookup};
@@ -219,6 +219,8 @@ pub enum Request {
     CleanUpUpdate {
         staged_too: bool,
     },
+    /// Opens the file with the licenses in another program.
+    OpenLicenses,
 }
 
 /// Why the keychain gave no password to connect with.
@@ -380,6 +382,7 @@ pub enum Response {
     UpdateInstalled(Result<Version, UpdateError>),
     UpdateRelaunched(Result<(), UpdateError>),
     UpdateCleanedUp,
+    LicensesOpened(Result<(), OpenError>),
     Saved {
         what: Saved,
         /// With where the settings are kept that could not be read.

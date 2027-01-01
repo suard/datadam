@@ -187,6 +187,10 @@ pub(super) fn help_menu(app: &App) -> Vec<Item> {
         items.push(Item::Entry(blocked.to_string(), None));
     }
     items.push(Item::Separator);
+    // Without the file there is nothing to do about it, so nothing to tell.
+    if app.has_licenses {
+        items.push(Item::Entry("Licenses".into(), Some(Message::OpenLicenses)));
+    }
     items.push(Item::Entry(format!("Datadam {}", version()), None));
     items
 }

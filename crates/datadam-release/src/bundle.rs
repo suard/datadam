@@ -5,14 +5,11 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use datadam_core::domain::update::Version;
-use datadam_infra::envelope;
+use datadam_infra::{envelope, license_file};
 
 use crate::zip_name;
 
 const APP: &str = "Datadam.app";
-
-/// The file that Help > Licenses opens.
-const LICENSES: &str = "Resources/Licenses.txt";
 
 /// How a 64-bit Mach-O program for Apple Silicon starts: the magic number and
 /// the processor type.
@@ -21,8 +18,9 @@ const ARM64: [u8; 8] = [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
 /// The file type of a program, at byte 12. A library has another one.
 const PROGRAM: [u8; 4] = [2, 0, 0, 0];
 
-/// Puts `binary` and `licenses` in a signed `Datadam.app` in `out`, zips it, and gives the
-/// path of the zip. `test` allows a build with another update address or key.
+/// Puts `binary` and the text `licenses` in a signed `Datadam.app` in `out`,
+/// zips it, and gives the path of the zip. `test` allows a build with another
+/// update address or key.
 pub fn bundle(
     binary: &Path,
     icon: &Path,
@@ -84,7 +82,7 @@ fn fill(
     let packed = contents.join("MacOS/datadam");
     write(&contents.join("Info.plist"), info_plist(version).as_bytes())?;
     write(&contents.join("Resources/datadam.icns"), icon)?;
-    write(&contents.join(LICENSES), licenses.as_bytes())?;
+    write(&contents.join(license_file::PLACE), licenses.as_bytes())?;
     write(&packed, program)?;
     make_executable(&packed)?;
 

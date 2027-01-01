@@ -19,6 +19,8 @@ pub struct Start {
     pub settings: FoundSettings,
     /// Why Datadam can't update itself.
     pub blocked: Option<Blocked>,
+    /// Whether there is a file with licenses to open.
+    pub licenses: bool,
 }
 
 impl Start {
@@ -33,6 +35,7 @@ impl Start {
             config_location: ports.config.location(),
             settings: ports.settings.load(),
             blocked: blocked.err(),
+            licenses: ports.licenses.is_there(),
         }
     }
 }

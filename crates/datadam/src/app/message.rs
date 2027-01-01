@@ -132,6 +132,8 @@ pub enum Message {
         on: bool,
     },
     SetTheme(ThemeChoice),
+    /// Shows the licenses of all software in Datadam, in another program.
+    OpenLicenses,
     /// Copies text; the second field says what, for the notification.
     Copy(String, String),
     CopyDdl(TabId),

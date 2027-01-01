@@ -8,6 +8,9 @@
 //! And for updating: releases on GitHub behind
 //! [`datadam_core::ports::ReleaseSource`], and [`SystemInstaller`] behind
 //! [`datadam_core::ports::Installer`].
+//!
+//! [`BundledLicenses`] is the file behind
+//! [`datadam_core::ports::LicenseFile`].
 
 pub mod config_file;
 pub mod envelope;
@@ -15,6 +18,7 @@ pub mod export_files;
 pub mod keychain;
 #[cfg(target_os = "macos")]
 pub mod keychain_items;
+pub mod license_file;
 #[cfg(target_os = "macos")]
 pub mod mac_app;
 mod password_file;
@@ -33,6 +37,7 @@ pub use keychain::KeyringStore;
 pub use keychain::KeyringStore as SystemSecretStore;
 #[cfg(target_os = "macos")]
 pub use keychain_items::MacKeychain;
+pub use license_file::BundledLicenses;
 #[cfg(target_os = "macos")]
 pub use mac_app::MacInstaller as SystemInstaller;
 pub use password_store::EncryptedStore;

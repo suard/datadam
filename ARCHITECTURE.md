@@ -13,9 +13,10 @@ add a crate, a dependency or a new kind of I/O.
 - `datadam-postgres`: `Database` and `Connector` for PostgreSQL.
 - `datadam-infra`: `SecretStore` (OS keychain, and on macOS a file of
   encrypted passwords), `ConfigStore` and `SettingsStore` (JSON files),
-  `ReleaseSource` and `Installer` (updating Datadam itself), and `ExportFiles`
+  `ReleaseSource` and `Installer` (updating Datadam itself), `ExportFiles`
   (exports, each in a temporary file until it is whole, and compressed when the
-  name ends in `.gz`).
+  name ends in `.gz`), and `LicenseFile` (the licenses in the app, which another
+  program shows).
 - `datadam-worker`: the worker. It owns the ports, does the app's I/O and its
   long jobs on results off the UI thread (`Request` in, `Response` out) and
   reads what the app starts with.
@@ -66,8 +67,8 @@ first, and an update to this file.
    holds no port. `DriverConnector` in the worker picks a database adapter by the
    connection's `DriverKind`, but only `main.rs` fills it.
 7. **Errors are typed at the core boundary.** Adapters may use `anyhow`
-   inside but return `DbError`, `SecretError`, `ConfigError` or `UpdateError`
-   through a port.
+   inside but return an error of `datadam_core::error`, such as `DbError` or
+   `UpdateError`, through a port.
 8. **SQL has a dialect.** Every function that writes or reads SQL text takes a
    `Dialect`, which has no default. A place in the app that uses one has a test
    with a PostgreSQL connection that fails when the dialect is wrong.
@@ -233,6 +234,7 @@ Where the order is the rule, it stays in one place with a line for each topic: `
 | change the strip, the Help menu or the restart | `ui/updates.rs` and `app/updates.rs` in `crates/datadam/src/` |
 | change how a release is found, downloaded or verified | `releases.rs` and `envelope.rs` in `datadam-infra` |
 | change how the app on disk is replaced | `mac_app.rs` in `datadam-infra` |
+| change the file with the licenses of others | `licenses.rs` in `datadam-release`; the texts that crates leave out are in `licenses/` |
 | change what is in a release | `datadam-release`, and `.github/workflows/release.yml` |
 | change when a release may go on, or starts again | `release.yml`, `macos.yml` and `no-mac.yml` in `.github/workflows/`; `tests/workflows.rs` in `datadam-release` runs their scripts |
 | change how macOS asks Datadam to quit | `platform.rs` in `crates/datadam/src/`; what then happens is in `app/shell.rs` |

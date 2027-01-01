@@ -19,10 +19,10 @@ use crate::domain::{
     RowEdit, RowKey, Schema, Script, ServerError, ServerInfo, Settings, TableColumn, TableInfo,
     TableProps, TableRelations, TableStructure, Version, off_ui,
 };
-use crate::error::{ConfigError, DbError, ExportError, SecretError, UpdateError};
+use crate::error::{ConfigError, DbError, ExportError, OpenError, SecretError, UpdateError};
 use crate::ports::{
-    ConfigStore, Connector, Database, ExportFile, ExportFiles, IN_TRANSACTION, Installer, Ports,
-    ReleaseSource, RowSink, SecretStore, Session, SettingsStore,
+    ConfigStore, Connector, Database, ExportFile, ExportFiles, IN_TRANSACTION, Installer,
+    LicenseFile, Ports, ReleaseSource, RowSink, SecretStore, Session, SettingsStore,
 };
 
 thread_local! {
@@ -109,6 +109,7 @@ pub fn ports() -> Ports {
         installer: Arc::new(FakeInstaller::blocked(Blocked::NotBundled)),
         settings: Arc::new(MemorySettings::default()),
         exports: Arc::new(MemoryExports::default()),
+        licenses: Arc::new(FakeLicenses::default()),
     }
 }
 
@@ -130,6 +131,27 @@ impl ConfigStore for MemoryConfig {
 
     fn location(&self) -> Option<String> {
         None
+    }
+}
+
+/// A file with licenses, or none.
+#[derive(Default)]
+pub struct FakeLicenses {
+    pub there: bool,
+    /// When set, opening it fails.
+    pub error: Mutex<Option<OpenError>>,
+    /// How often it was opened.
+    pub opened: AtomicUsize,
+}
+
+impl LicenseFile for FakeLicenses {
+    fn is_there(&self) -> bool {
+        self.there
+    }
+
+    fn open(&self) -> Result<(), OpenError> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        self.error.lock().unwrap().clone().map_or(Ok(()), Err)
     }
 }
 
