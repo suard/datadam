@@ -1,6 +1,6 @@
 //! A SQL tab whose session the server ended while nobody used it: the whole
 //! app on a real MySQL or MariaDB server. Skipped without `DATADAM_TEST_PORT`;
-//! see the README.
+//! see CONTRIBUTING.md.
 //!
 //! A program of its own: the tests of one file share databases on the server with
 //! those of no other file that runs at the same time.

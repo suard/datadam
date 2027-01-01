@@ -1,7 +1,7 @@
 # Architecture
 
 Datadam uses ports and adapters (hexagonal) as a Cargo workspace. The crate
-layout is in the [README](README.md#architecture); why it is built this way
+layout is in [CONTRIBUTING.md](CONTRIBUTING.md#architecture); why it is built this way
 is in [docs/architecture/hexagonal-advice.md](docs/architecture/hexagonal-advice.md).
 This file holds the rules that keep the structure intact. Read it before you
 add a crate, a dependency or a new kind of I/O.
@@ -212,6 +212,7 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 | change how a release is found, downloaded or verified | `releases.rs` and `envelope.rs` in `datadam-infra` |
 | change how the app on disk is replaced | `mac_app.rs` in `datadam-infra` |
 | change what is in a release | `datadam-release`, and `.github/workflows/release.yml` |
+| change when a release may go on, or starts again | `release.yml`, `macos.yml` and `no-mac.yml` in `.github/workflows/`; `tests/workflows.rs` in `datadam-release` runs their scripts |
 | change how macOS asks Datadam to quit | `platform.rs` in `crates/datadam/src/`; what then happens is in `app/shell.rs` |
 | change how many rows a query loads, and when more | `usecase/paging.rs` in `datadam-core` |
 | change which database URLs can be pasted | `domain/database_url.rs` in `datadam-core`; reading the clipboard is `app/clipboard.rs` in `crates/datadam/src/`, because iced owns it |
@@ -229,7 +230,8 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 ## Crates of others
 
 `cargo deny check -W unmaintained` compares our crates with the known vulnerabilities, and checks
-their licences and sources against `deny.toml`. `crates.yml` does it at every push and every day.
+their licences and sources against `deny.toml`. `crates.yml` does it at every push, every
+day and before a release.
 When it fails on a vulnerability: `cargo update -p <crate>`. Is there no repaired version that fits,
 then find out whether Datadam uses the part that is wrong, and add an exception with that reason and
 a date to look again. When it fails on a licence or a source: look first at the crate, what its
@@ -242,8 +244,8 @@ see [vendor/README.md](vendor/README.md).
   in `testing.rs` (`test-support` feature for other crates).
 - Worker: unit tests in `datadam-worker`, with the same fakes.
 - Adapters: tests in their own crate. Those that need a database server or the real keychain are skipped
-  unless their environment variables are set (see the README). The macOS keychain calls are tested on a
-  temporary keychain. Those for updating always run, with a local server and temporary folders, and
+  unless their environment variables are set (see [Testing](CONTRIBUTING.md#testing)). The macOS
+  keychain calls are tested on a temporary keychain. Those for updating always run, with a local server and temporary folders, and
   never use the internet. Only the one that starts an app needs
   `DATADAM_TEST_UPDATE`.
 - A whole update with the real app: `update_end_to_end` in `datadam-release`, skipped unless

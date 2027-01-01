@@ -1,0 +1,126 @@
+# Starts a job again when GitHub had no Mac for it. GitHub gives up after a
+# while (15 minutes or more) and would then wait for a person.
+#
+# Only that: never after a failed test, a refused approval or a cancel by a
+# person. And only jobs that need a Mac, so never the one that signs. That one
+# asks for approval again anyway when it is started again.
+#
+# It watches the attempts it starts itself: GitHub starts no workflows for what
+# a workflow did with its own token, so this one might not run for those.
+name: No Mac
+
+on:
+  workflow_run:
+    workflows: [Release, macOS]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  # Two for the same run would both start it again.
+  group: no-mac-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  again:
+    # GitHub calls a run without a runner failed, and one that a person
+    # cancelled cancelled.
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    permissions:
+      actions: write
+      # To read why a job ended.
+      checks: read
+    steps:
+      - name: Start again if there was no Mac
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          # Reads from GitHub. A short failure there must not end the watching.
+          answer() {
+            local try text
+            for try in 1 2 3 4 5; do
+              if text=$(gh api "$1"); then
+                printf '%s' "$text"
+                return
+              fi
+              echo "No answer from GitHub ($try)" >&2
+              sleep 30
+            done
+            echo "::error::GitHub gives no answer for $1" >&2
+            return 1
+          }
+
+          attempt=$ATTEMPT
+          while true; do
+            run=$(answer "repos/$REPO/actions/runs/$RUN_ID")
+            # A pull request can bring a workflow with the same name.
+            if ! jq -e --arg repo "$REPO" '
+              .head_repository.full_name == $repo
+              and (.path == ".github/workflows/release.yml" or .path == ".github/workflows/macos.yml")
+              and (.event == "push" or .event == "workflow_dispatch")
+            ' <<<"$run" >/dev/null; then
+              echo "This is not a run to start again"
+              exit 0
+            fi
+            now=$(jq -r '.run_attempt' <<<"$run")
+            state=$(jq -r '"\(.status)/\(.conclusion)"' <<<"$run")
+            if [ "$now" -gt "$attempt" ]; then
+              echo "Somebody else started it again"
+              exit 0
+            fi
+            # What was just started again can still show the attempt before it.
+            if [ "$now" -lt "$attempt" ]; then
+              sleep 60
+              continue
+            fi
+            case "$state" in
+              completed/failure) ;;
+              completed/*)
+                echo "Attempt $attempt ended: $state"
+                exit 0
+                ;;
+              waiting/*)
+                echo "Attempt $attempt had its Mac and waits for approval"
+                exit 0
+                ;;
+              *)
+                sleep 60
+                continue
+                ;;
+            esac
+
+            jobs=$(answer "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100")
+            wrong=$(jq -c '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]' <<<"$jobs")
+            if ! jq -e '
+              length > 0 and all(.[];
+                .conclusion == "cancelled" and .runner_id == 0 and .steps == []
+                and any(.labels[]; startswith("macos-")))
+            ' <<<"$wrong" >/dev/null; then
+              echo "Something else went wrong than a Mac that did not come"
+              exit 0
+            fi
+            for job in $(jq -r '.[].id' <<<"$wrong"); do
+              notes=$(answer "repos/$REPO/check-runs/$job/annotations")
+              if ! jq -e '
+                any(.[]; .message | startswith("The job was not acquired by Runner of type hosted"))
+              ' <<<"$notes" >/dev/null; then
+                echo "Job $job was cancelled for another reason"
+                exit 0
+              fi
+            done
+
+            if [ "$attempt" -ge 4 ]; then
+              echo "::error::There was no Mac in $attempt attempts. Start the failed jobs again by hand"
+              exit 1
+            fi
+            gh api --method POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
+            attempt=$((attempt + 1))
+            echo "There was no Mac: started attempt $attempt"
+            sleep 60
+          done

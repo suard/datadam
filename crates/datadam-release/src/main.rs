@@ -1,5 +1,5 @@
 //! Makes the files of a release, in the same way on a developer's Mac and in
-//! `.github/workflows/release.yml`. See "Releasing" in the README.
+//! `.github/workflows/release.yml`. See "Releasing" in CONTRIBUTING.md.
 
 mod bundle;
 mod key;

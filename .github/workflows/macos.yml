@@ -1,0 +1,33 @@
+# Tests on a Mac, before a version gets its tag: release.yml only goes on when
+# this has succeeded for exactly the commit of the tag. Not at every push,
+# because Macs are scarce at GitHub. By hand it can run at any time.
+#
+# release.yml looks at the name of the job, its runner and the steps "Test" and
+# "Clippy": change them there too. no-mac.yml looks at the name of the workflow.
+name: macOS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  test:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Prepare version ')
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        run: cargo test --workspace --locked
+      # On Linux, in ci.yml, it does not see the code that is only for macOS.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings

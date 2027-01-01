@@ -1,5 +1,5 @@
 # What the crates of others have to meet. `.github/workflows/crates.yml` checks it
-# at every push and every day. By hand, with cargo-deny 0.19 or newer:
+# at every push, every day and before a release. By hand, with cargo-deny 0.19 or newer:
 #
 #     cargo deny check -W unmaintained
 #
