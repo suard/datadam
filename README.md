@@ -398,17 +398,19 @@ For each release:
    git switch main && git pull
    git tag v<version> && git push origin v<version>
    ```
-3. `.github/workflows/release.yml` waits until those tests have succeeded, builds, waits for your
-   approval, signs, and makes a draft release. Approve it on GitHub. Check that the draft has two files,
-   `Datadam-<version>-macos-arm64.zip` and `datadam-macos-arm64.update`, and that the app in the zip
-   opens. Then publish it as the latest release, not as a pre-release: from then on Datadam finds it.
+3. `.github/workflows/release.yml` waits until those tests have succeeded, checks that no crate has a known
+   vulnerability, builds, waits for your approval, signs, and makes a draft release. Approve it on GitHub.
+   Check that the draft has two files, `Datadam-<version>-macos-arm64.zip` and `datadam-macos-arm64.update`,
+   and that the app in the zip opens. Then publish it as the latest release, not as a pre-release: from then
+   on Datadam finds it.
 
 **When the workflow fails**, nothing is published. If GitHub had no Mac, it starts again by itself, up to 4
 attempts in all (`no-mac.yml`). If the tests on a Mac never started, and the commit is still the last one on
-`main`, start them with `gh workflow run macos.yml --ref main`. If it was a passing problem, run the failed
-jobs again: first those of "macOS", then those of "Release". Otherwise fix it on `main`, delete the draft if
-there is one, remove the tag with `git tag -d v<version> && git push origin --delete v<version>`, and do
-step 2 again. Never reuse the tag of a release that was published.
+`main`, start them with `gh workflow run macos.yml --ref main` (with another `--ref` they do not count), and
+then run the failed jobs of "Release" again. If it was a passing problem, run the failed jobs again: first
+those of "macOS", then those of "Release". Otherwise fix it on `main`, delete the draft if there is one,
+remove the tag with `git tag -d v<version> && git push origin --delete v<version>`, and do step 2 again.
+Never reuse the tag of a release that was published.
 
 **When a published release is bad**, publish a fixed one with a higher version. Datadam never offers an
 older version, so deleting the release only stops others from getting it.
