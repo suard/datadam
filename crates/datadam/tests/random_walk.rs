@@ -9,6 +9,8 @@
 //! DATADAM_TEST_WALKS=500 cargo test -p datadam --test random_walk
 //! ```
 //!
+//! For one walk alone, by its number: `DATADAM_TEST_WALK=3`.
+//!
 //! A program of its own, so that a longer run is only this.
 
 mod window;
@@ -140,6 +142,7 @@ impl Walk {
     /// Does what the app wants to have done, and draws until nothing is told any
     /// more. The servers do their work at once; what they answer waits in `held`.
     fn settle(&mut self) {
+        let mut came = Vec::new();
         for _ in 0..50 {
             let told = self.window.sent.len();
             while let Some(task) = self.window.tasks.pop() {
@@ -148,7 +151,7 @@ impl Walk {
                 };
                 while let Some(effect) = wait_for(effects.next()) {
                     match effect {
-                        Effect::Output(Message::Worker(answer)) => self.hold(answer),
+                        Effect::Output(Message::Worker(answer)) => came.push(answer),
                         Effect::Output(message) => self.window.tell(message),
                         Effect::Widget(operation) => self.window.operate(operation),
                         _ => {}
@@ -157,6 +160,9 @@ impl Walk {
             }
             self.window.redraw();
             if self.window.sent.len() == told && self.window.tasks.is_empty() {
+                // The app asks for several lists in any order.
+                came.sort_by_cached_key(|answer| format!("{answer:?}"));
+                came.into_iter().for_each(|answer| self.hold(answer));
                 return;
             }
         }
@@ -579,8 +585,10 @@ fn every_click_is_about_the_row_that_is_drawn_there() {
     let _inside = runtime.enter();
     let walks = std::env::var("DATADAM_TEST_WALKS");
     let walks = walks.map_or(8, |n| n.parse().expect("a number of walks"));
+    let alone = std::env::var("DATADAM_TEST_WALK").ok();
+    let alone: Option<u64> = alone.map(|n| n.parse().expect("the number of a walk"));
     let mut checked = [0; 4];
-    for seed in 1..=walks {
+    for seed in alone.map_or(1..=walks, |n| n..=n) {
         let mut walk = Walk::new(seed);
         let all = std::panic::AssertUnwindSafe(|| {
             for _ in 0..150 {
@@ -595,6 +603,9 @@ fn every_click_is_about_the_row_that_is_drawn_there() {
         });
         if let Err(panic) = std::panic::catch_unwind(all) {
             eprintln!("walk {seed}, its steps:\n{}", walk.steps.join("\n"));
+            eprintln!(
+                "only this walk: DATADAM_TEST_WALK={seed} cargo test -p datadam --test random_walk"
+            );
             std::panic::resume_unwind(panic);
         }
         for (all, one) in checked.iter_mut().zip(walk.checked) {
@@ -605,7 +616,7 @@ fn every_click_is_about_the_row_that_is_drawn_there() {
     // Double clicks depend on how fast the computer is.
     let [clicks, _, menus, keys] = checked.map(|n| n as u64);
     assert!(
-        clicks > 30 * walks && menus > 5 * walks && keys > walks,
+        alone.is_some() || clicks > 30 * walks && menus > 5 * walks && keys > walks,
         "it saw too little: {checked:?}"
     );
 }
