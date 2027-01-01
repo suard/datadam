@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use datadam::app::{
-    Action, Clause, ClauseEdit, Doing, LoadedExport, Message, Node, StructureView, TabKind,
-    grid_body_id,
+    Action, Clause, ClauseEdit, Doing, FindMessage, FindStep, LoadedExport, Message, Node,
+    SavedQueryMessage, StructureView, TabKind, grid_body_id,
 };
 use datadam::ui::export_dialog::ExportMessage;
 use datadam::ui::fk_peek::FkPeek;
@@ -31,10 +31,12 @@ use datadam::worker::Response;
 use datadam_core::domain::export::{Block, Format};
 use datadam_core::domain::{
     Bin, Cell, ColumnInfo, ColumnMeta, ConnId, Dialect, DriverKind, ResultSet, RowKey, Rows,
-    Schema, Script, ServerError, Sort, TableColumn, TableInfo, TableKind, TableStructure,
+    SavedQuery, Schema, Script, ServerError, Sort, TableColumn, TableInfo, TableKind,
+    TableStructure,
 };
 use datadam_core::error::DbError;
-use datadam_core::testing::{column_meta, csv, failure, script, with_off_ui};
+use datadam_core::ports::Ports;
+use datadam_core::testing::{MemoryQueries, column_meta, csv, failure, script, with_off_ui};
 use iced::keyboard::key::Named;
 use iced::widget::Id;
 use iced::widget::operation::{self, AbsoluteOffset};
@@ -317,6 +319,7 @@ fn no_update_and_no_frame_takes_longer_than_4_ms() {
     signs_of_other_fonts(budget);
     many_names(budget);
     much_sql(budget);
+    saved_queries(budget);
     suggestions(budget);
     a_large_value(budget);
     many_columns_of_a_table(budget);
@@ -655,6 +658,118 @@ fn typing(budget: &mut Budget) {
         let undos = fifteen(|| send(window, Message::UndoEdit { tab, redo: false }));
         budget.all(&name("undo"), &undos);
     }
+}
+
+/// A thousand of 1 kB, and one of 1 MB that was opened last.
+fn many_queries() -> Arc<MemoryQueries> {
+    let query = |i: u64, sql: String| SavedQuery {
+        id: i,
+        name: format!("Orders without payment {i}"),
+        conn: 0,
+        conn_name: "Shop".into(),
+        driver: DriverKind::MariaDb,
+        conn_deleted: false,
+        database: Some("shop".into()),
+        sql,
+        change: 1,
+        opened: i,
+    };
+    let small = (1..=1_000).map(|i| query(i, READS.repeat(1_024 / READS.len())));
+    let large = query(1_001, READS.repeat(MB / READS.len()));
+    let queries = MemoryQueries::default();
+    *queries.saved.lock().unwrap() = small.chain([large]).collect();
+    Arc::new(queries)
+}
+
+const READS: &str = "SELECT id FROM orders WHERE status = 'paid' AND id > 123456789;\n";
+
+fn saved_queries(budget: &mut Budget) {
+    let queries = many_queries();
+    let mut app = app_with(Ports {
+        queries: queries.clone(),
+        ..datadam_core::testing::ports()
+    });
+    app.motion.enabled = false;
+    let conn = connected(&mut app, DriverKind::MariaDb);
+    for query in queries.saved.lock().unwrap().iter_mut() {
+        query.conn = conn;
+    }
+    let mut window = Window::new(app, SMALL);
+    let window = &mut window;
+    let tell = Message::SavedQueries;
+    let find = |message| tell(SavedQueryMessage::Finding(message));
+
+    let opened = fifteen(|| {
+        send(window, Message::Escape);
+        send(window, tell(SavedQueryMessage::Find))
+    });
+    budget.all("1,000 saved queries: opening the window", &opened);
+    budget.still("1,000 saved queries: the window", window);
+    let mut typed = String::new();
+    let letters = fifteen(|| {
+        typed.push("orders without 7".chars().nth(typed.len()).unwrap());
+        send(window, find(FindMessage::Typed(typed.clone())))
+    });
+    budget.all("1,000 saved queries: a letter", &letters);
+    send(window, find(FindMessage::Typed(String::new())));
+    for (key, step) in [
+        ("down", FindStep::Down),
+        ("a page down", FindStep::PageDown),
+        ("up", FindStep::Up),
+    ] {
+        let moves = fifteen(|| send(window, find(FindMessage::Move(step))));
+        budget.all(&format!("1,000 saved queries: {key}"), &moves);
+    }
+    send(window, Message::Escape);
+
+    let asked = fifteen(|| {
+        send(window, Message::Escape);
+        send(window, Message::Do(Action::DeleteConnection(conn)))
+    });
+    budget.all("1,000 saved queries: deleting their connection", &asked);
+    send(window, Message::Escape);
+
+    // The last one opened is the first in the list.
+    let opened = fifteen(|| {
+        while let Some(tab) = window.app.active_tab {
+            send(window, Message::Do(Action::CloseTab(tab)));
+        }
+        send(window, tell(SavedQueryMessage::Find));
+        send(window, find(FindMessage::Open))
+    });
+    budget.all("A saved query of 1 MB: opening it", &opened);
+    let tab = window.app.active_tab.expect("the query is open");
+    // The whole text has to be compared when only its end is different.
+    send(window, editor(tab, Edits::Move(Motion::DocumentEnd)));
+    budget.still("A saved query of 1 MB: the tab", window);
+    let letters = fifteen(|| {
+        let took = send(window, editor(tab, letter(' ')));
+        send(window, Message::UndoEdit { tab, redo: false });
+        took
+    });
+    budget.all("A saved query of 1 MB: a letter at its end", &letters);
+    send(window, editor(tab, Edits::Edit(Edit::Backspace)));
+    send(window, editor(tab, letter(' ')));
+    budget.still(
+        "A saved query of 1 MB: with a change of the same length",
+        window,
+    );
+    let asked = fifteen(|| {
+        send(window, Message::Escape);
+        send(window, Message::Do(Action::CloseTab(tab)))
+    });
+    budget.all("A saved query of 1 MB: the question when it closes", &asked);
+    budget.still("A saved query of 1 MB: that question", window);
+    send(window, Message::Escape);
+    let saves = fifteen(|| {
+        send(window, editor(tab, letter(' ')));
+        send(window, tell(SavedQueryMessage::Save))
+    });
+    budget.all("A saved query of 1 MB: saving it", &saves);
+    send(window, editor(tab, letter(' ')));
+    send(window, Message::CloseRequested);
+    let closed = [only_update(window, tell(SavedQueryMessage::DontSave))];
+    budget.updates("A saved query of 1 MB: quitting without saving it", &closed);
 }
 
 fn suggestions(budget: &mut Budget) {

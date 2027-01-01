@@ -92,7 +92,7 @@ impl App {
     }
 
     /// The list came. Says whether it was asked for here.
-    pub(in crate::app) fn queries_counted(
+    pub(super) fn queries_counted(
         &mut self,
         number: u64,
         result: &Result<Arc<Vec<SavedQuery>>, String>,

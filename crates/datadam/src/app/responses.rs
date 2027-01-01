@@ -27,11 +27,7 @@ impl App {
                     e.to_string(),
                 );
             }
-            Response::Queries { number, result } => {
-                if !self.queries_counted(number, &result) {
-                    self.queries_listed(number, result);
-                }
-            }
+            Response::Queries { number, result } => self.queries_listed(number, result),
             Response::QueryChecked { number, result } => self.query_checked(number, result),
             Response::QueryChanged { number, result } => self.query_changed(number, result),
             // Can quit the app: see `on_response`.

@@ -213,6 +213,10 @@ impl App {
         number: u64,
         result: Result<Arc<Vec<SavedQuery>>, String>,
     ) {
+        if self.queries_counted(number, &result) {
+            self.worker.free(result);
+            return;
+        }
         let Some(finding) = self.queries.finding.as_mut().filter(|f| f.number == number) else {
             // It can be long.
             self.worker.free(result);
