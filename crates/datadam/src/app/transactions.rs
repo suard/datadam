@@ -110,6 +110,7 @@ impl App {
         let Some(label) = self.tab(tab).map(|t| self.tab_label(t)) else {
             return;
         };
+        let moved = self.moved_by_loss(tab, lost_session);
         let Some(s) = self.sql_mut(tab) else {
             return;
         };
@@ -125,7 +126,7 @@ impl App {
                 self.log(format!("[{label}] {verb}"));
                 self.toast(ToastKind::Success, verb, label);
             }
-            Err(EditError::Unknown(e)) => self.maybe_not_committed(&label, &e),
+            Err(EditError::Unknown(e)) => self.maybe_not_committed(&label, &e, &moved),
             Err(EditError::Failed(e)) => {
                 let what = if commit {
                     "Commit failed"
@@ -134,12 +135,12 @@ impl App {
                 };
                 if rolled_back {
                     self.log(format!(
-                        "[{label}] {what}: {e}; the server rolled back the transaction"
+                        "[{label}] {what}: {e}; the server rolled back the transaction.{moved}"
                     ));
                     self.toast(
                         ToastKind::Error,
                         what,
-                        format!("{label}: {e}. The server rolled back the transaction."),
+                        format!("{label}: {e}. The server rolled back the transaction.{moved}"),
                     );
                 } else {
                     self.log(format!("[{label}] {what}: {e}"));
@@ -150,10 +151,22 @@ impl App {
     }
 
     /// The connection broke while the server had a commit to do.
-    fn maybe_not_committed(&mut self, label: &str, why: &str) {
+    fn maybe_not_committed(&mut self, label: &str, why: &str, moved: &str) {
         let (what, body) = maybe_committed(why);
+        let body = body + moved;
         self.log(format!("[{label}] {what}: {body}"));
         self.toast(ToastKind::Error, what, format!("{label}: {body}"));
+    }
+
+    /// Where the tab is when its session is `lost`, if that is not where it was. To put
+    /// after another sentence, and to ask before the tab forgets where it was.
+    fn moved_by_loss(&self, tab: TabId, lost: bool) -> String {
+        let chosen = self.tab(tab).is_some_and(|t| match &t.kind {
+            TabKind::Sql(s) => s.database.is_some(),
+            _ => false,
+        });
+        let now = self.place_on_new_session(tab).filter(|_| lost && !chosen);
+        now.map_or(String::new(), |now| format!(" The tab {now}."))
     }
 
     /// Whether the server can have kept something of the run that is going on in a
@@ -180,6 +193,7 @@ impl App {
             return;
         };
         let label = self.tab_label(t);
+        let moved = self.moved_by_loss(tab, lost);
         let Some(s) = self.sql_mut(tab) else {
             return;
         };
@@ -201,15 +215,15 @@ impl App {
         self.reload_changed_names(tab);
         // The connection broke, or something went wrong in Datadam.
         if maybe_done && was_open {
-            self.maybe_not_committed(&label, "");
+            self.maybe_not_committed(&label, "", &moved);
         } else if lost && was_open {
             self.log(format!(
-                "[{label}] The session was closed: the open transaction was rolled back"
+                "[{label}] The session was closed: the open transaction was rolled back.{moved}"
             ));
             self.toast(
                 ToastKind::Error,
                 "Transaction rolled back",
-                format!("{label}: Its session was closed; nothing of it was kept."),
+                format!("{label}: Its session was closed; nothing of it was kept.{moved}"),
             );
         }
         match notice {
@@ -251,10 +265,11 @@ impl App {
         self.sessions_ended.insert(conn, self.last_number);
         let committing = |t: &&Tab| matches!(&t.kind, TabKind::Sql(s) if s.ending == Some(true));
         let tabs = self.tabs.iter().filter(|t| t.conn == conn);
-        let labels: Vec<_> = tabs.filter(committing).map(|t| self.tab_label(t)).collect();
-        for label in labels {
+        let told = |t: &Tab| (self.tab_label(t), self.moved_by_loss(t.id, true));
+        let told: Vec<_> = tabs.filter(committing).map(told).collect();
+        for (label, moved) in told {
             // A server that does not answer any more never says more.
-            self.maybe_not_committed(&label, "");
+            self.maybe_not_committed(&label, "", &moved);
         }
         for t in self.tabs.iter_mut().filter(|t| t.conn == conn) {
             self.waiting.remove(&(Wait::Ending, t.id));

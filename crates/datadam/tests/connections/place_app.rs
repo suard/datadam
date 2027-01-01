@@ -1378,6 +1378,86 @@ async fn a_new_session_starts_over() {
     assert_eq!(live.path(), "› shop", "never opened");
 }
 
+/// What the log and the notifications with one of these titles say in all.
+fn told(live: &Live, title: &str) -> [String; 2] {
+    let app = &live.window.app;
+    let toasts = app.toasts.iter().filter(|t| t.title == title);
+    let toasts: Vec<_> = toasts.map(|t| t.body.as_str()).collect();
+    assert_eq!(toasts.len(), 1, "{title}: {:?}", app.log);
+    [app.log.join("\n"), toasts.concat()]
+}
+
+/// A lost transaction is not the only thing that changes: the next run is in another
+/// database, where the same names can exist.
+#[tokio::test]
+async fn a_lost_transaction_also_says_where_the_tab_is_now() {
+    let back = Some("The tab is back in shop.");
+    let nowhere = Some("The tab is in no database now.");
+    let unknown = || Err(DbError::Other("no answer".into()));
+    let gone = || Some(DbError::Unreachable("gone".into()));
+    let ways = ["in a run", "in a script that commits", "in a commit"];
+    for (driver, in_settings, was_in, now, path) in [
+        (MySql, Some("shop"), Ok(Some("archive")), back, "› shop"),
+        (MariaDb, Some("shop"), unknown(), back, "› shop"),
+        (MySql, Some("shop"), Ok(Some("shop")), None, "› shop"),
+        (MySql, None, Ok(Some("archive")), nowhere, "› no database"),
+        (MySql, None, Ok(None), None, "› no database"),
+        // The app does not follow the schema of a session there.
+        (Postgres, Some("shop"), Ok(None), None, "› shop"),
+    ] {
+        for way in ways {
+            let what = format!("{driver:?} {in_settings:?} {was_in:?} {way}");
+            let mut live = Live::new(driver, in_settings).await;
+            live.run("SELECT 1", was_in.clone()).await;
+            *live.server.in_transaction.lock().unwrap() = true;
+            live.run("BEGIN; UPDATE t SET a = 1 WHERE id = 1", was_in.clone())
+                .await;
+            live.window.app.toasts.clear();
+            live.window.app.log.clear();
+            let title = match way {
+                "in a run" => "Transaction rolled back",
+                _ => "Maybe not committed",
+            };
+            *live.server.session_error.lock().unwrap() = gone();
+            match way {
+                "in a commit" => {
+                    let (tab, commit) = (live.tab, true);
+                    let end = Message::EndTransaction { tab, commit };
+                    live.window.update(end).await;
+                }
+                "in a script that commits" => live.run("COMMIT", Ok(None)).await,
+                _ => live.run("UPDATE t SET a = 2 WHERE id = 1", Ok(None)).await,
+            }
+            assert_eq!(live.path(), path, "{what}");
+            for said in told(&live, title) {
+                match now {
+                    Some(now) => assert_eq!(said.matches(now).count(), 1, "{what}: {said}"),
+                    None => assert!(!said.contains("The tab is"), "{what}: {said}"),
+                }
+            }
+        }
+    }
+}
+
+/// A chosen database is where the next run is, whatever the session was in.
+#[tokio::test]
+async fn a_lost_transaction_says_nothing_of_a_chosen_database() {
+    let mut live = Live::new(MySql, Some("shop")).await;
+    live.choose(Some("archive")).await;
+    *live.server.in_transaction.lock().unwrap() = true;
+    live.run(
+        "BEGIN; UPDATE t SET a = 1 WHERE id = 1",
+        Ok(Some("archive")),
+    )
+    .await;
+    *live.server.session_error.lock().unwrap() = Some(DbError::Unreachable("gone".into()));
+    live.run("UPDATE t SET a = 2 WHERE id = 1", Ok(None)).await;
+    assert_eq!(live.path(), "› archive");
+    for said in told(&live, "Transaction rolled back") {
+        assert!(!said.contains("The tab is"), "{said}");
+    }
+}
+
 /// The server closed the session while nobody used it.
 #[tokio::test]
 async fn a_session_that_is_gone_runs_nothing_where_the_bar_did_not_say() {
