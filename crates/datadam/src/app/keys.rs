@@ -15,14 +15,19 @@ pub(super) fn shortcut(
     if ui::widgets::is_held_action(&event) {
         return None;
     }
-    let (key, modifiers) = match event {
+    let (key, physical_key, modifiers) = match event {
         // Enter opens what is selected: once for each press.
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(key::Named::Enter),
             repeat: true,
             ..
         }) => return None,
-        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => (key, modifiers),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            physical_key,
+            modifiers,
+            ..
+        }) => (key, physical_key, modifiers),
         Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
             return Some(Message::ModifiersChanged(m));
         }
@@ -38,6 +43,10 @@ pub(super) fn shortcut(
         }
         _ => return None,
     };
+    // These work in every field: see `ui::widgets::root`.
+    if let Some(message) = ui::widgets::saved_query_key(&key, physical_key, modifiers) {
+        return Some(Message::SavedQueries(message));
+    }
     let free = status == event::Status::Ignored;
     match key.as_ref() {
         keyboard::Key::Character("a") if modifiers.command() && free => {
@@ -101,6 +110,7 @@ impl App {
             || self.confirm_delete.is_some()
             || self.finishing_export()
             || self.large_copy.is_some()
+            || self.saved_query_window()
     }
 
     /// For the tooltips of the main window: none while something is on top.
@@ -447,6 +457,39 @@ mod tests {
         assert!(press("f", used).is_none());
         assert!(press("x", free).is_none() && press("v", used).is_none());
     }
+
+    #[test]
+    fn saving_works_in_every_field_and_once_for_each_press() {
+        let press = |key: &str, modifiers, repeat| {
+            let event = keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(key.into()),
+                modified_key: keyboard::Key::Character(key.into()),
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            };
+            let used = event::Status::Captured;
+            match shortcut(Event::Keyboard(event), used, window::Id::unique()) {
+                Some(Message::SavedQueries(message)) => format!("{message:?}"),
+                other => format!("{other:?}"),
+            }
+        };
+        let command = keyboard::Modifiers::COMMAND;
+        let shift = keyboard::Modifiers::SHIFT;
+        assert_eq!(press("s", command, false), "Save");
+        assert_eq!(press("s", command | shift, false), "SaveAs");
+        assert_eq!(press("S", command | shift, false), "SaveAs");
+        for (modifiers, repeat) in [
+            (command, true),
+            (shift, false),
+            (command | keyboard::Modifiers::ALT, false),
+        ] {
+            assert_eq!(press("s", modifiers, repeat), "None");
+        }
+    }
+
     #[test]
     fn a_held_key_goes_on_moving_and_does_nothing_else_again() {
         use key::Named;

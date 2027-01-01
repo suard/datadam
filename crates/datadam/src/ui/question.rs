@@ -6,7 +6,7 @@ use iced::{Element, Fill};
 use super::{place, style};
 use crate::app::{App, Message, Tab, TabKind};
 
-pub(super) const QUESTION_PADDING: f32 = 16.0;
+pub(crate) const QUESTION_PADDING: f32 = 16.0;
 
 /// A question before data changes. What does not fit in the window scrolls, so
 /// the buttons are always in view.

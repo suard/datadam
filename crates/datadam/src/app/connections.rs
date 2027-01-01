@@ -186,7 +186,7 @@ impl App {
 
     /// The question for a password took the focus from what was below it. Gives
     /// it to the field where typing starts there, if there is one.
-    fn focus_below_prompt(&mut self) {
+    pub(super) fn focus_below_prompt(&mut self) {
         if self.row_editor.is_some() || self.export_dialog.is_some() {
             // No field has the focus when these open either: a click gives it.
             // What is below them gets no keys.

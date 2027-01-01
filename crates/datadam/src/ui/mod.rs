@@ -54,8 +54,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill, Vector};
 
-use crate::app::large_copy;
 use crate::app::{Action, ActivePane, App, FillTarget, MainPane, Message, PendingDiscard};
+use crate::app::{large_copy, saved_queries};
 use crate::ui::menus::{menu_bar, popup_menu};
 use crate::ui::questions::{
     confirm_delete, confirm_discard, confirm_run, finishing_export, password_prompt,
@@ -128,6 +128,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if let Some((dialog, _)) = app.export_source() {
         let shown = app.motion.progress(app.export_opened, 260);
         layers = layers.push(modal(dialog.view().map(Message::Export), shown));
+    }
+    if let Some(naming) = &app.queries.naming {
+        let shown = app.motion.progress(Some(naming.opened), 220);
+        layers = layers.push(modal(saved_queries::name_window(app, naming), shown));
+    }
+    if let Some(asked) = &app.queries.question {
+        let shown = app.motion.progress(Some(asked.asked), 220);
+        layers = layers.push(modal(saved_queries::question(app, asked), shown));
     }
     if let Some(prompt) = &app.password_prompt {
         let shown = app.motion.progress(Some(prompt.opened), 220);

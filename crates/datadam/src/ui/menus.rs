@@ -10,7 +10,7 @@ use iced::{Alignment, Element, Fill, Point, Vector};
 
 use super::driver_icon::driver_icon;
 use super::{anim, focus, style, updates};
-use crate::app::{Action, App, Menu, Message, OpenMenu, ThemeChoice};
+use crate::app::{Action, App, Menu, Message, OpenMenu, SavedQueryMessage, TabKind, ThemeChoice};
 use datadam_core::domain::DriverKind;
 
 const MENU_BAR_HEIGHT: f32 = 32.0;
@@ -114,16 +114,24 @@ fn menu_items(app: &App, menu: &Menu) -> Vec<Item> {
             Item::Separator,
             entry("Quit", Message::CloseRequested),
         ],
-        Menu::Sql => vec![Item::Entry(
-            "New SQL editor".into(),
-            app.default_conn().map(|conn| {
+        Menu::Sql => {
+            let new = app.default_conn().map(|conn| {
                 Message::Do(Action::OpenSql {
                     conn,
                     database: None,
                     sql: String::new(),
                 })
-            }),
-        )],
+            });
+            let in_view = app.active_tab.and_then(|id| app.tab(id));
+            let has_sql = in_view.is_some_and(|tab| matches!(tab.kind, TabKind::Sql(_)));
+            let save = |message| has_sql.then_some(Message::SavedQueries(message));
+            vec![
+                Item::Entry("New SQL editor".into(), new),
+                Item::Separator,
+                Item::Entry("Save query".into(), save(SavedQueryMessage::Save)),
+                Item::Entry("Save query as…".into(), save(SavedQueryMessage::SaveAs)),
+            ]
+        }
         Menu::View => {
             let mut items: Vec<Item> = [
                 ("System theme", ThemeChoice::System),
