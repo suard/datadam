@@ -147,7 +147,7 @@ fn has_query(app: &mut App, id: TabId, database: Option<&str>, text: &str) {
         id: 1,
         name: "Orders of today".into(),
         conn: tab.conn,
-        dialect: Dialect::MySql,
+        driver: DriverKind::MySql,
         change: 1,
         text: text.into(),
         database: database.map(Into::into),
@@ -1694,4 +1694,58 @@ async fn what_is_chosen_while_the_list_is_read_again_stays_chosen() {
     settle_task(&mut app, Task::batch(lists)).await;
     assert_eq!(names(&app), ["a2", "b", "c"]);
     assert_eq!(chosen(&app), "b");
+}
+
+/// The same connection is for this kind of server now.
+fn becomes(app: &mut App, conn: ConnId, driver: DriverKind) {
+    let mut config = app.config.get(conn).unwrap().clone();
+    config.driver = driver;
+    app.config.upsert(config);
+}
+
+#[tokio::test]
+async fn a_save_keeps_the_kind_of_server_that_its_connection_is_now() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    add_query(&queries, conn, "Orders", Some("shop"));
+    becomes(&mut app, conn, DriverKind::Postgres);
+    let another = |app: &App| {
+        let title = "Made for another kind of server";
+        app.toasts.iter().filter(|t| t.title == title).count()
+    };
+    let id = open_first(&mut app).await;
+    assert_eq!(another(&app), 1);
+
+    // It has to read only there, and not where it was.
+    type_sql(&mut app, id, "SELECT nextval('a')");
+    tell(&mut app, Query::Save).await;
+    assert!(notice(&app).ends_with("SELECT nextval('a')"));
+    let only_here = "SELECT a /*! INTO OUTFILE 'x' */ FROM t";
+    type_sql(&mut app, id, only_here);
+    tell(&mut app, Query::Save).await;
+    let query = &saved(&queries)[0];
+    assert_eq!((&*query.sql, query.conn), (only_here, conn));
+    assert_eq!(
+        (query.driver, &query.database),
+        (DriverKind::Postgres, &None)
+    );
+    assert!(!sql(&app, id).has_unsaved_query());
+
+    app.toasts.clear();
+    settle(&mut app, Message::Do(Action::CloseTab(id))).await;
+    open_first(&mut app).await;
+    assert_eq!(another(&app), 0);
+}
+
+#[tokio::test]
+async fn another_server_that_speaks_the_same_sql_leaves_the_database() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    has_databases(&mut app, conn, &["stock"]);
+    add_query(&queries, conn, "Orders", Some("shop"));
+    becomes(&mut app, conn, DriverKind::MySql);
+    let id = open_first(&mut app).await;
+    type_sql(&mut app, id, "SELECT 2");
+    tell(&mut app, Query::Save).await;
+    let query = &saved(&queries)[0];
+    assert_eq!((&*query.sql, query.driver), ("SELECT 2", DriverKind::MySql));
+    assert_eq!(query.database.as_deref(), Some("shop"));
 }

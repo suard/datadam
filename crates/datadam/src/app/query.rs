@@ -72,7 +72,8 @@ pub struct SavedIn {
     pub name: String,
     /// The connection of the query, which can be another than that of the tab.
     pub conn: ConnId,
-    pub dialect: Dialect,
+    /// The kind of server that it was saved for.
+    pub driver: DriverKind,
     /// See [`datadam_core::domain::SavedQuery::change`].
     pub change: u64,
     pub text: String,

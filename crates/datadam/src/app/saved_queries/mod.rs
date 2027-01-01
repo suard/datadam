@@ -297,16 +297,16 @@ impl App {
     }
 
     /// The dialects in which the SQL of a tab with a saved query may only read: that
-    /// of the tab, and that of the query.
+    /// of the tab, and that of a query which stays on another connection.
     fn dialects_of(&self, tab: TabId) -> Vec<Dialect> {
         let conn = self.tab(tab).and_then(|t| self.config.get(t.conn));
         let mut dialects: Vec<_> = conn.map(|c| c.driver.dialect()).into_iter().collect();
         let saved = self.sql_tab(tab).and_then(|s| s.saved.as_ref());
         // One that lost its connection gets that of the tab.
-        if let Some(saved) = saved.filter(|saved| !saved.deleted)
-            && !dialects.contains(&saved.dialect)
+        if let Some(saved) = saved.filter(|saved| saved.elsewhere && !saved.deleted)
+            && !dialects.contains(&saved.driver.dialect())
         {
-            dialects.push(saved.dialect);
+            dialects.push(saved.driver.dialect());
         }
         dialects
     }
@@ -434,14 +434,22 @@ impl App {
         let Some(text) = self.text_to_save(tab) else {
             return;
         };
-        let (Some(home), Some(s)) = (self.home_of(tab), self.sql_tab(tab)) else {
+        let (Some(mut home), Some(s)) = (self.home_of(tab), self.sql_tab(tab)) else {
             return;
         };
         let Some(saved) = &s.saved else {
             return;
         };
         // Its connection is gone: now it gets this one.
-        let moves = saved.deleted || (!saved.elsewhere && s.moved(saved));
+        let mut moves = saved.deleted || (!saved.elsewhere && s.moved(saved));
+        // Its connection is for another kind of server now.
+        if !moves && !saved.elsewhere && saved.driver != home.driver {
+            moves = true;
+            // A database of another kind of server means nothing here.
+            if saved.driver.dialect() == home.driver.dialect() {
+                home.database.clone_from(&saved.database);
+            }
+        }
         let check = self.dialects_of(tab);
         let sending = Sending::Tab {
             tab,
@@ -664,7 +672,7 @@ impl SavedIn {
             id: query.id,
             name: query.name,
             conn: query.conn,
-            dialect: query.driver.dialect(),
+            driver: query.driver,
             change: query.change,
             text: query.sql,
             database: query.database,
