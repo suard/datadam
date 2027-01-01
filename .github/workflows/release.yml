@@ -113,8 +113,14 @@ jobs:
           done
           stop "The tests on a Mac did not end in time"
 
+  # No release while a crate of others has a known vulnerability.
+  crates:
+    uses: ./.github/workflows/crates.yml
+    permissions:
+      contents: read
+
   build:
-    needs: tested
+    needs: [tested, crates]
     runs-on: macos-26
     timeout-minutes: 60
     permissions:
@@ -165,6 +171,25 @@ jobs:
         with:
           name: dist
           path: dist
+      # The approval can come days later. If the tag was moved meanwhile, the
+      # draft would have the app of another commit than the tag.
+      - name: The tag is still on this commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # This gives the commit, also for an annotated tag.
+          if ! now=$(gh api "repos/$REPO/commits/refs/tags/$TAG" | jq -r .sha); then
+            echo "::error::GitHub does not say where the tag $TAG is"
+            exit 1
+          fi
+          if [ "$now" != "$SHA" ]; then
+            echo "::error::The tag $TAG is now on $now, and this release is made from $SHA"
+            exit 1
+          fi
       - name: Sign
         env:
           DATADAM_UPDATE_KEY: ${{ secrets.DATADAM_UPDATE_KEY }}

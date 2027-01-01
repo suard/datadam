@@ -1,11 +1,13 @@
 # Compares the crates we use with the known vulnerabilities (RustSec), and checks
 # their licences and where they come from. What is allowed is in deny.toml.
+# release.yml runs this too, before it builds.
 name: Crates
 
 on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_call:
   schedule:
     # Every day, on main: a vulnerability can become known without a push. When
     # this fails GitHub mails whoever last changed this schedule.

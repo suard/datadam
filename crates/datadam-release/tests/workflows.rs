@@ -480,6 +480,38 @@ mod no_mac {
     }
 }
 
+mod tag {
+    use super::*;
+
+    fn look(answer: Value) -> Ended {
+        let script = script("release.yml", "The tag is still on this commit");
+        GitHub::new()
+            .answers("commits/refs/tags/v0.10.0", &[answer])
+            .run(&script, &[("SHA", SHA), ("TAG", "v0.10.0")])
+    }
+
+    #[test]
+    fn only_the_commit_of_the_tag_is_signed() {
+        let ended = look(json!({ "sha": SHA }));
+        assert!(ended.good, "{}", ended.text);
+        // Moved, removed or no answer, and an answer that says nothing.
+        let moved = json!({ "sha": "01c25be0000000000000000000000000000000000" });
+        for answer in [moved, Value::Null, json!({})] {
+            let ended = look(answer);
+            assert!(!ended.good);
+            assert!(ended.text.contains("::error::"), "{}", ended.text);
+        }
+    }
+
+    #[test]
+    fn it_is_looked_at_before_the_key_is_there() {
+        let release = workflow("release.yml");
+        let at = |text: &str| release.find(text).unwrap();
+        assert!(at("- name: The tag is still on this commit\n") < at("secrets."));
+        assert_eq!(release.matches("secrets.").count(), 1);
+    }
+}
+
 /// The scripts know these names; nothing else would notice a change.
 #[test]
 fn the_workflows_know_each_other() {
@@ -495,7 +527,9 @@ fn the_workflows_know_each_other() {
     }
     let release = workflow("release.yml");
     assert!(release.contains("\nname: Release\n"));
-    assert!(release.contains("\n  build:\n    needs: tested\n    runs-on: macos-26\n"));
+    assert!(release.contains("\n  build:\n    needs: [tested, crates]\n    runs-on: macos-26\n"));
+    assert!(release.contains("\n  crates:\n    uses: ./.github/workflows/crates.yml\n"));
+    assert!(workflow("crates.yml").contains("\n  workflow_call:\n"));
     assert!(release.contains("\n  release:\n    needs: build\n"));
     assert!(workflow("no-mac.yml").contains("workflows: [Release, macOS]\n"));
 }

@@ -230,7 +230,8 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 ## Crates of others
 
 `cargo deny check -W unmaintained` compares our crates with the known vulnerabilities, and checks
-their licences and sources against `deny.toml`. `crates.yml` does it at every push and every day.
+their licences and sources against `deny.toml`. `crates.yml` does it at every push, every
+day and before a release.
 When it fails on a vulnerability: `cargo update -p <crate>`. Is there no repaired version that fits,
 then find out whether Datadam uses the part that is wrong, and add an exception with that reason and
 a date to look again. When it fails on a licence or a source: look first at the crate, what its
