@@ -1,1 +1,0 @@
-- Orange text, such as the note that rows are from before what you typed, is easier to read in the light and the dark theme.

@@ -1,1 +1,0 @@
-- After a change of a row that had no answer, the table says that its rows may be old, until you refresh it.

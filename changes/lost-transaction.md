@@ -1,1 +1,0 @@
-- When a tab loses its session with an open transaction, it also says which database it is back in, when that is another one than before.

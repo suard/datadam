@@ -1,1 +1,0 @@
-- Cmd+C or Cmd+X, or Ctrl on Windows and Linux, in a text field where nothing is selected no longer stops a Copy all that is still busy.

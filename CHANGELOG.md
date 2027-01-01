@@ -6,6 +6,14 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.11.2
+
+- After a change of a row that had no answer, the table says that its rows may be old, until you refresh it.
+- When a tab loses its session with an open transaction, it also says which database it is back in, when that is another one than before.
+- A long notification, such as "Maybe not saved" or "Export failed", shows all of its text. It used to cut off the end, often the reason.
+- Cmd+C or Cmd+X, or Ctrl on Windows and Linux, in a text field where nothing is selected no longer stops a Copy all that is still busy.
+- Orange text, such as the note that rows are from before what you typed, is easier to read in the light and the dark theme.
+
 ## 0.11.1
 
 - Rows with many emoji scroll more smoothly. (by Tim Fennis)
