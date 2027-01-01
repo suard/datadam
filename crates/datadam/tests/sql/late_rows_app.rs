@@ -732,7 +732,7 @@ async fn rows_from_before_a_late_save_say_so() {
     desk.new_row("5").await;
     let late = desk.slow_save();
     desk.disconnect().await;
-    assert_eq!(desk.data().from_before(), None);
+    assert_eq!(desk.data().from_before(), Some(FromBefore::Changed));
     desk.tell(late).await;
     assert_eq!(desk.data().from_before(), Some(FromBefore::Changed));
     let refresh = desk.refresh();
@@ -876,6 +876,103 @@ async fn enter_during_a_paste_does_not_connect_again() {
     }
 }
 
+/// Does all of a change but the last step. That is the message it gives.
+async fn prepare(app: &mut App, tab: u64, change: &str) -> Message {
+    let ask = match change {
+        "update" => Action::EditRow(tab, 0),
+        "insert" => Action::AddRow(tab),
+        _ => {
+            let _ = app.update(Message::Do(Action::DeleteRow(tab, 0)));
+            return Message::ConfirmDelete;
+        }
+    };
+    for mut answer in answers(app.update(Message::Do(ask))) {
+        // The server of a test has no single rows.
+        if let Message::Worker(Response::RowFetched { result, .. }) = &mut answer {
+            *result = Ok(vec![Cell::Text("1".into())]);
+        }
+        settle(app, answer).await;
+    }
+    let typed = Message::RowEditor(RowEditorMessage::Line(0, "2".into()));
+    settle(app, typed).await;
+    Message::RowEditor(RowEditorMessage::Save)
+}
+
+/// The rows that came by themselves can be from before the server made the change.
+#[tokio::test]
+async fn rows_may_be_old_after_a_change_with_an_unknown_end() {
+    let gone = DbError::Unreachable("broken pipe".into());
+    let refused = DbError::Query("no rights".into());
+    for change in ["update", "insert", "delete"] {
+        for (error, expected) in [(&gone, Some(FromBefore::Changed)), (&refused, None)] {
+            let what = format!("{change}: {error}");
+            let mut desk = Desk::new().await;
+            let last = prepare(&mut desk.app, desk.tab, change).await;
+            *desk.old.edit_error.lock().unwrap() = Some(error.clone());
+            desk.send(last).await;
+            desk.send(Message::Escape).await;
+            assert_eq!(desk.edits(), 1, "{what}");
+            assert_eq!(desk.data().from_before(), expected, "{what}");
+
+            let window = crate::window::Window::new(desk.app, (1200.0, 800.0));
+            let note = "Rows may be old, refresh";
+            assert_eq!(window.shows(note), expected.is_some(), "{what}");
+            desk.app = window.app;
+
+            let refresh = desk.refresh();
+            settle_task(&mut desk.app, refresh).await;
+            assert_eq!(desk.data().from_before(), None, "{what}");
+        }
+    }
+}
+
+/// Those rows were asked for before anybody knew that the change had no answer.
+#[tokio::test]
+async fn a_load_that_was_running_does_not_make_the_rows_certain() {
+    let mut desk = Desk::new().await;
+    desk.new_row("5").await;
+    *desk.old.edit_error.lock().unwrap() = Some(DbError::Unreachable("broken pipe".into()));
+    let change = desk.slow_save();
+    desk.send(Message::RowEditor(RowEditorMessage::Cancel))
+        .await;
+    let load = desk.slow_load();
+    desk.tell(change).await;
+    assert_eq!(desk.toast().0, "Maybe not saved");
+    desk.tell(load).await;
+    assert!(!desk.data().query.running);
+    assert_eq!(desk.data().from_before(), Some(FromBefore::Changed));
+}
+
+/// The user is told at once that nobody knows, without any answer.
+#[tokio::test]
+async fn rows_may_be_old_when_the_connection_ends_during_a_change() {
+    for change in ["update", "insert", "delete"] {
+        let mut desk = Desk::new().await;
+        let last = prepare(&mut desk.app, desk.tab, change).await;
+        let _late = answers(desk.app.update(last));
+        desk.disconnect().await;
+        assert_eq!(logged_maybe(&desk), change == "delete", "{change}");
+        assert_eq!(
+            desk.data().from_before(),
+            Some(FromBefore::Changed),
+            "{change}"
+        );
+        // One that was never sent did nothing.
+        let mut desk = Desk::new().await;
+        let last = prepare(&mut desk.app, desk.tab, change).await;
+        desk.disconnect().await;
+        desk.connector.switch(None);
+        desk.send(last).await;
+        assert_eq!(desk.edits(), 0);
+        assert_eq!(desk.data().from_before(), None, "{change}, not sent");
+    }
+}
+
+/// Whether the log says it: an open dialog says it itself.
+fn logged_maybe(desk: &Desk) -> bool {
+    logged(&desk.app, "Maybe not deleted") == 1
+}
+
 /// The same table with the same row on two servers, each in a tab of its own.
 struct TwoServers {
     app: App,
@@ -931,29 +1028,6 @@ impl TwoServers {
         assert_eq!(self.app.active_tab, Some(self.other.0));
     }
 
-    /// Does all of a change but the last step. That is the message it gives.
-    async fn prepare(&mut self, change: &str) -> Message {
-        let tab = self.own.0;
-        let ask = match change {
-            "update" => Action::EditRow(tab, 0),
-            "insert" => Action::AddRow(tab),
-            _ => {
-                let _ = self.app.update(Message::Do(Action::DeleteRow(tab, 0)));
-                return Message::ConfirmDelete;
-            }
-        };
-        for mut answer in answers(self.app.update(Message::Do(ask))) {
-            // The server of a test has no single rows.
-            if let Message::Worker(Response::RowFetched { result, .. }) = &mut answer {
-                *result = Ok(vec![Cell::Text("1".into())]);
-            }
-            settle(&mut self.app, answer).await;
-        }
-        let typed = Message::RowEditor(RowEditorMessage::Line(0, "2".into()));
-        settle(&mut self.app, typed).await;
-        Message::RowEditor(RowEditorMessage::Save)
-    }
-
     /// How many rows each server changed: the own one, and the other.
     fn edits(&self) -> [usize; 2] {
         [&self.own, &self.other].map(|(_, server)| server.edits.load(Ordering::SeqCst))
@@ -973,7 +1047,7 @@ async fn a_change_goes_to_the_server_of_its_own_tab() {
             for other_in_front in ["never", "before it is sent", "before the answer"] {
                 let what = format!("{change} on {own}, {other} in front: {other_in_front}");
                 let mut two = TwoServers::new(own, other).await;
-                let last = two.prepare(change).await;
+                let last = prepare(&mut two.app, two.own.0, change).await;
                 if other_in_front == "before it is sent" {
                     two.other_in_front();
                 }

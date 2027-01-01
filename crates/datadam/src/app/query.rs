@@ -197,7 +197,10 @@ const SESSION_CLOSED: &str = "The session that these rows came from was closed, 
 fn note_what_ran(tab: &mut TabKind, server: DriverKind, sql: &Arc<Script>, ok: bool) {
     if let TabKind::Data(d) = tab {
         d.loads.shown = d.loads.asked.clone();
-        d.loads.changed_since = false;
+        // More rows that do not come leave the others in view.
+        if ok {
+            d.loads.changed_since = d.loads.changed_during;
+        }
         let limit = d.loads.shown.limit;
         d.query.ran = ok.then(|| Ran::of_table(server, sql, limit));
     }
