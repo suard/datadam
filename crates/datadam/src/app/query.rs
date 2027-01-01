@@ -56,6 +56,30 @@ pub struct SqlTab {
 }
 
 impl SqlTab {
+    /// For a tab that starts with this text, and has run nothing yet.
+    pub(super) fn new(database: Option<String>, sql: String) -> Self {
+        let split = pane_grid::State::with_configuration(Configuration::Split {
+            axis: Axis::Horizontal,
+            ratio: 0.4,
+            a: Box::new(Configuration::Pane(SqlPane::Editor)),
+            b: Box::new(Configuration::Pane(SqlPane::Results)),
+        });
+        Self {
+            editor: Editor::new(&sql),
+            history: edit_history::EditHistory::new(sql),
+            database,
+            split,
+            query: QueryState::default(),
+            analysing: None,
+            commit_mode: CommitMode::default(),
+            tx: Transaction::default(),
+            began: false,
+            ending: None,
+            session_database: SessionDatabase::default(),
+            tables_changed: false,
+        }
+    }
+
     /// Text is still going into the editor. Until it is there, nothing can be
     /// edited or run.
     pub fn is_filling(&self) -> bool {
