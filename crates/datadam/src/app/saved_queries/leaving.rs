@@ -30,7 +30,7 @@ pub enum LeaveQuestion {
 /// What was asked and answered on the way.
 #[derive(Default)]
 pub(super) struct BeforeClosing {
-    asked: Option<LeaveQuestion>,
+    pub(super) asked: Option<LeaveQuestion>,
     /// The list that says how many queries the connection to delete has.
     counting: Option<(u64, ConnId)>,
     /// The check of the SQL in the tab of the question.

@@ -1570,3 +1570,111 @@ async fn without_its_connection_it_asks_for_another_one() {
         assert_eq!(query.sql, "SELECT 2");
     }
 }
+
+// ---------------------------------------------------------------------------
+
+/// A key with its place on the keyboard: pressed, or still held down.
+fn key_at(mut event: Event, place: key::Code, held: bool) -> Event {
+    if let Event::Keyboard(keyboard::Event::KeyPressed {
+        physical_key,
+        repeat,
+        ..
+    }) = &mut event
+    {
+        (*physical_key, *repeat) = (key::Physical::Code(place), held);
+    }
+    event
+}
+
+/// Sends a key, and does everything that follows.
+async fn send_key(window: &mut Window, event: Event) {
+    window.tasks.clear();
+    window.send(vec![event]);
+    let tasks = std::mem::take(&mut window.tasks);
+    window.finish(Task::batch(tasks)).await;
+}
+
+fn enter(held: bool) -> Event {
+    let event = named_key(Named::Enter, Modifiers::empty());
+    key_at(event, key::Code::Enter, held)
+}
+
+fn lines(window: &Window, id: TabId) -> usize {
+    sql(&window.app, id).editor.line_count()
+}
+
+#[tokio::test]
+async fn enter_that_is_held_does_not_go_on_in_the_editor() {
+    // It opens a query.
+    let (mut window, ..) = finding().await;
+    send_key(&mut window, enter(false)).await;
+    assert!(window.app.queries.finding.is_none());
+    let id = window.app.active_tab.unwrap();
+    let before = lines(&window, id);
+    for _ in 0..3 {
+        send_key(&mut window, enter(true)).await;
+    }
+    assert_eq!(lines(&window, id), before);
+    assert!(!sql(&window.app, id).has_unsaved_query());
+    // Pressed again it is for the editor, for as long as it is held.
+    for held in [false, true, true] {
+        send_key(&mut window, enter(held)).await;
+    }
+    assert_eq!(lines(&window, id), before + 3);
+
+    // It saves a name.
+    window.update(Message::SavedQueries(Query::SaveAs)).await;
+    let name = Query::Name("New".into());
+    window.update(Message::SavedQueries(name)).await;
+    send_key(&mut window, enter(false)).await;
+    assert!(window.app.queries.naming.is_none());
+    send_key(&mut window, enter(true)).await;
+    assert_eq!(lines(&window, id), before + 3);
+    assert!(!sql(&window.app, id).has_unsaved_query());
+}
+
+#[tokio::test]
+async fn a_shortcut_that_is_held_types_nothing_when_cmd_is_let_go_first() {
+    let (mut window, ..) = finding().await;
+    send_key(&mut window, enter(false)).await;
+    let id = window.app.active_tab.unwrap();
+    let letter = |letter, modifiers, held| {
+        let place = match letter {
+            "s" => key::Code::KeyS,
+            _ => key::Code::KeyO,
+        };
+        key_at(press(letter, modifiers), place, held)
+    };
+    let (none, command) = (Modifiers::empty(), Modifiers::COMMAND);
+
+    // In the editor.
+    send_key(&mut window, letter("s", command, false)).await;
+    for modifiers in [command, none, none] {
+        send_key(&mut window, letter("s", modifiers, true)).await;
+    }
+    assert!(!sql(&window.app, id).has_unsaved_query());
+
+    // In the field of the window that it opens.
+    send_key(&mut window, letter("o", command, false)).await;
+    window.update(Message::SavedQueries(Query::Find)).await;
+    for modifiers in [command, none, none] {
+        send_key(&mut window, letter("o", modifiers, true)).await;
+    }
+    let typed = |window: &Window| {
+        window
+            .app
+            .queries
+            .finding
+            .as_ref()
+            .unwrap()
+            .list
+            .typed
+            .clone()
+    };
+    assert_eq!(typed(&window), "");
+    // Pressed again it is a letter, also while it is held.
+    for held in [false, true] {
+        send_key(&mut window, letter("o", none, held)).await;
+    }
+    assert_eq!(typed(&window), "oo");
+}

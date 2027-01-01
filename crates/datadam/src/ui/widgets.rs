@@ -21,9 +21,56 @@ pub struct Pointer {
     position: Rc<Cell<Point>>,
     bounds: Rc<Cell<Size>>,
     held: Rc<Cell<bool>>,
+    taken: Rc<Cell<Option<Taken>>>,
+}
+
+/// A key whose press was not for the main window. While it is held down it does
+/// nothing there either.
+#[derive(Clone, Copy, Debug)]
+struct Taken {
+    key: keyboard::key::Physical,
+    by: TakenBy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TakenBy {
+    /// Such as Cmd+S: when Cmd is let go first, the S would be typed.
+    Shortcut,
+    /// The key goes on in that window, and not in what has the focus after it.
+    Window,
 }
 
 impl Pointer {
+    /// Whether this is a key that is still held after what took it. `in_window`:
+    /// a window of the saved queries is open.
+    fn is_left_over(&self, event: &Event, in_window: bool) -> bool {
+        let Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            physical_key,
+            modifiers,
+            repeat,
+            ..
+        }) = event
+        else {
+            return false;
+        };
+        let taken = self.taken.get().filter(|taken| taken.key == *physical_key);
+        if *repeat {
+            return taken.is_some_and(|taken| taken.by == TakenBy::Shortcut || !in_window);
+        }
+        let by = if saved_query_key(key, *physical_key, *modifiers).is_some() {
+            Some(TakenBy::Shortcut)
+        } else {
+            in_window.then_some(TakenBy::Window)
+        };
+        // Another key, such as Shift, does not end that the first one is held.
+        if by.is_some() || taken.is_some() {
+            let key = *physical_key;
+            self.taken.set(by.map(|by| Taken { key, by }));
+        }
+        false
+    }
+
     pub fn position(&self) -> Point {
         self.position.get()
     }
@@ -120,6 +167,7 @@ fn is_held_enter(event: &Event) -> bool {
 pub fn enter_once<'a, Message: 'a>(field: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     Element::new(Tracker {
         pointer: None,
+        in_window: false,
         copied: None,
         ignores: is_held_enter,
         content: field.into(),
@@ -130,13 +178,17 @@ pub fn enter_once<'a, Message: 'a>(field: impl Into<Element<'a, Message>>) -> El
 /// It is the root, so the position is never shifted by a scrollable. No widget
 /// sees the keys of [`is_for_the_app`]. Sends `copied` when one put something on the
 /// clipboard: a field also takes the key for that when nothing is selected in it.
+/// With `in_window` a window of the saved queries is open: a key that was pressed
+/// in it does not go on in what comes after it.
 pub fn root<'a, Message: 'a>(
     pointer: &Pointer,
+    in_window: bool,
     copied: Message,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     Element::new(Tracker {
         pointer: Some(pointer.clone()),
+        in_window,
         copied: Some(copied),
         ignores: is_for_the_app,
         content: content.into(),
@@ -162,6 +214,7 @@ impl Clipboard for Noticed<'_> {
 
 struct Tracker<'a, Message> {
     pointer: Option<Pointer>,
+    in_window: bool,
     copied: Option<Message>,
     /// The events that do not get to the content.
     ignores: fn(&Event) -> bool,
@@ -231,6 +284,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Tracker<'_, Messa
                 Event::Mouse(mouse::Event::ButtonReleased(_))
                 | Event::Window(window::Event::Unfocused) => pointer.held.set(false),
                 _ => {}
+            }
+            if pointer.is_left_over(event, self.in_window) {
+                return;
             }
         }
         if (self.ignores)(event) {
