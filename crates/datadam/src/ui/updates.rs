@@ -4,7 +4,8 @@
 use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
 use iced::{Alignment, Element, Fill};
 
-use super::{Item, style};
+use super::menus::Item;
+use super::style;
 use crate::app::updates::UpdateMessage;
 use crate::app::{App, Message};
 use crate::version;

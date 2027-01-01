@@ -781,7 +781,9 @@ impl RowEditor {
         };
         let buttons: Element<'_, RowEditorMessage> = if self.confirming {
             column![
-                super::caution_note("You are about to change data. Check the SQL above.".into()),
+                super::question::caution_note(
+                    "You are about to change data. Check the SQL above.".into()
+                ),
                 row![
                     space().width(Fill),
                     button(text(format!("{save_label} anyway")))
