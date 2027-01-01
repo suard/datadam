@@ -26,8 +26,8 @@ newer · about 12 MB · [other systems](#other-systems)
 - **It helps against mistakes.** Make production *Read only* or *Cautious*. An `UPDATE` or `DELETE` without
   a `WHERE` gets a question first on every connection, and what you change to rows in the SQL editor
   waits for your Commit, unless you choose *Auto commit*.
-- **Results show at once, and grow as you scroll.** You do not have to add a `LIMIT` to look at a big
-  table: Datadam asks for the first 1,000 rows, and for more when you get near the end.
+- **Results show at once, and grow as you scroll.** Your SQL needs no `LIMIT` for a big table:
+  you get the first 1,000 rows, and more near the end. A table tab has a *Limit* of its own.
 - **Suggestions know your tables.** Type `JOIN` and the tables with a foreign key to yours come first;
   after `ON` you get the whole condition.
 - **Your passwords stay safe.** The system keychain protects them, and they are never readable in a file.
