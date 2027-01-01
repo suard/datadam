@@ -1,5 +1,7 @@
 # Changelog
 
+Do not add a change here, but in a file of its own: see [Changes](CONTRIBUTING.md#changes).
+
 One `## <version>` section per release. The release tool puts that section in the signed update file and
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.

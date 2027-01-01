@@ -40,11 +40,13 @@ fn wrong_input_fails_with_a_message() {
         &["publish"],
         &["keygen"],
         &["check", "v1"],
+        &["prepare"],
         &["sign", "--dist", "a", "b"],
     ] {
         assert!(fails(args).contains("Usage: datadam-release"), "{args:?}");
     }
     assert!(fails(&["check", "--tag", "v99.0.0"]).contains("needs the tag"));
+    assert!(fails(&["prepare", "--version", "v1"]).contains("not a version"));
     assert!(fails(&["sign", "--dist", "."]).contains("DATADAM_UPDATE_KEY is not set"));
 }
 

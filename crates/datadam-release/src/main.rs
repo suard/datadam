@@ -2,8 +2,10 @@
 //! `.github/workflows/release.yml`. See "Releasing" in CONTRIBUTING.md.
 
 mod bundle;
+mod changes;
 mod key;
 mod notes;
+mod prepare;
 mod sign;
 #[cfg(test)]
 mod testing;
@@ -19,6 +21,8 @@ const USAGE: &str = "\
 Usage: datadam-release <command>
 
   keygen --out <dir>                          make the key that signs releases
+  prepare --version <version>                 put the files in changes/ in CHANGELOG.md, and
+                                              set the version. Commits nothing
   check --tag <tag>                           is this checkout ready to be released as <tag>?
   bundle --binary <path> --out <dir> [--test] make Datadam.app and its zip
   sign --dist <dir>                           sign the zip in <dir> with $DATADAM_UPDATE_KEY
@@ -53,8 +57,14 @@ fn run(args: &[String]) -> Result<()> {
             println!("Public key, for crates/datadam-infra/update-key.pub:");
             println!("{public}");
         }
+        ["prepare", "--version", next] => {
+            prepare::prepare(&root(), next.parse()?)?;
+            println!("Prepared {next}: look at it with `git diff`, and commit it");
+        }
         ["check", "--tag", tag] => {
-            check(tag, version, &changelog()?, &envelope::public_keys())?;
+            let left = changes::files(&root().join(changes::FOLDER))?;
+            let left: Vec<String> = left.iter().map(|file| changes::shown(file)).collect();
+            check(tag, version, &changelog()?, &envelope::public_keys(), &left)?;
             println!("Ready to release {version}");
         }
         ["bundle", "--binary", binary, "--out", out] => {
@@ -80,12 +90,23 @@ fn run(args: &[String]) -> Result<()> {
 }
 
 /// Whether the source is ready to be released under `tag`.
-fn check(tag: &str, version: Version, changelog: &str, keys: &[Vec<u8>]) -> Result<()> {
+fn check(
+    tag: &str,
+    version: Version,
+    changelog: &str,
+    keys: &[Vec<u8>],
+    left: &[String],
+) -> Result<()> {
     ensure!(
         tag == format!("v{version}"),
         "The tag is {tag:?}, but this is version {version}, which needs the tag \"v{version}\""
     );
     notes::section(changelog, version)?;
+    ensure!(
+        left.is_empty(),
+        "These changes are not in the notes of {version}: {}. `prepare` puts them there",
+        left.join(", ")
+    );
     ensure!(
         !keys.is_empty(),
         "There is no public key in crates/datadam-infra/update-key.pub, so this Datadam could \
@@ -118,7 +139,7 @@ mod tests {
     const CHANGELOG: &str = "## 0.2.0\n- New\n";
 
     fn problem(tag: &str, version: &str, keys: &[Vec<u8>]) -> String {
-        check(tag, version.parse().unwrap(), CHANGELOG, keys)
+        check(tag, version.parse().unwrap(), CHANGELOG, keys, &[])
             .unwrap_err()
             .to_string()
     }
@@ -126,11 +147,24 @@ mod tests {
     #[test]
     fn a_release_needs_the_right_tag_notes_and_a_public_key() {
         let keys = [vec![1; 32]];
-        check("v0.2.0", "0.2.0".parse().unwrap(), CHANGELOG, &keys).unwrap();
+        check("v0.2.0", "0.2.0".parse().unwrap(), CHANGELOG, &keys, &[]).unwrap();
         for tag in ["0.2.0", "v0.2.1", "v0.2.0-beta", ""] {
             assert!(problem(tag, "0.2.0", &keys).contains("needs the tag \"v0.2.0\""));
         }
         assert!(problem("v0.3.0", "0.3.0", &keys).contains("no section \"## 0.3.0\""));
         assert!(problem("v0.2.0", "0.2.0", &[]).contains("no public key"));
+    }
+
+    #[test]
+    fn a_change_that_is_not_in_the_notes_stops_a_release() {
+        let left = ["changes/33.md".into(), "changes/34.md".into()];
+        let version = "0.2.0".parse().unwrap();
+        let problem = check("v0.2.0", version, CHANGELOG, &[vec![1; 32]], &left).unwrap_err();
+        let problem = problem.to_string();
+        assert!(
+            problem.contains("changes/33.md, changes/34.md"),
+            "{problem}"
+        );
+        assert!(problem.contains("prepare"), "{problem}");
     }
 }
