@@ -10,8 +10,7 @@ use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind};
 use datadam_core::ports::Database;
 use datadam_core::testing::FakeDatabase;
 
-mod window;
-use window::{app_with, query_done};
+use crate::window::{app_with, query_done};
 
 /// An app connected to a PostgreSQL server, database `shop_db`.
 fn app() -> (App, ConnId) {

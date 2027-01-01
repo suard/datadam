@@ -2,8 +2,7 @@
 //! would roll back an open transaction. Also what happens when a password is
 //! lost or not saved. The worker does what the app asks, on a fake server.
 
-mod window;
-use window::{app_with, paste, query_done, settle, settle_task};
+use crate::window::{app_with, paste, query_done, settle, settle_task};
 
 use std::sync::Arc;
 
@@ -203,7 +202,7 @@ async fn a_first_write_that_still_runs_asks_too() {
     let paste = paste(format!("; {UPDATE}"));
     s.send(Message::Editor(tab, paste)).await;
     // The server has not answered yet.
-    let _running = window::run_sql(&mut s.app, tab, true);
+    let _running = crate::window::run_sql(&mut s.app, tab, true);
     assert!(!s.in_transaction(tab));
     s.delete().await;
     assert!(s.app.confirm_discard.is_some());
@@ -440,7 +439,7 @@ fn run_while_connecting(s: &mut Setup, sql: &str) -> (u64, Task<Message>) {
         sql: sql.into(),
     }));
     let tab = s.app.active_tab.unwrap();
-    let run = window::run_sql(&mut s.app, tab, true);
+    let run = crate::window::run_sql(&mut s.app, tab, true);
     (tab, Task::batch([connecting, run]))
 }
 
@@ -1021,7 +1020,7 @@ impl Setup {
             self.connector.switch(None);
         }
         let first = self.app.update(Message::Do(Action::Connect(self.shop)));
-        let first = window::answers(first);
+        let first = crate::window::answers(first);
         assert_eq!(first.len(), 1, "{first:?}");
         self.reading_fails(None);
         self.connector.switch(Some(self.database.clone()));
@@ -1109,7 +1108,7 @@ async fn a_connection_that_is_refused_during_a_disconnect_does_not_stay_open() {
     let connecting = s.app.update(Message::Do(connect));
     let disconnecting = s.app.update(Message::Do(Action::Disconnect(s.shop)));
     // The worker is done with it before the connection is there.
-    let disconnected = window::answers(disconnecting);
+    let disconnected = crate::window::answers(disconnecting);
     s.edit(&[DialogMessage::Host("db2.example".into())]).await;
     s.save().await;
     s.settle(connecting).await;
@@ -1184,7 +1183,7 @@ async fn the_name_is_in_view_after_the_password_question() {
         let s = setup();
         let blog = s.blog();
         s.lose(blog);
-        let mut window = window::Window::new(s.app, (800.0, 500.0));
+        let mut window = crate::window::Window::new(s.app, (800.0, 500.0));
         window
             .update(Message::Do(Action::NewConnection(DriverKind::MySql)))
             .await;
@@ -1340,7 +1339,7 @@ async fn a_failed_removal_says_that_the_password_was_not_removed() {
             format!("The saved password of Shop could not be removed: Keychain error: {DAMAGED}");
         assert_eq!(log, [line.as_str()]);
         // Both texts are on screen, the title on one line.
-        let window = window::Window::new(s.app, (1280.0, 800.0));
+        let window = crate::window::Window::new(s.app, (1280.0, 800.0));
         let title = window.bounds(NOT_REMOVED).expect("the title");
         let body = window.bounds(&format!("Shop: Keychain error: {DAMAGED}"));
         let body = body.expect("the body");

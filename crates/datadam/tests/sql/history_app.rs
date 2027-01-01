@@ -5,8 +5,7 @@ use datadam::worker::Response;
 use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet};
 use datadam_core::domain::{ConnId, DriverKind};
 
-mod window;
-use window::{app_with, connected, query_done, retype};
+use crate::window::{app_with, connected, query_done, retype};
 
 fn app() -> (App, ConnId) {
     let mut app = app_with(datadam_core::testing::ports());

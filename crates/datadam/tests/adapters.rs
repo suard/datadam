@@ -1,5 +1,7 @@
 //! The crate of the app depends on the adapters, because `main.rs` picks them. So
 //! the compiler lets every other file use them too: this test does not.
+//!
+//! A program of its own: it only reads the source, and needs no window.
 
 use std::path::Path;
 

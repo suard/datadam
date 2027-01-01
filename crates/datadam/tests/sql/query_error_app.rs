@@ -1,12 +1,10 @@
 //! An SQL error on the screen: the mistake, the tip and what can be copied.
 
-mod window;
-
+use crate::window::{Window, app_with};
 use datadam::app::{Action, Message, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{ConnectionConfig, DriverKind, ServerError};
 use datadam_core::testing::{failure, script};
-use window::{Window, app_with};
 
 const SQL: &str = "SELECT * FROM item WHERE YEAR(item.created) == YEAR(NOW())";
 

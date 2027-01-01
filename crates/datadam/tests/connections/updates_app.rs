@@ -25,8 +25,7 @@ use datadam_core::usecase::update::State;
 use iced::{Point, Task};
 use iced_test::selector::Candidate;
 
-mod window;
-use window::{add_connection, app_with, settle_task as settle};
+use crate::window::{add_connection, app_with, settle_task as settle};
 
 const NEW: &str = "99.0.0";
 
@@ -235,7 +234,7 @@ fn open_transaction(app: &mut App) -> u64 {
 
 /// Runs a write in this SQL tab, which leaves a transaction open.
 fn write_in(app: &mut App, tab: u64) {
-    let _ = window::run_sql(app, tab, true);
+    let _ = crate::window::run_sql(app, tab, true);
     let _ = answer(
         app,
         Response::QueryDone {
@@ -1045,18 +1044,18 @@ fn nothing_starts_to_run_while_the_new_version_starts() {
     let _ = update(&mut s.app, UpdateMessage::Restart);
     assert!(s.app.updates.relaunching);
     assert!(s.app.log.iter().any(|l| l.contains("Nothing was run")));
-    for answer in window::answers(early) {
-        assert!(window::answers(s.app.update(answer)).is_empty());
+    for answer in crate::window::answers(early) {
+        assert!(crate::window::answers(s.app.update(answer)).is_empty());
     }
     s.app.toasts.clear();
-    let _ = window::run_sql(&mut s.app, tab, true);
+    let _ = crate::window::run_sql(&mut s.app, tab, true);
     assert!(says_nothing_was_run(&s.app));
     assert!(!s.app.tab(tab).unwrap().kind.is_busy());
 
     // It did not start, so this one goes on.
     let error = UpdateError::Install("No permission".into());
     let _ = answer(&mut s.app, Response::UpdateRelaunched(Err(error)));
-    let _ = window::run_sql(&mut s.app, tab, true);
+    let _ = crate::window::run_sql(&mut s.app, tab, true);
     assert!(s.app.tab(tab).unwrap().kind.query().unwrap().running);
 }
 
@@ -1064,7 +1063,7 @@ fn nothing_starts_to_run_while_the_new_version_starts() {
 #[test]
 fn a_run_that_is_agreed_to_while_the_new_version_starts_does_not_run() {
     let (mut s, tab) = with_sql("DELETE FROM t");
-    let _ = window::run_sql(&mut s.app, tab, true);
+    let _ = crate::window::run_sql(&mut s.app, tab, true);
     assert!(s.app.confirm_run.is_some());
     let _ = update(&mut s.app, UpdateMessage::Restart);
     assert!(s.app.updates.relaunching);
@@ -1281,7 +1280,7 @@ async fn a_restart_that_fails_after_all_leaves_exports_as_they_were() {
 #[tokio::test]
 async fn an_export_of_all_rows_that_was_stopped_stays_stopped() {
     let (mut s, tab) = with_sql("SELECT 1");
-    let _ = window::run_sql(&mut s.app, tab, true);
+    let _ = crate::window::run_sql(&mut s.app, tab, true);
     let cut = ResultSet {
         columns: vec![column_meta("id", "INT")],
         truncated: true,

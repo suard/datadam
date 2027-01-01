@@ -9,6 +9,8 @@
 //!
 //! A case that gets too slow has to be made faster: the limit stays. What is known
 //! to take longer is not here, but in `ARCHITECTURE.md`.
+//!
+//! A program of its own: it measures time, so nothing may run beside it.
 
 mod window;
 

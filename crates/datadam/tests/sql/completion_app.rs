@@ -1,9 +1,8 @@
 //! Suggestions in the SQL editor, with the keys, the mouse and the real view.
 
-mod window;
-
 use std::sync::Arc;
 
+use crate::window::{Window, add_connection, app_with};
 use datadam::app::{Action, CompletionMessage, DbChoice, Menu, Message, TabKind};
 use datadam::worker::{Response, SessionDatabase};
 use datadam_core::domain::{
@@ -15,7 +14,6 @@ use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::widget::text_editor;
 use iced::{Event, Point, Theme, mouse};
 use iced_test::simulator::typewrite;
-use window::{Window, add_connection, app_with};
 
 struct Desk {
     window: Window,
@@ -553,7 +551,7 @@ fn it_goes_when_the_caret_does() {
 #[test]
 fn it_does_not_open_for_what_is_pasted_or_in_a_string() {
     let mut desk = Desk::new("SELECT * FROM orders WHERE ");
-    desk.editor(window::paste("cu"));
+    desk.editor(crate::window::paste("cu"));
     assert!(!desk.is_open());
     let mut desk = Desk::new("SELECT '");
     desk.types("cu");

@@ -19,8 +19,7 @@ use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta, csv, with_off_ui};
 use iced::Task;
 
-mod window;
-use window::{add_connection, answers, app_with, logged, paste, settle, settle_task};
+use crate::window::{add_connection, answers, app_with, logged, paste, settle, settle_task};
 
 /// A server with one row in its table, with this `id`.
 fn server(id: &str) -> Arc<FakeDatabase> {
@@ -617,7 +616,7 @@ async fn the_question_of_a_delete_can_be_closed_while_that_runs() {
     let mut desk = Desk::new().await;
     desk.ask_to_delete();
     let late = desk.slow_delete();
-    let mut window = window::Window::new(desk.app, (1200.0, 800.0));
+    let mut window = crate::window::Window::new(desk.app, (1200.0, 800.0));
     window.click("Close");
     assert!(window.app.confirm_delete.is_none() && window.app.deleting.is_none());
     desk.app = window.app;

@@ -1,12 +1,10 @@
 //! The popup with all of a value: only for one that is not all in its cell.
 
-mod window;
-
+use crate::window::{Window, app_with, connected, query_done};
 use datadam::app::{Action, Message};
 use datadam::worker::Response;
 use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, DriverKind, ForeignKey, ResultSet};
 use iced::{Event, Theme, mouse};
-use window::{Window, app_with, connected, query_done};
 
 /// `shop.orders` in the monospaced font, with these values in `ids`.
 fn window(values: &[&str], linked: bool) -> Window {

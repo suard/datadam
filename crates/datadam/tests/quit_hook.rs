@@ -1,5 +1,5 @@
 //! Whether macOS still reaches Datadam through the winit that iced uses. A
-//! test of its own, on the main thread. It opens no window.
+//! program of its own, as it needs the main thread. It opens no window.
 
 #[cfg(target_os = "macos")]
 fn main() {

@@ -1,8 +1,7 @@
 //! The questions before something that loses or changes data: how they look,
 //! and how they work with the keyboard.
 
-mod window;
-
+use crate::window::{Window, app_with};
 use datadam::app::{Action, App, Message, PendingDiscard, TabKind};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::worker::Response;
@@ -14,7 +13,6 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{self, Modifiers};
 use iced::{Event, Rectangle, Theme};
 use iced_test::simulator::{press_key, typewrite};
-use window::{Window, app_with};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 
@@ -44,7 +42,7 @@ fn open_transaction(app: &mut App, conn: ConnId) -> u64 {
         sql: sql.into(),
     }));
     let tab = app.active_tab.unwrap();
-    let _ = window::run_sql(app, tab, true);
+    let _ = crate::window::run_sql(app, tab, true);
     finish(app, tab, sql, true);
     tab
 }
@@ -98,7 +96,7 @@ fn an_orange_warning_is_readable() {
         sql: sql.into(),
     }));
     let tab = run.active_tab.unwrap();
-    let _ = window::run_sql(&mut run, tab, true);
+    let _ = crate::window::run_sql(&mut run, tab, true);
 
     for (app, warning) in [
         (

@@ -2,8 +2,6 @@
 //! late and out of order, while the user disconnects, connects again, and
 //! changes the host.
 
-mod window;
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -47,7 +45,7 @@ impl Late {
                 (host.to_string(), Arc::new(database))
             })
             .into();
-        let mut app = window::app_with(Ports {
+        let mut app = crate::window::app_with(Ports {
             connector: Arc::new(FakeConnector::to_hosts(databases.clone())),
             ..datadam_core::testing::ports()
         });

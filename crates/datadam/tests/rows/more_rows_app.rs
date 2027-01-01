@@ -1,16 +1,14 @@
 //! Scrolling gets more rows of a query from the server, which can have them in
 //! another order by then.
 
-mod window;
-
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::window::{Window, add_connection, app_with, query_done};
 use datadam::app::{Action, App, Message, QueryState, TabKind};
 use datadam_core::domain::{Cell, DriverKind, ResultSet};
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta};
-use window::{Window, add_connection, app_with, query_done};
 
 /// A part of a result, with these numbers.
 fn part(numbers: impl Iterator<Item = u32>) -> ResultSet {

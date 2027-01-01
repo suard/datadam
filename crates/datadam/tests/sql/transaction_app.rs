@@ -13,8 +13,7 @@ use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase, failure, failure_of, script};
 use datadam_core::usecase::transaction::CommitMode;
 
-mod window;
-use window::{app_with, query_done};
+use crate::window::{app_with, query_done};
 
 /// A connected app in `mode` with a SQL tab holding `sql`.
 fn sql_tab_with_mode(sql: &str, mode: ConnectionMode) -> (App, u64) {
@@ -58,13 +57,13 @@ fn conn(app: &App, tab: u64) -> u64 {
 
 /// Runs the whole editor and feeds back a successful result for `sql`.
 fn run_ok(app: &mut App, tab: u64, sql: &str) {
-    let _ = window::run_sql(app, tab, true);
+    let _ = crate::window::run_sql(app, tab, true);
     let _ = app.update(query_done(tab, sql, Ok(vec![])));
 }
 
 /// Replaces the editor's text, as typing would.
 fn set_editor(app: &mut App, tab: u64, text: &str) {
-    for edit in window::retype(text) {
+    for edit in crate::window::retype(text) {
         let _ = app.update(Message::Editor(tab, edit));
     }
 }
@@ -86,7 +85,7 @@ fn toast<'a>(app: &'a App, title: &str) -> &'a str {
 /// The connection breaks during this run.
 fn break_during(app: &mut App, tab: u64, sql: &str) {
     set_editor(app, tab, sql);
-    let _ = window::run_sql(app, tab, true);
+    let _ = crate::window::run_sql(app, tab, true);
     let sql = script(Dialect::MySql, sql);
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
@@ -184,7 +183,7 @@ fn a_new_tab_is_in_manual_commit_mode() {
 #[test]
 fn a_write_in_manual_mode_opens_a_transaction() {
     let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     assert!(sql(&app, tab).began, "asks the worker to begin first");
     let _ = app.update(query_done(
         tab,
@@ -200,7 +199,7 @@ fn a_write_in_manual_mode_opens_a_transaction() {
 #[test]
 fn a_read_opens_nothing() {
     let (mut app, tab) = sql_tab("SELECT * FROM t");
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     assert!(!sql(&app, tab).began);
 }
 
@@ -223,7 +222,7 @@ fn the_mode_does_not_change_while_a_transaction_is_open() {
 #[test]
 fn a_read_only_connection_opens_nothing() {
     let (mut app, tab) = sql_tab_with_mode("SELECT 1", ConnectionMode::ReadOnly);
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     assert!(!sql(&app, tab).began);
 }
 
@@ -280,7 +279,7 @@ fn ddl_reports_the_implicit_commit() {
 #[test]
 fn a_lost_session_ends_the_transaction() {
     let (mut app, tab) = open_transaction();
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     let _ = app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, "UPDATE t SET a = 1 WHERE id = 1"),
@@ -379,7 +378,7 @@ fn run_done(app: &mut App, tab: u64, sql: &str, ok: bool, in_transaction: Option
 #[test]
 fn closing_a_tab_during_its_first_write_asks_first() {
     let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     let _ = app.update(Message::Do(Action::CloseTab(tab)));
     assert!(app.confirm_discard.is_some());
 }
@@ -389,7 +388,7 @@ fn the_server_rolling_back_after_an_error_is_reported() {
     let (mut app, tab) = open_transaction();
     let w = "UPDATE t SET a = 2 WHERE id = 2";
     set_editor(&mut app, tab, w);
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     // A deadlock: InnoDB rolled back the whole transaction.
     run_done(&mut app, tab, w, false, Some(false));
     assert!(!sql(&app, tab).tx.open);
@@ -403,7 +402,7 @@ fn the_server_rolling_back_after_an_error_is_reported() {
 #[test]
 fn a_session_that_could_not_open_leaves_no_transaction() {
     let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     run_done(
         &mut app,
         tab,
@@ -421,7 +420,7 @@ fn a_users_begin_in_auto_mode_shows_the_transaction() {
     let script = "BEGIN; UPDATE t SET a = 1 WHERE id = 1; UPDATE nope SET a = 1";
     let (mut app, tab) = sql_tab(script);
     let _ = app.update(Message::ToggleCommitMode(tab));
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     assert!(!sql(&app, tab).began);
     run_done(&mut app, tab, script, false, Some(true));
     assert!(sql(&app, tab).tx.open);
@@ -451,7 +450,7 @@ fn a_failed_commit_the_server_rolled_back_ends_the_transaction() {
 #[test]
 fn the_mode_does_not_change_while_a_run_is_in_flight() {
     let (mut app, tab) = sql_tab("UPDATE t SET a = 1 WHERE id = 1");
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     let _ = app.update(Message::ToggleCommitMode(tab));
     assert_eq!(sql(&app, tab).commit_mode, CommitMode::Manual);
 }
@@ -474,13 +473,13 @@ fn is_run_answer(message: &Message) -> bool {
 /// Handles the answers, and those that follow, except the one to a run.
 async fn answer_all(app: &mut App, task: iced::Task<Message>) -> Option<Message> {
     let mut held = None;
-    let mut answers = window::run(task).await.messages;
+    let mut answers = crate::window::run(task).await.messages;
     while !answers.is_empty() {
         let answer = answers.remove(0);
         if is_run_answer(&answer) {
             held = Some(answer);
         } else {
-            answers.extend(window::run(app.update(answer)).await.messages);
+            answers.extend(crate::window::run(app.update(answer)).await.messages);
         }
     }
     held
@@ -553,7 +552,10 @@ async fn only_one_disconnect_of_a_connection_is_under_way() {
 
     let first = app.update(disconnect.clone());
     let second = app.update(disconnect.clone());
-    assert!(window::run(second).await.messages.is_empty(), "sent again");
+    assert!(
+        crate::window::run(second).await.messages.is_empty(),
+        "sent again"
+    );
     assert!(!app.conns[&conn].is_connected(), "at once");
 
     answer_all(&mut app, first).await;

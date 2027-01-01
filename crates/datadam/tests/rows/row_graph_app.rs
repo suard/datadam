@@ -22,8 +22,7 @@ use iced::{Event, Point, Rectangle, Task, window as iced_window};
 use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::{Action as RuntimeAction, task};
 
-mod window;
-use window::{Window, app_with};
+use crate::window::{Window, app_with};
 
 const SIZE: (f32, f32) = (1400.0, 900.0);
 
@@ -1005,7 +1004,7 @@ async fn name_of_a_key_leaves_its_line_and_arrow_in_view() {
         assert!(label.x - from >= 24.0, "{name}: {label:?} from {from}");
         assert!(to - label.x - label.width >= 24.0, "{name}: {label:?}");
         if name.len() > 20 {
-            let differ = |a: &window::Pixels, b: &window::Pixels| {
+            let differ = |a: &crate::window::Pixels, b: &crate::window::Pixels| {
                 let all = Rectangle::with_size(iced::Size::new(SIZE.0, SIZE.1));
                 let (a, b) = (a.part(all), b.part(all));
                 a.iter().zip(&b).filter(|(a, b)| a != b).count()

@@ -1,10 +1,9 @@
 //! Opening, sorting and refreshing a table, and going to another one: only what
 //! has to change on the screen does.
 
-mod window;
-
 use std::time::Duration;
 
+use crate::window::{Window, add_connection, app_with, paste, query_done, wait_for};
 use datadam::app::{
     Action, Clause, ClauseEdit, DataTab, Load, Menu, Message, TabKind, grid_body_id,
 };
@@ -14,7 +13,6 @@ use datadam_core::testing::column_meta;
 use iced::advanced::widget::operation::scrollable::AbsoluteOffset;
 use iced::widget::operation;
 use iced::{Point, Rectangle, Size, Theme};
-use window::{Window, add_connection, app_with, paste, query_done, wait_for};
 
 const WORKING: &str = "Running query…";
 const COLUMNS: usize = 12;

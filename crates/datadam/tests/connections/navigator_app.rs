@@ -1,8 +1,7 @@
 //! What the rows of the navigator show, and where.
 
-mod navigator;
-mod window;
-
+use crate::navigator::*;
+use crate::window::{Window, wait_for};
 use datadam::app::{Action, ConnStatus, Load, Menu, Message, Node};
 use datadam::ui::icon::Icon;
 use datadam::ui::navigator::status_tip;
@@ -13,8 +12,6 @@ use datadam_core::domain::{ServerInfo, TableKind};
 use iced::keyboard::key::Named;
 use iced::{Color, Event, Point, Rectangle, Theme, mouse};
 use iced_test::selector::Candidate;
-use navigator::*;
-use window::{Window, wait_for};
 
 #[test]
 fn a_connection_shows_its_version_and_no_line_below() {

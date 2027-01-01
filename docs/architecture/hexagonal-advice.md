@@ -249,8 +249,8 @@ in the application. `thiserror` is a new dependency.
 - Adapters: today's integration tests (`tests/mysql_integration.rs`,
   `tests/keychain.rs`) move to their adapter crates, with the same opt-in
   environment variables.
-- UI: `iced_test` simulator tests (`tests/keyboard_app.rs`, `fk_app.rs`,
-  `table_info_app.rs`) stay in the app crate.
+- UI: `iced_test` simulator tests (`tests/sql/keyboard_app.rs`, `rows/fk_app.rs`,
+  `rows/table_info_app.rs`) stay in the app crate.
 
 ### No framework
 

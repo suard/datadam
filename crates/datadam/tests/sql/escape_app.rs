@@ -1,10 +1,9 @@
 //! Escape closes the window that is on top, and only that one. After the
 //! question for a password the keyboard goes to what was below it.
 
-mod window;
-
 use std::time::Instant;
 
+use crate::window::{Window, app_with, query_done};
 use datadam::app::{Action, App, Menu, Message, PendingDiscard, PendingRun};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::fk_peek::FkPeek;
@@ -15,7 +14,6 @@ use datadam_core::domain::{ConnId, ConnectionConfig, Dialect, DriverKind};
 use datadam_core::testing::{column_meta, script};
 use iced::{Event, Point, keyboard};
 use iced_test::simulator::typewrite;
-use window::{Window, app_with, query_done};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 

@@ -1,11 +1,10 @@
 //! Which connection, database and server a tab or a window is on, as it is on
 //! the screen.
 
-mod window;
-
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::window::{Window, app_with, query_done, retype};
 use datadam::app::{Action, App, Message, PendingRun};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::row_editor::RowEditorMessage;
@@ -20,7 +19,6 @@ use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta, failure, script};
 use iced::{Event, Rectangle, Size, Theme, mouse};
-use window::{Window, app_with, query_done, retype};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const SMALLEST: (f32, f32) = (800.0, 500.0);
@@ -347,7 +345,7 @@ fn delete_row(app: &mut App, tab: u64) {
 }
 
 fn run(app: &mut App, tab: u64) {
-    let _ = window::run_sql(app, tab, true);
+    let _ = crate::window::run_sql(app, tab, true);
     assert!(app.confirm_run.is_some());
 }
 
@@ -449,7 +447,7 @@ async fn a_changed_connection_shows_at_once() {
 fn transaction(app: &mut App, conn: ConnId) -> u64 {
     let sql = "UPDATE t SET a = 1 WHERE id = 1";
     let tab = open_sql(app, conn, None, sql);
-    let _ = window::run_sql(app, tab, true);
+    let _ = crate::window::run_sql(app, tab, true);
     if app.confirm_run.is_some() {
         let _ = app.update(Message::ConfirmRun);
     }
@@ -1673,7 +1671,7 @@ fn sql_results_from_before_other_settings_say_so() {
         change(&mut app, conn, port("32841"));
         let (mut app, old) = says_old(app);
         assert!(!old);
-        let _ = window::run_sql(&mut app, tab, false);
+        let _ = crate::window::run_sql(&mut app, tab, false);
         answer(&mut app, tab, Ok(vec![one_row()]));
         // A new name is no other server.
         change(&mut app, conn, vec![DialogMessage::Name("Shop".into())]);
@@ -1684,14 +1682,14 @@ fn sql_results_from_before_other_settings_say_so() {
         let (mut app, old) = says_old(app);
         assert!(old);
         // It is only said: the rows stay, and another run goes on.
-        let _ = window::run_sql(&mut app, tab, false);
+        let _ = crate::window::run_sql(&mut app, tab, false);
         assert!(app.tab(tab).unwrap().kind.is_busy());
         answer(&mut app, tab, Ok(vec![one_row()]));
         let (mut app, old) = says_old(app);
         assert!(!old);
 
         // The answer to what was asked before the change.
-        let _ = window::run_sql(&mut app, tab, false);
+        let _ = crate::window::run_sql(&mut app, tab, false);
         change(&mut app, conn, port("32841"));
         answer(&mut app, tab, Ok(vec![one_row()]));
         assert!(says_old(app).1);

@@ -13,8 +13,7 @@ use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta};
 use datadam_core::usecase::transaction::CommitMode;
 use iced::Task;
 
-mod window;
-use window::{add_connection, answers, app_with, logged, retype, settle, settle_task};
+use crate::window::{add_connection, answers, app_with, logged, retype, settle, settle_task};
 
 const WRITE: &str = "UPDATE t SET a = 1 WHERE id = 1";
 const EVERY_ROW: &str = "DELETE FROM t";

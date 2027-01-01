@@ -1,14 +1,12 @@
 //! When tooltips come and go, with the delay they really have.
 
-mod window;
-
 use std::time::{Duration, Instant};
 
+use crate::window::{Window, app_with, query_done};
 use datadam::app::{Action, App, Menu, Message};
 use datadam_core::domain::{Cell, ColumnMeta, ConnectionConfig, DriverKind, ResultSet};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, mouse, window as win};
-use window::{Window, app_with, query_done};
 
 const SIZE: (f32, f32) = (1000.0, 700.0);
 const DELAY: u64 = 500;

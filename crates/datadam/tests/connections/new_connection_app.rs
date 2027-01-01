@@ -1,7 +1,6 @@
 //! Every way to make a new connection offers every type of server.
 
-mod window;
-
+use crate::window::{Window, app_with};
 use datadam::app::{Action, App, Menu, Message};
 use datadam::ui::connection_dialog::{DialogMessage, Paste, TestState};
 use datadam::ui::icon::Icon;
@@ -10,7 +9,6 @@ use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, Size, mouse};
 use iced_test::selector::Candidate;
-use window::{Window, app_with};
 
 /// Without animations: a dialog that is still moving in would miss a click.
 fn app() -> App {

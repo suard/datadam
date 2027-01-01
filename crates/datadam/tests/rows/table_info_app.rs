@@ -6,8 +6,7 @@ use datadam::worker::Response;
 use datadam_core::domain::DriverKind;
 use datadam_core::domain::{TableKind, TableProps};
 
-mod window;
-use window::{app_with, connected};
+use crate::window::{app_with, connected};
 
 fn app() -> App {
     app_with(datadam_core::testing::ports())

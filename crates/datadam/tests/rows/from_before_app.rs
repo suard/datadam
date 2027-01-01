@@ -1,9 +1,8 @@
 //! Whether the rows of a table belong to what the fields above them say.
 
-mod window;
-
 use std::time::Duration;
 
+use crate::window::{Window, add_connection, app_with, query_done, retype};
 use datadam::app::{Action, Clause, ClauseEdit, DataTab, Message};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::export_dialog::ExportMessage;
@@ -13,7 +12,6 @@ use datadam_core::testing::column_meta;
 use iced::keyboard::key::Named;
 use iced::widget::pane_grid::{Node, ResizeEvent};
 use iced::{Rectangle, Size, Theme};
-use window::{Window, add_connection, app_with, query_done, retype};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const SMALLEST: (f32, f32) = (800.0, 500.0);

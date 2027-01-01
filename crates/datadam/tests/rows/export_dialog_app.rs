@@ -1,15 +1,13 @@
 //! The look of the export dialog: it only asks what there is to choose, and
 //! stays where it is whatever the user picks.
 
-mod window;
-
+use crate::window::{Window, app_with, connected, query_done, table_done, wait_for};
 use datadam::app::{Action, Message};
 use datadam::ui::export_dialog::{ExportMessage, Scope};
 use datadam_core::domain::export::{Block, Format};
 use datadam_core::domain::{Cell, Dialect, DriverKind, ResultSet};
 use datadam_core::testing::{column_meta, ports};
 use iced::Rectangle;
-use window::{Window, app_with, connected, query_done, table_done, wait_for};
 
 fn result(rows: usize) -> ResultSet {
     let row = |n: usize| vec![Cell::Text(n.to_string()), Cell::Text(format!("Item {n}"))];

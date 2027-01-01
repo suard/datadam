@@ -1,8 +1,7 @@
 //! A lot of columns, tables, databases, results or log lines: only what is in
 //! view is built, and it works as with a few.
 
-mod window;
-
+use crate::window::{Window, add_connection, app_with, connected, query_done, wait_for};
 use datadam::app::{
     Action, ActivePane, App, GridSelection, LoadedExport, Menu, Message, Node, QueryState,
     StructureView, grid_body_id,
@@ -29,7 +28,6 @@ use iced_test::runtime::{Action as Effect, task};
 use iced_test::selector::Candidate;
 use std::sync::Arc;
 use std::time::Instant;
-use window::{Window, add_connection, app_with, connected, query_done, wait_for};
 
 const ROW_HEIGHT: f32 = 24.0;
 /// That of a column with a short name and short values.

@@ -22,8 +22,7 @@ use datadam_core::usecase::export_all::ExportJob;
 use iced::Task;
 use iced::keyboard::key::Named;
 
-mod window;
-use window::{Window, app_with, connected, settle, settle_task};
+use crate::window::{Window, app_with, connected, settle, settle_task};
 
 /// Of a window of 1280 by 800: where the question is.
 const MIDDLE: iced::Point = iced::Point::new(640.0, 400.0);
@@ -84,7 +83,7 @@ fn setup_with_transaction() -> Setup {
     let mut s = setup();
     let _ = s.app.update(Message::ToggleCommitMode(s.tab));
     let tab = s.tab;
-    let _ = window::run_sql(&mut s.app, tab, true);
+    let _ = crate::window::run_sql(&mut s.app, tab, true);
     let _ = s.app.update(Message::Worker(Response::QueryDone {
         tab,
         sql: script(Dialect::MySql, "UPDATE t SET a = 1"),

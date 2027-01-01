@@ -1,9 +1,8 @@
 //! The question before all rows of a very large table go to the clipboard.
 
-mod window;
-
 use std::sync::Arc;
 
+use crate::window::Window;
 use datadam::app::{
     Action, App, Clause, ClauseEdit, ConnStatus, LargeCopy, Message, PendingDiscard,
 };
@@ -19,7 +18,6 @@ use datadam_core::usecase::export_all::Exported;
 use iced::keyboard::key::Named;
 use iced::widget::text_editor::{Action as Edit, Edit as Change};
 use iced::{Point, Theme};
-use window::Window;
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const TITLE: &str = "Copy all rows?";
@@ -43,12 +41,17 @@ fn rows(n: usize) -> ResultSet {
 
 fn answer(app: &mut App, tab: TabId, sql: &str, n: usize) {
     let table = (Dialect::MySql, 200);
-    let _ = app.update(window::table_done(tab, table, sql, Ok(vec![rows(n)])));
+    let _ = app.update(crate::window::table_done(
+        tab,
+        table,
+        sql,
+        Ok(vec![rows(n)]),
+    ));
 }
 
 /// A connected app that knows about how many rows `shop.orders` has.
 fn app(name: &str, estimate: Option<u64>) -> (App, ConnId) {
-    let mut app = window::app_with(datadam_core::testing::ports());
+    let mut app = crate::window::app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
     let mut cfg = ConnectionConfig::new(DriverKind::MariaDb);
     cfg.name = name.into();
@@ -275,7 +278,7 @@ fn a_selection_or_rows_that_are_all_there_need_no_question() {
         sql: sql.into(),
     }));
     let tab = app.active_tab.unwrap();
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     let mut first = rows(1000);
     first.truncated = true;
     let done = Response::QueryDone {

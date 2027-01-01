@@ -1,14 +1,12 @@
 //! Undo and redo in the SQL editor, with the keys and the real view.
 
-mod window;
-
+use crate::window::{Window, add_connection, app_with};
 use datadam::app::{Action, Message, TabKind};
 use datadam::ui::fill::PER_UPDATE;
 use datadam_core::domain::DriverKind;
 use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::widget::text_editor::{self, Edit};
 use iced::{Event, Point};
-use window::{Window, add_connection, app_with};
 
 const SQL: &str = "SELECT 1";
 

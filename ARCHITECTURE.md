@@ -94,7 +94,7 @@ it goes in the list of known limits below, with its cause.
 | more widgets for more rows, columns, tables or lines | the tests named `…_draws_the_same_for_any_number_of_…` |
 | anything else that got slow | `tests/budget.rs`, which you run by hand |
 
-`no_message_reads_more_of_a_bigger_result` (in `tests/big_data_app.rs`) does the same on 1,000
+`no_message_reads_more_of_a_bigger_result` (in `tests/rows/big_data_app.rs`) does the same on 1,000
 and on 100,000 rows, and wants as many cells to be read. A loop that stops before the 1,000th
 row passes. Nothing tells you to add a new message there: do that when it touches rows.
 
@@ -162,7 +162,7 @@ another server. `app/late.rs` keeps that right for all that a tab asks of a serv
    too late to `Worker::free`.
 4. Say on screen that it is busy when it can take long, and think of what the user can do
    meanwhile: close the tab, disconnect, ask for something else, quit.
-5. When its messages touch rows, add them to the steps in `tests/big_data_app.rs`. When it can
+5. When its messages touch rows, add them to the steps in `tests/rows/big_data_app.rs`. When it can
    get slow, add it to `tests/budget.rs`.
 
 ### Measuring
@@ -248,7 +248,11 @@ see [vendor/README.md](vendor/README.md).
   `DATADAM_TEST_UPDATE`.
 - A whole update with the real app: `update_end_to_end` in `datadam-release`, skipped unless
   `DATADAM_TEST_UPDATE` is set.
-- UI: `iced_test` simulator tests in `crates/datadam/tests/`.
+- UI: `iced_test` simulator tests in `crates/datadam/tests/`. Three programs have most of them, by
+  subject: `connections`, `rows` and `sql`. A new file goes in one of those folders, with a `mod` in its
+  `main.rs`; a program for each file would have to link the whole app. A file in `tests/` itself is a
+  program of its own, for what a whole process shares or a server. It says why at the top. One file of a
+  folder: `cargo test -p datadam --test rows copy_app::`.
 - How long the UI thread takes: `tests/budget.rs` there, by hand ([how](#measuring)).
 
 `cargo test --workspace`, `cargo clippy --workspace --all-targets` and

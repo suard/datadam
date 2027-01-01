@@ -2,8 +2,7 @@
 //! connection. Each script here means something else in MySQL, so a call site
 //! that forgets the dialect makes its test fail.
 
-mod window;
-
+use crate::window::{Window, add_connection, app_with};
 use datadam::app::{
     Action, App, MainPane, Menu, Message, OpenMenu, SqlTab, StructureView, TabKind,
 };
@@ -15,7 +14,6 @@ use datadam_core::ports::Database;
 use datadam_core::testing::{FakeDatabase, column_meta, script};
 use datadam_core::usecase::transaction::Transaction;
 use iced::{Point, Rectangle, Size};
-use window::{Window, add_connection, app_with};
 
 /// An app connected to PostgreSQL in `mode`, with a SQL tab holding `sql`.
 fn sql_app(mode: ConnectionMode, sql: &str) -> (App, ConnId, u64) {
@@ -50,7 +48,7 @@ fn sql_tab(app: &App, tab: u64) -> &SqlTab {
 }
 
 fn run(app: &mut App, tab: u64, script: bool) {
-    let _ = window::run_sql(app, tab, script);
+    let _ = crate::window::run_sql(app, tab, script);
 }
 
 /// The server answers the run of `sql`.

@@ -17,8 +17,7 @@ use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::text_editor;
 use iced::{Event, Point, Rectangle, Task, mouse};
 
-mod window;
-use window::{Window, add_connection, answers, app_with, query_done, wait_for};
+use crate::window::{Window, add_connection, answers, app_with, query_done, wait_for};
 
 fn column(name: &str, column_type: &str) -> ColumnInfo {
     ColumnInfo {
@@ -271,7 +270,7 @@ fn window_on_a_server(rows: &[[&str; 2]]) -> (Window, u64) {
         database: "shop".into(),
         table: "orders".into(),
     });
-    wait_for(window::settle(&mut app, open));
+    wait_for(crate::window::settle(&mut app, open));
     let tab = app.active_tab.expect("a tab");
     let structure = TableStructure {
         columns: vec![column("id", "int"), column("name", "varchar(9)")],

@@ -1,14 +1,12 @@
 //! The tabs when they do not fit: the scrollbar, the fades, the wheel, and
 //! keeping the active one in view.
 
-mod window;
-
 use datadam::app::{Action, Message};
 use datadam_core::domain::DriverKind;
 use std::time::{Duration, Instant};
 
+use crate::window::{Window, add_connection, app_with};
 use iced::{Event, Point, Rectangle, Theme, mouse};
-use window::{Window, add_connection, app_with};
 
 const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
 

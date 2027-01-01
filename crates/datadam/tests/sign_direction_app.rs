@@ -1,5 +1,8 @@
 //! Signs such as `<` point the other way in text that is read from right to
 //! left. The shaped words that are kept must not mix that up between two texts.
+//!
+//! A program of its own: the kept words are shared by the whole process, and every
+//! test of it starts without any.
 
 mod window;
 

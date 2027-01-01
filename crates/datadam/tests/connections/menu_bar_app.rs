@@ -1,12 +1,10 @@
 //! The menu bar: going from one open menu to another, closing it, and choosing
 //! an entry by dragging.
 
-mod window;
-
+use crate::window::{Window, app_with};
 use datadam::app::{Menu, ThemeChoice};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, mouse};
-use window::{Window, app_with};
 
 const TITLES: [(&str, Menu); 4] = [
     ("File", Menu::File),

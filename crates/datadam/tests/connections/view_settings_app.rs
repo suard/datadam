@@ -1,9 +1,8 @@
 //! What is chosen in the View menu is still there at the next start.
 
-mod window;
-
 use std::sync::Arc;
 
+use crate::window::{Window, app_with, settle};
 use datadam::app::updates::UpdateMessage;
 use datadam::app::{App, Message, ThemeChoice};
 use datadam::ui::style;
@@ -11,7 +10,6 @@ use datadam::ui::text_width::measure;
 use datadam_core::domain::{FoundSettings, Settings, SettingsProblem};
 use datadam_core::error::ConfigError;
 use datadam_core::ports::{Ports, SettingsStore};
-use window::{Window, app_with, settle};
 
 /// Starts the app, lets it handle `messages`, and starts it again.
 async fn restarted_after<const N: usize>(ports: &Ports, messages: [Message; N]) -> App {

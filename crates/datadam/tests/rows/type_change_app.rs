@@ -15,8 +15,7 @@ use datadam_core::ports::{Database, Ports};
 use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta};
 use iced::Task;
 
-mod window;
-use window::{add_connection, app_with, query_done, settle_task as settle};
+use crate::window::{add_connection, app_with, query_done, settle_task as settle};
 
 struct Servers {
     mysql: Arc<FakeDatabase>,
@@ -83,7 +82,7 @@ async fn nothing_runs_on_a_server_of_the_type_from_before() {
     let (tab, connecting) = open_sql(&mut app, id, sql);
     let saved = change_to_postgres(&mut app, id);
     // This one waits for the connection.
-    let waiting = window::run_sql(&mut app, tab, true);
+    let waiting = crate::window::run_sql(&mut app, tab, true);
     assert!(sql_tab(&app, tab).query.running && sql_tab(&app, tab).began);
 
     settle(&mut app, saved).await;
@@ -99,7 +98,7 @@ async fn nothing_runs_on_a_server_of_the_type_from_before() {
     assert!(matches!(app.conns[&id].status, ConnStatus::Disconnected));
 
     // Running again connects to the server that was saved.
-    let again = window::run_sql(&mut app, tab, true);
+    let again = crate::window::run_sql(&mut app, tab, true);
     settle(&mut app, again).await;
     assert_eq!(*servers.mysql.executed.lock().unwrap(), nothing);
     assert_eq!(
@@ -119,7 +118,7 @@ fn a_run_while_the_connection_closes_does_not_stay_waiting() {
     assert!(!app.conns[&id].is_connected());
 
     // This one makes a new connection, which is not used either.
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     let _ = app.update(Message::Worker(Response::Disconnected(id)));
     assert!(sql_tab(&app, tab).query.running, "that was the older one");
     let _ = answer(&mut app, id, DriverKind::MySql);
@@ -134,7 +133,7 @@ fn a_run_while_the_connection_closes_does_not_stay_waiting() {
 async fn a_run_that_failed_to_connect_is_not_sent_by_the_next_connect() {
     let (mut app, id, servers) = app();
     let (tab, _) = open_sql(&mut app, id, "DELETE FROM t WHERE id = 1");
-    let _ = window::run_sql(&mut app, tab, true);
+    let _ = crate::window::run_sql(&mut app, tab, true);
     let failed = Response::Connected(id, Err("No answer".into()));
     let _ = app.update(Message::Worker(failed));
     assert!(sql_tab(&app, tab).query.error.is_some());

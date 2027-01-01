@@ -1,5 +1,7 @@
-//! Scrolling through text that the font of the app lacks, such as emoji. The
-//! tests take turns: the shaped words are shared by the whole process.
+//! Scrolling through text that the font of the app lacks, such as emoji.
+//!
+//! A program of its own, whose tests take turns: the shaped words and the fonts are
+//! shared by the whole process, and every update of any app forgets old words.
 
 mod window;
 

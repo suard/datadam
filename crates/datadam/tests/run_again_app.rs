@@ -1,6 +1,9 @@
 //! Scrolling and copying ask a query again. What that must not do, with the
 //! whole app on real servers: MySQL or MariaDB with `DATADAM_TEST_PORT`, and
 //! PostgreSQL with `DATADAM_TEST_PG_PORT`; see the README.
+//!
+//! A program of its own: the tests of one file share databases on the server with
+//! those of no other file that runs at the same time.
 
 mod window;
 

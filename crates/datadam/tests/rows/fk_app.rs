@@ -8,8 +8,7 @@ use datadam_core::domain::{Cell, ColumnMeta, ColumnOrigin, ForeignKey, ResultSet
 use datadam_core::domain::{ConnId, DriverKind};
 use datadam_core::testing::column_meta;
 
-mod window;
-use window::{add_connection, app_with, query_done};
+use crate::window::{add_connection, app_with, query_done};
 
 fn app() -> App {
     app_with(datadam_core::testing::ports())
@@ -199,7 +198,7 @@ fn no_tooltip_covers_the_peek() {
     connected(&mut app, id);
     let tab = orders_tab(&mut app, id);
     shop_fks(&mut app, id);
-    let mut window = window::Window::new(app, (1280.0, 800.0));
+    let mut window = crate::window::Window::new(app, (1280.0, 800.0));
     let tip = "Click to sort ascending";
     window.hover("customer_id");
     assert!(window.visible(tip).is_some());

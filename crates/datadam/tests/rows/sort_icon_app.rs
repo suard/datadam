@@ -1,16 +1,14 @@
 //! The button at the right edge of a column header, with an icon that shows how
 //! the column is sorted.
 
-mod window;
-
 use std::time::Duration;
 
+use crate::window::{Window, add_connection, app_with};
 use datadam::app::{Action, Message, TabKind};
 use datadam::worker::Response;
 use datadam_core::domain::{Cell, Dialect, DriverKind, ResultSet};
 use datadam_core::testing::{column_meta, script};
 use iced::{Color, Point, Rectangle, Size, Theme, Vector};
-use window::{Window, add_connection, app_with};
 
 const LONG: &str = "a_very_long_column_name_that_does_not_fit_in_the_widest_column_of_the_grid";
 /// What a cell keeps free at its left and right.

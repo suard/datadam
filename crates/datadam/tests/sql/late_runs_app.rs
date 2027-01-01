@@ -18,8 +18,7 @@ use datadam_core::testing::{
 use datadam_core::usecase::export_all::ExportJob;
 use iced::Task;
 
-mod window;
-use window::{
+use crate::window::{
     Done, add_connection, answers, app_with, logged, retype, run, run_sql, settle, settle_task,
 };
 

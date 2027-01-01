@@ -1,11 +1,10 @@
 //! The scrollbar of the navigator, the rows that stay at the top, and what
 //! stays in view when lists change.
 
-mod navigator;
-mod window;
-
 use std::time::{Duration, Instant};
 
+use crate::navigator::*;
+use crate::window::{Window, wait_for};
 use datadam::app::{Action, Load, Menu, Message, Node};
 use datadam::ui::icon::Icon;
 use datadam::worker::Response;
@@ -13,8 +12,6 @@ use datadam_core::domain::TableKind;
 use datadam_core::domain::{ConnId, ConnectionMode};
 use iced::keyboard::key::Named;
 use iced::{Event, Point, Rectangle, Theme, mouse};
-use navigator::*;
-use window::{Window, wait_for};
 
 /// Where the scrollbar starts and ends below the top of the tree, and its
 /// colour, in the frame at `now`.

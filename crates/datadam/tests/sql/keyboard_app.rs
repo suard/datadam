@@ -18,15 +18,14 @@ use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::Action as RuntimeAction;
 use iced_test::runtime::task::into_stream;
 
-mod window;
-use window::{Window, add_connection, app_with, query_done, wait_for};
+use crate::window::{Window, add_connection, app_with, query_done, wait_for};
 
 fn app() -> App {
     app_with(datadam_core::testing::ports())
 }
 
 fn connected(app: &mut App) -> ConnId {
-    window::connected(app, DriverKind::MariaDb)
+    crate::window::connected(app, DriverKind::MariaDb)
 }
 
 fn result(rows: usize) -> ResultSet {
@@ -440,7 +439,7 @@ fn act(window: &mut Window, tab: u64, action: text_editor::Action) {
 }
 
 fn paste(window: &mut Window, tab: u64, text: &str) {
-    act(window, tab, window::paste(text));
+    act(window, tab, crate::window::paste(text));
 }
 
 fn text(window: &Window, tab: u64) -> String {
@@ -495,7 +494,7 @@ fn keys_wait_for_a_large_paste() {
         for action in [
             text_editor::Action::Edit(Edit::Insert('x')),
             text_editor::Action::Edit(Edit::Backspace),
-            window::paste("y"),
+            crate::window::paste("y"),
             text_editor::Action::Move(Motion::DocumentStart),
             text_editor::Action::SelectAll,
             text_editor::Action::Click(Point::ORIGIN),
@@ -535,7 +534,7 @@ fn a_filling_editor_does_not_run() {
         Message::Run { tab, script: true },
         Message::RunActive { script: true },
     ] {
-        assert!(window::answers(window.app.update(message)).is_empty());
+        assert!(crate::window::answers(window.app.update(message)).is_empty());
     }
     for label in ["▶ Run", "⏩ Script"] {
         window.click(label);
@@ -607,7 +606,7 @@ fn a_large_ddl_goes_in_once_it_is_shown_and_is_copied_whole() {
     let before = text(&window, tab);
     window.tell(Message::Ddl(tab, text_editor::Action::SelectAll));
     #[allow(clippy::disallowed_methods, reason = "a test waits for the app")]
-    let copied = iced_test::futures::futures::executor::block_on(window::run(
+    let copied = iced_test::futures::futures::executor::block_on(crate::window::run(
         window.app.update(Message::CopyDdl(tab)),
     ));
     assert!(copied.copied == [ddl.clone()]);
@@ -638,7 +637,7 @@ fn a_late_piece_does_not_go_into_a_newer_text() {
     let mut window = Window::new(app, (1280.0, 800.0));
     window.tell(Message::StructureView(tab, StructureView::Ddl));
     assert!(window.go_on_filling());
-    let late = window::answers(iced::Task::batch(std::mem::take(&mut window.tasks)));
+    let late = crate::window::answers(iced::Task::batch(std::mem::take(&mut window.tasks)));
     assert!(late.iter().any(|m| matches!(m, Message::GoOnFilling(..))));
     let newer = "ALTER TABLE t;\n".repeat(30_000);
     window.tell(structure(&newer));
@@ -652,7 +651,7 @@ fn a_late_piece_does_not_go_into_a_newer_text() {
     // The same for SQL that was replaced as a whole.
     let (mut window, tab) = editor_with(&LINE.repeat(30_000));
     assert!(window.go_on_filling());
-    let late = window::answers(iced::Task::batch(std::mem::take(&mut window.tasks)));
+    let late = crate::window::answers(iced::Task::batch(std::mem::take(&mut window.tasks)));
     for message in &late {
         window.tell(message.clone());
     }

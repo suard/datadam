@@ -1,10 +1,9 @@
 //! The field above the navigator that keeps the tables with some text in their name.
 
-mod navigator;
-mod window;
-
 use std::sync::Arc;
 
+use crate::navigator::*;
+use crate::window::{Window, app_with, wait_for};
 use datadam::app::{Action, ActivePane, App, ConnStatus, Load, Message, Node};
 use datadam::ui::navigator::filter_id;
 use datadam::worker::Response;
@@ -15,8 +14,6 @@ use iced::keyboard::{self, Modifiers};
 use iced::widget::operation;
 use iced::{Event, mouse, window as iced_window};
 use iced_test::simulator::typewrite;
-use navigator::*;
-use window::{Window, app_with, wait_for};
 
 const NOTHING: &str = "No loaded table matches";
 

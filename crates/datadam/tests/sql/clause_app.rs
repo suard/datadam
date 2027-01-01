@@ -1,9 +1,8 @@
 //! The WHERE and ORDER BY fields of the data viewer.
 
-mod window;
-
 use std::sync::Arc;
 
+use crate::window::{Window, answers, app_with, connected, query_done, wait_for};
 use datadam::app::{Action, ActivePane, Clause, ClauseEdit, DataTab, Message, TabKind};
 use datadam::ui::clause_input::clause_id;
 use datadam::worker::Response;
@@ -16,7 +15,6 @@ use iced::keyboard::{self, Key, Modifiers, key};
 use iced::widget::text_editor::{Action as Edits, Edit};
 use iced::{Event, Point, Rectangle, Theme, mouse};
 use iced_test::selector::Candidate;
-use window::{Window, answers, app_with, connected, query_done, wait_for};
 
 const LONG: &str = "aaaa = 1 AND bbbb = 2 AND cccc = 3 AND dddd = 4 AND eeee = 5 AND ffff = 6 AND \
                     gggg = 7 AND hhhh = 8 AND iiii = 9 AND jjjj = 10 AND kkkk = 11 AND llll = 12";
@@ -93,7 +91,7 @@ fn paste(window: &mut Window, clause: Clause, text: &str) {
     let _ = window.app.update(Message::Clause {
         tab,
         clause,
-        edit: ClauseEdit::Do(window::paste(text)),
+        edit: ClauseEdit::Do(crate::window::paste(text)),
     });
 }
 
@@ -305,7 +303,7 @@ fn pasted(window: &Window, clause: Clause, text: &str) -> Message {
     Message::Clause {
         tab: window.app.active_tab.unwrap(),
         clause,
-        edit: ClauseEdit::Do(window::paste(text)),
+        edit: ClauseEdit::Do(crate::window::paste(text)),
     }
 }
 

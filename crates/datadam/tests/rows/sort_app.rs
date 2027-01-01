@@ -7,8 +7,7 @@ use datadam_core::domain::{Cell, DriverKind, ResultSet, Sort};
 use datadam_core::testing::column_meta;
 use iced::Point;
 
-mod window;
-use window::{Done, app_with, connected, query_done, run};
+use crate::window::{Done, app_with, connected, query_done, run};
 
 const UP: Sort = Sort {
     column: 0,
@@ -141,7 +140,7 @@ async fn a_new_run_during_a_sort_forgets_it() {
     let mut desk = Desk::new();
     let old = desk.click(0).await;
     let tab = desk.tab;
-    let _ = window::run_sql(&mut desk.app, tab, false);
+    let _ = crate::window::run_sql(&mut desk.app, tab, false);
     assert!(desk.query().running);
     assert_eq!(desk.query().sort, None);
     assert!(desk.answer(old).await.messages.is_empty());

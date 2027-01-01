@@ -1,13 +1,11 @@
 //! View → Monospaced table font: a result in the font of the SQL.
 
-mod window;
-
+use crate::window::{Window, add_connection, app_with};
 use datadam::app::{Action, Menu, Message};
 use datadam::worker::Response;
 use datadam_core::domain::{Cell, Dialect, DriverKind, ResultSet};
 use datadam_core::testing::{column_meta, script};
 use iced::Point;
-use window::{Window, add_connection, app_with};
 
 const ENTRY: &str = "Monospaced table font";
 const NARROW: &str = "iiiiiiiiii";

@@ -1,8 +1,7 @@
 //! Where values are in the result grid: numbers at the right, and the row
 //! numbers centred and always in view.
 
-mod window;
-
+use crate::window::{Window, add_connection, app_with, wait_for};
 use datadam::app::{Action, Message, grid_body_id, grid_header_id};
 use datadam::ui::style;
 use datadam::ui::text_width::measure;
@@ -12,7 +11,6 @@ use datadam_core::testing::{column_meta, script};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::{Point, Rectangle, Size, Theme};
 use iced_test::selector::Candidate;
-use window::{Window, add_connection, app_with, wait_for};
 
 /// Wide enough for the row numbers.
 const NUMBER_WIDTH: f32 = 52.0;

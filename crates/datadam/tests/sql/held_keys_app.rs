@@ -12,8 +12,7 @@ use iced::keyboard::{self, Key, Modifiers, key};
 use iced::widget::text_editor::Action as Edits;
 use iced::{Event, Point};
 
-mod window;
-use window::{Window, app_with, connected, paste, query_done};
+use crate::window::{Window, app_with, connected, paste, query_done};
 
 fn sql_window(sql: &str) -> (Window, u64) {
     let mut app = app_with(datadam_core::testing::ports());

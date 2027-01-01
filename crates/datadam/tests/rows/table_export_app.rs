@@ -1,11 +1,10 @@
 //! Which rows Copy all and Export take of a table: all that belong to those in
 //! view, and never those of another question without saying so.
 
-mod window;
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::window::Window;
 use datadam::app::{Action, Clause, ClauseEdit, Message};
 use datadam::ui::export_dialog::ExportMessage;
 use datadam::worker::{Response, TabId};
@@ -16,7 +15,6 @@ use datadam_core::ports::Database;
 use datadam_core::testing::FakeDatabase;
 use datadam_core::usecase::export_all::Exported;
 use iced::widget::text_editor::{self, Edit};
-use window::Window;
 
 /// As many as the limit, so there can be more.
 const LIMIT: usize = 200;
@@ -34,7 +32,7 @@ struct Table {
 impl Table {
     /// The table `item`, with the rows that `filter` and `order_by` give.
     async fn new(driver: DriverKind, filter: &str, order_by: &str) -> Self {
-        let mut app = window::app_with(datadam_core::testing::ports());
+        let mut app = crate::window::app_with(datadam_core::testing::ports());
         app.motion.enabled = false;
         let mut c = ConnectionConfig::new(driver);
         c.password = "secret".into();
@@ -104,7 +102,7 @@ impl Table {
 
     fn answer_to(&mut self, sql: &str, result: Result<Vec<ResultSet>, ServerError>) {
         let table = (self.driver.dialect(), LIMIT);
-        self.update(window::table_done(self.tab, table, sql, result));
+        self.update(crate::window::table_done(self.tab, table, sql, result));
     }
 
     async fn exported(&mut self) {

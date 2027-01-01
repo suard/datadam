@@ -15,8 +15,7 @@ use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryExports, column_m
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use iced::Task;
 
-mod window;
-use window::{Window, add_connection, app_with, connected, query_done, run};
+use crate::window::{Window, add_connection, app_with, connected, query_done, run};
 
 /// An app with an SQL tab that shows two rows.
 fn app() -> (App, u64) {
@@ -344,7 +343,7 @@ fn first_rows(sql: &str) -> (App, u64) {
         sql: sql.into(),
     }));
     let tab = app.active_tab.unwrap();
-    drop(window::run_sql(&mut app, tab, true));
+    drop(crate::window::run_sql(&mut app, tab, true));
     let set = ResultSet {
         columns: vec![column_meta("id", "INT")],
         rows: (0..1000)
@@ -502,7 +501,7 @@ async fn what_can_not_run_again_is_copied_as_far_as_it_is_loaded() {
 
         let _ = app.update(Message::OpenExport(tab));
         assert!(!app.export_dialog.as_ref().unwrap().whole);
-        let window = window::Window::new(app, (800.0, 500.0));
+        let window = crate::window::Window::new(app, (800.0, 500.0));
         let texts = window.texts();
         assert!(
             texts.iter().any(|t| t == "Loaded rows (1,000)"),
@@ -529,6 +528,6 @@ async fn all_that_is_loaded_is_not_said_to_be_a_part() {
     copied(&mut app, task).await;
     assert!(app.toasts[0].body.starts_with("2 rows as TSV"));
     let _ = app.update(Message::OpenExport(tab));
-    let window = window::Window::new(app, (800.0, 500.0));
+    let window = crate::window::Window::new(app, (800.0, 500.0));
     assert!(window.shows("All (2 rows)"));
 }
