@@ -227,10 +227,13 @@ impl App {
     }
 
     pub(super) fn dont_save(&mut self) -> Task<Message> {
-        let Some(LeaveQuestion::Unsaved { what, .. }) = self.queries.leaving.asked else {
+        let asked = self.queries.leaving.asked.take();
+        let Some(LeaveQuestion::Unsaved { what, tabs, .. }) = asked else {
+            self.queries.leaving.asked = asked;
             return Task::none();
         };
-        for tab in self.unsaved(what) {
+        // Only those that the question named.
+        for tab in tabs {
             if let Some(s) = self.sql_tab(tab) {
                 let dropped = Dropped {
                     tab,
@@ -284,9 +287,13 @@ impl App {
         self.tasks.push(go_on);
     }
 
-    /// Nothing closes: the user sees which tab it is about.
+    /// Nothing closes: the user sees which tab it is about, and why. A question
+    /// that would be above that goes away.
     pub(super) fn not_saved_before_leaving(&mut self, tab: TabId) {
-        self.queries.leaving.to_save = None;
+        self.give_up_leaving();
+        self.stay();
+        self.confirm_discard = None;
+        self.queries.leaving = BeforeClosing::default();
         if self.tab(tab).is_some() && self.active_tab != Some(tab) {
             self.show_tab(tab);
         }

@@ -591,7 +591,9 @@ impl App {
         error: &ChangeFailed,
     ) {
         self.log(format!("Saved query {name} not saved: {}", reason(error)));
-        if let AfterSave::Close(_) = then {
+        let named = self.queries.naming.as_ref();
+        let named = named.is_some_and(|n| n.saving == Some(number));
+        if matches!(then, AfterSave::Close(_)) || self.leaving.is_some() || named {
             self.not_saved_before_leaving(tab);
         }
         let refused = match error {

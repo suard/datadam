@@ -21,8 +21,8 @@ use datadam_core::domain::{
 use datadam_core::error::{ExportError, OpenError, UpdateError};
 use datadam_core::ports::{Installer, Ports, ReleaseSource};
 use datadam_core::testing::{
-    FakeInstaller, FakeLicenses, FakeReleases, InstallerCall, MemoryExports, MemorySettings,
-    column_meta, csv, script,
+    FakeInstaller, FakeLicenses, FakeReleases, InstallerCall, MemoryExports, MemoryQueries,
+    MemorySettings, column_meta, csv, script,
 };
 use datadam_core::usecase::export_all::ExportJob;
 use datadam_core::usecase::update::State;
@@ -57,6 +57,7 @@ struct Setup {
     installer: Arc<FakeInstaller>,
     settings: Arc<MemorySettings>,
     exports: Arc<MemoryExports>,
+    queries: Arc<MemoryQueries>,
 }
 
 /// An app that can update, with `release()` published. Without animations: a
@@ -68,7 +69,9 @@ fn setup_with(settings: UpdateSettings, blocked: Option<Blocked>) -> Setup {
     let store = Arc::new(MemorySettings::default());
     store.saved.lock().unwrap().updates = settings;
     let exports = Arc::new(MemoryExports::default());
+    let queries = Arc::new(MemoryQueries::default());
     let ports = Ports {
+        queries: queries.clone(),
         exports: exports.clone(),
         releases: releases.clone(),
         installer: installer.clone(),
@@ -84,6 +87,7 @@ fn setup_with(settings: UpdateSettings, blocked: Option<Blocked>) -> Setup {
         installer,
         settings: store,
         exports,
+        queries,
     }
 }
 
@@ -1284,6 +1288,48 @@ async fn a_change_after_the_new_version_started_holds_back_the_quit() {
     assert!(!settle(&mut s.app, task).await);
     assert!(asks_to_save(&s.app, PendingDiscard::Quit));
     assert!(press(&mut s.app, "Save").await);
+}
+
+#[tokio::test]
+async fn a_restart_waits_for_a_first_save_and_stays_when_that_fails() {
+    for fails in [true, false] {
+        let mut s = installed();
+        let tab = with_query(&mut s).await;
+        let conn = s.app.tab(tab).unwrap().conn;
+        for action in retype("SELECT 1") {
+            let _ = s.app.update(Message::Editor(tab, action));
+        }
+        let new = Action::OpenSql {
+            conn,
+            database: None,
+            sql: "SELECT 7".into(),
+        };
+        let _ = s.app.update(Message::Do(new));
+        let naming = Message::SavedQueries;
+        let _ = s.app.update(naming(SavedQueryMessage::SaveAs));
+        let _ = (s.app).update(naming(SavedQueryMessage::Name("New".into())));
+        if fails {
+            *s.queries.error.lock().unwrap() = Some("No space left on device".into());
+        }
+        let save = s.app.update(naming(SavedQueryMessage::SaveName));
+        let restart = update(&mut s.app, UpdateMessage::Restart);
+        assert!(!settle(&mut s.app, restart).await);
+        if !fails {
+            // And this is asked about when the save is in.
+            for action in retype("SELECT 2") {
+                let _ = s.app.update(Message::Editor(tab, action));
+            }
+        }
+        assert!(!settle(&mut s.app, save).await);
+        assert!(calls(&s).is_empty() && !s.app.updates.relaunching);
+        if fails {
+            assert!(shows(&s.app, "Not saved: No space left on device"));
+        } else {
+            assert!(asks_to_save(&s.app, PendingDiscard::Restart));
+            assert!(press(&mut s.app, "Save").await);
+            assert_eq!(calls(&s), [InstallerCall::Relaunch]);
+        }
+    }
 }
 
 /// The user chose a file for a result.

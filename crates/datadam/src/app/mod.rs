@@ -507,6 +507,17 @@ impl App {
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
+        let changes_query = matches!(
+            message,
+            Message::Editor(..)
+                | Message::UndoEdit { .. }
+                | Message::Completion(..)
+                | Message::SetDatabase(..)
+                | Message::SavedQueries(_)
+        );
+        if changes_query && self.is_closing() {
+            return Task::none();
+        }
         let task = match message {
             Message::Worker(resp) => self.on_response(resp),
             Message::ConnectAnswered {

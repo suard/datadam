@@ -516,6 +516,92 @@ async fn quitting_takes_the_place_of_another_question() {
     assert!(s.app.confirm_discard.is_none() && s.asks_to_save(PendingDiscard::Quit));
 }
 
+/// A tab without a saved query, and a save of it under this name that is not
+/// answered yet.
+async fn naming(s: &mut Setup, name: &str) -> Task<Message> {
+    let tab = s.open(s.conn, "SELECT 7").await;
+    assert_eq!(s.app.active_tab, Some(tab));
+    s.answer(Query::SaveAs).await;
+    s.answer(Query::Name(name.into())).await;
+    s.app.update(Message::SavedQueries(Query::SaveName))
+}
+
+#[tokio::test]
+async fn a_first_save_that_fails_stops_quitting_and_says_why() {
+    for full in [true, false] {
+        let mut s = setup();
+        s.changed("Orders", "SELECT 1").await;
+        if full {
+            s.fail(Some("No space left on device"));
+        }
+        let name = if full { "New" } else { "Orders" };
+        let save = naming(&mut s, name).await;
+        let tab = s.app.active_tab;
+        assert!(!s.send(Message::CloseRequested).await);
+        assert!(!settle_task(&mut s.app, save).await, "it stays");
+        assert_eq!(s.app.active_tab, tab);
+        let window = Window::new(s.app, SIZE);
+        let why = if full {
+            "Not saved: No space left on device"
+        } else {
+            "Replace the saved query?"
+        };
+        assert!(window.shows(why), "{:?}", window.texts());
+        // And then it can quit.
+        s.app = window.app;
+        s.fail(None);
+        let go_on = if full {
+            Query::SaveName
+        } else {
+            Query::ReplaceName
+        };
+        s.answer(go_on).await;
+        assert_eq!(s.text(name), "SELECT 7");
+        assert!(s.send(Message::CloseRequested).await);
+    }
+}
+
+/// The question about the transaction would be above the reason.
+#[tokio::test]
+async fn a_first_save_that_fails_takes_the_question_away() {
+    let mut s = setup();
+    let other = s.open(s.conn, "SELECT 1").await;
+    s.open_transaction(other);
+    s.app.confirm_run = None;
+    s.fail(Some("No space left on device"));
+    let save = naming(&mut s, "Orders").await;
+    s.send(Message::CloseRequested).await;
+    assert!(s.app.confirm_discard.is_some());
+    settle_task(&mut s.app, save).await;
+    assert!(s.app.confirm_discard.is_none());
+    assert!(s.app.queries.naming.as_ref().unwrap().problem.is_some());
+}
+
+#[tokio::test]
+async fn what_is_typed_while_quitting_waits_for_a_save_is_asked_about() {
+    let mut s = setup();
+    let tab = s.changed("Orders", "SELECT 1").await;
+    let save = naming(&mut s, "New").await;
+    assert!(!s.send(Message::CloseRequested).await);
+    assert!(s.app.leave_question().is_none());
+    s.type_sql(tab, "SELECT 2");
+    assert!(!settle_task(&mut s.app, save).await);
+    assert!(s.asks_to_save(PendingDiscard::Quit));
+    assert!(s.answer(Query::SaveAndClose).await);
+    assert_eq!(s.text("Orders"), "SELECT 2");
+}
+
+/// While the connections close there is nobody to ask any more.
+#[tokio::test]
+async fn nothing_can_be_typed_once_it_closes() {
+    let mut s = setup();
+    let tab = s.changed("Orders", "SELECT 1").await;
+    let closing = s.app.update(Message::CloseRequested);
+    s.type_sql(tab, "SELECT 2");
+    assert!(!s.sql(tab).has_unsaved_query());
+    assert!(settle_task(&mut s.app, closing).await);
+}
+
 // ---------------------------------------------------------------------------
 // Deleting a connection
 // ---------------------------------------------------------------------------

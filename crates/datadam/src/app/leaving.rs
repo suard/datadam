@@ -68,6 +68,18 @@ impl App {
         if self.saves_out > 0 || self.exports.hold_up() {
             return Task::none();
         }
+        // The user could go on typing during the wait.
+        let what = match self.leaving {
+            Some(Leaving::Quit) => Some(PendingDiscard::Quit),
+            Some(Leaving::Relaunch) => Some(PendingDiscard::Restart),
+            Some(Leaving::Exit) | None => None,
+        };
+        if let Some(what) = what.filter(|what| self.has_unsaved_queries(*what)) {
+            self.give_up_leaving();
+            self.stay();
+            self.ask_next(what);
+            return Task::none();
+        }
         match self.leaving.take() {
             Some(Leaving::Quit) => self.close_and_exit(),
             Some(Leaving::Relaunch) => {
@@ -89,6 +101,12 @@ impl App {
             || self.exports.skipped()
     }
 
+    /// All is closing or closed, and nobody is asked anything any more. What is
+    /// typed now could only be lost.
+    pub(super) fn is_closing(&self) -> bool {
+        self.quitting && self.leaving != Some(Leaving::Quit)
+    }
+
     /// Whether leaving waits for an export: a layer above the window says so.
     pub fn finishing_export(&self) -> bool {
         self.leaving.is_some() && self.exports.hold_up()
@@ -104,7 +122,7 @@ impl App {
         self.go_on_leaving()
     }
 
-    /// Datadam stays for now, with the error of an export in view. What is
+    /// Datadam stays for now, with the error of an export or a save in view. What is
     /// closed already can't be given up.
     pub(super) fn give_up_leaving(&mut self) {
         match self.leaving {
