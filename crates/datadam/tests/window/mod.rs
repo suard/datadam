@@ -3,7 +3,8 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
-use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use datadam::app::{App, Message};
@@ -176,7 +177,7 @@ pub struct Window {
     pub app: App,
     pub size: Size,
     cache: Cache,
-    renderer: iced::Renderer,
+    renderer: Borrowed,
     pub cursor: mouse::Cursor,
     /// Every message so far.
     pub sent: Vec<Message>,
@@ -217,7 +218,7 @@ impl Window {
             app,
             size: size.into(),
             cache: Cache::default(),
-            renderer: headless(),
+            renderer: Borrowed::new(),
             cursor: mouse::Cursor::Unavailable,
             sent: Vec::new(),
             tasks: Vec::new(),
@@ -475,14 +476,10 @@ impl Window {
 
     /// Runs an operation that only reads, on the window as if it just opened.
     fn look(&self, operation: &mut dyn Operation) {
-        // One for each test: the first icon in a renderer makes it read all
-        // fonts of the computer, which is slow.
-        thread_local!(static RENDERER: RefCell<iced::Renderer> = RefCell::new(headless()));
-        RENDERER.with_borrow_mut(|renderer| {
-            let view = self.app.view();
-            let mut ui = UserInterface::build(view, self.size, Cache::default(), renderer);
-            ui.operate(renderer, operation);
-        });
+        let mut renderer = Borrowed::new();
+        let view = self.app.view();
+        let mut ui = UserInterface::build(view, self.size, Cache::default(), &mut renderer);
+        ui.operate(&renderer, operation);
     }
 
     pub fn click_at(&mut self, position: Point) {
@@ -607,6 +604,43 @@ impl Pixels {
                 row.map(move |x| self.at(x, y))
             })
             .collect()
+    }
+}
+
+/// A renderer that another test used before, if there is one. The first icon in a
+/// renderer makes it read all fonts of the computer, which took most of the time
+/// of the tests.
+struct Borrowed(Option<iced::Renderer>);
+
+static FREE: Mutex<Vec<iced::Renderer>> = Mutex::new(Vec::new());
+
+impl Borrowed {
+    fn new() -> Self {
+        let free = FREE.lock().unwrap().pop();
+        Self(Some(free.unwrap_or_else(headless)))
+    }
+}
+
+impl Deref for Borrowed {
+    type Target = iced::Renderer;
+
+    fn deref(&self) -> &iced::Renderer {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for Borrowed {
+    fn deref_mut(&mut self) -> &mut iced::Renderer {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for Borrowed {
+    fn drop(&mut self) {
+        // After a failure nobody knows what state it is in.
+        if let Some(renderer) = self.0.take().filter(|_| !std::thread::panicking()) {
+            FREE.lock().unwrap().push(renderer);
+        }
     }
 }
 

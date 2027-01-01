@@ -93,7 +93,7 @@ jobs:
                 any(.jobs[];
                   .name == "test" and .conclusion == "success" and .head_sha == $sha
                   and any(.labels[]; . == "macos-26")
-                  and (["Test", "Clippy"] - [.steps[] | select(.conclusion == "success") | .name] == []))
+                  and (["Test", "Random walk", "Time limit", "Clippy"] - [.steps[] | select(.conclusion == "success") | .name] == []))
               ' <<<"$jobs" >/dev/null; then
                 echo "The tests on a Mac have succeeded: $where"
                 exit 0

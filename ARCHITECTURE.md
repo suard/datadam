@@ -280,7 +280,11 @@ see [vendor/README.md](vendor/README.md).
 - Anything at any moment in the navigator, with late answers: `tests/random_walk.rs` there. Before a
   release, or after a change in the navigator: `DATADAM_TEST_WALKS=100`, which takes about a minute.
 - How long the UI thread takes: `tests/budget.rs` there, by hand ([how](#measuring)).
+- On real servers: `scripts/test-servers.sh`, and `tests/server` there for how each run gets databases
+  of its own. A new program with such tests goes into that script.
 
-`cargo test --workspace`, `cargo clippy --workspace --all-targets` and
+`macos.yml` runs the long walk and the measuring before each release, with a wider limit.
+
+`cargo test --workspace` (or `scripts/test.sh`, which is faster), `cargo clippy --workspace --all-targets` and
 `cargo check --workspace` are green before every merge. The last one builds the app as
 users get it, without what is only there for the tests.

@@ -2,8 +2,8 @@
 # this has succeeded for exactly the commit of the tag. Not at every push,
 # because Macs are scarce at GitHub. By hand it can run at any time.
 #
-# release.yml looks at the name of the job, its runner and the steps "Test" and
-# "Clippy": change them there too. no-mac.yml looks at the name of the workflow.
+# release.yml looks at the name of the job, its runner and the names of its steps:
+# change them there too. no-mac.yml looks at the name of the workflow.
 name: macOS
 
 on:
@@ -28,6 +28,25 @@ jobs:
           persist-credentials: false
       - name: Test
         run: cargo test --workspace --locked
+      # Ten times as long as in "Test": half a minute on a fast Mac.
+      - name: Random walk
+        env:
+          DATADAM_TEST_WALKS: "80"
+        run: cargo test --workspace --locked --test random_walk
+      # Here the limit is not the 4 ms of our own computers: this Mac is slower,
+      # and others use it too. What others do is over at the second or third
+      # attempt; what has become slow is not.
+      - name: Time limit
+        env:
+          DATADAM_TEST_LIMIT_MS: "12"
+        run: |
+          for attempt in 1 2 3; do
+            echo "Attempt $attempt"
+            if cargo test --release -p datadam --locked --test budget -- --ignored --nocapture; then
+              exit 0
+            fi
+          done
+          exit 1
       # On Linux, in ci.yml, it does not see the code that is only for macOS.
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

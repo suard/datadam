@@ -2,9 +2,9 @@
 //! whole app on real servers: MySQL or MariaDB with `DATADAM_TEST_PORT`, and
 //! PostgreSQL with `DATADAM_TEST_PG_PORT`; see CONTRIBUTING.md.
 //!
-//! A program of its own: the tests of one file share databases on the server with
-//! those of no other file that runs at the same time.
+//! A program of its own, as it has to be run against each server.
 
+mod server;
 mod window;
 
 use std::pin::Pin;
@@ -25,23 +25,8 @@ use window::{Window, app_with, retype, run, run_sql};
 const ROWS: usize = 3000;
 
 fn configs() -> Vec<ConnectionConfig> {
-    let config = |driver: DriverKind, prefix: &str| {
-        let var = |name: &str| std::env::var(format!("{prefix}_{name}")).ok();
-        let Some(port) = var("PORT").and_then(|p| p.parse().ok()) else {
-            eprintln!("{prefix}_PORT not set — test skipped");
-            return None;
-        };
-        let mut cfg = ConnectionConfig::new(driver);
-        cfg.host = var("HOST").unwrap_or_else(|| "127.0.0.1".into());
-        cfg.port = port;
-        cfg.user = var("USER").unwrap_or_else(|| driver.default_user().into());
-        cfg.password = var("PASSWORD").unwrap_or_default();
-        cfg.database = var("DATABASE");
-        cfg.save_password = false;
-        Some(cfg)
-    };
-    let mysql = config(DriverKind::MySql, "DATADAM_TEST");
-    let postgres = config(DriverKind::Postgres, "DATADAM_TEST_PG");
+    let mysql = server::config(DriverKind::MySql, Arc::new(MySqlConnector));
+    let postgres = server::config(DriverKind::Postgres, Arc::new(PgConnector));
     mysql.into_iter().chain(postgres).collect()
 }
 
@@ -74,6 +59,7 @@ struct Live {
     tab: u64,
     /// Another connection to the server, for the test itself.
     server: Arc<dyn Database>,
+    at: ConnectionConfig,
     postgres: bool,
     name: String,
     /// While set, the app can't connect.
@@ -91,19 +77,16 @@ impl Live {
             false => Arc::new(MySqlConnector),
         };
         let server = connector.connect(&cfg).await.expect("connect");
-        let name = format!("dd_{name}");
-        let (kind, home) = match postgres {
-            true => ("SCHEMA", "public".to_string()),
-            false => ("DATABASE", format!("{name}_home")),
-        };
-        let cascade = if postgres { "CASCADE" } else { "" };
-        let mut setup = format!("DROP {kind} IF EXISTS {name} {cascade}; CREATE {kind} {name};");
-        if postgres {
-            setup += &format!("DROP TABLE IF EXISTS {home}.groot_{name};");
+        let name = server::own(&format!("datadam_{name}")).to_string();
+        let at = cfg.clone();
+        let (home, mut setup) = if postgres {
+            ("public".to_string(), format!("CREATE SCHEMA {name};"))
         } else {
-            setup += &format!("DROP DATABASE IF EXISTS {home}; CREATE DATABASE {home};");
+            let home = format!("{name}_home");
+            server::create(&cfg, &[&name, &home]).await;
             cfg.database = Some(home.clone());
-        }
+            (home, String::new())
+        };
         for (place, who) in [(&name, "eigen"), (&home, "ander")] {
             let rows: Vec<String> = (1..=ROWS).map(|id| format!("({id}, '{who}')")).collect();
             setup += &format!(
@@ -159,6 +142,7 @@ impl Live {
             window,
             tab,
             server,
+            at,
             postgres,
             name,
             refuses,
@@ -268,10 +252,10 @@ impl Live {
 
     async fn clean_up(self) {
         let name = &self.name;
-        let sql = match self.postgres {
-            true => format!("DROP SCHEMA {name} CASCADE; DROP TABLE public.groot_{name}"),
-            false => format!("DROP DATABASE {name}; DROP DATABASE {name}_home"),
-        };
+        if !self.postgres {
+            return server::remove(&self.at, &[name, &format!("{name}_home")]).await;
+        }
+        let sql = format!("DROP SCHEMA {name} CASCADE; DROP TABLE public.groot_{name}");
         self.server.execute(&sql, None, 1).await.unwrap();
     }
 }
@@ -280,8 +264,10 @@ impl Live {
 async fn more_rows_come_while_scrolling() {
     for cfg in configs() {
         let mut s = Live::new(cfg, "meer").await;
-        s.run("SELECT id, upper(wie) FROM groot_dd_meer ORDER BY id")
-            .await;
+        s.run(server::own(
+            "SELECT id, upper(wie) FROM groot_datadam_meer ORDER BY id",
+        ))
+        .await;
         assert_eq!(s.loaded(), 1000);
         assert!(s.window.shows("First 1,000 rows · scroll for more"));
         s.scroll().await;
@@ -298,8 +284,10 @@ async fn an_open_transaction_is_left_alone() {
         let mut s = Live::new(cfg, "open").await;
         s.run("UPDATE klant SET naam = 'belangrijk' WHERE id = 1")
             .await;
-        s.run("SELECT id, 1 / (2500 - id) AS deel FROM groot_dd_open ORDER BY id")
-            .await;
+        s.run(server::own(
+            "SELECT id, 1 / (2500 - id) AS deel FROM groot_datadam_open ORDER BY id",
+        ))
+        .await;
         assert_eq!(s.loaded(), 1000);
         let bar = "First 1,000 rows · commit or roll back to load more";
         assert!(s.window.shows(bar));
@@ -338,7 +326,8 @@ async fn a_closed_session_gives_no_rows_of_another_table() {
                 false => "CONNECTION_ID()",
             };
             s.run(&format!(
-                "SELECT id, wie, {id} FROM groot_dd_dicht ORDER BY id"
+                "SELECT id, wie, {id} FROM groot_{} ORDER BY id",
+                s.name
             ))
             .await;
             assert_eq!(s.loaded(), 1000);
@@ -377,8 +366,10 @@ async fn a_function_that_writes_does_so_once() {
     for cfg in configs() {
         let mut s = Live::new(cfg, "eens").await;
         let logged = "SELECT count(*) FROM {}.log";
-        s.run("SELECT schrijf(id) FROM groot_dd_eens ORDER BY id")
-            .await;
+        s.run(server::own(
+            "SELECT schrijf(id) FROM groot_datadam_eens ORDER BY id",
+        ))
+        .await;
         assert_eq!(s.loaded(), ROWS);
         assert!(!s.window.app.about_more(s.tab).contains("scroll"));
         s.scroll().await;
@@ -440,7 +431,8 @@ async fn a_run_that_outlives_its_connection_leaves_the_next_transaction_open() {
             s.refuses.store(false, Ordering::SeqCst);
             s.window.update(connect).await;
             assert!(!slow.is_finished(), "it outlives the connection");
-            let insert = |id| format!("INSERT INTO dd_laat.klant VALUES ({id}, 'x')");
+            let name = s.name.clone();
+            let insert = |id| format!("INSERT INTO {name}.klant VALUES ({id}, 'x')");
             s.run(&insert(2)).await;
 
             s.kill(session).await;

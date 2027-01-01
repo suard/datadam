@@ -3,9 +3,9 @@
 //! with `DATADAM_TEST_PORT`, and PostgreSQL with `DATADAM_TEST_PG_PORT`; see
 //! CONTRIBUTING.md.
 //!
-//! A program of its own: the tests of one file share databases on the server with
-//! those of no other file that runs at the same time.
+//! A program of its own, as it has to be run against each server.
 
+mod server;
 mod window;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,23 +27,8 @@ use tokio::task::AbortHandle;
 use window::Window;
 
 fn configs() -> Vec<ConnectionConfig> {
-    let config = |driver: DriverKind, prefix: &str| {
-        let var = |name: &str| std::env::var(format!("{prefix}_{name}")).ok();
-        let Some(port) = var("PORT").and_then(|p| p.parse().ok()) else {
-            eprintln!("{prefix}_PORT not set — test skipped");
-            return None;
-        };
-        let mut cfg = ConnectionConfig::new(driver);
-        cfg.host = var("HOST").unwrap_or_else(|| "127.0.0.1".into());
-        cfg.port = port;
-        cfg.user = var("USER").unwrap_or_else(|| driver.default_user().into());
-        cfg.password = var("PASSWORD").unwrap_or_default();
-        cfg.database = var("DATABASE");
-        cfg.save_password = false;
-        Some(cfg)
-    };
-    let mysql = config(DriverKind::MySql, "DATADAM_TEST");
-    let postgres = config(DriverKind::Postgres, "DATADAM_TEST_PG");
+    let mysql = server::config(DriverKind::MySql, Arc::new(MySqlConnector));
+    let postgres = server::config(DriverKind::Postgres, Arc::new(PgConnector));
     mysql.into_iter().chain(postgres).collect()
 }
 
@@ -167,6 +152,7 @@ fn follow(task: iced::Task<Message>, heard: UnboundedSender<Message>) {
 struct Live {
     window: Window,
     server: Arc<dyn Database>,
+    at: ConnectionConfig,
     postgres: bool,
     name: String,
     conn: u64,
@@ -181,13 +167,15 @@ impl Live {
             false => Arc::new(MySqlConnector),
         };
         let server = connector.connect(&cfg).await.expect("connect");
-        let (kind, cascade) = match postgres {
-            true => ("SCHEMA", "CASCADE"),
-            false => ("DATABASE", ""),
-        };
+        let at = cfg.clone();
+        if postgres {
+            let schema = format!("CREATE SCHEMA {name}");
+            server.execute(&schema, None, 1).await.expect("setup");
+        } else {
+            server::create(&cfg, &[&name]).await;
+        }
         let setup = format!(
-            "DROP {kind} IF EXISTS {name} {cascade}; CREATE {kind} {name};
-             CREATE TABLE {name}.klant (id INT PRIMARY KEY, naam VARCHAR(20));
+            "CREATE TABLE {name}.klant (id INT PRIMARY KEY, naam VARCHAR(20));
              INSERT INTO {name}.klant VALUES (7001, 'oud')"
         );
         server.execute(&setup, None, 1).await.expect("setup");
@@ -223,6 +211,7 @@ impl Live {
         Self {
             window: Window::new(app, (1280.0, 800.0)),
             server,
+            at,
             postgres,
             name,
             conn,
@@ -430,10 +419,10 @@ impl Live {
         for carrying in self.proxy.carrying.lock().unwrap().drain(..) {
             carrying.abort();
         }
-        let sql = match self.postgres {
-            true => format!("DROP SCHEMA {} CASCADE", self.name),
-            false => format!("DROP DATABASE {}", self.name),
-        };
+        if !self.postgres {
+            return server::remove(&self.at, &[&self.name]).await;
+        }
+        let sql = format!("DROP SCHEMA {} CASCADE", self.name);
         self.server.execute(&sql, None, 1).await.unwrap();
     }
 }
@@ -488,7 +477,8 @@ async fn a_change_without_an_answer(
     breaks: Breaks,
     does: Does,
 ) -> Option<String> {
-    let name = format!("dd_onbekend_{breaks:?}_{does:?}").to_lowercase();
+    let name = format!("datadam_{breaks:?}_{does:?}").to_lowercase();
+    let name = server::own(&name).to_string();
     let mut s = Live::new(cfg, breaks, name).await;
     let tab = s.does(does).await;
     let done = s.is_done(does).await;

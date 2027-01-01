@@ -2,9 +2,9 @@
 //! app on a real MySQL or MariaDB server. Skipped without `DATADAM_TEST_PORT`;
 //! see CONTRIBUTING.md.
 //!
-//! A program of its own: the tests of one file share databases on the server with
-//! those of no other file that runs at the same time.
+//! A program of its own, as it has to be run against each server.
 
+mod server;
 mod window;
 
 use std::sync::Arc;
@@ -19,14 +19,8 @@ use window::{Window, app_with};
 const DELETE: &str = "DELETE FROM klant WHERE id = 12";
 
 fn config() -> Option<ConnectionConfig> {
-    let port = std::env::var("DATADAM_TEST_PORT").ok()?.parse().ok()?;
-    let mut cfg = ConnectionConfig::new(DriverKind::MySql);
+    let mut cfg = server::config(DriverKind::MySql, Arc::new(MySqlConnector))?;
     cfg.name = "Bob-db".into();
-    cfg.host = std::env::var("DATADAM_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    cfg.port = port;
-    cfg.user = std::env::var("DATADAM_TEST_USER").unwrap_or_else(|_| "root".into());
-    cfg.password = std::env::var("DATADAM_TEST_PASSWORD").unwrap_or_default();
-    cfg.save_password = false;
     Some(cfg)
 }
 
@@ -42,6 +36,7 @@ struct Live {
     tab: u64,
     /// Another connection to the server, for the test itself.
     server: Arc<dyn Database>,
+    at: ConnectionConfig,
     /// The database in the settings, and the other one.
     shop: String,
     prod: String,
@@ -51,22 +46,20 @@ impl Live {
     /// An SQL tab with "(none)" chosen. Both databases have a table `klant`
     /// with the row 12. `name` keeps tests that run together apart.
     async fn new(name: &str, mode: ConnectionMode) -> Option<Self> {
-        let Some(mut cfg) = config() else {
-            eprintln!("DATADAM_TEST_PORT not set — test skipped");
-            return None;
-        };
+        let mut cfg = config()?;
         cfg.mode = mode;
         let server = MySqlConnector.connect(&cfg).await.expect("connect");
-        let shop = format!("datadam_{name}_shop");
-        let prod = format!("datadam_{name}_prod");
+        let shop = server::own("datadam_").to_string() + name + "_shop";
+        let prod = server::own("datadam_").to_string() + name + "_prod";
+        server::create(&cfg, &[&shop, &prod]).await;
         for database in [&shop, &prod] {
             let setup = format!(
-                "DROP DATABASE IF EXISTS {database}; CREATE DATABASE {database};
-                 CREATE TABLE {database}.klant (id INT PRIMARY KEY);
+                "CREATE TABLE {database}.klant (id INT PRIMARY KEY);
                  INSERT INTO {database}.klant VALUES (12)"
             );
             server.execute(&setup, None, 1).await.expect("setup");
         }
+        let at = cfg.clone();
         cfg.database = Some(shop.clone());
         let conn = cfg.id;
         let mut app = app_with(Ports {
@@ -87,6 +80,7 @@ impl Live {
             window,
             tab,
             server,
+            at,
             shop,
             prod,
         };
@@ -164,10 +158,7 @@ impl Live {
     }
 
     async fn clean_up(self) {
-        for database in [&self.shop, &self.prod] {
-            let drop = format!("DROP DATABASE {database}");
-            self.server.execute(&drop, None, 1).await.unwrap();
-        }
+        server::remove(&self.at, &[&self.shop, &self.prod]).await;
     }
 }
 

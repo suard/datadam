@@ -2,9 +2,9 @@
 //! still runs for it: with fakes, and on real servers with the variables that
 //! `run_again_app` uses too; see CONTRIBUTING.md.
 //!
-//! A program of its own: the tests of one file share databases on the server with
-//! those of no other file that runs at the same time.
+//! A program of its own, as it has to be run against each server.
 
+mod server;
 mod window;
 
 use std::io::Read;
@@ -430,22 +430,8 @@ async fn a_disconnect_stays_a_disconnect() {
 }
 
 fn servers() -> Vec<ConnectionConfig> {
-    let config = |driver: DriverKind, prefix: &str| {
-        let var = |name: &str| std::env::var(format!("{prefix}_{name}")).ok();
-        let Some(port) = var("PORT").and_then(|p| p.parse().ok()) else {
-            eprintln!("{prefix}_PORT not set — test skipped");
-            return None;
-        };
-        let mut cfg = ConnectionConfig::new(driver);
-        cfg.host = var("HOST").unwrap_or_else(|| "127.0.0.1".into());
-        cfg.port = port;
-        cfg.user = var("USER").unwrap_or_else(|| driver.default_user().into());
-        cfg.password = var("PASSWORD").unwrap_or_default();
-        cfg.save_password = false;
-        Some(cfg)
-    };
-    let mysql = config(DriverKind::MySql, "DATADAM_TEST");
-    let postgres = config(DriverKind::Postgres, "DATADAM_TEST_PG");
+    let mysql = server::config(DriverKind::MySql, Arc::new(MySqlConnector));
+    let postgres = server::config(DriverKind::Postgres, Arc::new(PgConnector));
     mysql.into_iter().chain(postgres).collect()
 }
 
@@ -462,32 +448,40 @@ async fn the_server_does_not_go_on_after_closing() {
             false => Arc::new(MySqlConnector),
         };
         let server = connector.connect(&cfg).await.expect("connect");
-        let (kind, cascade) = match postgres {
-            true => ("SCHEMA", "CASCADE"),
-            false => ("DATABASE", ""),
-        };
-        let drop = format!("DROP {kind} IF EXISTS dd_stop {cascade}");
+        let name = server::own("datadam_stop");
+        if postgres {
+            let schema = format!("CREATE SCHEMA {name}");
+            server.execute(&schema, None, 1).await.expect("setup");
+        } else {
+            server::create(&cfg, &[name]).await;
+        }
         let rows: Vec<String> = (1..=3000).map(|id| format!("({id})")).collect();
         let rows = rows.join(", ");
         let setup = format!(
-            "{drop}; CREATE {kind} dd_stop; CREATE TABLE dd_stop.traag (id INT PRIMARY KEY);
-             INSERT INTO dd_stop.traag VALUES {rows}"
+            "CREATE TABLE {name}.traag (id INT PRIMARY KEY);
+             INSERT INTO {name}.traag VALUES {rows}"
         );
         server.execute(&setup, None, 1).await.expect("setup");
-        let slow = "id <= 1100 OR (SELECT count(*) FROM dd_stop.traag a, dd_stop.traag b \
-                    WHERE a.id + b.id > traag.id) > 0";
+        let slow = format!(
+            "id <= 1100 OR (SELECT count(*) FROM {name}.traag a, {name}.traag b \
+                    WHERE a.id + b.id > traag.id) > 0"
+        );
         let busy = match postgres {
             true => {
-                "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%dd_stop.traag a%' \
+                format!(
+                    "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%{name}.traag a%' \
                  AND state <> 'idle' AND pid <> pg_backend_pid()"
+                )
             }
             false => {
-                "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
-                 WHERE INFO LIKE '%dd_stop.traag a%' AND ID <> CONNECTION_ID()"
+                format!(
+                    "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                 WHERE INFO LIKE '%{name}.traag a%' AND ID <> CONNECTION_ID()"
+                )
             }
         };
         let count = async || {
-            let sets = server.execute(busy, None, 1).await.unwrap();
+            let sets = server.execute(&busy, None, 1).await.unwrap();
             sets[0].rows.cell(0, 0).unwrap().to_clipboard()
         };
         for (how, table, copy) in [
@@ -504,7 +498,7 @@ async fn the_server_does_not_go_on_after_closing() {
             };
             let mut desk = Desk::new(ports, cfg.clone()).await;
             let tab = if table {
-                let tab = desk.open_table("dd_stop", "traag").await;
+                let tab = desk.open_table(name, "traag").await;
                 let paste = Edit::Edit(Change::Paste(Arc::new(slow.to_string())));
                 desk.send(Message::Clause {
                     tab,
@@ -515,7 +509,7 @@ async fn the_server_does_not_go_on_after_closing() {
                 desk.until("loaded", |d| !d.busy(tab)).await;
                 tab
             } else {
-                let sql = format!("SELECT id FROM dd_stop.traag WHERE {slow}");
+                let sql = format!("SELECT id FROM {name}.traag WHERE {slow}");
                 desk.open_sql(&sql).await
             };
             let path = folder.join("t.csv");
@@ -542,7 +536,12 @@ async fn the_server_does_not_go_on_after_closing() {
             assert_eq!(files, 1, "{case}: a part is left");
             assert!(desk.told().iter().any(|t| t.contains("stopped")));
         }
-        server.execute(&drop, None, 1).await.unwrap();
+        if postgres {
+            let drop = format!("DROP SCHEMA {name} CASCADE");
+            server.execute(&drop, None, 1).await.unwrap();
+        } else {
+            server::remove(&cfg, &[name]).await;
+        }
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }

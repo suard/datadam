@@ -29,19 +29,14 @@ use datadam_core::ports::{
 };
 use datadam_postgres::PgConnector;
 
+#[path = "../../datadam/tests/server/mod.rs"]
+mod server;
+
+use server::skip;
+
+/// Leads to a database that only this run has.
 fn config() -> Option<ConnectionConfig> {
-    let var = |name: &str| std::env::var(format!("DATADAM_TEST_PG_{name}")).ok();
-    let Some(port) = var("PORT").and_then(|p| p.parse().ok()) else {
-        eprintln!("DATADAM_TEST_PG_PORT not set — test skipped");
-        return None;
-    };
-    let mut cfg = ConnectionConfig::new(DriverKind::Postgres);
-    cfg.host = var("HOST").unwrap_or_else(|| "127.0.0.1".into());
-    cfg.port = port;
-    cfg.user = var("USER").unwrap_or_else(|| "postgres".into());
-    cfg.password = var("PASSWORD").unwrap_or_default();
-    cfg.database = var("DATABASE");
-    Some(cfg)
+    server::config(DriverKind::Postgres, Arc::new(PgConnector))
 }
 
 type Conn = Arc<dyn Database>;
@@ -1576,7 +1571,8 @@ async fn the_pool_leaks_nothing() {
                 current_user = session_user, current_setting('search_path'),
                 (SELECT count(*) FROM pg_prepared_statements WHERE from_sql),
                 (SELECT count(*) FROM pg_listening_channels()),
-                (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 4711),
+                (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 4711
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())),
                 to_regclass('pg_temp.leak')",
         None,
     )
@@ -1655,7 +1651,7 @@ async fn text_that_is_not_utf8_shows_as_binary() {
 #[tokio::test]
 async fn tls_checks_the_certificate_unless_told_not_to() {
     if std::env::var("DATADAM_TEST_PG_TLS").is_err() {
-        eprintln!("DATADAM_TEST_PG_TLS not set — test skipped");
+        skip("DATADAM_TEST_PG_TLS not set");
         return;
     }
     let Some(mut cfg) = config() else { return };
@@ -1922,20 +1918,26 @@ async fn time_limit_stops_the_query_on_the_server() {
 
     let by = key("fk", "1");
     let second = Duration::from_secs(1);
-    let start = Instant::now();
-    let (a, b, c) = tokio::join!(
-        conn.fetch_referring(S, "slow_view", &by, 5, second),
-        conn.fetch_referenced(S, "slow_view", &by, Some(second)),
-        read_only.fetch_referring(S, "slow_view", &by, 5, second),
-    );
-    let took = start.elapsed();
-    let errors = [a.unwrap_err(), b.unwrap_err(), c.unwrap_err()];
-    for e in errors {
-        assert!(matches!(e, DbError::TimedOut(_)), "{e:?}");
+    // A busy computer can be late once, but not each time.
+    let mut took: Vec<Duration> = Vec::new();
+    while took.len() < 3 && took.last().is_none_or(|last| *last >= 3 * second) {
+        let start = Instant::now();
+        let (a, b, c) = tokio::join!(
+            conn.fetch_referring(S, "slow_view", &by, 5, second),
+            conn.fetch_referenced(S, "slow_view", &by, Some(second)),
+            read_only.fetch_referring(S, "slow_view", &by, 5, second),
+        );
+        took.push(start.elapsed());
+        let errors = [a.unwrap_err(), b.unwrap_err(), c.unwrap_err()];
+        for e in errors {
+            assert!(matches!(e, DbError::TimedOut(_)), "{e:?}");
+        }
     }
-    assert!(took >= second && took < 3 * second, "{took:?}");
+    assert!(took.iter().all(|t| *t >= second), "{took:?}");
+    assert!(*took.last().unwrap() < 3 * second, "{took:?}");
 
-    let busy = "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%slow_view%' \
+    let busy = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                AND query LIKE '%slow_view%' \
                 AND state <> 'idle' AND pid <> pg_backend_pid()";
     assert_eq!(value(&conn, busy, None).await, "0");
     tokio::join!(no_limit_is_left(&conn), no_limit_is_left(&read_only));
@@ -1967,7 +1969,8 @@ async fn a_cancelled_lookup_did_not_time_out() {
         })
     };
     let cancel = "SELECT count(pg_cancel_backend(pid)) FROM pg_stat_activity \
-                  WHERE query LIKE 'SELECT%cancel_view%' AND state = 'active' \
+                  WHERE datname = current_database() \
+                  AND query LIKE 'SELECT%cancel_view%' AND state = 'active' \
                   AND wait_event = 'PgSleep' AND pid <> pg_backend_pid()";
     for _ in 0..50 {
         if value(&conn, cancel, None).await != "0" {
@@ -2078,7 +2081,6 @@ async fn mistakes_are_found_in_the_sql() {
 #[tokio::test]
 async fn the_server_limits_the_rows() {
     let Some(cfg) = config() else {
-        eprintln!("DATADAM_TEST_PG_PORT not set — test skipped");
         return;
     };
     let conn = PgConnector.connect(&cfg).await.expect("connect");
@@ -2364,7 +2366,8 @@ async fn closing_ends_a_query_that_nobody_waits_for() {
     for (sql, mark) in [(slow, "gone_before"), (long, "gone_between")] {
         let sessions = format!(
             "SELECT count(*) FROM pg_stat_activity \
-             WHERE query LIKE '%{mark}%' AND pid <> pg_backend_pid()"
+             WHERE datname = current_database() \
+             AND query LIKE '%{mark}%' AND pid <> pg_backend_pid()"
         );
         let session = conn.open_session().await.expect("session");
         let mut sink = Nothing;
@@ -2382,4 +2385,10 @@ async fn closing_ends_a_query_that_nobody_waits_for() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_database_that_is_there_already_is_left_alone() {
+    let Some(cfg) = config() else { return };
+    server::leaves_what_is_there(cfg).await;
 }
