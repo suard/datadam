@@ -158,13 +158,12 @@ impl ExportFile for PartFile {
         written.map_err(|e| failed(&self.path, e))
     }
 
-    fn finish(mut self: Box<Self>) -> Result<(), ExportError> {
+    fn finish(mut self: Box<Self>) -> Result<u64, ExportError> {
         let Some(file) = &mut self.file else {
-            return Ok(());
+            return Ok(0);
         };
         let file = file.end().map_err(|e| failed(&self.path, e))?;
-        #[cfg(not(unix))]
-        let _ = file;
+        let size = file.metadata().map_err(|e| failed(&self.path, e))?.len();
         // On Windows this is only whether it is read-only, which would be in the
         // way of the new name.
         #[cfg(unix)]
@@ -173,7 +172,7 @@ impl ExportFile for PartFile {
         }
         std::fs::rename(&self.part, &self.target).map_err(|e| failed(&self.path, e))?;
         self.file = None;
-        Ok(())
+        Ok(size)
     }
 }
 
@@ -216,7 +215,7 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
-    fn export(path: &Path, text: &str) -> Result<(), ExportError> {
+    fn export(path: &Path, text: &str) -> Result<u64, ExportError> {
         let mut file = DiskExports.create(path)?;
         file.write(text)?;
         file.finish()
@@ -357,8 +356,9 @@ mod tests {
         let text = "id,name\n1,Ada é\n".repeat(10_000);
         for name in ["t.csv.gz", "T.CSV.GZ"] {
             let path = folder.join(name);
-            save(&path, &text);
+            let size = export(&path, &text).unwrap();
             let packed = std::fs::read(&path).unwrap();
+            assert_eq!(size, packed.len() as u64);
             assert!(packed.len() < text.len() / 10, "{}", packed.len());
             let mut back = String::new();
             let mut unpack = flate2::read::GzDecoder::new(&packed[..]);

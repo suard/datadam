@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::domain::export::{Exporter, Format, Options};
 use crate::domain::{ResultSet, Script, off_ui};
@@ -34,6 +35,22 @@ pub struct Exported {
     pub text: String,
     /// The number of characters of `text`.
     pub chars: usize,
+    pub speed: Speed,
+}
+
+/// How long an export took, and what took that long.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Speed {
+    pub total: Duration,
+    /// Until the first part was there.
+    pub first_rows: Duration,
+    /// Making the text and writing it. The rest went to the server, the network
+    /// and the driver.
+    pub writing: Duration,
+    /// Of the text, before it is compressed.
+    pub text_bytes: u64,
+    /// Of the file. 0 for the clipboard.
+    pub file_bytes: u64,
 }
 
 enum Target {
@@ -57,6 +74,8 @@ struct Sink<'a> {
     exporter: Exporter,
     to: Target,
     job: &'a ExportJob,
+    started: Instant,
+    speed: Speed,
 }
 
 impl RowSink for Sink<'_> {
@@ -64,8 +83,14 @@ impl RowSink for Sink<'_> {
         if self.job.stop.is_stopped() {
             return Err(ExportError(STOPPED.into()));
         }
+        let start = Instant::now();
+        if self.speed.text_bytes == 0 {
+            self.speed.first_rows = start - self.started;
+        }
         let text = off_ui(|off| self.exporter.part(part, off));
         self.to.write(&text)?;
+        self.speed.text_bytes += text.len() as u64;
+        self.speed.writing += start.elapsed();
         let rows = part.rows.len() as u64;
         self.job.written.fetch_add(rows, Ordering::Relaxed);
         Ok(())
@@ -80,6 +105,7 @@ pub async fn export_all(
     files: &dyn ExportFiles,
     job: &ExportJob,
 ) -> Result<Exported, DbError> {
+    let started = Instant::now();
     let failed = |e: ExportError| DbError::Other(e.to_string());
     let to = match &job.path {
         Some(path) => Target::File(files.create(path).map_err(failed)?),
@@ -89,20 +115,28 @@ pub async fn export_all(
         exporter: Exporter::new(job.format, job.options.clone()),
         to,
         job,
+        started,
+        speed: Speed::default(),
     };
     session
         .read_all(job.sql.text(), job.database.as_deref(), &mut sink)
         .await?;
     let Sink {
-        exporter, mut to, ..
+        exporter,
+        mut to,
+        mut speed,
+        ..
     } = sink;
-    to.write(exporter.end()).map_err(failed)?;
+    let ending = Instant::now();
+    let end = exporter.end();
+    to.write(end).map_err(failed)?;
+    speed.text_bytes += end.len() as u64;
     let text = match to {
         Target::File(file) => {
             if !job.stop.finish() {
                 return Err(DbError::Other(STOPPED.into()));
             }
-            file.finish().map_err(failed)?;
+            speed.file_bytes = file.finish().map_err(failed)?;
             String::new()
         }
         Target::Clipboard(mut text) => {
@@ -112,10 +146,14 @@ pub async fn export_all(
             text
         }
     };
+    let chars = text.chars().count();
+    speed.writing += ending.elapsed();
+    speed.total = started.elapsed();
     Ok(Exported {
         rows: job.written.load(Ordering::Relaxed),
         path: job.path.clone(),
-        chars: text.chars().count(),
+        chars,
+        speed,
         text,
     })
 }
@@ -190,6 +228,10 @@ mod tests {
 
         let saved = now(export_all(&*session, &files, &job(Some("t.csv")))).unwrap();
         assert_eq!((saved.rows, saved.text.as_str()), (2, ""));
+        let (speed, bytes) = (saved.speed, copied.text.len() as u64);
+        assert_eq!((speed.text_bytes, speed.file_bytes), (bytes, bytes));
+        assert!(speed.first_rows + speed.writing <= speed.total, "{speed:?}");
+        assert_eq!(copied.speed.file_bytes, 0);
         let files = files.saved.lock().unwrap();
         assert_eq!(files[&PathBuf::from("t.csv")], copied.text);
         assert_eq!(copied.text.lines().count(), 3, "{}", copied.text);

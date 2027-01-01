@@ -257,11 +257,12 @@ impl App {
             Ok(Exported {
                 rows,
                 path: Some(path),
+                speed,
                 ..
             }) => {
+                self.log_export(rows, &path, &speed);
                 let rows = count(rows, "row");
                 let path = path.display();
-                self.log(format!("Exported {rows} to {path}"));
                 let body = format!("{label}: {rows} · {path}. {LATE}");
                 self.toast(ToastKind::Success, "Exported", body);
             }

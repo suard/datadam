@@ -1029,6 +1029,7 @@ mod tests {
                 path: None,
                 text: "id".into(),
                 chars: 2,
+                speed: Default::default(),
             }),
             lost_session: false,
             in_transaction: None,

@@ -115,6 +115,7 @@ fn finish(app: &mut App, tab: TabId) -> String {
             path: None,
             text: "id".into(),
             chars: 2,
+            speed: Default::default(),
         }),
         lost_session: false,
         in_transaction: None,

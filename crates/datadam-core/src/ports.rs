@@ -275,8 +275,8 @@ pub trait ExportFiles: Send + Sync {
 /// nothing behind.
 pub trait ExportFile: Send {
     fn write(&mut self, text: &str) -> Result<(), ExportError>;
-    /// Gives the file its name, in one step.
-    fn finish(self: Box<Self>) -> Result<(), ExportError>;
+    /// Gives the file its name, in one step. The answer is its size in bytes.
+    fn finish(self: Box<Self>) -> Result<u64, ExportError>;
 }
 
 /// Where the user's settings live. Calls may block, so the app saves off the UI

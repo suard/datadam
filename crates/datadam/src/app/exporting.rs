@@ -2,15 +2,17 @@
 //! The text of a big result takes a while, so it is never made here: the
 //! worker makes it, and writes the files.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Weak;
 
 use datadam_core::error::DbError;
+use datadam_core::usecase::export_all::Speed;
 use datadam_core::usecase::stop::STOPPED;
 
+use super::shell::log_line;
 use super::*;
 use crate::ui::export_dialog::COMPRESSED;
-use crate::ui::format::count;
+use crate::ui::format::{count, human_size, thousands};
 
 /// Asks where to save an export. `None`: cancelled.
 fn ask_file(
@@ -27,6 +29,42 @@ fn ask_file(
     // Opened here: macOS wants that on the main thread.
     let file = dialog.save_file();
     async { Some(file.await?.path().to_path_buf()) }
+}
+
+/// Too short to say anything about the speed.
+const SHORT: f64 = 0.1;
+
+/// The time and the speed of an export, and whether it waited for the server or for
+/// Datadam itself.
+fn how_fast(rows: u64, speed: &Speed) -> String {
+    let total = speed.total.as_secs_f64();
+    let text = human_size(speed.text_bytes);
+    let mut said = vec![format!("{total:.1} s")];
+    if total < SHORT {
+        said.push(text);
+    } else {
+        let a_second = |n: u64| (n as f64 / total) as u64;
+        said.push(format!("{} rows/s", thousands(a_second(rows))));
+        said.push(format!(
+            "{text} at {}/s",
+            human_size(a_second(speed.text_bytes))
+        ));
+    }
+    if speed.file_bytes != speed.text_bytes {
+        said.push(format!("compressed to {}", human_size(speed.file_bytes)));
+    }
+    if total >= SHORT {
+        said.push(format!(
+            "first rows after {:.1} s",
+            speed.first_rows.as_secs_f64()
+        ));
+        let writing = (100.0 * speed.writing.as_secs_f64() / total).round();
+        said.push(format!(
+            "{}% waiting for rows, {writing}% writing",
+            100.0 - writing
+        ));
+    }
+    said.join(" · ")
 }
 
 /// The cells whose text is being made for a copy. It does not keep the rows: the
@@ -289,6 +327,13 @@ impl App {
                 self.give_up_leaving();
             }
         }
+    }
+
+    /// Logs an export of all rows, and how fast it was. Only a long path is cut.
+    pub(super) fn log_export(&mut self, rows: u64, path: &Path, speed: &Speed) {
+        let before = format!("Exported {} to ", count(rows, "row"));
+        let after = format!(" · {}", how_fast(rows, speed));
+        self.log_cut(log_line(&before, &path.display().to_string(), &after));
     }
 
     fn log_export_failure(&mut self, e: &str) {
@@ -563,6 +608,7 @@ impl App {
                 path: None,
                 text,
                 chars,
+                ..
             }) => {
                 let mut what = count(rows, "row");
                 if let Some(why) = export.and_then(|e| e.from_before) {
@@ -573,10 +619,11 @@ impl App {
             Ok(Exported {
                 rows,
                 path: Some(path),
+                speed,
                 ..
             }) => {
+                self.log_export(rows, &path, &speed);
                 let rows = count(rows, "row");
-                self.log(format!("Exported {rows} to {}", path.display()));
                 let body = format!("{rows} · {}", path.display());
                 self.toast(ToastKind::Success, "Exported", body);
             }
@@ -650,6 +697,34 @@ mod tests {
     use super::*;
     use datadam_core::domain::{Cell, ColumnMeta};
     use datadam_core::testing;
+
+    #[test]
+    fn an_export_says_how_fast_it_was_and_what_it_waited_for() {
+        let speed = Speed {
+            total: Duration::from_secs(8),
+            first_rows: Duration::from_millis(200),
+            writing: Duration::from_secs(2),
+            text_bytes: 400 * 1024 * 1024,
+            file_bytes: 400 * 1024 * 1024,
+        };
+        assert_eq!(
+            how_fast(1_000_000, &speed),
+            "8.0 s · 125,000 rows/s · 400.0 MiB at 50.0 MiB/s · first rows after 0.2 s · \
+             75% waiting for rows, 25% writing"
+        );
+        let packed = Speed {
+            file_bytes: 72 * 1024 * 1024,
+            ..speed
+        };
+        let said = how_fast(1_000_000, &packed);
+        assert!(
+            said.contains("50.0 MiB/s · compressed to 72.0 MiB · first"),
+            "{said}"
+        );
+        // No speed of next to nothing.
+        let empty = Speed::default();
+        assert_eq!(how_fast(0, &empty), "0.0 s · 0 B");
+    }
 
     /// The file is chosen, and the tab or its connection closed meanwhile.
     #[test]

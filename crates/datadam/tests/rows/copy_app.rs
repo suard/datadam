@@ -369,6 +369,7 @@ fn all_rows(tab: u64, copy: u64) -> Message {
             path: None,
             text: "id\n1\n2".into(),
             chars: 6,
+            speed: Default::default(),
         }),
         lost_session: false,
         in_transaction: None,

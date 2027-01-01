@@ -4,6 +4,10 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## Unreleased
+
+- After an export of all rows, the log says how long it took, how fast it was, how large the file is, and how much of the time went to waiting for rows and to writing. (by Tim Fennis)
+
 ## 0.11.1
 
 - Rows with many emoji scroll more smoothly. (by Tim Fennis)
