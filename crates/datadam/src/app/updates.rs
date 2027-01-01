@@ -1,6 +1,8 @@
 //! Updating Datadam itself: checking, the strip under the menu bar, and
 //! restarting. The rules are in `datadam_core::usecase::update`.
 
+use iced::Subscription;
+
 use super::*;
 use crate::version;
 use crate::worker::{First, Start};

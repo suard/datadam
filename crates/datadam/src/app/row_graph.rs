@@ -10,6 +10,7 @@ use datadam_core::usecase::row_graph::{
 
 use super::*;
 use crate::ui::row_graph::{SIZES, name_places, text_height};
+use datadam_core::domain::TableRelations;
 
 /// Kept free around what the keyboard moves to.
 const REVEAL: f32 = 12.0;

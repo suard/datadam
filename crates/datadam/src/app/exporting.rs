@@ -6,11 +6,12 @@ use std::path::PathBuf;
 use std::sync::Weak;
 
 use datadam_core::error::DbError;
-use datadam_core::usecase::stop::STOPPED;
+use datadam_core::usecase::stop::{STOPPED, Stop};
 
 use super::*;
-use crate::ui::export_dialog::COMPRESSED;
+use crate::ui::export_dialog::{COMPRESSED, ExportAction};
 use crate::ui::format::count;
+use crate::worker::TextOf;
 
 /// Asks where to save an export. `None`: cancelled.
 fn ask_file(

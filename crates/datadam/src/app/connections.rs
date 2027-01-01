@@ -1,11 +1,18 @@
 //! Connections: connecting, passwords, the connection dialog and the password
 //! prompt.
 
+use std::fmt;
+
+use super::data::is_edit;
 use super::late::maybe_edited;
 use super::navigator::Change;
 use super::*;
-use crate::worker::NoPassword;
-use datadam_core::domain::ForeignKey;
+use crate::ui::connection_dialog::{DialogAction, SavedDialog, TestState, name_input_id};
+use crate::worker::{NoPassword, Saved};
+use datadam_core::domain::{ConnectionMode, ForeignKey, TableRelations};
+use datadam_core::usecase::fk_cache::FkCache;
+use datadam_core::usecase::passwords::{self, KeychainChange};
+use datadam_core::usecase::schema_cache::SchemaCache;
 
 #[derive(Default)]
 pub enum ConnStatus {

@@ -2,6 +2,7 @@
 
 use super::navigator::Change;
 use super::*;
+use crate::ui::row_editor::Mode;
 
 impl App {
     pub(super) fn on_action(&mut self, action: Action) -> Task<Message> {
@@ -68,31 +69,7 @@ impl App {
             } => {
                 let database =
                     database.or_else(|| self.config.get(conn).and_then(|c| c.default_schema()));
-                let split = pane_grid::State::with_configuration(Configuration::Split {
-                    axis: Axis::Horizontal,
-                    ratio: 0.4,
-                    a: Box::new(Configuration::Pane(SqlPane::Editor)),
-                    b: Box::new(Configuration::Pane(SqlPane::Results)),
-                });
-                let editor = Editor::new(&sql);
-                self.open_tab(
-                    conn,
-                    "SQL".into(),
-                    TabKind::Sql(SqlTab {
-                        history: edit_history::EditHistory::new(sql),
-                        editor,
-                        database,
-                        split,
-                        query: QueryState::default(),
-                        analysing: None,
-                        commit_mode: CommitMode::default(),
-                        tx: Transaction::default(),
-                        began: false,
-                        ending: None,
-                        session_database: SessionDatabase::default(),
-                        tables_changed: false,
-                    }),
-                );
+                self.open_tab(conn, "SQL".into(), TabKind::Sql(SqlTab::new(database, sql)));
                 // Make sure the connection (and so the database list) is there.
                 self.start_connect(conn);
                 self.load_names_for_tabs(conn);

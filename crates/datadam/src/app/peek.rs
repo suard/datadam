@@ -1,9 +1,12 @@
 //! Foreign keys: which result columns link to another row, and the peek window
 //! that shows it.
 
+use super::grid::TakeAt;
+use super::result::{ShownColumns, ShownFor};
 use super::*;
-use crate::ui::fk_peek::PeekLinks;
+use crate::ui::fk_peek::{PeekLinks, PeekState};
 use crate::ui::results::Columns;
+use datadam_core::domain::fk::ColumnLink;
 
 impl App {
     pub(super) fn peek_cell(&mut self, tab: TabId, row: usize, col: usize) -> Task<Message> {

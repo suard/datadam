@@ -1,12 +1,19 @@
 //! The SQL editor: running SQL under the connection's mode.
 
 use super::completion::Typed;
+use super::grid::{reset_grid_scroll, scroll_grid_to_top};
 use super::result::TAKES_LONG;
 use super::shell::log_line;
 use super::*;
 use crate::ui::format::count;
+use crate::ui::highlight::Colours;
+use crate::worker::{Analysis, Pick};
+use datadam_core::domain::ConnectionMode;
 use datadam_core::domain::failure::MAYBE_NOT_DONE;
 use datadam_core::error::OnlyOnce;
+use datadam_core::usecase::paging::Ran;
+use datadam_core::usecase::run::{Decisions, RunDecision};
+use datadam_core::usecase::transaction::{CommitMode, Transaction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlPane {
@@ -56,6 +63,30 @@ pub struct SqlTab {
 }
 
 impl SqlTab {
+    /// For a tab that starts with this text, and has run nothing yet.
+    pub(super) fn new(database: Option<String>, sql: String) -> Self {
+        let split = pane_grid::State::with_configuration(Configuration::Split {
+            axis: Axis::Horizontal,
+            ratio: 0.4,
+            a: Box::new(Configuration::Pane(SqlPane::Editor)),
+            b: Box::new(Configuration::Pane(SqlPane::Results)),
+        });
+        Self {
+            editor: Editor::new(&sql),
+            history: edit_history::EditHistory::new(sql),
+            database,
+            split,
+            query: QueryState::default(),
+            analysing: None,
+            commit_mode: CommitMode::default(),
+            tx: Transaction::default(),
+            began: false,
+            ending: None,
+            session_database: SessionDatabase::default(),
+            tables_changed: false,
+        }
+    }
+
     /// Text is still going into the editor. Until it is there, nothing can be
     /// edited or run.
     pub fn is_filling(&self) -> bool {

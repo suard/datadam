@@ -4,6 +4,7 @@
 
 use super::late::maybe_committed;
 use super::*;
+use datadam_core::usecase::transaction::{CommitMode, RunOutcome, TxNotice};
 
 /// Something that would drop open transactions, waiting for "Roll back".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

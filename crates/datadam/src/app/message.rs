@@ -1,6 +1,9 @@
 //! Messages: everything the UI and the worker tell the app.
 
+use iced::widget::scrollable;
+
 use super::*;
+use datadam_core::usecase::stop::Stop;
 
 /// Things the UI can ask for that change connections or tabs.
 #[derive(Debug, Clone)]

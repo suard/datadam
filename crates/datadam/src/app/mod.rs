@@ -24,57 +24,39 @@
 //! The topic modules share the imports below through `use super::*`.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, key};
-use iced::widget::operation::{self, AbsoluteOffset, RelativeOffset};
+use iced::widget::operation;
 use iced::widget::pane_grid::{self, Axis, Configuration};
-use iced::widget::{Id, scrollable, text_editor};
-use iced::{Element, Event, Point, Subscription, Task, Theme, event, window};
+use iced::widget::{Id, text_editor};
+use iced::{Point, Task, Theme, window};
 
 use crate::platform::Logout;
 use crate::ui;
 use crate::ui::anim::Motion;
-use crate::ui::column_list::ColumnList;
-use crate::ui::connection_dialog::{
-    ConnectionDialog, DialogAction, DialogMessage, SavedDialog, TestState, name_input_id,
-};
-use crate::ui::export_dialog::{ExportAction, ExportDialog, ExportMessage};
-use crate::ui::fill::{Editor, Then};
-use crate::ui::fk_peek::{FkPeek, PeekState};
-use crate::ui::highlight::Colours;
+use crate::ui::connection_dialog::{ConnectionDialog, DialogMessage};
+use crate::ui::export_dialog::{ExportDialog, ExportMessage};
+use crate::ui::fill::Editor;
+use crate::ui::fk_peek::FkPeek;
 use crate::ui::log::LogView;
-use crate::ui::row_editor::{Mode, RowEditor, RowEditorAction, RowEditorMessage, Status};
+use crate::ui::row_editor::{RowEditor, RowEditorMessage, Status};
 use crate::ui::tip::Tips;
 use crate::ui::widgets::Pointer;
 pub use crate::worker::LoadedExport;
-use crate::worker::{
-    Analysis, EditError, Pick, Request, Response, Results, Saved, SessionDatabase, Start, TabId,
-    TextOf, Worker,
-};
+use crate::worker::{EditError, Request, Response, Results, SessionDatabase, Start, TabId, Worker};
+use datadam_core::domain::FoundSettings;
 pub use datadam_core::domain::ThemeChoice;
 use datadam_core::domain::export::{self, Block};
 use datadam_core::domain::failure::Failure;
-use datadam_core::domain::fk::ColumnLink;
+use datadam_core::domain::{AppConfig, ConnId, ConnectionConfig, Dialect, DriverKind, FirstRows};
 use datadam_core::domain::{
-    AppConfig, ConnId, ConnectionConfig, ConnectionMode, Dialect, DriverKind, FirstRows,
+    ColumnMeta, ResultSet, RowKey, Rows, Script, ServerInfo, TableInfo, TableProps,
 };
-use datadam_core::domain::{
-    ColumnInfo, ColumnMeta, ResultSet, RowKey, Rows, Script, ServerInfo, Sort, TableInfo,
-    TableProps, TableRelations, TableStructure,
-};
-use datadam_core::domain::{FoundSettings, Settings, SettingsProblem, ViewSettings};
 use datadam_core::usecase::export_all::{ExportJob, Exported};
-use datadam_core::usecase::fk_cache::FkCache;
-use datadam_core::usecase::paging::{MAX_ROWS, Ran};
-use datadam_core::usecase::passwords::{self, KeychainChange};
+use datadam_core::usecase::paging::MAX_ROWS;
 use datadam_core::usecase::rows;
-use datadam_core::usecase::run::{Decisions, RunDecision};
-use datadam_core::usecase::schema_cache::SchemaCache;
-use datadam_core::usecase::stop::Stop;
-use datadam_core::usecase::transaction::{CommitMode, RunOutcome, Transaction, TxNotice};
 
 mod actions;
 mod clause;
@@ -105,8 +87,6 @@ mod transactions;
 mod tree;
 pub mod updates;
 
-use grid::{TakeAt, reset_grid_scroll, scroll_grid_to_top};
-use keys::shortcut;
 use late::Wait;
 use leaving::{ABOUT_TO_CLOSE, ExportsOut, Leaving};
 use updates::{UpdateMessage, Updates};
@@ -114,7 +94,6 @@ use updates::{UpdateMessage, Updates};
 pub use clause::{Clause, ClauseEdit, ClauseText};
 pub use completion::{CompletionMessage, OpenCompletion, TypedIn};
 pub use connections::{ConnState, ConnStatus, DbChoice, PasswordPrompt, password_prompt_id};
-use data::is_edit;
 pub use data::{DataTab, FromBefore, Unapplied, loaded_before, outdated_reason};
 pub(crate) use edit_history::EditHistory;
 pub use grid::{GridScroll, GridSelection, grid_body_id, grid_header_id};
@@ -124,7 +103,6 @@ pub use message::*;
 use navigator::parent_of;
 pub use query::{Again, NotAgain, PendingRun, SqlPane, SqlTab};
 pub use result::{Doing, Exporting, QueryState};
-use result::{ShownColumns, ShownFor};
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
 pub use state::*;
 pub use structure::{CountState, StructureTab, StructureView};
