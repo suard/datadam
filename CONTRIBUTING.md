@@ -63,7 +63,8 @@ DATADAM_TEST_PG_PORT=5433 DATADAM_TEST_PG_PASSWORD=secret cargo test -p datadam-
 
 `_HOST` and `_USER` are read too, and for PostgreSQL `_DATABASE`, where the tests begin. Each run
 makes databases of its own, called `datadam_<number>_…`, so several can use one server at the same
-time. They go at the end. Two tests need more, and `scripts/test-servers.sh` shows how:
+time. PostgreSQL then needs more than its 100 connections: `-c max_connections=400` after the image.
+The databases go at the end. Two tests need more, and `scripts/test-servers.sh` shows how:
 `DATADAM_TEST_OTHER_PORT` is a second MySQL or MariaDB server, and `DATADAM_TEST_PG_TLS=1` says that
 the PostgreSQL server has a certificate. With `DATADAM_TEST_NO_SKIP=1` a test that would be skipped
 fails.

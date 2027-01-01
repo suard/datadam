@@ -41,7 +41,8 @@ start() {
 }
 start 3306 -e MARIADB_ROOT_PASSWORD=secret "$MARIADB" "--socket=/tmp/dd-maria-$$.sock"
 start 3306 -e MYSQL_ROOT_PASSWORD=secret "$MYSQL" "--socket=/tmp/dd-mysql-$$.sock"
-start 5432 -e POSTGRES_PASSWORD=secret "$POSTGRES"
+# The tests of the app open many connections at once; the standard is 100.
+start 5432 -e POSTGRES_PASSWORD=secret "$POSTGRES" -c max_connections=400
 mariadb=${started[0]} mysql=${started[1]} postgres=${started[2]}
 
 # Waits until a command in a container succeeds. Over TCP: while a server
