@@ -8,7 +8,7 @@ use iced::advanced::mouse;
 use iced::advanced::overlay;
 use iced::advanced::renderer;
 use iced::advanced::widget::{Operation, Tree};
-use iced::advanced::{Clipboard, Layout, Shell, Widget};
+use iced::advanced::{Clipboard, Layout, Shell, Widget, clipboard};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, window};
 
@@ -82,6 +82,7 @@ fn is_held_enter(event: &Event) -> bool {
 pub fn enter_once<'a, Message: 'a>(field: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     Element::new(Tracker {
         pointer: None,
+        copied: None,
         ignores: is_held_enter,
         content: field.into(),
     })
@@ -89,20 +90,41 @@ pub fn enter_once<'a, Message: 'a>(field: impl Into<Element<'a, Message>>) -> El
 
 /// Wraps the root of the UI and records the cursor position into a [`Pointer`].
 /// It is the root, so the position is never shifted by a scrollable. No widget
-/// sees the keys of [`is_held_action`].
-pub fn track_pointer<'a, Message: 'a>(
+/// sees the keys of [`is_held_action`]. Sends `copied` when one put something on the
+/// clipboard: a field also takes the key for that when nothing is selected in it.
+pub fn root<'a, Message: 'a>(
     pointer: &Pointer,
+    copied: Message,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     Element::new(Tracker {
         pointer: Some(pointer.clone()),
+        copied: Some(copied),
         ignores: is_held_action,
         content: content.into(),
     })
 }
 
+/// The clipboard, and whether something was put on it.
+struct Noticed<'a> {
+    clipboard: &'a mut dyn Clipboard,
+    written: bool,
+}
+
+impl Clipboard for Noticed<'_> {
+    fn read(&self, kind: clipboard::Kind) -> Option<String> {
+        self.clipboard.read(kind)
+    }
+
+    fn write(&mut self, kind: clipboard::Kind, contents: String) {
+        self.written |= kind == clipboard::Kind::Standard;
+        self.clipboard.write(kind, contents);
+    }
+}
+
 struct Tracker<'a, Message> {
     pointer: Option<Pointer>,
+    copied: Option<Message>,
     /// The events that do not get to the content.
     ignores: fn(&Event) -> bool,
     content: Element<'a, Message>,
@@ -176,16 +198,23 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Tracker<'_, Messa
         if (self.ignores)(event) {
             return;
         }
+        let mut clipboard = Noticed {
+            clipboard,
+            written: false,
+        };
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
             layout,
             cursor,
             renderer,
-            clipboard,
+            &mut clipboard,
             shell,
             viewport,
         );
+        if let Some(copied) = self.copied.take_if(|_| clipboard.written) {
+            shell.publish(copied);
+        }
     }
 
     fn mouse_interaction(

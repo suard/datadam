@@ -13,7 +13,9 @@ use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
 use datadam_core::testing::{FakeConnector, FakeDatabase, MemoryExports, column_meta, csv, script};
 use datadam_core::usecase::export_all::{ExportJob, Exported};
-use iced::Task;
+use iced::keyboard::key::{NativeCode, Physical};
+use iced::keyboard::{self, Modifiers};
+use iced::{Event, Point, Task};
 
 use crate::window::{Window, add_connection, app_with, connected, query_done, run};
 
@@ -394,6 +396,58 @@ async fn a_late_copy_of_all_rows_does_not_replace_a_newer_one() {
         drop(app.update(Message::CopyResult(tab)));
         let task = app.update(all_rows(tab, 3));
         assert_eq!(copied(&mut app, task).await.len(), 1);
+    }
+}
+
+/// Cmd+C and Cmd+X in a field, as keys. Without a selection they copy nothing.
+#[tokio::test]
+async fn only_a_field_that_copies_something_drops_a_copy_of_all_rows() {
+    let command = |key: &str| {
+        let key = keyboard::Key::Character(key.into());
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        })
+    };
+    let holds = |keys| Event::Keyboard(keyboard::Event::ModifiersChanged(keys));
+    for editor in [true, false] {
+        for key in ["c", "x"] {
+            for selected in [false, true] {
+                let (mut app, tab) = first_rows(ALL);
+                app.nav_filter = "customers".into();
+                drop(app.update(Message::CopyResult(tab)));
+                let mut window = Window::new(app, (1280.0, 800.0));
+                window.app.toasts.clear();
+                // In the SQL editor, or in the field above the navigator.
+                window.click_at(match editor {
+                    true => Point::new(900.0, 200.0),
+                    false => window.bounds("customers").expect("the field").center(),
+                });
+                window.send(vec![holds(Modifiers::COMMAND)]);
+                if selected {
+                    window.send(vec![command("a")]);
+                }
+                window.send(vec![command(key)]);
+                let what = format!("editor {editor}, {key}, selected {selected}");
+                let in_field = if editor { ALL } else { "customers" };
+                let expect = selected.then(|| in_field.to_string());
+                assert_eq!(window.clipboard, expect, "{what}");
+
+                let late = window.app.update(all_rows(tab, 1));
+                let copied = copied(&mut window.app, late).await;
+                if selected {
+                    assert!(copied.is_empty(), "{what}");
+                    dropped(&window.app, "3,000 rows");
+                } else {
+                    assert_eq!(copied, ["id\n1\n2"], "{what}");
+                }
+            }
+        }
     }
 }
 
