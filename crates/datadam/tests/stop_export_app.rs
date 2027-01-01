@@ -158,11 +158,16 @@ impl Desk {
         assert!(self.busy(tab), "{:?}", self.told());
     }
 
-    fn close(&mut self, how: How, tab: TabId) {
+    async fn close(&mut self, how: How, tab: TabId) {
         match how {
             How::Tab => self.send(Message::Do(Action::CloseTab(tab))),
             How::Disconnect => self.send(Message::Do(Action::Disconnect(self.conn))),
-            How::Delete => self.send(Message::Do(Action::DeleteConnection(self.conn))),
+            How::Delete => {
+                self.send(Message::Do(Action::DeleteConnection(self.conn)));
+                // First the worker says that it has no saved queries.
+                self.until("deleted", |d| d.app.config.get(d.conn).is_none())
+                    .await;
+            }
             How::Settings => {
                 self.send(Message::Do(Action::EditConnection(self.conn)));
                 self.send(Message::Dialog(DialogMessage::Host("db2".into())));
@@ -245,7 +250,7 @@ async fn closing_stops_what_still_runs() {
                     .await;
                 desk.app.toasts.clear();
 
-                desk.close(how, tab);
+                desk.close(how, tab).await;
                 desk.until("idle", |d| !d.busy(tab)).await;
                 desk.rest(Duration::from_secs(1)).await;
                 let case = format!("{how:?}, table {table}, copy {copy}");
@@ -291,7 +296,7 @@ async fn a_compressed_file_is_never_half() {
         let files = || std::fs::read_dir(&dir).unwrap().count();
         desk.until("writing", |_| files() == 2).await;
         match how {
-            Some(how) => desk.close(how, tab),
+            Some(how) => desk.close(how, tab).await,
             None => {
                 desk.send(Message::CloseRequested);
                 desk.send(Message::QuitAnyway);
@@ -347,7 +352,7 @@ async fn closing_at_the_very_end_is_told_as_it_is() {
                     _ => {}
                 }
             };
-            desk.close(how, tab);
+            desk.close(how, tab).await;
             desk.send(answer);
             desk.rest(Duration::from_secs(1)).await;
             let told = desk.told();
@@ -523,7 +528,7 @@ async fn the_server_does_not_go_on_after_closing() {
             assert_eq!(count().await, "1", "{case}");
 
             let start = Instant::now();
-            desk.close(how, tab);
+            desk.close(how, tab).await;
             desk.until("idle", |d| !d.busy(tab)).await;
             while count().await != "0" {
                 assert!(start.elapsed() < Duration::from_secs(3), "{case}: goes on");

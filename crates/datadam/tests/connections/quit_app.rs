@@ -5,7 +5,8 @@
 use std::sync::{Arc, Mutex};
 
 use datadam::app::{
-    Action, App, Doing, LoadedExport, Menu, Message, PendingDiscard, TabKind, ToastKind,
+    Action, App, Doing, LoadedExport, Menu, Message, PendingDiscard, SavedQueryMessage, TabKind,
+    ToastKind,
 };
 use datadam::platform::Logout;
 use datadam::worker::Response;
@@ -22,7 +23,7 @@ use datadam_core::usecase::export_all::ExportJob;
 use iced::Task;
 use iced::keyboard::key::Named;
 
-use crate::window::{Window, app_with, connected, settle, settle_task};
+use crate::window::{Window, app_with, changed_query, connected, settle, settle_task};
 
 /// Of a window of 1280 by 800: where the question is.
 const MIDDLE: iced::Point = iced::Point::new(640.0, 400.0);
@@ -704,6 +705,76 @@ async fn what_is_below_the_layer_gets_no_clicks_or_keys() {
     }
     let tab = window.app.tabs.last().unwrap();
     assert!(!tab.kind.is_busy() && window.app.tabs.len() == tabs);
+}
+
+// Saved queries with changes. What is asked is in `sql/saved_query_closing_app.rs`.
+
+impl Setup {
+    async fn change_query(&mut self, name: &str) -> u64 {
+        let conn = self.app.tab(self.tab).unwrap().conn;
+        changed_query(&mut self.app, conn, name, "SELECT 2").await
+    }
+
+    async fn answer(&mut self, answer: SavedQueryMessage) -> bool {
+        self.send(Message::SavedQueries(answer)).await
+    }
+
+    fn asks_to_save(&self) -> bool {
+        self.app.leave_question().is_some()
+    }
+}
+
+#[tokio::test]
+async fn a_logout_waits_for_the_saved_queries() {
+    let mut s = setup_with_transaction();
+    // The run that began it has no WHERE.
+    s.app.confirm_run = None;
+    s.change_query("a").await;
+    s.change_query("b").await;
+    assert!(!s.send(s.logout()).await);
+    assert!(s.asks_to_save());
+    let save = Message::SavedQueries(SavedQueryMessage::SaveAndClose);
+    let save = s.app.update(save);
+    assert_eq!(s.answers(), [], "the first is not saved yet");
+    s.settle(save).await;
+    assert!(s.asks() && !s.asks_to_save(), "then the transaction");
+    assert_eq!(s.answers(), []);
+    s.send(Message::ConfirmDiscard).await;
+    assert_eq!(s.answers(), [true]);
+}
+
+#[tokio::test]
+async fn a_query_that_is_not_saved_cancels_the_logout() {
+    // Cancelled, or not possible.
+    for (text, answer) in [
+        ("SELECT 2", SavedQueryMessage::CancelLeaving),
+        ("DELETE FROM t", SavedQueryMessage::SaveAndClose),
+    ] {
+        let mut s = setup();
+        let conn = s.app.tab(s.tab).unwrap().conn;
+        let tab = changed_query(&mut s.app, conn, "a", text).await;
+        assert!(!s.send(s.logout()).await);
+        assert_eq!(s.answers(), []);
+        assert!(!s.answer(answer).await);
+        assert_eq!(s.answers(), [false]);
+        assert!(s.app.tab(tab).is_some() && !s.app.modal_open());
+    }
+}
+
+#[tokio::test]
+async fn quitting_saves_queries_and_then_waits_for_an_export() {
+    let mut s = Setup::with_rows().await;
+    s.stage().await;
+    let export = s.export(Of::Loaded);
+    s.change_query("a").await;
+    assert!(!s.send(Message::CloseRequested).await);
+    assert!(s.asks_to_save() && !s.shows(FINISHING));
+    assert!(!s.answer(SavedQueryMessage::SaveAndClose).await);
+    assert!(s.shows(FINISHING));
+    assert_eq!(s.installs(), 0);
+    assert!(s.settle(export).await);
+    assert_eq!(s.installs(), 1);
+    assert_eq!(s.saved().as_deref(), Some(SAVED));
 }
 
 /// Tests do not run on the main thread, so here macOS cannot be watched.

@@ -107,7 +107,7 @@ use navigator::parent_of;
 pub use query::{Again, NotAgain, PendingRun, SavedIn, SqlPane, SqlTab};
 pub use result::{Doing, Exporting, QueryState};
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
-pub use saved_queries::{AfterSave, SavedQueries, SavedQueryMessage};
+pub use saved_queries::{AfterSave, LeaveQuestion, SavedQueries, SavedQueryMessage};
 pub use state::*;
 pub use structure::{CountState, StructureTab, StructureView};
 pub use transactions::PendingDiscard;

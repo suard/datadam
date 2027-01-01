@@ -7,7 +7,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use datadam::app::{App, Message};
+use datadam::app::{Action, App, Message, SavedQueryMessage};
 use datadam::ui::icon::Icon;
 use datadam::worker::{Response, Start, Worker};
 use datadam_core::domain::Script;
@@ -24,7 +24,7 @@ use iced_test::core::clipboard;
 use iced_test::futures::futures::StreamExt;
 use iced_test::futures::futures::executor::block_on;
 use iced_test::runtime::user_interface::{Cache, State, UserInterface};
-use iced_test::runtime::{Action, clipboard as clipboard_task, task};
+use iced_test::runtime::{Action as Effect, clipboard as clipboard_task, task};
 use iced_test::selector::{Candidate, Selector};
 use std::sync::Arc;
 
@@ -103,12 +103,12 @@ pub async fn run(task: Task<Message>) -> Done {
     if let Some(mut actions) = task::into_stream(task) {
         while let Some(action) = actions.next().await {
             match action {
-                Action::Output(message) => done.messages.push(message),
-                Action::Clipboard(clipboard_task::Action::Write { contents, .. }) => {
+                Effect::Output(message) => done.messages.push(message),
+                Effect::Clipboard(clipboard_task::Action::Write { contents, .. }) => {
                     done.copied.push(contents);
                 }
-                Action::Widget(_) => done.operations += 1,
-                Action::Exit => done.quit = true,
+                Effect::Widget(_) => done.operations += 1,
+                Effect::Exit => done.quit = true,
                 _ => {}
             }
         }
@@ -151,6 +151,29 @@ pub fn retype(text: &str) -> [text_editor::Action; 2] {
         _ => paste(text),
     };
     [text_editor::Action::SelectAll, edit]
+}
+
+/// A new SQL tab with a saved query `SELECT 1`, in which this was typed. Its worker
+/// has to keep queries.
+pub async fn changed_query(app: &mut App, conn: ConnId, name: &str, text: &str) -> u64 {
+    let open = Action::OpenSql {
+        conn,
+        database: None,
+        sql: "SELECT 1".into(),
+    };
+    settle(app, Message::Do(open)).await;
+    let tab = app.active_tab.unwrap();
+    for step in [
+        SavedQueryMessage::SaveAs,
+        SavedQueryMessage::Name(name.into()),
+        SavedQueryMessage::SaveName,
+    ] {
+        settle(app, Message::SavedQueries(step)).await;
+    }
+    for action in retype(text) {
+        let _ = app.update(Message::Editor(tab, action));
+    }
+    tab
 }
 
 /// Has the app run the SQL of a tab, until the worker has read it. The task is
@@ -296,8 +319,8 @@ impl Window {
             };
             while let Some(action) = actions.next().await {
                 match action {
-                    Action::Output(message) => tasks.push(self.handle(message)),
-                    Action::Widget(operation) => self.operate(operation),
+                    Effect::Output(message) => tasks.push(self.handle(message)),
+                    Effect::Widget(operation) => self.operate(operation),
                     _ => {}
                 }
             }
