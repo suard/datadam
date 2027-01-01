@@ -7,7 +7,7 @@ shows it as plain text, so Markdown such as `**bold**` or a link appears as you 
 ## Unreleased
 
 - After an export of all rows, the log says how long it took, how fast it was, how large the file is, and how much of the time went to waiting for rows and to writing. (by Tim Fennis)
-- A connection to MySQL or MariaDB can compress what the server sends. That makes large results and exports faster over a VPN or a slow network, and is more work for the server. It is off unless you check it in the connection dialog. (by Tim Fennis)
+- Allow compression, in the dialog of a MySQL or MariaDB connection, makes exports and large results in SQL tabs faster over a VPN or a slow network. It is off unless you check it, because it is slower on a fast network and more work for the server. (by Tim Fennis)
 - Saving a compressed export takes much less time, for a file that is slightly larger. (by Tim Fennis)
 
 ## 0.11.1

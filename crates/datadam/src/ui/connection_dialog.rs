@@ -474,10 +474,10 @@ impl ConnectionDialog {
         };
 
         let compress = self.cfg.driver.can_compress().then(|| {
-            let hint = "Faster over a VPN or a slow network, but more work for the server.";
+            let hint = "For exports and SQL tabs. Faster over a VPN or a slow network.";
             let compress = column![
                 check(
-                    "Compress what the server sends",
+                    "Allow compression",
                     self.cfg.compress,
                     Some(DialogMessage::Compress),
                 ),
@@ -1567,7 +1567,7 @@ mod tests {
     #[test]
     fn only_a_server_that_can_compress_is_asked_to() {
         let mut h = Harness::new();
-        let label = "Compress what the server sends";
+        let label = "Allow compression";
         for (driver, offered) in [
             (DriverKind::MySql, true),
             (DriverKind::MariaDb, true),

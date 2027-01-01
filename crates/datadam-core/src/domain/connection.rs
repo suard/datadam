@@ -114,7 +114,8 @@ pub struct ConnectionConfig {
     pub use_tls: bool,
     #[serde(default)]
     pub tls_accept_invalid_certs: bool,
-    /// Ask the server to compress what it sends: see [`DriverKind::can_compress`].
+    /// Sessions, which are for SQL tabs and exports, may ask the server to compress
+    /// what it sends: see [`DriverKind::can_compress`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compress: bool,
     #[serde(default)]

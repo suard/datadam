@@ -2001,7 +2001,7 @@ async fn closing_ends_a_query_that_nobody_waits_for() {
 
 /// Many rows, and one that does not fit in a packet of the protocol.
 #[tokio::test]
-async fn a_compressed_connection_gives_the_same_rows() {
+async fn a_compressed_session_gives_the_same_rows() {
     let Some(mut cfg) = config() else {
         eprintln!("DATADAM_TEST_PORT not set — test skipped");
         return;
@@ -2024,6 +2024,9 @@ async fn a_compressed_connection_gives_the_same_rows() {
         let sets = session.execute(status, None, 10).await.unwrap();
         let on = sets[0].rows.cell(0, 1).unwrap().to_clipboard();
         assert_eq!(on, if compress { "ON" } else { "OFF" });
+        // What is not for a session is never compressed.
+        let sets = conn.execute(status, None, 10).await.unwrap();
+        assert_eq!(sets[0].rows.cell(0, 1).unwrap().to_clipboard(), "OFF");
 
         struct Lengths(Vec<(String, usize, String)>);
         impl RowSink for Lengths {
