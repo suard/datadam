@@ -1,1 +1,1 @@
-- Orange text, such as the notes at fields and rows that were changed since you opened them, is easier to read in the light and the dark theme.
+- Orange text, such as the note that rows are from before what you typed, is easier to read in the light and the dark theme.
