@@ -249,10 +249,14 @@ mod tests {
         assert!(read(dir.path()).unwrap().files.is_empty());
     }
 
+    /// Only what is released already: whoever makes a version may write in its
+    /// section what they like.
     #[test]
-    fn every_point_until_now_has_the_right_form() {
-        let changelog = crate::changelog().unwrap();
-        let points: Vec<_> = changelog.lines().filter(|l| l.starts_with("- ")).collect();
+    fn every_point_until_0_11_1_has_the_right_form() {
+        let newer = "\n## 999.0.0\n\n- By hand!\n\n## ";
+        let changelog = crate::changelog().unwrap().replacen("\n## ", newer, 1);
+        let (_, released) = changelog.split_once("\n## 0.11.1\n").unwrap();
+        let points: Vec<_> = released.lines().filter(|l| l.starts_with("- ")).collect();
         assert!(points.len() > 100);
         let text = points.join("\n");
         assert_eq!(notes(&[("1.md", &text)]), text);

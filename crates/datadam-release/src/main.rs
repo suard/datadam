@@ -104,7 +104,8 @@ fn check(
     notes::section(changelog, version)?;
     ensure!(
         left.is_empty(),
-        "These changes are not in the notes of {version}: {}. `prepare` puts them there",
+        "These changes are not in the notes of {version}: {}. Add their points to \
+         its section in CHANGELOG.md by hand, and remove these files",
         left.join(", ")
     );
     ensure!(
@@ -165,6 +166,8 @@ mod tests {
             problem.contains("changes/33.md, changes/34.md"),
             "{problem}"
         );
-        assert!(problem.contains("prepare"), "{problem}");
+        // `prepare` refuses a version that is there already.
+        assert!(!problem.contains("prepare"), "{problem}");
+        assert!(problem.contains("CHANGELOG.md by hand"), "{problem}");
     }
 }

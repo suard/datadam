@@ -2,7 +2,7 @@
 //! `changes/` to `CHANGELOG.md`, and the version in `Cargo.toml` and
 //! `Cargo.lock`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
 use datadam_core::domain::update::Version;
@@ -49,13 +49,24 @@ pub fn prepare(root: &Path, version: Version) -> Result<()> {
         .context("Cargo.toml has no version under [workspace.package]")?;
     let lock = set_lock(root, lock, current, version)?;
 
-    let write = |name: &str, text: &str| {
-        std::fs::write(root.join(name), text).with_context(|| format!("Writing {name} failed"))
-    };
-    write("CHANGELOG.md", &changelog)?;
-    write("Cargo.toml", &manifest)?;
-    write("Cargo.lock", &lock)?;
-    for file in &changes.files {
+    let texts = [
+        ("CHANGELOG.md", changelog),
+        ("Cargo.toml", manifest),
+        ("Cargo.lock", lock),
+    ];
+    write(root, &texts, &changes.files).context(
+        "Stopped halfway. Go back with `git restore CHANGELOG.md Cargo.toml Cargo.lock changes` \
+         (what you had not committed in them is lost), and prepare again",
+    )
+}
+
+/// Writes `texts`, each a file in `root` and what it becomes, and removes the
+/// files of the changes after that.
+fn write(root: &Path, texts: &[(&str, String)], files: &[PathBuf]) -> Result<()> {
+    for (name, text) in texts {
+        std::fs::write(root.join(name), text).with_context(|| format!("Writing {name} failed"))?;
+    }
+    for file in files {
         std::fs::remove_file(file)
             .with_context(|| format!("Removing {} failed", changes::shown(file)))?;
     }
@@ -118,7 +129,6 @@ fn set_lock(root: &Path, mut lock: String, old: Version, new: Version) -> Result
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
 
     use super::*;
     use crate::testing::TempDir;
@@ -229,6 +239,22 @@ mod tests {
             let problem = format!("{:#}", prepare(dir.path(), version(next)).unwrap_err());
             assert!(problem.contains(why), "{problem}");
             assert!(files(&dir) == before, "{why}: something was changed");
+        }
+    }
+
+    #[test]
+    fn a_stop_halfway_says_how_to_go_back() {
+        let dir = checkout(&[("33.md", "- New.\n")]);
+        let lock = dir.path().join("Cargo.lock");
+        let mut only_read = std::fs::metadata(&lock).unwrap().permissions();
+        only_read.set_readonly(true);
+        std::fs::set_permissions(&lock, only_read).unwrap();
+
+        let problem = format!("{:#}", prepare(dir.path(), version("0.12.0")).unwrap_err());
+        assert!(text(&dir, "CHANGELOG.md").contains("## 0.12.0"));
+        let back = "`git restore CHANGELOG.md Cargo.toml Cargo.lock changes`";
+        for part in [back, "Writing Cargo.lock failed"] {
+            assert!(problem.contains(part), "{problem}");
         }
     }
 
