@@ -22,5 +22,6 @@ mod postgres_guard_app;
 mod query_error_app;
 mod run_guard_app;
 mod saved_queries_app;
+mod saved_query_closing_app;
 mod transaction_app;
 mod undo_app;

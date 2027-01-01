@@ -1416,6 +1416,21 @@ async fn a_password_that_is_not_saved_is_asked_for_with_the_text_there() {
 }
 
 #[tokio::test]
+async fn quitting_asks_over_the_window_with_queries() {
+    let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+    add_query(&queries, conn, "Orders", None);
+    let id = open_first(&mut app).await;
+    type_sql(&mut app, id, "SELECT 2");
+    tell(&mut app, Query::Find).await;
+    assert!(!settle(&mut app, Message::CloseRequested).await);
+    assert!(app.leave_question().is_some());
+    let _ = app.update(Message::Escape);
+    assert!(app.leave_question().is_none() && app.queries.finding.is_some());
+    let _ = app.update(Message::Escape);
+    assert!(app.queries.finding.is_none());
+}
+
+#[tokio::test]
 async fn a_database_that_is_gone_is_named_and_not_chosen() {
     let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
     has_databases(&mut app, conn, &["shop"]);

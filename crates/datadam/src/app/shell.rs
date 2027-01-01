@@ -58,13 +58,14 @@ impl App {
     pub(super) fn escape(&mut self) -> Task<Message> {
         // Only its button ends the waiting for an export. The question about
         // quitting is above that.
-        if self.finishing_export() && self.confirm_discard != Some(PendingDiscard::Quit) {
+        if self.finishing_export() && !self.is_asked_before(PendingDiscard::Quit) {
             return Task::none();
         }
         if self.completion.is_some() {
             self.dismiss_completion();
         } else if self.confirm_discard.is_some() {
             self.confirm_discard = None;
+        } else if self.cancel_leaving() {
         } else if self.menu.is_some() {
             self.menu = None;
         } else if self.fk_peek.is_some() {
@@ -442,7 +443,7 @@ impl App {
         );
     }
 
-    /// Quits, after asking when that would roll back open transactions.
+    /// Quits, after asking about saved queries with changes and open transactions.
     pub(super) fn request_quit(&mut self) -> Task<Message> {
         if self.quitting || self.ask_before_discard(PendingDiscard::Quit) {
             return Task::none();
@@ -457,7 +458,7 @@ impl App {
             self.logout = logout;
         }
         let quit = self.request_quit();
-        if self.confirm_discard != Some(PendingDiscard::Quit) && !self.finishing_export() {
+        if !self.is_asked_before(PendingDiscard::Quit) && !self.finishing_export() {
             return quit;
         }
         crate::platform::come_forward();
@@ -468,7 +469,7 @@ impl App {
     /// however the question went away.
     pub(super) fn release_logout(&mut self) {
         if !self.quitting
-            && self.confirm_discard != Some(PendingDiscard::Quit)
+            && !self.is_asked_before(PendingDiscard::Quit)
             && let Some(logout) = self.logout.take()
         {
             logout.answer(false);

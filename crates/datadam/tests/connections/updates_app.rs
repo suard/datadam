@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use datadam::app::updates::UpdateMessage;
-use datadam::app::{Action, App, LoadedExport, Menu, Message, OpenMenu, PendingDiscard, TabKind};
+use datadam::app::{
+    Action, App, LeaveQuestion, LoadedExport, Menu, Message, OpenMenu, PendingDiscard,
+    SavedQueryMessage, TabKind,
+};
 use datadam::version;
 use datadam::worker::{Response, before_start};
 use datadam_core::domain::export::{Block, Format};
@@ -26,7 +29,7 @@ use datadam_core::usecase::update::State;
 use iced::{Point, Task};
 use iced_test::selector::Candidate;
 
-use crate::window::{add_connection, app_with, settle_task as settle};
+use crate::window::{add_connection, app_with, changed_query, retype, settle_task as settle};
 
 const NEW: &str = "99.0.0";
 const LICENSES: &str = "Licenses";
@@ -1211,6 +1214,76 @@ async fn a_restart_waits_for_a_save() {
     assert!(settle(&mut s.app, save).await);
     assert_eq!(calls(&s), [InstallerCall::Relaunch]);
     assert!(!s.settings.saved.lock().unwrap().updates.check_updates);
+}
+
+fn asks_to_save(app: &App, before: PendingDiscard) -> bool {
+    matches!(app.leave_question(), Some(LeaveQuestion::Unsaved { what, .. }) if *what == before)
+}
+
+/// An SQL tab with a saved query that has a change.
+async fn with_query(s: &mut Setup) -> u64 {
+    let conn = add_connection(&mut s.app, DriverKind::MariaDb);
+    changed_query(&mut s.app, conn, "Orders", "SELECT 2").await
+}
+
+#[tokio::test]
+async fn a_restart_asks_about_queries_and_then_about_transactions() {
+    let mut s = staged();
+    with_query(&mut s).await;
+    open_transaction(&mut s.app);
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(asks_to_save(&s.app, PendingDiscard::Restart));
+    assert!(shows(&s.app, "Then Datadam restarts."));
+    assert!(!press(&mut s.app, "Cancel").await);
+    assert!(!s.app.modal_open() && calls(&s).is_empty());
+
+    assert!(!press(&mut s.app, "Restart now").await);
+    assert!(!press(&mut s.app, "Save").await);
+    assert_eq!(s.app.confirm_discard, Some(PendingDiscard::Restart));
+    assert!(calls(&s).is_empty());
+    assert!(press(&mut s.app, "Roll back and restart").await);
+    assert_eq!(calls(&s), [InstallerCall::Install, InstallerCall::Relaunch]);
+}
+
+/// The user agreed to lose what was there then, and not what came after it.
+#[tokio::test]
+async fn what_is_typed_while_the_new_version_starts_is_asked_about() {
+    for typed in [false, true] {
+        let mut s = staged();
+        let tab = with_query(&mut s).await;
+        let _ = update(&mut s.app, UpdateMessage::Restart);
+        let _ = (s.app).update(Message::SavedQueries(SavedQueryMessage::DontSave));
+        if typed {
+            for action in retype("SELECT 3") {
+                let _ = s.app.update(Message::Editor(tab, action));
+            }
+        }
+        let _ = answer(&mut s.app, Response::UpdateInstalled(Ok(new_version())));
+        assert_eq!(asks_to_save(&s.app, PendingDiscard::Restart), typed);
+        assert_eq!(s.app.updates.relaunching, !typed);
+        if typed {
+            assert!(press(&mut s.app, "Save").await, "then it restarts");
+            continue;
+        }
+        let task = answer(&mut s.app, Response::UpdateRelaunched(Ok(())));
+        assert!(settle(&mut s.app, task).await);
+    }
+}
+
+/// The new version runs already, so all that is left is to quit this one.
+#[tokio::test]
+async fn a_change_after_the_new_version_started_holds_back_the_quit() {
+    let mut s = installed();
+    let tab = with_query(&mut s).await;
+    let _ = update(&mut s.app, UpdateMessage::Restart);
+    let _ = (s.app).update(Message::SavedQueries(SavedQueryMessage::DontSave));
+    for action in retype("SELECT 3") {
+        let _ = s.app.update(Message::Editor(tab, action));
+    }
+    let task = answer(&mut s.app, Response::UpdateRelaunched(Ok(())));
+    assert!(!settle(&mut s.app, task).await);
+    assert!(asks_to_save(&s.app, PendingDiscard::Quit));
+    assert!(press(&mut s.app, "Save").await);
 }
 
 /// The user chose a file for a result.

@@ -625,7 +625,7 @@ impl App {
             .as_ref()
             .is_some_and(|p| p.conn == conn);
         // Agreeing to lose transactions must not lose one that starts now.
-        let discards = self.confirm_discard.is_some();
+        let discards = self.confirm_discard.is_some() || self.leave_question().is_some();
         if password || discards || (decisions.asks_in(mode) && self.modal_open()) {
             return;
         }

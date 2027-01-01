@@ -20,11 +20,7 @@ impl App {
                     self.open_dialog(cfg, false);
                 }
             }
-            Action::DeleteConnection(id) => {
-                if !self.ask_before_discard(PendingDiscard::Delete(id)) {
-                    self.delete_connection(id);
-                }
-            }
+            Action::DeleteConnection(id) => self.ask_to_delete(id),
             Action::Connect(id) => {
                 self.set_open(&Node::Conn(id), true);
                 self.connect(id);
@@ -178,6 +174,7 @@ impl App {
             self.active_tab = self.tabs.last().map(|t| t.id);
         }
         self.save_config();
+        self.connection_deleted(id, name.clone());
         self.log(format!("Connection {name} deleted"));
         self.toast(ToastKind::Info, "Connection deleted", name);
     }

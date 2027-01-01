@@ -1,7 +1,7 @@
 //! The questions before something that loses or changes data: how they look,
 //! and how they work with the keyboard.
 
-use crate::window::{Window, app_with};
+use crate::window::{Window, answers, app_with};
 use datadam::app::{Action, App, Message, PendingDiscard, TabKind};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::worker::Response;
@@ -114,7 +114,15 @@ fn asking(name: &str, what: fn(ConnId, u64) -> PendingDiscard) -> Window {
             return Window::new(app, SIZE);
         }
     };
-    let _ = app.update(ask);
+    let asked = app.update(ask);
+    if let PendingDiscard::Delete(_) = what {
+        // First the worker says that it has no saved queries.
+        let worker = tokio::runtime::Runtime::new().unwrap();
+        let _in_it = worker.enter();
+        for answer in answers(asked) {
+            let _ = app.update(answer);
+        }
+    }
     assert_eq!(app.confirm_discard, Some(what));
     Window::new(app, SIZE)
 }

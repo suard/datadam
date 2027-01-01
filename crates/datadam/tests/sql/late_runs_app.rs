@@ -424,10 +424,13 @@ async fn sql_that_waits_for_a_connection_is_not_sent_while_quitting() {
 #[tokio::test]
 async fn a_deleted_connection_does_not_come_back_with_a_late_answer() {
     let (mut desk, _) = Desk::new(true).await;
-    let gone = answers(
+    let list = answers(
         desk.app
             .update(Message::Do(Action::DeleteConnection(desk.conn))),
     );
+    // It has no saved queries, so nothing is asked.
+    let gone = list.into_iter().map(|answer| desk.app.update(answer));
+    let gone = answers(Task::batch(gone.collect::<Vec<_>>()));
     assert!(
         gone.iter()
             .any(|m| matches!(m, Message::Worker(Response::Disconnected(_))))

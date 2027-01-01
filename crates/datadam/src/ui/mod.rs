@@ -164,15 +164,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
     // Quitting can be asked at any moment, so its question is on top. Any other
     // question waits below what says that Datadam is about to close.
-    let question = app
-        .confirm_discard
-        .map(|what| modal(confirm_discard(app, what), 1.0));
+    let question = match (app.leave_question(), app.confirm_discard) {
+        (Some(asked), _) => Some(modal(saved_queries::leave_question(app, asked), 1.0)),
+        (None, Some(what)) => Some(modal(confirm_discard(app, what), 1.0)),
+        (None, None) => None,
+    };
     let finishing = app
         .finishing_export()
         .then(|| modal(finishing_export(app), 1.0));
-    let last = match app.confirm_discard {
-        Some(PendingDiscard::Quit) => [finishing, question],
-        _ => [question, finishing],
+    let last = if app.is_asked_before(PendingDiscard::Quit) {
+        [finishing, question]
+    } else {
+        [question, finishing]
     };
     for layer in last.into_iter().flatten() {
         layers = layers.push(layer);

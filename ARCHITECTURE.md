@@ -217,6 +217,12 @@ Where the order is the rule, it stays in one place with a line for each topic: `
 `modal_open`, the layers in `ui::view`, the steps after `handle` in `update`, `fail_waiting` and
 `disconnected`.
 
+What closes tabs (closing one, deleting a connection, quitting, restarting for an update) first asks,
+in this order: whether to keep the saved queries of a connection that is deleted, whether to save
+changed queries, and whether to roll back open transactions. Then it happens, in
+`close_what_was_asked`. A cancel or a failed save ends it with nothing closed.
+`app/saved_queries/leaving.rs` has this order: a new question gets its place there.
+
 ## Where does my change go?
 
 | I want to… | Put it in |

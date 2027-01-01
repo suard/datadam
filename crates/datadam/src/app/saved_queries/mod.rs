@@ -14,10 +14,14 @@ use datadam_core::error::QueryError;
 
 mod finding;
 mod finding_view;
+mod leaving;
+mod leaving_view;
 mod opening;
 mod view;
 pub use finding::{FindMessage, FindStep, Finding};
 pub(crate) use finding_view::finding;
+pub use leaving::LeaveQuestion;
+pub(crate) use leaving_view::leave_question;
 pub(super) use opening::Loaded;
 pub(crate) use view::{name_window, question};
 
@@ -43,6 +47,13 @@ pub enum SavedQueryMessage {
     Replace,
     SaveAsNew,
     CancelSave,
+    /// The answers to [`LeaveQuestion`].
+    KeepQueries,
+    DeleteQueries,
+    SaveAndClose,
+    SaveNewAndClose,
+    DontSave,
+    CancelLeaving,
 }
 
 /// What goes on once a query is saved.
@@ -64,6 +75,21 @@ pub struct SavedQueries {
     unchecked: Vec<(TabId, String)>,
     /// The changes that were asked for and not answered yet.
     sent: HashMap<u64, Sending>,
+    /// The questions before something closes.
+    leaving: leaving::BeforeClosing,
+}
+
+impl SavedQueries {
+    /// Whether a save, or a question about one, comes before `what`.
+    fn saves_before(&self, what: PendingDiscard) -> bool {
+        let close = AfterSave::Close(what);
+        let sent = self.sent.values().any(|sent| match sent {
+            Sending::Tab { then, again, .. } => *then == close || *again == Some(close),
+            _ => false,
+        });
+        sent || self.naming.as_ref().is_some_and(|n| n.then == close)
+            || self.question.as_ref().is_some_and(|q| q.then == close)
+    }
 }
 
 /// Asks under which name a tab is saved.
@@ -136,6 +162,10 @@ enum Sending {
     Delete(QueryId),
     /// The query with this name.
     Opened(String),
+    /// The connection with this name was deleted.
+    Connection {
+        name: String,
+    },
 }
 
 pub fn query_name_id() -> Id {
@@ -177,6 +207,14 @@ impl App {
                 }
             }
             SavedQueryMessage::CancelSave => self.cancel_save(),
+            SavedQueryMessage::KeepQueries => return self.keep_queries(true),
+            SavedQueryMessage::DeleteQueries => return self.keep_queries(false),
+            SavedQueryMessage::SaveAndClose => return self.save_before_leaving(false),
+            SavedQueryMessage::SaveNewAndClose => return self.save_before_leaving(true),
+            SavedQueryMessage::DontSave => return self.dont_save(),
+            SavedQueryMessage::CancelLeaving => {
+                self.cancel_leaving();
+            }
         }
         Task::none()
     }
@@ -233,17 +271,36 @@ impl App {
     }
 
     /// The text to save. A larger one is not even copied: that takes long.
-    fn text_to_save(&mut self, tab: TabId) -> Option<String> {
-        let text = self.sql_tab(tab)?.history.text();
-        let problem = if text.len() > MAX_SAVED_SQL {
-            NotSavable::TooLarge
+    fn savable_text(&self, tab: TabId) -> Result<String, NotSavable> {
+        let text = self.sql_tab(tab).map_or("", |s| s.history.text());
+        if text.len() > MAX_SAVED_SQL {
+            Err(NotSavable::TooLarge)
         } else if text.trim().is_empty() {
-            NotSavable::Empty
+            Err(NotSavable::Empty)
         } else {
-            return Some(text.to_owned());
-        };
-        self.toast(ToastKind::Error, "Query not saved", sentence(&problem));
-        None
+            Ok(text.to_owned())
+        }
+    }
+
+    fn text_to_save(&mut self, tab: TabId) -> Option<String> {
+        self.savable_text(tab)
+            .map_err(|e| self.toast(ToastKind::Error, "Query not saved", sentence(&e)))
+            .ok()
+    }
+
+    /// The dialects in which the SQL of a tab with a saved query may only read: that
+    /// of the tab, and that of the query.
+    fn dialects_of(&self, tab: TabId) -> Vec<Dialect> {
+        let conn = self.tab(tab).and_then(|t| self.config.get(t.conn));
+        let mut dialects: Vec<_> = conn.map(|c| c.driver.dialect()).into_iter().collect();
+        let saved = self.sql_tab(tab).and_then(|s| s.saved.as_ref());
+        // One that lost its connection gets that of the tab.
+        if let Some(saved) = saved.filter(|saved| !saved.deleted)
+            && !dialects.contains(&saved.dialect)
+        {
+            dialects.push(saved.dialect);
+        }
+        dialects
     }
 
     /// Where a query of this tab belongs.
@@ -301,6 +358,9 @@ impl App {
     }
 
     pub(super) fn query_checked(&mut self, number: u64, result: Result<(), NotSavable>) {
+        if self.leaving_checked(number, &result) {
+            return;
+        }
         if let Some(naming) = self.queries.naming.as_mut().filter(|n| n.check == number) {
             naming.refused = result.err().map(|e| sentence(&e));
         }
@@ -374,10 +434,7 @@ impl App {
         };
         // Its connection is gone: now it gets this one.
         let moves = saved.deleted || (!saved.elsewhere && s.moved(saved));
-        let mut check = vec![home.driver.dialect()];
-        if !saved.deleted && !check.contains(&saved.dialect) {
-            check.push(saved.dialect);
-        }
+        let check = self.dialects_of(tab);
         let sending = Sending::Tab {
             tab,
             name: saved.name.clone(),
@@ -465,6 +522,13 @@ impl App {
                     self.log(format!("When {name} was opened is not saved: {e}"));
                 }
             }
+            Some(Sending::Connection { name }) => {
+                if let Err(e) = result {
+                    let why = format!("The saved queries of {name} stay as they are: {e}");
+                    self.log(why.clone());
+                    self.toast(ToastKind::Error, "Saved queries not changed", why);
+                }
+            }
             None => {}
         }
     }
@@ -506,10 +570,7 @@ impl App {
         }
         match then {
             AfterSave::Stay => {}
-            AfterSave::Close(PendingDiscard::CloseTab(tab)) => {
-                self.handle_action(Action::CloseTab(tab));
-            }
-            AfterSave::Close(_) => {}
+            AfterSave::Close(what) => self.saved_before_leaving(what),
         }
     }
 
@@ -522,6 +583,9 @@ impl App {
         error: &ChangeFailed,
     ) {
         self.log(format!("Saved query {name} not saved: {}", reason(error)));
+        if let AfterSave::Close(_) = then {
+            self.not_saved_before_leaving(tab);
+        }
         let refused = match error {
             ChangeFailed::Store(QueryError::Refused(refused)) => Some(refused),
             _ => None,

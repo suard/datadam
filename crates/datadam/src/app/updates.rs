@@ -231,18 +231,21 @@ impl App {
         self.follow_update(next);
     }
 
-    /// Whether a restart must wait for a transaction the user did not agree
-    /// to lose: each step takes a moment, and they may have gone on working.
+    /// Whether a restart must wait for a transaction or a change of a saved query
+    /// that the user did not agree to lose: each step takes a moment, and they may
+    /// have gone on working.
     /// Asks about it, unless another question is open: a click meant for that
     /// one must not land here. The strip still offers the restart.
     fn held_back(&mut self, what: PendingDiscard) -> bool {
         let agreed = &self.updates.agreed;
-        let new = self
-            .open_transactions(what)
-            .iter()
-            .any(|tab| !agreed.contains(tab));
-        if new && self.confirm_discard.is_none() {
-            self.ask_before_discard(what);
+        let new = self.has_unsaved_queries(what)
+            || self
+                .open_transactions(what)
+                .iter()
+                .any(|tab| !agreed.contains(tab));
+        let asks = self.confirm_discard.is_some() || self.leave_question().is_some();
+        if new && !asks && !self.saved_query_window() {
+            self.ask_next(what);
         }
         new
     }
@@ -270,7 +273,7 @@ impl App {
         }
     }
 
-    /// Restarts into the new version, after the question about transactions.
+    /// Restarts into the new version, after the questions.
     pub(super) fn restart(&mut self) {
         self.updates.agreed = self.open_transactions(PendingDiscard::Restart);
         let next = self.updates.updater.restart();

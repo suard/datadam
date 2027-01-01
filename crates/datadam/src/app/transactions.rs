@@ -6,7 +6,7 @@ use super::late::maybe_committed;
 use super::*;
 use datadam_core::usecase::transaction::{CommitMode, RunOutcome, TxNotice};
 
-/// Something that would drop open transactions, waiting for "Roll back".
+/// Something that would close tabs or drop open transactions, waiting for an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingDiscard {
     CloseTab(TabId),
@@ -40,9 +40,10 @@ impl App {
             .collect()
     }
 
-    /// Asks first when `what` would roll back an open transaction; returns
-    /// whether it asked (and so must not go ahead yet).
-    pub(super) fn ask_before_discard(&mut self, what: PendingDiscard) -> bool {
+    /// The last question before `what`, when that would roll back an open
+    /// transaction; returns whether it asked (and so must not go ahead yet). What
+    /// comes before it is in `saved_queries/leaving.rs`.
+    pub(super) fn ask_about_transactions(&mut self, what: PendingDiscard) -> bool {
         if self.open_transactions(what).is_empty() {
             return false;
         }
@@ -54,13 +55,20 @@ impl App {
 
     pub(super) fn discard_confirmed(&mut self) -> Task<Message> {
         match self.confirm_discard.take() {
-            Some(PendingDiscard::CloseTab(id)) => self.close_tab(id),
-            Some(PendingDiscard::Disconnect(id)) => self.disconnect(id),
-            Some(PendingDiscard::Delete(id)) => self.delete_connection(id),
-            Some(PendingDiscard::Save(_)) => self.save_agreed(),
-            Some(PendingDiscard::Quit) => return self.quit(),
-            Some(PendingDiscard::Restart) => self.restart(),
-            None => {}
+            Some(what) => self.close_what_was_asked(what),
+            None => Task::none(),
+        }
+    }
+
+    /// Goes ahead with it: all questions before it were answered.
+    pub(super) fn close_what_was_asked(&mut self, what: PendingDiscard) -> Task<Message> {
+        match what {
+            PendingDiscard::CloseTab(id) => self.close_tab(id),
+            PendingDiscard::Disconnect(id) => self.disconnect(id),
+            PendingDiscard::Delete(id) => self.delete_connection(id),
+            PendingDiscard::Save(_) => self.save_agreed(),
+            PendingDiscard::Quit => return self.quit(),
+            PendingDiscard::Restart => self.restart(),
         }
         Task::none()
     }

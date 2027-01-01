@@ -107,6 +107,7 @@ impl App {
             || self.password_prompt.is_some()
             || self.confirm_run.is_some()
             || self.confirm_discard.is_some()
+            || self.leave_question().is_some()
             || self.confirm_delete.is_some()
             || self.finishing_export()
             || self.large_copy.is_some()
