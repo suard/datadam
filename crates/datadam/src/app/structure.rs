@@ -1,6 +1,8 @@
 //! The Structure tab: columns, indexes, DDL and the exact row count.
 
 use super::*;
+use crate::ui::column_list::ColumnList;
+use crate::ui::fill::Then;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StructureView {

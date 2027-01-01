@@ -5,7 +5,8 @@ use super::clause::Edited;
 use super::completion::Typed;
 use super::late::maybe_edited;
 use super::*;
-use datadam_core::domain::{Cell, RowEdit};
+use crate::ui::row_editor::RowEditorAction;
+use datadam_core::domain::{Cell, ColumnInfo, RowEdit};
 
 /// What the rows of a table are asked for with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

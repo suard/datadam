@@ -5,8 +5,11 @@ use super::result::TAKES_LONG;
 use super::shell::log_line;
 use super::*;
 use crate::ui::format::count;
+use crate::ui::highlight::Colours;
+use crate::worker::{Analysis, Pick};
 use datadam_core::domain::failure::MAYBE_NOT_DONE;
 use datadam_core::error::OnlyOnce;
+use datadam_core::usecase::run::{Decisions, RunDecision};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlPane {

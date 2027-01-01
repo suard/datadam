@@ -1,6 +1,8 @@
 //! Keyboard: moving between panes, arrow keys in the navigator and the grid,
 //! and the global shortcuts, also those on the side of the mouse.
 
+use iced::Event;
+
 use super::*;
 
 /// Global keyboard shortcuts, for keys no focused widget used.

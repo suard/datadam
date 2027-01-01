@@ -1,8 +1,9 @@
 //! Foreign keys: which result columns link to another row, and the peek window
 //! that shows it.
 
+use super::grid::TakeAt;
 use super::*;
-use crate::ui::fk_peek::PeekLinks;
+use crate::ui::fk_peek::{PeekLinks, PeekState};
 use crate::ui::results::Columns;
 
 impl App {

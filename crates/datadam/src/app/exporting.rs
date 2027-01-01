@@ -9,7 +9,7 @@ use datadam_core::error::DbError;
 use datadam_core::usecase::stop::STOPPED;
 
 use super::*;
-use crate::ui::export_dialog::COMPRESSED;
+use crate::ui::export_dialog::{COMPRESSED, ExportAction};
 use crate::ui::format::count;
 
 /// Asks where to save an export. `None`: cancelled.

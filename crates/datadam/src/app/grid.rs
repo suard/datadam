@@ -1,5 +1,7 @@
 //! The result grid: selecting cells, copying, sorting and scrolling.
 
+use iced::widget::operation::RelativeOffset;
+
 use super::*;
 use crate::ui::format::{count, plural, thousands};
 
