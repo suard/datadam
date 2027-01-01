@@ -1,0 +1,46 @@
+# Compares the crates we use with the known vulnerabilities (RustSec), and checks
+# their licences and where they come from. What is allowed is in deny.toml.
+name: Crates
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  schedule:
+    # Every day, on main: a vulnerability can become known without a push. When
+    # this fails GitHub mails whoever last changed this schedule.
+    - cron: "23 5 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  # As in ci.yml.
+  group: crates-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deny:
+    # A pull request from this repo was already checked as a push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      VERSION: "0.22.3"
+      # Of the file on the release page of cargo-deny. Change both together.
+      SHA256: 7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get cargo-deny
+        run: |
+          name="cargo-deny-$VERSION-aarch64-unknown-linux-musl"
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' -sSfL -o deny.tar.gz \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  deny.tar.gz" | sha256sum --check
+          tar -xzf deny.tar.gz --strip-components=1 "$name/cargo-deny"
+      # A vulnerability stops, "no longer maintained" only warns.
+      - name: Check the crates
+        run: '"$RUNNER_TEMP/cargo-deny" --locked check -W unmaintained'

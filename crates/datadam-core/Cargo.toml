@@ -3,6 +3,7 @@ name = "datadam-core"
 description = "Datadam's domain, use cases and ports: no UI, no driver, no I/O"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 
 # Keep this list short: core never depends on iced, a database driver, the
 # keychain, the file system or the tokio runtime. A new dependency here

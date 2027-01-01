@@ -3,6 +3,7 @@ name = "datadam-infra"
 description = "Datadam's OS adapters: the keychain (SecretStore), the config files (ConfigStore, SettingsStore) and updating (ReleaseSource, Installer)"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 
 [dependencies]
 datadam-core.workspace = true

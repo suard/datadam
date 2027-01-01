@@ -3,6 +3,7 @@ name = "datadam-worker"
 description = "Datadam's worker: owns the ports and does all I/O for the app, off the UI thread. No UI"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 
 [dependencies]
 datadam-core.workspace = true
