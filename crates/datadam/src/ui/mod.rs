@@ -180,7 +180,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
     for layer in last.into_iter().flatten() {
         layers = layers.push(layer);
     }
-    widgets::root(&app.pointer, Message::CopiedInField, layers)
+    let in_window = app.queries.has_window();
+    widgets::root(&app.pointer, in_window, Message::CopiedInField, layers)
 }
 
 fn center_pane(app: &App) -> Element<'_, Message> {

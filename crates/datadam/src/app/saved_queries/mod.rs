@@ -80,6 +80,14 @@ pub struct SavedQueries {
 }
 
 impl SavedQueries {
+    /// Whether one of their windows or questions is open.
+    pub fn has_window(&self) -> bool {
+        self.naming.is_some()
+            || self.question.is_some()
+            || self.finding.is_some()
+            || self.leaving.asked.is_some()
+    }
+
     /// Whether a save, or a question about one, comes before `what`.
     fn saves_before(&self, what: PendingDiscard) -> bool {
         let close = AfterSave::Close(what);
