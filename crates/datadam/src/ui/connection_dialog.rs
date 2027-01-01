@@ -114,6 +114,7 @@ pub enum DialogMessage {
     SavePassword(bool),
     Database(String),
     UseTls(bool),
+    Compress(bool),
     AcceptInvalidCerts(bool),
     Mode(ConnectionMode),
     Paste(Paste),
@@ -361,6 +362,7 @@ impl ConnectionDialog {
             DialogMessage::SavePassword(v) => self.cfg.save_password = v,
             DialogMessage::Database(v) => self.database_text = v,
             DialogMessage::UseTls(v) => self.cfg.use_tls = v,
+            DialogMessage::Compress(v) => self.cfg.compress = v,
             DialogMessage::AcceptInvalidCerts(v) => self.cfg.tls_accept_invalid_certs = v,
             DialogMessage::Mode(m) => {
                 self.cfg.mode = m;
@@ -470,6 +472,19 @@ impl ConnectionDialog {
         } else {
             tls
         };
+
+        let compress = self.cfg.driver.can_compress().then(|| {
+            let hint = "Faster over a VPN or a slow network, but more work for the server.";
+            let compress = column![
+                check(
+                    "Compress what the server sends",
+                    self.cfg.compress,
+                    Some(DialogMessage::Compress),
+                ),
+                text(hint).size(style::size::SMALL).style(style::weak_text),
+            ];
+            field("Network", compress.spacing(6)).align_y(Alignment::Start)
+        });
 
         let password_hint = if self.no_password {
             "Empty: this account has no password"
@@ -621,6 +636,8 @@ impl ConnectionDialog {
             field("TLS", tls).align_y(Alignment::Start),
             field("Mode", mode).align_y(Alignment::Start),
         ]
+        // Last, so nothing moves when it comes or goes with the type.
+        .push(compress)
         .spacing(10)
         // Room for the ring around what has the focus.
         .padding([4, 0]);
@@ -1548,6 +1565,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_server_that_can_compress_is_asked_to() {
+        let mut h = Harness::new();
+        let label = "Compress what the server sends";
+        for (driver, offered) in [
+            (DriverKind::MySql, true),
+            (DriverKind::MariaDb, true),
+            (DriverKind::Postgres, false),
+        ] {
+            h.dialog.update(DialogMessage::Driver(driver));
+            assert_eq!(h.shows(label), offered, "{driver:?}");
+        }
+        assert!(!h.dialog.cfg.compress);
+        h.dialog.update(DialogMessage::Compress(true));
+        assert!(h.dialog.cfg.compress);
+    }
+
+    #[test]
     fn invalid_certificates_is_a_stop_only_with_tls_on() {
         let mut h = Harness::new();
         h.tab(10);
@@ -1564,7 +1598,7 @@ mod tests {
     #[test]
     fn enter_presses_the_focused_button() {
         let mut h = Harness::new();
-        h.tab(11);
+        h.tab(12);
         h.press(Named::Enter);
         assert_eq!(h.actions, ["test"]);
         // Still focused while the test runs, but it cannot start twice.

@@ -53,7 +53,8 @@ impl Writer {
     fn new(file: File, gz: bool) -> Self {
         let file = BufWriter::new(file);
         if gz {
-            Self::Gz(GzEncoder::new(file, Compression::default()))
+            // Much faster than the default, for a file that is hardly larger.
+            Self::Gz(GzEncoder::new(file, Compression::fast()))
         } else {
             Self::Plain(file)
         }

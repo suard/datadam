@@ -92,6 +92,10 @@ fn options(cfg: &ConnectionConfig) -> Opts {
         // so the server refuses writes the SQL check might have missed.
         builder = builder.setup(vec!["SET SESSION TRANSACTION READ ONLY"]);
     }
+    if cfg.compress {
+        // The level is for what Datadam sends, which is little. The server has its own.
+        builder = builder.compression(mysql_async::Compression::fast());
+    }
     if cfg.use_tls {
         builder = builder.ssl_opts(Some(
             SslOpts::default().with_danger_accept_invalid_certs(cfg.tls_accept_invalid_certs),

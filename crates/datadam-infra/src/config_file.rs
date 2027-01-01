@@ -191,6 +191,11 @@ mod tests {
         let store = FileConfigStore::at(Some(path.clone()));
         store.save(&store.load()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // A setting that came later is only in it when it is on.
+        let mut config = store.load();
+        config.connections[0].compress = true;
+        store.save(&config).unwrap();
+        assert!(store.load().connections[0].compress);
     }
 
     #[cfg(unix)]
