@@ -44,11 +44,23 @@ enum Breaks {
     Silent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Side {
+    App,
+    Server,
+}
+
+/// What one side says. The name of a database has the digits of its run in it, so a
+/// value has to come with what is around it.
+struct At(Side, Vec<u8>);
+
 /// Lies between the app and the server. When `at` comes by, the connection
 /// breaks.
 #[derive(Clone)]
 struct Proxy {
-    at: Arc<Mutex<Option<&'static [u8]>>>,
+    at: Arc<Mutex<Option<At>>>,
+    /// Where it broke and what the server answered, to read after a failure.
+    story: Arc<Mutex<Vec<String>>>,
     carrying: Arc<Mutex<Vec<AbortHandle>>>,
     breaks: Breaks,
     /// The server answered what was cut off.
@@ -60,6 +72,7 @@ impl Proxy {
     async fn before(server: String, breaks: Breaks) -> (u16, Self) {
         let proxy = Self {
             at: Arc::default(),
+            story: Arc::default(),
             carrying: Arc::default(),
             breaks,
             answered: Arc::default(),
@@ -77,9 +90,25 @@ impl Proxy {
         (port, proxy)
     }
 
-    fn is_it(&self, bytes: &[u8]) -> bool {
-        let is_it = |at: &mut &[u8]| bytes.windows(at.len()).any(|w| w == *at);
-        self.at.lock().unwrap().take_if(is_it).is_some()
+    fn is_it(&self, side: Side, bytes: &[u8]) -> bool {
+        let found = |At(_, at): &At| bytes.windows(at.len()).position(|w| w == at);
+        let is_it = |at: &mut At| at.0 == side && found(at).is_some();
+        let Some(at) = self.at.lock().unwrap().take_if(is_it) else {
+            return false;
+        };
+        let (place, text) = (found(&at).unwrap(), at.1.escape_ascii());
+        self.tell(format!("it broke at \"{text}\", byte {place} of:"));
+        self.hear(side, bytes);
+        true
+    }
+
+    fn tell(&self, line: String) {
+        self.story.lock().unwrap().push(line);
+    }
+
+    fn hear(&self, side: Side, bytes: &[u8]) {
+        let start = bytes[..bytes.len().min(300)].escape_ascii();
+        self.tell(format!("{side:?}, {} bytes: \"{start}\"", bytes.len()));
     }
 
     async fn carry(self, app: TcpStream, server: TcpStream) {
@@ -91,7 +120,7 @@ impl Proxy {
             tokio::select! {
                 read = from_app.read(&mut sent) => {
                     let Ok(n @ 1..) = read else { return };
-                    broken |= self.is_it(&sent[..n]);
+                    broken |= self.is_it(Side::App, &sent[..n]);
                     if broken && self.breaks == Breaks::BeforeTheChange {
                         return;
                     }
@@ -101,7 +130,10 @@ impl Proxy {
                 }
                 read = from_server.read(&mut said) => {
                     let Ok(n @ 1..) = read else { return };
-                    broken |= self.is_it(&said[..n]);
+                    if broken {
+                        self.hear(Side::Server, &said[..n]);
+                    }
+                    broken |= self.is_it(Side::Server, &said[..n]);
                     if broken {
                         self.answered.store(true, Ordering::SeqCst);
                         if self.breaks == Breaks::Silent {
@@ -235,7 +267,7 @@ impl Live {
     async fn does(&mut self, does: Does) -> u64 {
         let run = |tab| Message::Run { tab, script: true };
         let is_row = matches!(does, Does::Saves | Does::Adds | Does::Deletes);
-        let (tab, last, at): (u64, Message, &'static [u8]) = if is_row {
+        let (tab, last, at) = if is_row {
             let tab = self
                 .open(Action::OpenData {
                     conn: self.conn,
@@ -264,12 +296,14 @@ impl Live {
                 Does::Deletes => Message::ConfirmDelete,
                 _ => Message::RowEditor(RowEditorMessage::Save),
             };
+            // For MySQL a value, with its length before it: that is how it comes with
+            // the EXECUTE, when the statement is there already.
             let at: &[u8] = match (self.postgres, does) {
                 (true, _) => b"COMMIT",
-                (false, Does::Deletes) => b"7001",
-                (false, _) => b"nieuw",
+                (false, Does::Deletes) => b"\x047001",
+                (false, _) => b"\x05nieuw",
             };
-            (tab, last, at)
+            (tab, last, At(Side::App, at.into()))
         } else {
             let tab = self
                 .open(Action::OpenSql {
@@ -295,19 +329,18 @@ impl Live {
                 _ => format!("INSERT INTO {name}.klant VALUES (7002, 'nieuw')"),
             };
             self.write(tab, &sql).await;
+            let app = |text: &str| At(Side::App, text.into());
+            let server = |text: &str| At(Side::Server, text.into());
             match does {
                 Does::Commits => {
                     self.window.update(run(tab)).await;
                     let commit = true;
-                    (tab, Message::EndTransaction { tab, commit }, b"COMMIT")
+                    (tab, Message::EndTransaction { tab, commit }, app("COMMIT"))
                 }
-                Does::Inserts if after => (tab, run(tab), b"INSERT 0 1"),
-                Does::Updates if after => (tab, run(tab), b"UPDATE 1"),
-                Does::Calls if after => (tab, run(tab), b"CALL\0"),
-                Does::Calls | Does::CallsInManual => (tab, run(tab), b"CALL "),
-                Does::Updates => (tab, run(tab), b"UPDATE "),
-                Does::Reads => (tab, run(tab), b"WHERE id = 7001"),
-                _ => (tab, run(tab), b"INSERT INTO "),
+                Does::Inserts if after => (tab, run(tab), server("INSERT 0 1\0")),
+                Does::Updates if after => (tab, run(tab), server("UPDATE 1\0")),
+                Does::Calls if after => (tab, run(tab), server("CALL\0")),
+                _ => (tab, run(tab), app(&sql)),
             }
         };
         self.window.app.toasts.clear();
@@ -338,8 +371,7 @@ impl Live {
         } else {
             self.window.update(last).await;
         }
-        let at = *self.proxy.at.lock().unwrap();
-        if at.is_some() {
+        if self.proxy.at.lock().unwrap().is_some() {
             self.window.app.log.push("nothing broke: failed".into());
         }
         tab
@@ -385,9 +417,10 @@ impl Live {
         drop(heard);
         assert!(
             self.proxy.answered.load(Ordering::SeqCst),
-            "{} {:?}",
+            "{} {:?} {:?}",
             self.name,
-            self.window.app.log
+            self.window.app.log,
+            self.proxy.story.lock().unwrap()
         );
         let leave = Message::Do(Action::Disconnect(self.conn));
         self.window.update(leave).await;
@@ -477,7 +510,8 @@ async fn a_change_without_an_answer(
     breaks: Breaks,
     does: Does,
 ) -> Option<String> {
-    let name = format!("datadam_{breaks:?}_{does:?}").to_lowercase();
+    // The number of a run can have any digits in it, also those of a value below.
+    let name = format!("datadam_7001_{breaks:?}_{does:?}").to_lowercase();
     let name = server::own(&name).to_string();
     let mut s = Live::new(cfg, breaks, name).await;
     let tab = s.does(does).await;
@@ -499,8 +533,9 @@ async fn a_change_without_an_answer(
     let tells = |t: &String| t.contains("failed") || t.contains("not known");
     said.extend(s.window.texts().into_iter().filter(tells));
     let what = format!(
-        "{} {breaks:?} {does:?}, done: {done}\n    {}",
+        "{} {breaks:?} {does:?}, done: {done}\n    {}\n    {}",
         if s.postgres { "PostgreSQL" } else { "MySQL" },
+        s.proxy.story.lock().unwrap().join("\n    "),
         said.join("\n    ")
     );
     let all = said.join("\n");
