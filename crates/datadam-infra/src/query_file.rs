@@ -59,8 +59,24 @@ struct Saved<Q> {
     queries: Q,
 }
 
-/// What is in the file. The error never has SQL in it.
-fn read(path: &Path) -> Result<Vec<SavedQuery>, String> {
+/// Why the queries could not be read. It never has SQL in it.
+enum Unread {
+    /// The file is damaged or from a newer version: that does not pass.
+    Unusable(String),
+    /// The system did not give it, such as without the right to read it.
+    Failed(String),
+}
+
+impl Unread {
+    fn why(self) -> String {
+        match self {
+            Self::Unusable(why) | Self::Failed(why) => why,
+        }
+    }
+}
+
+/// What is in the file.
+fn read(path: &Path) -> Result<Vec<SavedQuery>, Unread> {
     let because = |why: String| {
         format!(
             "The saved queries in {} can't be read: {why}",
@@ -69,20 +85,22 @@ fn read(path: &Path) -> Result<Vec<SavedQuery>, String> {
     };
     let text = match std::fs::read(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        text => text.map_err(|e| because(e.to_string()))?,
+        text => text.map_err(|e| Unread::Failed(because(e.to_string())))?,
     };
     // The error of the parser can quote a value.
     let damaged = |e: serde_json::Error| {
-        because(format!(
+        Unread::Unusable(because(format!(
             "the file is damaged at line {}, column {}",
             e.line(),
             e.column()
-        ))
+        )))
     };
     // A newer file can have another form: look at its version alone.
     let Version { version } = serde_json::from_slice(&text).map_err(damaged)?;
     if version > VERSION {
-        return Err(because("a newer Datadam wrote the file".into()));
+        return Err(Unread::Unusable(because(
+            "a newer Datadam wrote the file".into(),
+        )));
     }
     let saved: Saved<Vec<SavedQuery>> = serde_json::from_slice(&text).map_err(damaged)?;
     Ok(saved.queries)
@@ -128,7 +146,7 @@ fn lock(path: &Path, patience: Duration) -> Result<File> {
 
 impl QueryStore for FileQueryStore {
     fn list(&self) -> Result<Vec<SavedQuery>, String> {
-        read(self.path()?)
+        read(self.path()?).map_err(Unread::why)
     }
 
     fn change(&self, change: QueryChange) -> Result<QueryChanged, QueryError> {
@@ -138,10 +156,10 @@ impl QueryStore for FileQueryStore {
         let mut queries = match read(path) {
             Ok(queries) => queries,
             // Only a new query has nothing to do with what is in the file.
-            Err(_) if matches!(change, QueryChange::Add { .. }) => {
+            Err(Unread::Unusable(_)) if matches!(change, QueryChange::Add { .. }) => {
                 return start_again(path, change);
             }
-            Err(why) => return Err(QueryError::Failed(why)),
+            Err(unread) => return Err(QueryError::Failed(unread.why())),
         };
         let before = queries.clone();
         let query = apply(&mut queries, change).map_err(QueryError::Refused)?;
@@ -487,6 +505,24 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&config.join("queries.lock")), 0o600);
         assert_eq!(mode(&config), 0o700);
+    }
+
+    /// That can pass, so the queries are not put out of sight.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_may_not_be_opened_stays_where_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let first = saved(&store(&dir), "Orders");
+        let mode = |mode| {
+            std::fs::set_permissions(file(&dir), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        let why = failure(store(&dir).change(add("Customers", None)));
+        assert!(why.contains("can't be read"), "{why}");
+        assert_eq!(names(&dir), ["queries.json", "queries.lock"]);
+        mode(0o600);
+        assert_eq!(store(&dir).list().unwrap(), [first]);
     }
 
     #[cfg(unix)]
