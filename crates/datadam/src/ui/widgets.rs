@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::app::SavedQueryMessage;
 use iced::advanced::layout;
 use iced::advanced::mouse;
 use iced::advanced::overlay;
@@ -37,6 +38,39 @@ impl Pointer {
     }
 }
 
+/// Cmd+S and Cmd+Shift+S (or with Ctrl) work wherever the focus is.
+pub fn saved_query_key(
+    key: &Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: Modifiers,
+) -> Option<SavedQueryMessage> {
+    // With Alt it can be a character, such as with AltGr on Windows.
+    if !modifiers.command() || modifiers.alt() {
+        return None;
+    }
+    let letter = key.to_latin(physical_key)?.to_ascii_lowercase();
+    match (letter, modifiers.shift()) {
+        ('s', false) => Some(SavedQueryMessage::Save),
+        ('s', true) => Some(SavedQueryMessage::SaveAs),
+        _ => None,
+    }
+}
+
+/// Whether no widget may see this: a key that is held, or one that is for the
+/// whole window. On macOS that has a text too, which a field would add.
+fn is_for_the_app(event: &Event) -> bool {
+    let has_key = match event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            physical_key,
+            modifiers,
+            ..
+        }) => saved_query_key(key, *physical_key, *modifiers).is_some(),
+        _ => false,
+    };
+    has_key || is_held_action(event)
+}
+
 /// Whether an event is a key that is held down, and that does something which
 /// must happen once for each press: copy, run, or close. Moving and editing go
 /// on, such as with Backspace, Ctrl+V and Ctrl+Z.
@@ -61,7 +95,10 @@ pub fn is_held_action(event: &Event) -> bool {
         _ => {
             modifiers.command()
                 && !modifiers.contains(Modifiers::ALT)
-                && matches!(key.to_latin(*physical_key), Some('a' | 'c' | 'x'))
+                && matches!(
+                    key.to_latin(*physical_key),
+                    Some('a' | 'c' | 'o' | 's' | 'x')
+                )
         }
     }
 }
@@ -90,7 +127,7 @@ pub fn enter_once<'a, Message: 'a>(field: impl Into<Element<'a, Message>>) -> El
 
 /// Wraps the root of the UI and records the cursor position into a [`Pointer`].
 /// It is the root, so the position is never shifted by a scrollable. No widget
-/// sees the keys of [`is_held_action`]. Sends `copied` when one put something on the
+/// sees the keys of [`is_for_the_app`]. Sends `copied` when one put something on the
 /// clipboard: a field also takes the key for that when nothing is selected in it.
 pub fn root<'a, Message: 'a>(
     pointer: &Pointer,
@@ -100,7 +137,7 @@ pub fn root<'a, Message: 'a>(
     Element::new(Tracker {
         pointer: Some(pointer.clone()),
         copied: Some(copied),
-        ignores: is_held_action,
+        ignores: is_for_the_app,
         content: content.into(),
     })
 }

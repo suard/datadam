@@ -476,7 +476,7 @@ pub(super) fn on_connection<'a, M: 'a>(
 
 /// A text of the user in a window: at most this many lines, also when it is
 /// one very long word.
-pub(super) fn limited<'a>(
+pub(crate) fn limited<'a>(
     s: &str,
     lines: usize,
     room: f32,

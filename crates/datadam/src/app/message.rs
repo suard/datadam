@@ -303,6 +303,8 @@ pub enum Message {
     CancelDiscard,
     /// The answer to `App::large_copy`.
     LargeCopy(LargeCopyMessage),
+    /// Saving queries under a name, and opening them.
+    SavedQueries(SavedQueryMessage),
     /// Something in the drawing of a row and the rows related to it.
     Relations(TabId, RelationsMessage),
     /// Updating Datadam itself.

@@ -79,6 +79,7 @@ impl App {
             return self.large_copy_message(LargeCopyMessage::Cancel);
         } else if self.password_prompt.is_some() {
             return self.prompt_cancel();
+        } else if self.escape_saved_queries() {
         } else if self.export_dialog.is_some() {
             self.export_dialog = None;
         } else if let Some(editor) = &mut self.row_editor {

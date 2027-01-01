@@ -16,6 +16,7 @@
 //! - `row_graph`: the drawing of a row and the rows related to it
 //! - `history`: the back and forward buttons of the mouse
 //! - `peek`: foreign keys and the peek window; `exporting`: the export dialog
+//! - `saved_queries`: saving queries under a name, and opening them
 //! - `large_copy`: asking first before a very large copy
 //! - `updates`: updating Datadam itself
 //! - `leaving`: what quitting and restarting wait for
@@ -81,6 +82,7 @@ mod query;
 mod responses;
 mod result;
 mod row_graph;
+pub(crate) mod saved_queries;
 mod shell;
 mod state;
 mod structure;
@@ -105,6 +107,7 @@ use navigator::parent_of;
 pub use query::{Again, NotAgain, PendingRun, SavedIn, SqlPane, SqlTab};
 pub use result::{Doing, Exporting, QueryState};
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
+pub use saved_queries::{AfterSave, SavedQueries, SavedQueryMessage};
 pub use state::*;
 pub use structure::{CountState, StructureTab, StructureView};
 pub use transactions::PendingDiscard;
@@ -174,6 +177,7 @@ pub struct App {
     pub confirm_discard: Option<PendingDiscard>,
     /// The very large copy that waits for an answer.
     pub large_copy: Option<LargeCopy>,
+    pub queries: SavedQueries,
     /// How many times this or [`Self::large_copy`] was asked: each question starts with its own focus.
     pub questions_asked: u64,
     /// macOS holds up a logout until this gets its answer.
@@ -319,6 +323,7 @@ impl App {
             confirm_run: None,
             confirm_discard: None,
             large_copy: None,
+            queries: SavedQueries::default(),
             questions_asked: 0,
             logout: None,
             quitting: false,
@@ -464,6 +469,7 @@ impl App {
                 | Message::OpenLicenses
                 | Message::CloseRequested
                 | Message::QuitRequested(_)
+                | Message::SavedQueries(_)
                 | Message::Update(
                     UpdateMessage::CheckNow
                         | UpdateMessage::SetCheck(_)
@@ -606,6 +612,7 @@ impl App {
             Message::CancelDiscard => self.discard_cancelled(),
             Message::CancelRun => self.run_cancelled(),
             Message::LargeCopy(msg) => self.large_copy_message(msg),
+            Message::SavedQueries(msg) => self.saved_query_message(msg),
             Message::SortColumn(tab, column) => self.sort_column(tab, column),
             Message::StructureView(tab, view) => self.set_structure_view(tab, view),
             Message::SplitResized(tab, e) => self.resize_split(tab, e),
