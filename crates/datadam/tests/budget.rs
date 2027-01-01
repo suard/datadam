@@ -675,7 +675,8 @@ fn many_queries() -> Arc<MemoryQueries> {
         opened: i,
     };
     let small = (1..=1_000).map(|i| query(i, READS.repeat(1_024 / READS.len())));
-    let large = query(1_001, READS.repeat(MB / READS.len()));
+    // With room for what is typed: more than 1 MB is not saved.
+    let large = query(1_001, READS.repeat(MB / READS.len() - 1));
     let queries = MemoryQueries::default();
     *queries.saved.lock().unwrap() = small.chain([large]).collect();
     Arc::new(queries)
@@ -766,6 +767,8 @@ fn saved_queries(budget: &mut Budget) {
         send(window, tell(SavedQueryMessage::Save))
     });
     budget.all("A saved query of 1 MB: saving it", &saves);
+    let changes = queries.saved.lock().unwrap().last().unwrap().change;
+    assert_eq!(changes, 1 + 15, "each of them was saved");
     send(window, editor(tab, letter(' ')));
     send(window, Message::CloseRequested);
     let closed = [only_update(window, tell(SavedQueryMessage::DontSave))];
