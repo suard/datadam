@@ -210,6 +210,8 @@ pub enum Message {
     GridScrolled(TabId, scrollable::Viewport),
     /// How far the log is from its end.
     LogScrolled(f32),
+    /// Selecting in the log.
+    LogSelect(LogSelect),
     /// The view of the columns of a table starts at this height now.
     StructureScrolled(TabId, f32),
     /// The same for the window with a row.

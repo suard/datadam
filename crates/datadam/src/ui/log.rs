@@ -5,12 +5,14 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
+use iced::widget::Id;
 use iced::widget::{container, responsive, scrollable, text};
-use iced::{Element, Fill, Size};
+use iced::{Element, Fill, Point, Rectangle, Size};
 
 use crate::app::{App, Message};
 use crate::ui::format::lines;
 use crate::ui::in_view::{self, Item};
+use crate::ui::log_selection::{Lines, Place, Selectable, Selection};
 use crate::ui::style;
 use crate::ui::text_width::char_width;
 
@@ -27,7 +29,21 @@ pub struct LogView {
     pub from_end: f32,
     /// How many lines there have been: the number of the next one.
     pub logged: u64,
+    /// `None` when something else was clicked last.
+    pub selection: Option<Selection>,
     counted: RefCell<Counted>,
+}
+
+pub fn scroll_id() -> Id {
+    Id::new("log")
+}
+
+/// The lines of the log with their numbers.
+pub fn numbered(app: &App) -> Lines<'_> {
+    Lines {
+        lines: &app.log,
+        first: app.log_view.logged.wrapping_sub(app.log.len() as u64),
+    }
 }
 
 /// Rows per line for one width. A frame counts only those of new lines.
@@ -58,27 +74,52 @@ impl Counted {
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let lines = responsive(move |size| {
-        scrollable(lines_in_view(app, size))
+        let InView {
+            content,
+            selected,
+            scrolled,
+            furthest,
+        } = lines_in_view(app, size);
+        let content = scrollable(content)
+            .id(scroll_id())
             .anchor_bottom()
             .on_scroll(|viewport| Message::LogScrolled(viewport.absolute_offset().y))
             .width(Fill)
-            .height(Fill)
-            .into()
+            .height(Fill);
+        Element::new(Selectable {
+            content: content.into(),
+            place_at: Box::new(move |point| place_at(app, size.width, point)),
+            selected,
+            active: app.log_view.selection.is_some(),
+            scrolled,
+            furthest,
+        })
     });
     lines.into()
 }
 
-fn lines_in_view(app: &App, size: Size) -> Element<'_, Message> {
+struct InView<'a> {
+    content: Element<'a, Message>,
+    /// The parts of it that are selected, from the top left of the panel.
+    selected: Vec<Rectangle>,
+    /// How far it is scrolled from the top, and how far it can be.
+    scrolled: f32,
+    furthest: f32,
+}
+
+fn lines_in_view(app: &App, size: Size) -> InView<'_> {
     let LogView {
         from_end,
         logged,
         ref counted,
+        selection,
     } = app.log_view;
     let mut counted = counted.borrow_mut();
     counted.follow(&app.log, logged, size.width);
     let height = |rows: usize| rows as f32 * ROW_HEIGHT;
     let all = height(counted.rows.iter().sum());
-    let y = (all - size.height - from_end).max(0.0);
+    let furthest = (all - size.height).max(0.0);
+    let y = (furthest - from_end).max(0.0);
     let around = ROWS_AROUND * ROW_HEIGHT;
     let (from, to) = (y - around, y + size.height + around);
 
@@ -87,12 +128,24 @@ fn lines_in_view(app: &App, size: Size) -> Element<'_, Message> {
     let last = app.log.len().saturating_sub(1);
     let first_number = logged.wrapping_sub(app.log.len() as u64);
     let mut items = Vec::new();
+    let mut selected = Vec::new();
     let mut above = 0;
     for (i, (line, &count)) in app.log.iter().zip(&counted.rows).enumerate() {
         let at = height(above);
         above += count;
         if height(above) <= from || at >= to {
             continue;
+        }
+        let number = first_number.wrapping_add(i as u64);
+        if let Some(selection) = &selection {
+            let bytes = selection.bytes_of(number, line.len());
+            // An empty line in between is selected too.
+            let whole = selection.goes_on_after(number);
+            let parts = selected_parts(line, size.width, bytes, whole);
+            selected.extend(parts.map(|part| Rectangle {
+                y: part.y + at - y,
+                ..part
+            }));
         }
         let shown = if count == 1 {
             text(line)
@@ -108,12 +161,91 @@ fn lines_in_view(app: &App, size: Size) -> Element<'_, Message> {
             line
         };
         items.push(Item {
-            key: first_number.wrapping_add(i as u64),
+            key: number,
             at,
             content: line.into(),
         });
     }
-    container(in_view::lines(all, items)).width(Fill).into()
+    InView {
+        content: container(in_view::lines(all, items)).width(Fill).into(),
+        selected,
+        scrolled: y,
+        furthest,
+    }
+}
+
+/// Where each row of a line starts in it.
+fn rows_at(line: &str, width: f32) -> impl Iterator<Item = (usize, &str)> {
+    let start = line.as_ptr() as usize;
+    // They are parts of the line itself.
+    let rows = rows(line, width).into_iter();
+    rows.map(move |row| (row.as_ptr() as usize - start, row))
+}
+
+fn width_of(text: &str) -> f32 {
+    WIDTHS.with_borrow_mut(|widths| text.chars().map(|c| mono_width(c, widths)).sum::<f32>()) * TEXT
+}
+
+/// What to draw behind these bytes of a line, from its top left. `whole` when the
+/// next line is selected too: then there is a bit more at the end.
+fn selected_parts(
+    line: &str,
+    width: f32,
+    bytes: std::ops::Range<usize>,
+    whole: bool,
+) -> impl Iterator<Item = Rectangle> {
+    let last = line.len();
+    rows_at(line, width)
+        .enumerate()
+        .filter_map(move |(i, (start, row))| {
+            let from = bytes.start.clamp(start, start + row.len());
+            let to = bytes.end.clamp(start, start + row.len());
+            let x = width_of(&line[start..from]);
+            let mut wide = width_of(&line[from..to]);
+            if whole && start + row.len() == last {
+                wide += width_of(" ");
+            }
+            (wide > 0.0).then_some(Rectangle {
+                x,
+                y: i as f32 * ROW_HEIGHT,
+                width: wide,
+                height: ROW_HEIGHT,
+            })
+        })
+}
+
+/// The place in the log nearest to a point in all its rows, for one width.
+fn place_at(app: &App, width: f32, point: Point) -> Option<Place> {
+    let lines = numbered(app);
+    let mut row = (point.y / ROW_HEIGHT).max(0.0) as usize;
+    let counted = app.log_view.counted.borrow();
+    for ((line, &count), number) in lines.lines.iter().zip(&counted.rows).zip(lines.first..) {
+        if row < count {
+            let (start, text) = rows_at(line, width).nth(row)?;
+            let byte = start + byte_at(text, point.x);
+            return Some(Place { line: number, byte });
+        }
+        row -= count;
+    }
+    // Below the last line.
+    let byte = lines.lines.last()?.len();
+    let line = lines.first + lines.lines.len() as u64 - 1;
+    Some(Place { line, byte })
+}
+
+/// The place between two characters that is nearest to `x`.
+fn byte_at(row: &str, x: f32) -> usize {
+    let mut before = 0.0;
+    WIDTHS.with_borrow_mut(|widths| {
+        for (i, c) in row.char_indices() {
+            let wide = mono_width(c, widths) * TEXT;
+            if x < before + wide / 2.0 {
+                return i;
+            }
+            before += wide;
+        }
+        row.len()
+    })
 }
 
 /// The rows that a line takes: broken after a space, or within a word that is
@@ -280,6 +412,27 @@ mod tests {
             assert_eq!(same_width("wé", &mut widths), None);
             assert!(same_width("we", &mut widths).is_some());
         });
+    }
+
+    #[test]
+    fn a_point_in_a_row_is_a_place_in_its_line() {
+        let ten = wide(10);
+        let x = |chars: f32| chars * char_width('x', style::MONO) as f32 * TEXT;
+        let line = "one é two three\nx";
+        let rows: Vec<_> = rows_at(line, ten).collect();
+        assert_eq!(rows, [(0, "one é two "), (11, "three"), (17, "x")]);
+        assert_eq!(byte_at("one é", x(-3.0)), 0);
+        assert_eq!(byte_at("one é", x(0.4)), 0);
+        assert_eq!(byte_at("one é", x(0.6)), 1);
+        assert_eq!(byte_at("one é", x(4.9)), "one é".len());
+        assert_eq!(byte_at("one é", x(50.0)), "one é".len());
+
+        let parts: Vec<_> = selected_parts(line, ten, 7..13, false).collect();
+        assert_eq!(parts.len(), 2);
+        assert!((parts[0].x - x(6.0)).abs() < 0.01 && parts[0].y == 0.0);
+        assert!((parts[1].width - x(2.0)).abs() < 0.01 && parts[1].y == ROW_HEIGHT);
+        assert_eq!(selected_parts("", ten, 0..0, true).count(), 1);
+        assert_eq!(selected_parts("", ten, 0..0, false).count(), 0);
     }
 
     #[test]

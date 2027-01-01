@@ -20,6 +20,7 @@ pub mod highlight;
 pub mod icon;
 pub mod in_view;
 pub mod log;
+pub mod log_selection;
 pub mod long_pick_list;
 mod menus;
 pub mod navigator;

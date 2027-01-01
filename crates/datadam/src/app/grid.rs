@@ -5,6 +5,8 @@ use iced::widget::scrollable;
 
 use super::*;
 use crate::ui::format::{count, plural, thousands};
+use crate::ui::log::numbered;
+use crate::ui::log_selection::Selection;
 use crate::worker::TextOf;
 use datadam_core::domain::Sort;
 
@@ -162,6 +164,10 @@ impl App {
     }
 
     pub(super) fn select_all(&mut self) -> Task<Message> {
+        if self.log_view.selection.is_some() {
+            self.log_view.selection = Some(Selection::all(numbered(self)));
+            return Task::none();
+        }
         if let Some(q) = self.active_query_mut()
             && let Some(rs) = q.selected_result()
             && !rs.rows.is_empty()
@@ -178,6 +184,9 @@ impl App {
     }
 
     pub(super) fn copy_selection(&mut self) -> Task<Message> {
+        if let Some(text) = self.selected_in_log() {
+            return self.copy(text, "Log");
+        }
         let Some(tab) = self.active_tab else {
             return Task::none();
         };
