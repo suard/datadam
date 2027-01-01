@@ -1,7 +1,7 @@
 # Contributing
 
 For who builds, changes or releases Datadam: [building and running](#building-and-running),
-[testing](#testing), [architecture](#architecture), [releasing](#releasing), and the
+[testing](#testing), [architecture](#architecture), [changes](#changes), [releasing](#releasing), and the
 [fonts](#fonts) and [logo](#logo).
 
 ## Building and running
@@ -153,6 +153,32 @@ keychain or file-system crate, so such an import does not compile.
 The rules, and where a change goes, are in [ARCHITECTURE.md](ARCHITECTURE.md). Read it before you add a
 crate, a dependency or a new kind of I/O.
 
+## Changes
+
+**One subject for each pull request, and at most about 500 changed lines.** Moving code is a pull request of
+its own that changes nothing else, and may be larger.
+
+**A change that the user notices needs a file in `changes/`**: something new, something that works in another
+way, or a repair. Work on tests, documents or the structure of the code needs none. Name the file after the
+issue or the pull request, such as `33.md`. Use `33-export.md` for a second one, and `sort-icon.md` without a
+number.
+
+```
+- Export can compress the file it saves. (by Your Name)
+
+Some things work in another way now:
+
+- An export to a file that is write-protected is refused. It used to replace that file.
+
+Also better:
+
+- All buttons have the same rounded corners.
+```
+
+Each point is one line, however long, and ends with a full stop or the name of who made it. Only these two
+headings exist, and you need neither. Datadam shows the text as it is, so leave out Markdown such as
+`**bold**`. `cargo test -p datadam-release` says what is wrong with a file.
+
 ## Releasing
 
 A release is for macOS on Apple Silicon only.
@@ -189,10 +215,11 @@ it knows only the current key file.
 
 For each release:
 
-1. Set `version` in `Cargo.toml` (three numbers, such as `0.2.0`), and add a section `## <version>` to
-   `CHANGELOG.md`. For the first release, 0.1.0, both are there already. Then run
-   `cargo run -p datadam-release -- check --tag v<version>`: it says what is missing, and updates
-   `Cargo.lock`. Commit that file too, or the release build stops.
+1. Run `cargo run -p datadam-release -- prepare --version <version>` (three numbers, such as `0.2.0`). It
+   moves what is in `changes/` to a section `## <version>` in `CHANGELOG.md`, by number, and sets the version
+   in `Cargo.toml` and `Cargo.lock`. Read the section: you can change the order, or add a line above or below
+   the points. Then run `cargo run -p datadam-release -- check --tag v<version>`, which says what is missing,
+   and commit everything.
 2. Merge to `main`, with the public key in it. The message of the last commit must start with
    `Prepare version `: that starts the tests on a Mac (`macos.yml`). Put the tag on that commit. You need
    not wait for the tests:
