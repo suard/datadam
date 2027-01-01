@@ -234,32 +234,38 @@ impl Window {
 
     pub fn send(&mut self, events: Vec<Event>) {
         for event in events {
-            let mut ui = UserInterface::build(
-                self.app.view(),
-                self.size,
-                std::mem::take(&mut self.cache),
-                &mut self.renderer,
-            );
-            let mut messages = std::mem::take(&mut self.queued);
-            let mut clipboard = Clipboard(self.clipboard.take());
-            let (state, _) = ui.update(
-                &[event],
-                self.cursor,
-                &mut self.renderer,
-                &mut clipboard,
-                &mut messages,
-            );
-            self.clipboard = clipboard.0;
-            self.next_frame = match state {
-                State::Updated { redraw_request, .. } => redraw_request,
-                State::Outdated => window::RedrawRequest::NextFrame,
-            };
-            self.cache = ui.into_cache();
-            for message in messages {
-                self.sent.push(message.clone());
-                let task = self.handle(message);
-                self.tasks.push(task);
-            }
+            self.send_together(&[event]);
+        }
+    }
+
+    /// Events that come in so fast that the app hears nothing of the first before
+    /// the widgets have seen the last, as iced does it.
+    pub fn send_together(&mut self, events: &[Event]) {
+        let mut ui = UserInterface::build(
+            self.app.view(),
+            self.size,
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        let mut messages = std::mem::take(&mut self.queued);
+        let mut clipboard = Clipboard(self.clipboard.take());
+        let (state, _) = ui.update(
+            events,
+            self.cursor,
+            &mut self.renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        self.clipboard = clipboard.0;
+        self.next_frame = match state {
+            State::Updated { redraw_request, .. } => redraw_request,
+            State::Outdated => window::RedrawRequest::NextFrame,
+        };
+        self.cache = ui.into_cache();
+        for message in messages {
+            self.sent.push(message.clone());
+            let task = self.handle(message);
+            self.tasks.push(task);
         }
     }
 
