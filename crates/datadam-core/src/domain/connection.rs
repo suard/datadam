@@ -26,6 +26,11 @@ impl DriverKind {
         }
     }
 
+    /// Whether its protocol can compress. That of PostgreSQL can't.
+    pub fn can_compress(self) -> bool {
+        matches!(self, DriverKind::MySql | DriverKind::MariaDb)
+    }
+
     pub fn default_port(self) -> u16 {
         match self {
             DriverKind::MySql | DriverKind::MariaDb => 3306,
@@ -109,6 +114,10 @@ pub struct ConnectionConfig {
     pub use_tls: bool,
     #[serde(default)]
     pub tls_accept_invalid_certs: bool,
+    /// Sessions, which are for SQL tabs and exports, may ask the server to compress
+    /// what it sends: see [`DriverKind::can_compress`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compress: bool,
     #[serde(default)]
     pub mode: ConnectionMode,
 }
@@ -133,6 +142,7 @@ impl std::fmt::Debug for ConnectionConfig {
             .field("database", &self.database)
             .field("use_tls", &self.use_tls)
             .field("tls_accept_invalid_certs", &self.tls_accept_invalid_certs)
+            .field("compress", &self.compress)
             .field("mode", &self.mode)
             .finish()
     }
@@ -152,6 +162,7 @@ impl ConnectionConfig {
             database: None,
             use_tls: false,
             tls_accept_invalid_certs: false,
+            compress: false,
             mode: ConnectionMode::Normal,
         }
     }
@@ -207,6 +218,7 @@ impl ConnectionConfig {
             database,
             use_tls,
             tls_accept_invalid_certs,
+            compress,
             mode,
             // Only Datadam uses these.
             id: _,
@@ -221,6 +233,7 @@ impl ConnectionConfig {
             || *database != old.database
             || *use_tls != old.use_tls
             || *tls_accept_invalid_certs != old.tls_accept_invalid_certs
+            || *compress != old.compress
             // Read only is set on the server too; asking first is not.
             || mode.allows_writes() != old.mode.allows_writes()
     }
@@ -381,6 +394,7 @@ mod tests {
         assert!(changed(|c| c.database = Some("shop".into())));
         assert!(changed(|c| c.use_tls = !c.use_tls));
         assert!(changed(|c| c.tls_accept_invalid_certs = true));
+        assert!(changed(|c| c.compress = true));
         assert!(changed(|c| c.mode = ConnectionMode::ReadOnly));
     }
 

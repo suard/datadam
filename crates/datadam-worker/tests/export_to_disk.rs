@@ -134,7 +134,7 @@ impl ExportFile for FullFile {
         self.0.write(text)
     }
 
-    fn finish(self: Box<Self>) -> Result<(), ExportError> {
+    fn finish(self: Box<Self>) -> Result<u64, ExportError> {
         self.0.finish()
     }
 }

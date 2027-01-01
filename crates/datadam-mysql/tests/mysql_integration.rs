@@ -1998,3 +1998,54 @@ async fn a_database_that_is_there_already_is_left_alone() {
     let Some(cfg) = config() else { return };
     server::leaves_what_is_there(cfg).await;
 }
+
+/// Many rows, and one that does not fit in a packet of the protocol.
+#[tokio::test]
+async fn a_compressed_session_gives_the_same_rows() {
+    let Some(mut cfg) = config() else {
+        eprintln!("DATADAM_TEST_PORT not set — test skipped");
+        return;
+    };
+    let sql = "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 900)
+        SELECT i, REPEAT(MD5(i), IF(i = 450, 600000, 20)) AS t FROM n";
+    let mut answers = Vec::new();
+    for compress in [false, true] {
+        cfg.compress = compress;
+        let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+        let session = conn.open_session().await.unwrap();
+        // For the long value, which a server refuses by default.
+        let larger = "SET GLOBAL max_allowed_packet = 64 * 1024 * 1024";
+        conn.execute(larger, None, 1).await.unwrap();
+        let session = {
+            session.close().await.unwrap();
+            conn.open_session().await.unwrap()
+        };
+        let status = "SHOW SESSION STATUS LIKE 'Compression'";
+        let sets = session.execute(status, None, 10).await.unwrap();
+        let on = sets[0].rows.cell(0, 1).unwrap().to_clipboard();
+        assert_eq!(on, if compress { "ON" } else { "OFF" });
+        // What is not for a session is never compressed.
+        let sets = conn.execute(status, None, 10).await.unwrap();
+        assert_eq!(sets[0].rows.cell(0, 1).unwrap().to_clipboard(), "OFF");
+
+        struct Lengths(Vec<(String, usize, String)>);
+        impl RowSink for Lengths {
+            fn rows(&mut self, part: &ResultSet) -> Result<(), ExportError> {
+                for row in 0..part.rows.len() {
+                    let cell = |col| part.rows.cell(row, col).unwrap().to_clipboard();
+                    let text = cell(1);
+                    self.0.push((cell(0), text.len(), text[..32].into()));
+                }
+                Ok(())
+            }
+        }
+        let mut rows = Lengths(Vec::new());
+        session.read_all(sql, None, &mut rows).await.unwrap();
+        assert_eq!(rows.0.len(), 900);
+        assert_eq!(rows.0[449].1, 600_000 * 32);
+        answers.push(rows.0);
+        session.close().await.unwrap();
+        conn.close().await.unwrap();
+    }
+    assert!(answers[0] == answers[1]);
+}

@@ -6,7 +6,8 @@ yet, see [Known limitations](limitations.md).
 ## Connections
 
 - **Manage connections**: create, edit, test and delete them (MySQL, MariaDB or PostgreSQL,
-  optional TLS).
+  optional TLS). For MySQL and MariaDB, *Allow compression* makes exports and large results in SQL
+  tabs faster over a VPN or a slow network. The rest is never compressed.
 - **Passwords kept safe by the system keychain**: Windows Credential Manager, or the Secret Service
   on Linux (GNOME Keyring, KWallet, KeePassXC). On macOS they are encrypted in `passwords.json`, next
   to `connections.json`, and the key is in the Keychain. They are never in a file in

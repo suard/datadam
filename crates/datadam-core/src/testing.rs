@@ -165,12 +165,13 @@ impl ExportFile for MemoryExport {
         Ok(())
     }
 
-    fn finish(self: Box<Self>) -> Result<(), ExportError> {
+    fn finish(self: Box<Self>) -> Result<u64, ExportError> {
         if let Some(e) = self.error.lock().unwrap().clone() {
             return Err(e);
         }
+        let size = self.text.len() as u64;
         self.saved.lock().unwrap().insert(self.path, self.text);
-        Ok(())
+        Ok(size)
     }
 }
 

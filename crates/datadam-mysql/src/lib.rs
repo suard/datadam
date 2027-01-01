@@ -67,7 +67,7 @@ impl Connector for MySqlConnector {
 pub struct MySqlConnection {
     pool: Pool,
     /// For sessions, which open a connection of their own with the same
-    /// settings (read-only mode included).
+    /// settings (read-only mode included), and compressed if the user allows it.
     opts: Opts,
     info: ServerInfo,
 }
@@ -100,6 +100,19 @@ fn options(cfg: &ConnectionConfig) -> Opts {
     Opts::from(builder)
 }
 
+/// The same for a session. Only those compress: SQL tabs and exports can have many
+/// rows, and for the little that goes over the pool it is not worth the work.
+fn session_options(cfg: &ConnectionConfig, opts: &Opts) -> Opts {
+    if !cfg.compress {
+        return opts.clone();
+    }
+    // The level is for what Datadam sends, which is little. The server has its own.
+    let level = mysql_async::Compression::fast();
+    OptsBuilder::from_opts(opts.clone())
+        .compression(level)
+        .into()
+}
+
 impl MySqlConnection {
     pub async fn connect(cfg: &ConnectionConfig) -> Result<Self> {
         let opts = options(cfg);
@@ -126,7 +139,7 @@ impl MySqlConnection {
 
         Ok(Self {
             pool,
-            opts,
+            opts: session_options(cfg, &opts),
             info: ServerInfo { version, flavor },
         })
     }
