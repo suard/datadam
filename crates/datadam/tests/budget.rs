@@ -33,6 +33,7 @@ use datadam_core::domain::{
     Bin, Cell, ColumnInfo, ColumnMeta, ConnId, Dialect, DriverKind, ResultSet, RowKey, Rows,
     Schema, Script, ServerError, Sort, TableColumn, TableInfo, TableKind, TableStructure,
 };
+use datadam_core::error::DbError;
 use datadam_core::testing::{column_meta, csv, failure, script, with_off_ui};
 use iced::keyboard::key::Named;
 use iced::widget::Id;
@@ -323,6 +324,7 @@ fn no_update_and_no_frame_takes_longer_than_4_ms() {
     many_results(budget);
     a_filter(budget);
     long_log(budget);
+    long_notifications(budget);
     assert!(budget.over.is_empty(), "\n{}", budget.over.join("\n"));
 }
 
@@ -994,5 +996,30 @@ fn long_log(budget: &mut Budget) {
             follow(&mut window, Vec::new())
         });
         budget.frames(&name("another width"), &sizes);
+    }
+}
+
+fn long_notifications(budget: &mut Budget) {
+    let lines = "no such column\n".repeat(MB / 15);
+    for (what, error) in [
+        ("an error of 1 MB", "wörds ".repeat(MB / 7)),
+        ("one of many lines", lines),
+    ] {
+        let (mut window, _, tab) = new_window(SMALL, "SELECT 1");
+        window.app.motion.enabled = true;
+        // Until there are as many as there can be.
+        let runs = fifteen(|| {
+            let failed = Response::Exported {
+                tab,
+                sql: script(Dialect::MySql, "SELECT 1"),
+                copy: None,
+                result: Err(DbError::Other(error.clone())),
+                lost_session: false,
+                in_transaction: None,
+            };
+            send(&mut window, Message::Worker(failed))
+        });
+        assert!(window.app.toasts.len() > 4);
+        budget.all(&format!("a notification with {what}"), &runs);
     }
 }

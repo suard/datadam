@@ -164,7 +164,10 @@ pub struct Toast {
     pub id: u64,
     pub kind: ToastKind,
     pub title: String,
+    /// A very long one without its middle: the log has all of it.
     pub body: String,
+    /// How high it has to be for all of these texts.
+    pub(crate) height: f32,
     pub born: Instant,
     pub ttl: Duration,
     /// Set when the toast starts sliding out.

@@ -44,7 +44,7 @@ pub mod tabs;
 pub mod text_width;
 pub mod thin_scroll;
 pub mod tip;
-mod toasts;
+pub(crate) mod toasts;
 pub mod updates;
 pub mod widgets;
 
