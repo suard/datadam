@@ -1,6 +1,6 @@
 //! Closing a tab or its connection stops an export or a copy of all rows that
 //! still runs for it: with fakes, and on real servers with the variables that
-//! `run_again_app` uses too; see the README.
+//! `run_again_app` uses too; see CONTRIBUTING.md.
 
 mod window;
 

@@ -1,7 +1,7 @@
 # Architecture
 
 Datadam uses ports and adapters (hexagonal) as a Cargo workspace. The crate
-layout is in the [README](README.md#architecture); why it is built this way
+layout is in [CONTRIBUTING.md](CONTRIBUTING.md#architecture); why it is built this way
 is in [docs/architecture/hexagonal-advice.md](docs/architecture/hexagonal-advice.md).
 This file holds the rules that keep the structure intact. Read it before you
 add a crate, a dependency or a new kind of I/O.
@@ -244,8 +244,8 @@ see [vendor/README.md](vendor/README.md).
   in `testing.rs` (`test-support` feature for other crates).
 - Worker: unit tests in `datadam-worker`, with the same fakes.
 - Adapters: tests in their own crate. Those that need a database server or the real keychain are skipped
-  unless their environment variables are set (see the README). The macOS keychain calls are tested on a
-  temporary keychain. Those for updating always run, with a local server and temporary folders, and
+  unless their environment variables are set (see [Testing](CONTRIBUTING.md#testing)). The macOS
+  keychain calls are tested on a temporary keychain. Those for updating always run, with a local server and temporary folders, and
   never use the internet. Only the one that starts an app needs
   `DATADAM_TEST_UPDATE`.
 - A whole update with the real app: `update_end_to_end` in `datadam-release`, skipped unless

@@ -1,4 +1,4 @@
-# Makes a draft release from a tag. See "Releasing" in the README.
+# Makes a draft release from a tag. See "Releasing" in CONTRIBUTING.md.
 #
 # Only "build" needs a Mac. If there is none, no-mac.yml starts it again.
 #

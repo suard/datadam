@@ -1,7 +1,7 @@
 //! What Datadam says about a change when the connection breaks before the answer
 //! is there, with the whole app on real servers behind a proxy: MySQL or MariaDB
-//! with `DATADAM_TEST_PORT`, and PostgreSQL with `DATADAM_TEST_PG_PORT`; see the
-//! README.
+//! with `DATADAM_TEST_PORT`, and PostgreSQL with `DATADAM_TEST_PG_PORT`; see
+//! CONTRIBUTING.md.
 
 mod window;
 

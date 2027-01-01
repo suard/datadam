@@ -4,7 +4,7 @@ Status: **implemented** in PR #2 (`1827b32`, 23 December 2026). This document
 is kept as the reasoning behind the structure. It describes the code as it was
 before the migration (`main` at `5b73b99`), so paths such as `src/app.rs` no
 longer exist. For the current layout see the
-[README](../../README.md#architecture); for the rules to follow see
+[CONTRIBUTING.md](../../CONTRIBUTING.md#architecture); for the rules to follow see
 [ARCHITECTURE.md](../../ARCHITECTURE.md).
 
 ## Summary
