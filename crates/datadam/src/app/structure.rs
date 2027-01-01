@@ -42,6 +42,22 @@ pub struct StructureTab {
 }
 
 impl StructureTab {
+    /// For a tab that asks for the structure and the properties right away.
+    pub(super) fn new(database: String, table: String) -> Self {
+        Self {
+            database,
+            table,
+            structure: Load::Loading,
+            columns: ColumnList::default(),
+            scrolled: 0.0,
+            props: Load::Loading,
+            count: CountState::Idle,
+            view: StructureView::Columns,
+            ddl: Editor::default(),
+            loaded: None,
+        }
+    }
+
     /// Something is still on its way: the structure, the properties or the
     /// exact count (so the tab shows a spinner and animations keep running).
     pub fn is_loading(&self) -> bool {

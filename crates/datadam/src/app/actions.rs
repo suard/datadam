@@ -118,18 +118,7 @@ impl App {
                 let id = self.open_tab(
                     conn,
                     format!("⚙ {database}.{table}"),
-                    TabKind::Structure(StructureTab {
-                        database: database.clone(),
-                        table: table.clone(),
-                        structure: Load::Loading,
-                        columns: ColumnList::default(),
-                        scrolled: 0.0,
-                        props: Load::Loading,
-                        count: CountState::Idle,
-                        view: StructureView::Columns,
-                        ddl: Editor::default(),
-                        loaded: None,
-                    }),
+                    TabKind::Structure(StructureTab::new(database.clone(), table.clone())),
                 );
                 self.dispatch(
                     conn,
