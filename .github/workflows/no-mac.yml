@@ -30,6 +30,8 @@ jobs:
     timeout-minutes: 350
     permissions:
       actions: write
+      # To read why a job ended.
+      checks: read
     steps:
       - name: Start again if there was no Mac
         shell: bash
