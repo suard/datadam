@@ -49,9 +49,6 @@ pub(super) fn shortcut(
         keyboard::Key::Character("f") if modifiers.command() && free => {
             return Some(Message::FocusNavigatorFilter);
         }
-        keyboard::Key::Character("c" | "x") if modifiers.command() && !free => {
-            return Some(Message::CopiedInField);
-        }
         _ => {}
     }
     match key {
@@ -437,7 +434,8 @@ mod tests {
         };
         let (used, free) = (event::Status::Captured, event::Status::Ignored);
         for c in ["c", "x"] {
-            assert!(matches!(press(c, used), Some(Message::CopiedInField)));
+            // What the field copied, if anything, it says itself.
+            assert!(press(c, used).is_none());
         }
         assert!(matches!(press("c", free), Some(Message::CopySelection)));
         assert!(matches!(

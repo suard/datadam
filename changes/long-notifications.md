@@ -1,0 +1,1 @@
+- A long notification, such as "Maybe not saved" or "Export failed", shows all of its text. It used to cut off the end, often the reason.

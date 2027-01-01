@@ -59,26 +59,6 @@ fn finish(app: &mut App, tab: u64, sql: &str, in_transaction: bool) {
     }));
 }
 
-/// The contrast between a text and what is behind it, as it is drawn.
-fn contrast(window: &mut Window, theme: &Theme, label: &str) -> f32 {
-    let mut bounds = window.bounds(label).expect("the text");
-    // Not the ⚠ in front of it, which can be a picture.
-    bounds.x += 24.0;
-    bounds.width -= 24.0;
-    let mut pixels = window.pixels(theme, 3.0).part(bounds);
-    pixels.sort_unstable();
-    let behind = *pixels
-        .chunk_by(|a, b| a == b)
-        .max_by_key(|same| same.len())
-        .and_then(|same| same.first())
-        .unwrap();
-    let color = |[r, g, b]: [u8; 3]| iced::Color::from_rgb8(r, g, b);
-    let pixels = pixels.into_iter();
-    pixels
-        .map(|pixel| color(pixel).relative_contrast(color(behind)))
-        .fold(0.0, f32::max)
-}
-
 #[test]
 fn an_orange_warning_is_readable() {
     let (mut discard, conn) = connected("Shop");
@@ -107,7 +87,7 @@ fn an_orange_warning_is_readable() {
     ] {
         let mut window = Window::new(app, SIZE);
         for theme in [Theme::Light, Theme::Dark] {
-            let contrast = contrast(&mut window, &theme, warning);
+            let contrast = window.contrast(&theme, warning, 24.0);
             assert!(contrast >= 4.5, "{warning} in {theme}: {contrast}");
         }
     }

@@ -44,7 +44,7 @@ pub mod tabs;
 pub mod text_width;
 pub mod thin_scroll;
 pub mod tip;
-mod toasts;
+pub(crate) mod toasts;
 pub mod updates;
 pub mod widgets;
 
@@ -164,7 +164,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     for layer in last.into_iter().flatten() {
         layers = layers.push(layer);
     }
-    widgets::track_pointer(&app.pointer, layers)
+    widgets::root(&app.pointer, Message::CopiedInField, layers)
 }
 
 fn center_pane(app: &App) -> Element<'_, Message> {

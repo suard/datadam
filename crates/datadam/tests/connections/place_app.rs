@@ -8,7 +8,7 @@ use crate::window::{Window, app_with, query_done, retype};
 use datadam::app::{Action, App, Message, PendingRun};
 use datadam::ui::connection_dialog::DialogMessage;
 use datadam::ui::row_editor::RowEditorMessage;
-use datadam::worker::Response;
+use datadam::worker::{EditError, Response};
 use datadam_core::domain::ConnectionMode::{self, Cautious, Normal, ReadOnly};
 use datadam_core::domain::DriverKind::{self, MariaDb, MySql, Postgres};
 use datadam_core::domain::{
@@ -17,7 +17,9 @@ use datadam_core::domain::{
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
-use datadam_core::testing::{FakeConnector, FakeDatabase, column_meta, failure, script};
+use datadam_core::testing::{
+    FakeConnector, FakeDatabase, column_meta, failure, failure_of, script,
+};
 use iced::{Event, Rectangle, Size, Theme, mouse};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -794,6 +796,171 @@ fn every_message_about_a_transaction_names_the_connection() {
     }
 }
 
+const RESET: &str = "Connection reset by peer (os error 54)";
+
+/// The answers after which there is a long notification, and its title.
+fn long_answers(app: &mut App, conn: ConnId, why: &str) -> Vec<(&'static str, Response)> {
+    let edit = |delete| {
+        let (database, table) = ("public".to_string(), "customer_orders".to_string());
+        let key = datadam_core::domain::RowKey(vec![("id".into(), "12".into())]);
+        let edit = match delete {
+            true => RowEdit::Delete {
+                database,
+                table,
+                key,
+            },
+            false => RowEdit::Update {
+                database,
+                table,
+                key,
+                set: vec![],
+            },
+        };
+        Response::EditDone {
+            conn,
+            tab: 0,
+            number: 0,
+            edit,
+            result: Err(EditError::Unknown(why.into())),
+        }
+    };
+    let mut ran = |sql: &str| {
+        let tab = transaction(app, conn);
+        let sql = script(Dialect::MySql, sql);
+        Response::QueryDone {
+            tab,
+            result: Err(failure_of(&sql, DbError::Unreachable(why.into()))),
+            sql,
+            lost_session: true,
+            in_transaction: Some(false),
+            session_database: None,
+        }
+    };
+    let select = ran("SELECT 1");
+    let commit = Response::TransactionEnded {
+        tab: transaction(app, conn),
+        commit: true,
+        result: Err(EditError::Unknown(why.into())),
+        in_transaction: None,
+        lost_session: true,
+    };
+    let path = "/Users/bob/".to_string() + &"exports of the shop/".repeat(6) + "orders.csv";
+    vec![
+        ("Maybe not saved", edit(false)),
+        ("Maybe not deleted", edit(true)),
+        ("Maybe not committed", commit),
+        ("Transaction rolled back", select),
+        (
+            "Export failed",
+            Response::Exported {
+                tab: 0,
+                sql: script(Dialect::MySql, "SELECT 1"),
+                copy: None,
+                result: Err(DbError::Other(format!("{path}: {why}"))),
+                lost_session: false,
+                in_transaction: None,
+            },
+        ),
+    ]
+}
+
+/// The part of the window with this text, when all lines of it are in view.
+fn whole_text(window: &mut Window, text: &str) -> Option<Rectangle> {
+    let seen = window.visible(text)?;
+    // A card is 16 from the edge of the window, and its text 10 from its own.
+    let room = window.size.width - 26.0 - seen.x;
+    let size = datadam::ui::style::size::SMALL;
+    let all = datadam::ui::text_width::measure(text, size, datadam::ui::style::SANS, room);
+    let inside = seen.y >= 0.0 && seen.y + all.height <= window.size.height;
+    (inside && seen.height >= all.height - 0.5).then_some(seen)
+}
+
+/// What to do, and the reason.
+#[test]
+fn a_long_notification_is_wholly_in_view() {
+    for at in 0..5 {
+        let (mut app, conn) = with(MySql, "Production", Normal);
+        let (title, answer) = long_answers(&mut app, conn, RESET).swap_remove(at);
+        app.toasts.clear();
+        let _ = app.update(Message::Worker(answer));
+        app.toasts.retain(|t| t.title == title);
+        let body = app.toasts[0].body.clone();
+        assert!(!body.contains('…'), "{body}");
+        let reason = match title {
+            "Transaction rolled back" => "nothing of it was kept",
+            _ => RESET,
+        };
+        assert!(body.contains(reason), "{body}");
+        assert!(app.log.iter().any(|l| l.contains(RESET)), "{:?}", app.log);
+        let mut window = Window::new(app, SMALLEST);
+        window.picture(&format!("toast-{at}"));
+        assert!(whole_text(&mut window, &body).is_some(), "{title}: {body}");
+    }
+}
+
+/// The start says what to do, and the end is the reason.
+#[test]
+fn a_very_long_notification_loses_its_middle() {
+    let words = "the server said no ".repeat(200) + "at the end";
+    let lines = "a line\n".repeat(300) + "at the end";
+    for why in [words, lines, "x".repeat(5_000) + " at the end"] {
+        for at in [0, 1, 2, 4] {
+            let (mut app, conn) = with(MySql, "Production", Normal);
+            let (title, answer) = long_answers(&mut app, conn, &why).swap_remove(at);
+            app.toasts.clear();
+            let _ = app.update(Message::Worker(answer));
+            app.toasts.retain(|t| t.title == title);
+            let body = app.toasts[0].body.clone();
+            let (start, end) = body.split_once('…').expect("it is cut");
+            let says = match at {
+                0 => "Refresh the table before you save it again.",
+                1 => "Refresh the table before you delete it again.",
+                2 => "Look at the data before you make them again.",
+                _ => "/Users/bob/exports of the shop/",
+            };
+            assert!(start.contains(says), "{start}");
+            assert!(end.contains("at the end"), "{end}");
+            let mut window = Window::new(app, SMALLEST);
+            window.picture(&format!("toast-long-{at}"));
+            let seen = whole_text(&mut window, &body).expect("all that is left");
+            // There is room for another one like it.
+            assert!(seen.y > SMALLEST.1 / 2.0, "{seen:?}");
+        }
+    }
+}
+
+/// The newest is at the bottom. One that does not fit any more is not there.
+#[test]
+fn many_notifications_stay_in_the_window_and_apart() {
+    for size in [SIZE, SMALLEST] {
+        let (mut app, conn) = with(MySql, "Production", Normal);
+        let answers = long_answers(&mut app, conn, RESET);
+        for (_, answer) in answers {
+            let _ = app.update(Message::Worker(answer));
+        }
+        app.toasts.retain(|t| t.closing.is_none());
+        assert_eq!(app.toasts.len(), 5);
+        let bodies: Vec<_> = app.toasts.iter().map(|t| t.body.clone()).collect();
+        let mut window = Window::new(app, size);
+        window.picture(&format!("toasts-{}", size.0));
+        let mut below = size.1;
+        let mut shown = 0;
+        for body in bodies.iter().rev() {
+            if !window.shows(body) {
+                break;
+            }
+            let seen = whole_text(&mut window, body).expect("the whole text");
+            assert!(seen.y + seen.height < below, "{seen:?} is over the next");
+            below = seen.y;
+            shown += 1;
+        }
+        assert!(
+            shown >= if size == SIZE { 5 } else { 4 },
+            "{size:?}: {shown}"
+        );
+    }
+}
+
 /// Two databases on one server that differ in nothing else.
 #[test]
 fn without_a_name_the_label_has_the_postgres_database() {
@@ -1136,24 +1303,6 @@ fn the_badges_in_the_toolbars_are_gone() {
     }
 }
 
-/// The most contrast in a part of the window with what is behind it.
-fn contrast(window: &mut Window, theme: &Theme, label: &str, skip: f32) -> f32 {
-    let mut bounds = window.bounds(label).unwrap_or_else(|| panic!("no {label}"));
-    bounds.x += skip;
-    bounds.width -= skip;
-    let mut pixels = window.pixels(theme, 3.0).part(bounds);
-    pixels.sort_unstable();
-    let behind = pixels
-        .chunk_by(|a, b| a == b)
-        .max_by_key(|same| same.len())
-        .unwrap()[0];
-    let color = |[r, g, b]: [u8; 3]| iced::Color::from_rgb8(r, g, b);
-    pixels
-        .iter()
-        .map(|pixel| color(*pixel).relative_contrast(color(behind)))
-        .fold(0.0, f32::max)
-}
-
 #[test]
 fn the_bar_and_the_tabs_are_readable() {
     for mode in MODES {
@@ -1171,7 +1320,7 @@ fn the_bar_and_the_tabs_are_readable() {
             // Not the mark in front of it, which can be a picture.
             texts.extend(mode_text(mode).map(|text| (text, 24.0)));
             for (text, skip) in texts {
-                let contrast = contrast(&mut window, &theme, text, skip);
+                let contrast = window.contrast(&theme, text, skip);
                 assert!(contrast >= 4.5, "{text}, {mode:?}, {theme}: {contrast}");
             }
         }
@@ -1179,8 +1328,38 @@ fn the_bar_and_the_tabs_are_readable() {
         let tab = window.app.tabs[0].id;
         let _ = window.app.update(Message::Do(Action::CloseTab(tab)));
         for theme in [Theme::Light, Theme::Dark] {
-            let contrast = contrast(&mut window, &theme, "· Bob-db", 0.0);
+            let contrast = window.contrast(&theme, "· Bob-db", 0.0);
             assert!(contrast >= 4.5, "{mode:?}, {theme}: {contrast}");
+        }
+    }
+}
+
+#[test]
+fn orange_text_is_readable() {
+    let (mut app, conn) = with(MySql, "Bob-db", Normal);
+    transaction(&mut app, conn);
+    let mut open = Window::new(app, SIZE);
+
+    let (mut app, conn) = with(MySql, "Bob-db", Normal);
+    open_rows(&mut app, conn, "shop", "klant", 2);
+    for message in [
+        Message::Do(Action::EditConnection(conn)),
+        Message::Dialog(DialogMessage::Host("production.example.com".into())),
+        Message::Dialog(DialogMessage::Save),
+    ] {
+        let _ = app.update(message);
+    }
+    let mut old = Window::new(app, SIZE);
+    for (window, text) in [
+        (&mut open, "Uncommitted: 1"),
+        (
+            &mut old,
+            "Loaded before the settings of Bob-db changed; refresh first",
+        ),
+    ] {
+        for theme in [Theme::Light, Theme::Dark] {
+            let contrast = window.contrast(&theme, text, 0.0);
+            assert!(contrast >= 4.5, "{text}, {theme}: {contrast}");
         }
     }
 }

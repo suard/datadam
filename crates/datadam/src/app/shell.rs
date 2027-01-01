@@ -1,7 +1,6 @@
 //! The window around the work: view, subscriptions, animation, toasts, the log,
 //! menus, the clipboard and quitting.
 
-use datadam_core::domain::text::cut_short;
 use iced::{Element, Font, Subscription, event};
 
 use super::keys::shortcut;
@@ -222,7 +221,6 @@ impl App {
         let (title, body) = match problem {
             SettingsProblem::Unreadable(why) => {
                 self.log(format!("The settings could not be read: {why}"));
-                // More than two lines would be cut off.
                 let body = "Standard settings are used, also for updates. Your old file is kept \
                             when you change one.";
                 ("Your settings could not be read", body.to_string())
@@ -311,11 +309,13 @@ impl App {
             ToastKind::Error => Duration::from_secs(8),
             _ => Duration::from_millis(3500),
         };
+        let (title, body, height) = ui::toasts::fitted(kind, title.into(), body.into());
         self.toasts.push(Toast {
             id: self.next_toast_id,
             kind,
-            title: title.into(),
-            body: cut_short(&body.into(), 220).into_owned(),
+            title,
+            body,
+            height,
             born: self.motion.now,
             ttl,
             closing: None,
