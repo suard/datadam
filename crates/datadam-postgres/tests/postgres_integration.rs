@@ -2386,3 +2386,9 @@ async fn closing_ends_a_query_that_nobody_waits_for() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_database_that_is_there_already_is_left_alone() {
+    let Some(cfg) = config() else { return };
+    server::leaves_what_is_there(cfg).await;
+}

@@ -47,9 +47,8 @@ async fn end_to_end() {
     eprintln!("Server: {}", conn.server_info().label());
 
     // Set up the schema (several statements at once).
-    let setup = own("DROP DATABASE IF EXISTS datadam_test;
-        CREATE DATABASE datadam_test;
-        USE datadam_test;
+    server::create(&cfg, &[own("datadam_test")]).await;
+    let setup = own("USE datadam_test;
         CREATE TABLE customer (
             id INT AUTO_INCREMENT PRIMARY KEY,
             name VARCHAR(100) NOT NULL COMMENT 'full name',
@@ -238,9 +237,7 @@ async fn end_to_end() {
         Err(DbError::NotFound(_))
     ));
 
-    conn.execute(own("DROP DATABASE datadam_test"), None, 10)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_test")]).await;
     conn.close().await.unwrap();
 }
 
@@ -250,10 +247,10 @@ async fn read_only_session_refuses_writes() {
         return;
     };
     let rw = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_ro")]).await;
     rw.execute(
-        own("CREATE DATABASE IF NOT EXISTS datadam_ro;
-         CREATE TABLE IF NOT EXISTS datadam_ro.t (id INT PRIMARY KEY);
-         REPLACE INTO datadam_ro.t VALUES (1);"),
+        own("CREATE TABLE datadam_ro.t (id INT PRIMARY KEY);
+         INSERT INTO datadam_ro.t VALUES (1);"),
         None,
         10,
     )
@@ -289,9 +286,7 @@ async fn read_only_session_refuses_writes() {
         .expect_err("row edits are refused too");
     assert!(format!("{e:#}").contains("READ ONLY"), "{e:#}");
 
-    rw.execute(own("DROP DATABASE datadam_ro"), None, 10)
-        .await
-        .expect("cleanup");
+    server::remove(&cfg, &[own("datadam_ro")]).await;
 }
 
 #[tokio::test]
@@ -300,10 +295,9 @@ async fn columns_of_all_tables() {
         return;
     };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_columns")]).await;
     conn.execute(
-        own("DROP DATABASE IF EXISTS datadam_columns;
-         CREATE DATABASE datadam_columns;
-         USE datadam_columns;
+        own("USE datadam_columns;
          CREATE TABLE `odd ``name` (`b c` INT NOT NULL COMMENT 'it''s', a VARCHAR(5),
              twice INT AS (`b c` * 2), PRIMARY KEY (`b c`));
          CREATE TABLE pair (y INT, x INT, z INT, PRIMARY KEY (x, y));
@@ -336,9 +330,7 @@ async fn columns_of_all_tables() {
     assert_eq!(first.comment, "it's");
     assert!(first.column_type.starts_with("int"), "{first:?}");
     assert!(conn.columns(own("datadam_none")).await.unwrap().is_empty());
-    conn.execute(own("DROP DATABASE datadam_columns"), None, 10)
-        .await
-        .expect("cleanup");
+    server::remove(&cfg, &[own("datadam_columns")]).await;
 }
 
 /// Every word this server knows works as a name, the way we write it.
@@ -383,10 +375,9 @@ async fn foreign_keys_and_referenced_row() {
         return;
     };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_fk")]).await;
     conn.execute(
-        own("DROP DATABASE IF EXISTS datadam_fk;
-         CREATE DATABASE datadam_fk;
-         USE datadam_fk;
+        own("USE datadam_fk;
          CREATE TABLE country (code CHAR(2) PRIMARY KEY, name VARCHAR(50));
          CREATE TABLE customer (id INT PRIMARY KEY, name VARCHAR(50),
              country CHAR(2), FOREIGN KEY (country) REFERENCES country(code));
@@ -458,9 +449,7 @@ async fn foreign_keys_and_referenced_row() {
             .is_none()
     );
 
-    conn.execute(own("DROP DATABASE datadam_fk"), None, 10)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_fk")]).await;
 }
 
 #[tokio::test]
@@ -469,10 +458,9 @@ async fn table_properties_and_count() {
         return;
     };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_info")]).await;
     conn.execute(
-        own("DROP DATABASE IF EXISTS datadam_info;
-         CREATE DATABASE datadam_info;
-         USE datadam_info;
+        own("USE datadam_info;
          CREATE TABLE `odd name` (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(10))
              ENGINE=InnoDB COMMENT='hello';
          INSERT INTO `odd name` (v) VALUES ('a'), ('b'), ('c');
@@ -519,10 +507,9 @@ async fn table_properties_are_fresh() {
         return;
     };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_fresh")]).await;
     conn.execute(
-        own("DROP DATABASE IF EXISTS datadam_fresh;
-         CREATE DATABASE datadam_fresh;
-         USE datadam_fresh;
+        own("USE datadam_fresh;
          CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY);"),
         None,
         10,
@@ -581,10 +568,9 @@ async fn sessions_keep_a_transaction_between_runs() {
         return;
     };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_tx")]).await;
     conn.execute(
-        own("DROP DATABASE IF EXISTS datadam_tx;
-         CREATE DATABASE datadam_tx;
-         CREATE TABLE datadam_tx.t (id INT PRIMARY KEY) ENGINE=InnoDB;"),
+        own("CREATE TABLE datadam_tx.t (id INT PRIMARY KEY) ENGINE=InnoDB;"),
         None,
         10,
     )
@@ -633,9 +619,7 @@ async fn sessions_keep_a_transaction_between_runs() {
     session.close().await.unwrap();
     assert_eq!(count().await, "2", "closing rolls back");
 
-    conn.execute(own("DROP DATABASE datadam_tx"), None, 1)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_tx")]).await;
 }
 
 /// Also when the choice was typed, or made in a run before this one.
@@ -645,16 +629,7 @@ async fn sessions_say_which_database_they_are_in() {
         return;
     };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
-    conn.execute(
-        own(
-            "DROP DATABASE IF EXISTS `datadam_in é`; CREATE DATABASE `datadam_in é`;
-         DROP DATABASE IF EXISTS datadam_in_b; CREATE DATABASE datadam_in_b;",
-        ),
-        None,
-        1,
-    )
-    .await
-    .expect("setup");
+    server::create(&cfg, &[own("datadam_in é"), own("datadam_in_b")]).await;
     let s = conn.open_session().await.expect("session");
     let now = async || s.current_database().await.unwrap();
     let run = async |sql: &str, database: Option<&str>| s.execute(sql, database, 1).await;
@@ -689,6 +664,7 @@ async fn sessions_say_which_database_they_are_in() {
     run(own("DROP DATABASE `datadam_in é`"), None)
         .await
         .unwrap();
+    server::forget(&cfg, own("datadam_in é"));
     assert_eq!(now().await, None, "its database is gone");
     s.close().await.unwrap();
     s.current_database().await.expect_err("a closed session");
@@ -702,9 +678,7 @@ async fn sessions_say_which_database_they_are_in() {
         Some(own("datadam_in_b")),
         "from the settings"
     );
-    conn.execute(own("DROP DATABASE datadam_in_b"), None, 1)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_in_b")]).await;
 }
 
 /// Passes everything on to the server, but the question which server a session
@@ -780,10 +754,10 @@ async fn asking_for_the_database_leaves_no_trace_in_the_session() {
         return;
     };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_trace")]).await;
     conn.execute(
         own(
-            "DROP DATABASE IF EXISTS datadam_trace; CREATE DATABASE datadam_trace;
-         CREATE TABLE datadam_trace.t (id INT AUTO_INCREMENT PRIMARY KEY, s TEXT);
+            "CREATE TABLE datadam_trace.t (id INT AUTO_INCREMENT PRIMARY KEY, s TEXT);
          INSERT INTO datadam_trace.t (s) VALUES ('a'), ('b'), ('c'), ('d');",
         ),
         None,
@@ -835,9 +809,7 @@ async fn asking_for_the_database_leaves_no_trace_in_the_session() {
         }
     }
     s.close().await.unwrap();
-    conn.execute(own("DROP DATABASE datadam_trace"), None, 1)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_trace")]).await;
 }
 
 /// The answer comes from another connection, so it must be about this one.
@@ -887,10 +859,9 @@ async fn sessions_report_the_servers_transaction_state() {
         return;
     };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_txstate")]).await;
     conn.execute(
-        own("DROP DATABASE IF EXISTS datadam_txstate;
-         CREATE DATABASE datadam_txstate;
-         CREATE TABLE datadam_txstate.t (id INT PRIMARY KEY) ENGINE=InnoDB;"),
+        own("CREATE TABLE datadam_txstate.t (id INT PRIMARY KEY) ENGINE=InnoDB;"),
         None,
         10,
     )
@@ -933,9 +904,7 @@ async fn sessions_report_the_servers_transaction_state() {
     assert!(!s.in_transaction().await.unwrap(), "autocommit on commits");
 
     s.close().await.unwrap();
-    conn.execute(own("DROP DATABASE datadam_txstate"), None, 1)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_txstate")]).await;
 }
 
 #[tokio::test]
@@ -958,11 +927,12 @@ async fn a_fetched_row_shows_dates_as_the_grid_does() {
         return;
     };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_dates")]).await;
     conn.execute(
-        own("DROP DATABASE IF EXISTS datadam_dates;
-         CREATE DATABASE datadam_dates;
-         CREATE TABLE datadam_dates.t (id INT PRIMARY KEY, d DATE, dt DATETIME, t TIME);
-         INSERT INTO datadam_dates.t VALUES (1, '2025-02-03', '2025-02-03 04:05:06', '07:08:09');"),
+        own(
+            "CREATE TABLE datadam_dates.t (id INT PRIMARY KEY, d DATE, dt DATETIME, t TIME);
+         INSERT INTO datadam_dates.t VALUES (1, '2025-02-03', '2025-02-03 04:05:06', '07:08:09');",
+        ),
         None,
         10,
     )
@@ -995,9 +965,7 @@ async fn a_fetched_row_shows_dates_as_the_grid_does() {
         text(grid[0].rows.row(0).unwrap()),
         "fetched row matches the grid"
     );
-    conn.execute(own("DROP DATABASE datadam_dates"), None, 1)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_dates")]).await;
 }
 
 /// A foreign key in one line: `orders.customer_id -> shop.customer.id`.
@@ -1027,11 +995,9 @@ const LIMIT: Duration = Duration::from_secs(10);
 async fn relations_of_a_table() {
     let Some(cfg) = config() else { return };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_rel2"), own("datadam_rel")]).await;
     conn.execute(
-        own(
-            "DROP DATABASE IF EXISTS datadam_rel2; DROP DATABASE IF EXISTS datadam_rel;
-         CREATE DATABASE datadam_rel; CREATE DATABASE datadam_rel2;
-         USE datadam_rel;
+        own("USE datadam_rel;
          CREATE TABLE customer (id INT PRIMARY KEY);
          CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT,
              CONSTRAINT o_customer FOREIGN KEY (customer_id) REFERENCES customer (id));
@@ -1044,8 +1010,7 @@ async fn relations_of_a_table() {
              CONSTRAINT p_boss FOREIGN KEY (boss) REFERENCES person (id));
          CREATE VIEW order_view AS SELECT * FROM orders;
          CREATE TABLE datadam_rel2.refund (id INT PRIMARY KEY, order_id INT,
-             CONSTRAINT f_order FOREIGN KEY (order_id) REFERENCES datadam_rel.orders (id));",
-        ),
+             CONSTRAINT f_order FOREIGN KEY (order_id) REFERENCES datadam_rel.orders (id));"),
         None,
         10,
     )
@@ -1099,13 +1064,7 @@ async fn relations_of_a_table() {
     let (key, outgoing, incoming) = relations("order_view").await;
     assert_eq!((key.len(), outgoing.len(), incoming.len()), (0, 0, 0));
 
-    conn.execute(
-        own("DROP DATABASE datadam_rel2; DROP DATABASE datadam_rel"),
-        None,
-        10,
-    )
-    .await
-    .unwrap();
+    server::remove(&cfg, &[own("datadam_rel2"), own("datadam_rel")]).await;
 }
 
 /// On most Linux servers `Item` and `item` are two tables, while MariaDB's
@@ -1122,14 +1081,13 @@ async fn relations_tell_tables_apart_by_case() {
         skip("This server ignores case in table names");
         return;
     }
+    server::create(&cfg, &[own("datadam_case")]).await;
     conn.execute(
-        own(
-            "DROP DATABASE IF EXISTS datadam_case; CREATE DATABASE datadam_case; USE datadam_case;
+        own("USE datadam_case;
          CREATE TABLE item (id INT PRIMARY KEY);
          CREATE TABLE Item (nr INT PRIMARY KEY);
          CREATE TABLE a (item INT, CONSTRAINT a_item FOREIGN KEY (item) REFERENCES item (id));
-         CREATE TABLE b (item INT, CONSTRAINT b_item FOREIGN KEY (item) REFERENCES Item (nr));",
-        ),
+         CREATE TABLE b (item INT, CONSTRAINT b_item FOREIGN KEY (item) REFERENCES Item (nr));"),
         None,
         10,
     )
@@ -1144,9 +1102,7 @@ async fn relations_tell_tables_apart_by_case() {
         let tables: Vec<_> = r.incoming.iter().map(|i| i.key.table.as_str()).collect();
         assert_eq!(tables, [from], "{table}");
     }
-    conn.execute(own("DROP DATABASE datadam_case"), None, 10)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_case")]).await;
 }
 
 #[tokio::test]
@@ -1154,8 +1110,9 @@ async fn referring_rows_are_limited() {
     let db = own("datadam_refer");
     let Some(cfg) = config() else { return };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_refer")]).await;
     conn.execute(
-        own("DROP DATABASE IF EXISTS datadam_refer; CREATE DATABASE datadam_refer; USE datadam_refer;
+        own("USE datadam_refer;
          CREATE TABLE line (id INT PRIMARY KEY, order_id INT, KEY (order_id));
          INSERT INTO line VALUES (1,5),(2,5),(3,5),(4,5),(5,5),(6,5),(7,5),(8,6),(9,NULL);
          CREATE TABLE `odd ``name` (`the ``key` VARCHAR(20), y INT, long_text MEDIUMTEXT);
@@ -1212,9 +1169,7 @@ async fn referring_rows_are_limited() {
         "cut as in the grid"
     );
 
-    conn.execute(own("DROP DATABASE datadam_refer"), None, 10)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_refer")]).await;
 }
 
 /// The pool closes a connection after use, so these five get new ones. Should
@@ -1250,13 +1205,12 @@ async fn time_limit_stops_the_query_on_the_server() {
     let view = own("datadam_slow_view");
     let Some(cfg) = config() else { return };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_slow")]).await;
     conn.execute(
-        own(
-            "DROP DATABASE IF EXISTS datadam_slow; CREATE DATABASE datadam_slow; USE datadam_slow;
+        own("USE datadam_slow;
          CREATE TABLE t (id INT, fk INT); INSERT INTO t VALUES (1,1),(2,1),(3,1);
          -- An interrupted SLEEP gives 1, so no row comes through.
-         CREATE VIEW datadam_slow_view AS SELECT id, fk FROM t WHERE SLEEP(20) = 0;",
-        ),
+         CREATE VIEW datadam_slow_view AS SELECT id, fk FROM t WHERE SLEEP(20) = 0;"),
         None,
         10,
     )
@@ -1305,9 +1259,7 @@ async fn time_limit_stops_the_query_on_the_server() {
         .unwrap_err();
     assert!(matches!(e, DbError::Query(_)), "{e:?}");
 
-    conn.execute(own("DROP DATABASE datadam_slow"), None, 10)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_slow")]).await;
 }
 
 /// An `ALTER TABLE` that waits for a transaction holds up everyone who comes
@@ -1317,11 +1269,10 @@ async fn time_limit_covers_waiting_for_a_lock() {
     let db = own("datadam_lock");
     let Some(cfg) = config() else { return };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_lock")]).await;
     conn.execute(
-        own(
-            "DROP DATABASE IF EXISTS datadam_lock; CREATE DATABASE datadam_lock; USE datadam_lock;
-         CREATE TABLE t (id INT PRIMARY KEY, fk INT); INSERT INTO t VALUES (1,1);",
-        ),
+        own("USE datadam_lock;
+         CREATE TABLE t (id INT PRIMARY KEY, fk INT); INSERT INTO t VALUES (1,1);"),
         None,
         10,
     )
@@ -1372,9 +1323,7 @@ async fn time_limit_covers_waiting_for_a_lock() {
     no_limit_is_left(&conn).await;
 
     reader.close().await.unwrap();
-    conn.execute(own("DROP DATABASE datadam_lock"), None, 10)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_lock")]).await;
 }
 
 /// The first server says where its socket is, and on this computer another one
@@ -1401,10 +1350,10 @@ async fn never_goes_to_another_server_through_a_socket() {
     };
     let socket = first.execute("SELECT @@socket", None, 1).await.unwrap();
     let socket = socket[0].rows.row(0).unwrap()[0].to_clipboard();
-    for (conn, name) in [(&first, "first"), (&other, "other")] {
+    for (cfg, conn, name) in [(&cfg, &first, "first"), (&other_cfg, &other, "other")] {
+        server::create(cfg, &[db]).await;
         let setup = format!(
-            "DROP DATABASE IF EXISTS {db}; CREATE DATABASE {db};
-             CREATE TABLE {db}.t (id INT PRIMARY KEY, name TEXT);
+            "CREATE TABLE {db}.t (id INT PRIMARY KEY, name TEXT);
              INSERT INTO {db}.t VALUES (12, '{name}')"
         );
         conn.execute(&setup, None, 1).await.expect("setup");
@@ -1453,10 +1402,8 @@ async fn never_goes_to_another_server_through_a_socket() {
     assert_eq!(seen, ["first"; 4]);
     assert_eq!(deleted.unwrap(), 1);
     assert_eq!(name(&other).await, "other", "still there");
-    for conn in [&other, &first] {
-        conn.execute(own("DROP DATABASE datadam_where"), None, 1)
-            .await
-            .unwrap();
+    for cfg in [&other_cfg, &cfg] {
+        server::remove(cfg, &[db]).await;
     }
 }
 
@@ -1467,9 +1414,9 @@ async fn mistakes_are_found_in_the_sql() {
     let db = own("datadam_mistakes");
     let Some(cfg) = config() else { return };
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
+    server::create(&cfg, &[own("datadam_mistakes")]).await;
     let setup = own(
-        "DROP DATABASE IF EXISTS datadam_mistakes; CREATE DATABASE datadam_mistakes; \
-                 USE datadam_mistakes; CREATE TABLE category (id INT PRIMARY KEY); \
+        "USE datadam_mistakes; CREATE TABLE category (id INT PRIMARY KEY); \
                  CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(9) NOT NULL, \
                  category_id INT, created DATETIME); INSERT INTO category VALUES (1)",
     );
@@ -1528,9 +1475,7 @@ async fn mistakes_are_found_in_the_sql() {
     let e = conn.execute(sql, Some(db), 1).await.unwrap_err();
     let once = e.to_string().matches("Duplicate entry").count();
     assert_eq!(once, 1, "{e}");
-    conn.execute(own("DROP DATABASE datadam_mistakes"), None, 1)
-        .await
-        .unwrap();
+    server::remove(&cfg, &[own("datadam_mistakes")]).await;
 }
 
 /// The server stops after the rows that are shown, but never does less of
@@ -1546,9 +1491,9 @@ async fn the_server_limits_the_rows() {
         let sets = session.execute(sql, None, 3).await;
         sets.unwrap_or_else(|e| panic!("{sql}: {e}"))
     };
+    server::create(&cfg, &[own("datadam_limit")]).await;
     run(own(
-        "DROP DATABASE IF EXISTS datadam_limit; CREATE DATABASE datadam_limit; \
-         USE datadam_limit; CREATE TABLE t (id INT PRIMARY KEY, a INT); \
+        "USE datadam_limit; CREATE TABLE t (id INT PRIMARY KEY, a INT); \
          INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0)",
     ))
     .await;
@@ -1634,21 +1579,22 @@ async fn the_server_limits_the_rows() {
         .await;
     assert!(locked.is_err(), "{locked:?}");
     session.rollback().await.unwrap();
-    run(own("DROP DATABASE datadam_limit")).await;
     other.close().await.unwrap();
     session.close().await.unwrap();
+    server::remove(&cfg, &[own("datadam_limit")]).await;
 }
 
 /// Two sessions and a database with 30 rows in `groot`, and functions that a
 /// limit or a second run would harm. `None` without a server.
 async fn with_functions(name: &str) -> Option<[Arc<dyn Session>; 2]> {
     let cfg = config()?;
+    server::create(&cfg, &[name]).await;
     let conn = MySqlConnector.connect(&cfg).await.expect("connect");
     let session = conn.open_session().await.unwrap();
     let values: Vec<String> = (1..=30).map(|n| format!("({n})")).collect();
     let values = values.join(", ");
     for sql in [
-        &format!("DROP DATABASE IF EXISTS {name}; CREATE DATABASE {name}; USE {name}"),
+        &format!("USE {name}"),
         "CREATE TABLE groot (id INT PRIMARY KEY); CREATE TABLE log (id INT)",
         &format!("INSERT INTO groot VALUES {values}"),
         "CREATE FUNCTION telcur() RETURNS INT READS SQL DATA BEGIN \
@@ -1682,10 +1628,9 @@ async fn value(session: &Arc<dyn Session>, sql: &str) -> String {
 }
 
 async fn drop_with_functions(name: &str, [session, other]: [Arc<dyn Session>; 2]) {
-    let drop = format!("DROP DATABASE {name}");
-    session.execute(&drop, None, 1).await.unwrap();
     session.close().await.unwrap();
     other.close().await.unwrap();
+    server::remove(&config().unwrap(), &[name]).await;
 }
 
 struct All(usize);
@@ -2046,4 +1991,10 @@ async fn closing_ends_a_query_that_nobody_waits_for() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_database_that_is_there_already_is_left_alone() {
+    let Some(cfg) = config() else { return };
+    server::leaves_what_is_there(cfg).await;
 }

@@ -1,8 +1,12 @@
 //! The real servers for tests. Each run of a test program has databases of its
 //! own, so that two runs on one server do not touch each other's: on PostgreSQL
 //! all its schemas are in one database, and elsewhere its number is in the names,
-//! see [`own`]. They go when the program ends, also after a failure. Those of a
-//! program that was killed go with the first run a day later.
+//! see [`own`].
+//!
+//! The server can also hold databases that somebody needs. So a test only removes
+//! what [`create`] made in this very run, by its exact name: at the end of the test,
+//! or when the program ends after a failure. What a killed program leaves stays
+//! there; CONTRIBUTING.md says how to see it.
 //!
 //! Also used by the tests of the drivers.
 
@@ -17,22 +21,23 @@
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use datadam_core::domain::{ConnectionConfig, DriverKind};
+use datadam_core::domain::{ConnectionConfig, ConnectionMode, DriverKind};
 use datadam_core::ports::{Connector, Database};
 
 const PREFIX: &str = "datadam_";
-const DAY: u64 = 24 * 60 * 60;
 
 /// The time at which this program began and the number of its process.
-static RUN: LazyLock<String> = LazyLock::new(|| format!("{:08x}{:06x}", now(), std::process::id()));
-
-/// What to clean up in the end.
-static USED: Mutex<Vec<(ConnectionConfig, Arc<dyn Connector>)>> = Mutex::new(Vec::new());
-
-fn now() -> u64 {
+static RUN: LazyLock<String> = LazyLock::new(|| {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    since.unwrap().as_secs()
-}
+    format!("{:08x}{:06x}", since.unwrap().as_secs(), std::process::id())
+});
+
+/// How to reach a kind of server.
+static CONNECTORS: Mutex<Vec<(DriverKind, Arc<dyn Connector>)>> = Mutex::new(Vec::new());
+
+/// The databases that this program made and did not remove yet, each with the
+/// server it is on.
+static MADE: Mutex<Vec<(ConnectionConfig, String)>> = Mutex::new(Vec::new());
 
 /// The same text with the number of this run in each `datadam_…`, which is how
 /// the name of every database of a test starts.
@@ -67,86 +72,133 @@ pub fn config(driver: DriverKind, connector: Arc<dyn Connector>) -> Option<Conne
     cfg.database = var("DATABASE");
     cfg.save_password = false;
 
-    static MYSQL: OnceLock<()> = OnceLock::new();
-    static POSTGRES: OnceLock<()> = OnceLock::new();
+    let mut connectors = CONNECTORS.lock().unwrap();
+    if !connectors.iter().any(|(known, _)| *known == driver) {
+        connectors.push((driver, connector));
+    }
+    drop(connectors);
+
     if driver == DriverKind::Postgres {
-        POSTGRES.get_or_init(|| prepare(&cfg, connector, Some(own("datadam_run"))));
-        cfg.database = Some(own("datadam_run").into());
-    } else {
-        MYSQL.get_or_init(|| prepare(&cfg, connector, None));
+        static DATABASE: OnceLock<&str> = OnceLock::new();
+        let name = DATABASE.get_or_init(|| {
+            let (cfg, name) = (cfg.clone(), own("datadam_run"));
+            wait(async move { create(&cfg, &[name]).await }).expect("a database for this run");
+            name
+        });
+        cfg.database = Some((*name).into());
     }
     Some(cfg)
 }
 
-/// Once for each server, before its first test.
-fn prepare(cfg: &ConnectionConfig, connector: Arc<dyn Connector>, create: Option<&'static str>) {
+/// Makes these databases, whose names come from [`own`]. Fails when there is one
+/// already: that is of somebody else.
+pub async fn create(cfg: &ConnectionConfig, names: &[&str]) {
     unsafe extern "C" {
         fn atexit(then: extern "C" fn()) -> std::ffi::c_int;
     }
     static AT_EXIT: OnceLock<()> = OnceLock::new();
     // SAFETY: `clean_up` can be called at any time, and never unwinds.
     AT_EXIT.get_or_init(|| assert_eq!(unsafe { atexit(clean_up) }, 0));
-    let server = (cfg.clone(), connector);
-    USED.lock().unwrap().push(server.clone());
-    wait(async move {
-        let conn = connect(&server).await;
-        remove(&conn, |_, began| began + DAY < now()).await;
-        if let Some(name) = create {
-            let sql = format!("CREATE DATABASE {name}");
-            conn.execute(&sql, None, 1).await.expect("a database");
-        }
-    })
-    .expect("a server that is ready");
+
+    let conn = connect(cfg).await;
+    for name in names {
+        assert!(name.starts_with(own(PREFIX)), "{name} is not of this run");
+        let made = conn.execute(&on(cfg, "CREATE", name), None, 1).await;
+        made.unwrap_or_else(|e| panic!("{name} can't be made: {e}"));
+        // Only now it is ours.
+        MADE.lock().unwrap().push((cfg.clone(), name.to_string()));
+    }
+}
+
+/// Removes databases that [`create`] made on this server, and no others.
+pub async fn remove(cfg: &ConnectionConfig, names: &[&str]) {
+    for name in names {
+        // Not in one line with the panic, which would spoil the list for all.
+        let found = MADE
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|made| is(made, cfg, name))
+            .cloned();
+        let (made, _) = found.unwrap_or_else(|| panic!("this run did not make {name}"));
+        let sql = on(&made, "DROP", name);
+        let removed = connect(&made).await.execute(&sql, None, 1).await;
+        removed.unwrap_or_else(|e| panic!("{name} can't be removed: {e}"));
+        forget(cfg, name);
+    }
+}
+
+/// For a test that removed a database itself: it is not of this run any more.
+pub fn forget(cfg: &ConnectionConfig, name: &str) {
+    MADE.lock().unwrap().retain(|made| !is(made, cfg, name));
+}
+
+/// Whether this is the database with that name on that server.
+fn is((at, made): &(ConnectionConfig, String), cfg: &ConnectionConfig, name: &str) -> bool {
+    (at.driver, &at.host, at.port) == (cfg.driver, &cfg.host, cfg.port) && made == name
+}
+
+/// For a test of each driver: a database that is there already is not taken over,
+/// and not removed either.
+pub async fn leaves_what_is_there(cfg: ConnectionConfig) {
+    let name = own("datadam_there");
+    let conn = connect(&cfg).await;
+    conn.execute(&on(&cfg, "CREATE", name), None, 1)
+        .await
+        .unwrap();
+    for removes in [false, true] {
+        let cfg = cfg.clone();
+        let does = tokio::spawn(async move {
+            match removes {
+                true => remove(&cfg, &[name]).await,
+                false => create(&cfg, &[name]).await,
+            }
+        });
+        does.await.expect_err("a test that stops");
+    }
+    // That works only when it is still there. This test did make it.
+    conn.execute(&on(&cfg, "DROP", name), None, 1)
+        .await
+        .unwrap();
+}
+
+fn on(cfg: &ConnectionConfig, does: &str, name: &str) -> String {
+    let force = match (cfg.driver, does) {
+        (DriverKind::Postgres, "DROP") => " WITH (FORCE)",
+        _ => "",
+    };
+    let name = cfg.driver.dialect().quote_ident(name);
+    format!("{does} DATABASE {name}{force}")
 }
 
 /// The test program calls this when it is done, whether or not its tests passed.
 extern "C" fn clean_up() {
-    let used = USED.lock().map(|used| used.clone()).unwrap_or_default();
-    let done = wait(async move {
-        for server in used {
-            let conn = connect(&server).await;
-            let all = remove(&conn, |run, _| run == *RUN);
-            let in_time = tokio::time::timeout(Duration::from_secs(20), all);
-            in_time.await.expect("no databases that are in use");
-        }
-    });
-    if done.is_err() {
-        eprintln!("Not all databases of this run are gone: {PREFIX}{}_…", *RUN);
-    }
-}
-
-async fn connect((cfg, connector): &(ConnectionConfig, Arc<dyn Connector>)) -> Arc<dyn Database> {
-    connector.connect(cfg).await.expect("connect")
-}
-
-/// Removes the databases of the runs that `which` chooses, by their number and
-/// the time at which they began.
-async fn remove(conn: &Arc<dyn Database>, which: impl Fn(&str, u64) -> bool) {
-    let (all, force) = match conn.server_info().flavor {
-        DriverKind::Postgres => ("SELECT datname FROM pg_database", "WITH (FORCE)"),
-        _ => ("SELECT schema_name FROM information_schema.schemata", ""),
+    let Ok(left) = MADE.lock().map(|made| made.clone()) else {
+        return;
     };
-    let sets = conn.execute(all, None, 100_000).await.expect("databases");
-    let rows = &sets[0].rows;
-    for name in (0..rows.len()).filter_map(|row| rows.cell(row, 0)) {
-        let name = name.to_clipboard();
-        let Some((run, began)) = run_of(&name) else {
-            continue;
-        };
-        if which(run, began) {
-            let quoted = conn.server_info().flavor.dialect().quote_ident(&name);
-            let sql = format!("DROP DATABASE IF EXISTS {quoted} {force}");
-            conn.execute(&sql, None, 1).await.expect("a removal");
+    for (cfg, name) in left {
+        let this = name.clone();
+        let done = wait(async move {
+            let names = [this.as_str()];
+            let in_time = tokio::time::timeout(Duration::from_secs(20), remove(&cfg, &names));
+            in_time.await.expect("a database that is not in use");
+        });
+        if done.is_err() {
+            eprintln!("This database of the tests is still there: {name}");
         }
     }
 }
 
-/// The run that a database is of, and when that began.
-fn run_of(name: &str) -> Option<(&str, u64)> {
-    let (run, _) = name.strip_prefix(PREFIX)?.split_once('_')?;
-    let number = run.len() >= 14 && run.bytes().all(|b| b.is_ascii_hexdigit());
-    let began = u64::from_str_radix(run.get(..8)?, 16).ok()?;
-    number.then_some((run, began))
+/// A connection that may write, whatever the test is about.
+async fn connect(cfg: &ConnectionConfig) -> Arc<dyn Database> {
+    let connector = {
+        let connectors = CONNECTORS.lock().unwrap();
+        let known = connectors.iter().find(|(driver, _)| *driver == cfg.driver);
+        known.expect("a server from `config`").1.clone()
+    };
+    let mut cfg = cfg.clone();
+    cfg.mode = ConnectionMode::Normal;
+    connector.connect(&cfg).await.expect("connect")
 }
 
 /// Waits on a thread of its own: a test already has a runtime on this one.

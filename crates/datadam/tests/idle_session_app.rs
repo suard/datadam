@@ -36,6 +36,7 @@ struct Live {
     tab: u64,
     /// Another connection to the server, for the test itself.
     server: Arc<dyn Database>,
+    at: ConnectionConfig,
     /// The database in the settings, and the other one.
     shop: String,
     prod: String,
@@ -50,14 +51,15 @@ impl Live {
         let server = MySqlConnector.connect(&cfg).await.expect("connect");
         let shop = server::own("datadam_").to_string() + name + "_shop";
         let prod = server::own("datadam_").to_string() + name + "_prod";
+        server::create(&cfg, &[&shop, &prod]).await;
         for database in [&shop, &prod] {
             let setup = format!(
-                "DROP DATABASE IF EXISTS {database}; CREATE DATABASE {database};
-                 CREATE TABLE {database}.klant (id INT PRIMARY KEY);
+                "CREATE TABLE {database}.klant (id INT PRIMARY KEY);
                  INSERT INTO {database}.klant VALUES (12)"
             );
             server.execute(&setup, None, 1).await.expect("setup");
         }
+        let at = cfg.clone();
         cfg.database = Some(shop.clone());
         let conn = cfg.id;
         let mut app = app_with(Ports {
@@ -78,6 +80,7 @@ impl Live {
             window,
             tab,
             server,
+            at,
             shop,
             prod,
         };
@@ -155,10 +158,7 @@ impl Live {
     }
 
     async fn clean_up(self) {
-        for database in [&self.shop, &self.prod] {
-            let drop = format!("DROP DATABASE {database}");
-            self.server.execute(&drop, None, 1).await.unwrap();
-        }
+        server::remove(&self.at, &[&self.shop, &self.prod]).await;
     }
 }
 

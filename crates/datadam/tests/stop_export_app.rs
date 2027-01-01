@@ -448,16 +448,17 @@ async fn the_server_does_not_go_on_after_closing() {
             false => Arc::new(MySqlConnector),
         };
         let server = connector.connect(&cfg).await.expect("connect");
-        let (kind, cascade) = match postgres {
-            true => ("SCHEMA", "CASCADE"),
-            false => ("DATABASE", ""),
-        };
         let name = server::own("datadam_stop");
-        let drop = format!("DROP {kind} IF EXISTS {name} {cascade}");
+        if postgres {
+            let schema = format!("CREATE SCHEMA {name}");
+            server.execute(&schema, None, 1).await.expect("setup");
+        } else {
+            server::create(&cfg, &[name]).await;
+        }
         let rows: Vec<String> = (1..=3000).map(|id| format!("({id})")).collect();
         let rows = rows.join(", ");
         let setup = format!(
-            "{drop}; CREATE {kind} {name}; CREATE TABLE {name}.traag (id INT PRIMARY KEY);
+            "CREATE TABLE {name}.traag (id INT PRIMARY KEY);
              INSERT INTO {name}.traag VALUES {rows}"
         );
         server.execute(&setup, None, 1).await.expect("setup");
@@ -535,7 +536,12 @@ async fn the_server_does_not_go_on_after_closing() {
             assert_eq!(files, 1, "{case}: a part is left");
             assert!(desk.told().iter().any(|t| t.contains("stopped")));
         }
-        server.execute(&drop, None, 1).await.unwrap();
+        if postgres {
+            let drop = format!("DROP SCHEMA {name} CASCADE");
+            server.execute(&drop, None, 1).await.unwrap();
+        } else {
+            server::remove(&cfg, &[name]).await;
+        }
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }

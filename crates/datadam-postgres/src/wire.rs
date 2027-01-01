@@ -615,11 +615,12 @@ mod tests {
         cfg.database = Some(var("DATABASE").unwrap_or_else(|| "postgres".into()));
         let admin = connect(&cfg).await.unwrap();
         let password = Dialect::Postgres.literal(&EditValue::Text(cfg.password.clone()));
-        // Another run of this test can be on the server too.
-        let role = format!("dd_odd_{}", std::process::id());
+        // A role that is there already is of somebody else, and stays as it is.
+        let since = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+        let role = format!("dd_odd_{:08x}{:06x}", since.as_secs(), std::process::id());
         admin
             .batch(&format!(
-                "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} LOGIN PASSWORD {password};
+                "CREATE ROLE {role} LOGIN PASSWORD {password};
                  ALTER ROLE {role} SET standard_conforming_strings TO off;
                  ALTER ROLE {role} SET bytea_output TO escape;
                  ALTER ROLE {role} SET datestyle TO 'German, DMY'"

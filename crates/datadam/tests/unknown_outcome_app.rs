@@ -152,6 +152,7 @@ fn follow(task: iced::Task<Message>, heard: UnboundedSender<Message>) {
 struct Live {
     window: Window,
     server: Arc<dyn Database>,
+    at: ConnectionConfig,
     postgres: bool,
     name: String,
     conn: u64,
@@ -166,13 +167,15 @@ impl Live {
             false => Arc::new(MySqlConnector),
         };
         let server = connector.connect(&cfg).await.expect("connect");
-        let (kind, cascade) = match postgres {
-            true => ("SCHEMA", "CASCADE"),
-            false => ("DATABASE", ""),
-        };
+        let at = cfg.clone();
+        if postgres {
+            let schema = format!("CREATE SCHEMA {name}");
+            server.execute(&schema, None, 1).await.expect("setup");
+        } else {
+            server::create(&cfg, &[&name]).await;
+        }
         let setup = format!(
-            "DROP {kind} IF EXISTS {name} {cascade}; CREATE {kind} {name};
-             CREATE TABLE {name}.klant (id INT PRIMARY KEY, naam VARCHAR(20));
+            "CREATE TABLE {name}.klant (id INT PRIMARY KEY, naam VARCHAR(20));
              INSERT INTO {name}.klant VALUES (7001, 'oud')"
         );
         server.execute(&setup, None, 1).await.expect("setup");
@@ -208,6 +211,7 @@ impl Live {
         Self {
             window: Window::new(app, (1280.0, 800.0)),
             server,
+            at,
             postgres,
             name,
             conn,
@@ -415,10 +419,10 @@ impl Live {
         for carrying in self.proxy.carrying.lock().unwrap().drain(..) {
             carrying.abort();
         }
-        let sql = match self.postgres {
-            true => format!("DROP SCHEMA {} CASCADE", self.name),
-            false => format!("DROP DATABASE {}", self.name),
-        };
+        if !self.postgres {
+            return server::remove(&self.at, &[&self.name]).await;
+        }
+        let sql = format!("DROP SCHEMA {} CASCADE", self.name);
         self.server.execute(&sql, None, 1).await.unwrap();
     }
 }

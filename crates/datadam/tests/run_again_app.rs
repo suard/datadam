@@ -59,6 +59,7 @@ struct Live {
     tab: u64,
     /// Another connection to the server, for the test itself.
     server: Arc<dyn Database>,
+    at: ConnectionConfig,
     postgres: bool,
     name: String,
     /// While set, the app can't connect.
@@ -77,18 +78,15 @@ impl Live {
         };
         let server = connector.connect(&cfg).await.expect("connect");
         let name = server::own(&format!("datadam_{name}")).to_string();
-        let (kind, home) = match postgres {
-            true => ("SCHEMA", "public".to_string()),
-            false => ("DATABASE", format!("{name}_home")),
-        };
-        let cascade = if postgres { "CASCADE" } else { "" };
-        let mut setup = format!("DROP {kind} IF EXISTS {name} {cascade}; CREATE {kind} {name};");
-        if postgres {
-            setup += &format!("DROP TABLE IF EXISTS {home}.groot_{name};");
+        let at = cfg.clone();
+        let (home, mut setup) = if postgres {
+            ("public".to_string(), format!("CREATE SCHEMA {name};"))
         } else {
-            setup += &format!("DROP DATABASE IF EXISTS {home}; CREATE DATABASE {home};");
+            let home = format!("{name}_home");
+            server::create(&cfg, &[&name, &home]).await;
             cfg.database = Some(home.clone());
-        }
+            (home, String::new())
+        };
         for (place, who) in [(&name, "eigen"), (&home, "ander")] {
             let rows: Vec<String> = (1..=ROWS).map(|id| format!("({id}, '{who}')")).collect();
             setup += &format!(
@@ -144,6 +142,7 @@ impl Live {
             window,
             tab,
             server,
+            at,
             postgres,
             name,
             refuses,
@@ -253,10 +252,10 @@ impl Live {
 
     async fn clean_up(self) {
         let name = &self.name;
-        let sql = match self.postgres {
-            true => format!("DROP SCHEMA {name} CASCADE; DROP TABLE public.groot_{name}"),
-            false => format!("DROP DATABASE {name}; DROP DATABASE {name}_home"),
-        };
+        if !self.postgres {
+            return server::remove(&self.at, &[name, &format!("{name}_home")]).await;
+        }
+        let sql = format!("DROP SCHEMA {name} CASCADE; DROP TABLE public.groot_{name}");
         self.server.execute(&sql, None, 1).await.unwrap();
     }
 }
