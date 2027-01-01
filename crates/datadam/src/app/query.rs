@@ -9,6 +9,7 @@ use crate::ui::format::count;
 use crate::ui::highlight::Colours;
 use crate::worker::{Analysis, Pick};
 use datadam_core::domain::ConnectionMode;
+use datadam_core::domain::QueryId;
 use datadam_core::domain::failure::MAYBE_NOT_DONE;
 use datadam_core::error::OnlyOnce;
 use datadam_core::usecase::paging::Ran;
@@ -60,6 +61,31 @@ pub struct SqlTab {
     pub session_database: SessionDatabase,
     /// Tables were changed since their names were last loaded.
     pub(super) tables_changed: bool,
+    /// The saved query that it has.
+    pub saved: Option<SavedIn>,
+}
+
+/// The saved query of a tab, as it was last saved or opened there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedIn {
+    pub id: QueryId,
+    pub name: String,
+    /// The connection of the query, which can be another than that of the tab.
+    pub conn: ConnId,
+    /// See [`datadam_core::domain::SavedQuery::change`].
+    pub change: u64,
+    pub text: String,
+    pub database: Option<String>,
+    /// The tab is on another connection: a save leaves that of the query, and
+    /// its database, as they are.
+    pub elsewhere: bool,
+    /// Its connection was deleted: a save gives it that of the tab.
+    pub deleted: bool,
+    /// What was chosen in the tab then. Not `database` when that was not there,
+    /// or when it came from a typed `USE`.
+    pub chosen: Option<String>,
+    /// Where a session of the tab starts.
+    pub default: Option<String>,
 }
 
 impl SqlTab {
@@ -84,7 +110,34 @@ impl SqlTab {
             ending: None,
             session_database: SessionDatabase::default(),
             tables_changed: false,
+            saved: None,
         }
+    }
+
+    /// Its saved query has another text or database than the tab. Undo can
+    /// take that back.
+    pub fn has_unsaved_query(&self) -> bool {
+        self.saved.as_ref().is_some_and(|saved| {
+            saved.text != self.history.text() || (!saved.elsewhere && self.moved(saved))
+        })
+    }
+
+    /// The user chose another database since, or went to one with a `USE`.
+    pub(super) fn moved(&self, saved: &SavedIn) -> bool {
+        let database = self.query_database(saved.default.as_deref());
+        // Without one the session can have ended since, or the database was not
+        // there to choose.
+        database != saved.database && (database.is_some() || saved.chosen.is_some())
+    }
+
+    /// The database that a saved query of this tab gets: the chosen one, or the
+    /// one that a typed `USE` went to. `default` is where a session starts.
+    pub(super) fn query_database(&self, default: Option<&str>) -> Option<String> {
+        let session = || match &self.session_database {
+            SessionDatabase::In(Some(now)) if Some(&**now) != default => Some(now.clone()),
+            _ => None,
+        };
+        self.database.clone().or_else(session)
     }
 
     /// Text is still going into the editor. Until it is there, nothing can be

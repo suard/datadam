@@ -102,7 +102,7 @@ pub use large_copy::{LargeCopy, LargeCopyMessage};
 pub use late::Sent;
 pub use message::*;
 use navigator::parent_of;
-pub use query::{Again, NotAgain, PendingRun, SqlPane, SqlTab};
+pub use query::{Again, NotAgain, PendingRun, SavedIn, SqlPane, SqlTab};
 pub use result::{Doing, Exporting, QueryState};
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
 pub use state::*;
