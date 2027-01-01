@@ -82,9 +82,13 @@ fn fill(
     let packed = contents.join("MacOS/datadam");
     write(&contents.join("Info.plist"), info_plist(version).as_bytes())?;
     write(&contents.join("Resources/datadam.icns"), icon)?;
-    write(&contents.join(license_file::PLACE), licenses.as_bytes())?;
+    let file = contents.join(license_file::PLACE);
+    write(&file, licenses.as_bytes())?;
+    // A program for text saves by itself. One typed letter would break the
+    // signature of the app.
+    set_mode(&file, 0o444)?;
     write(&packed, program)?;
-    make_executable(&packed)?;
+    set_mode(&packed, 0o755)?;
 
     // The linker's own signature covers only the program, not the bundle.
     run(Command::new("/usr/bin/codesign")
@@ -146,14 +150,14 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn make_executable(path: &Path) -> Result<()> {
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("Making {} executable failed", path.display()))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("Setting who may use {} failed", path.display()))
 }
 
 #[cfg(not(unix))]
-fn make_executable(_path: &Path) -> Result<()> {
+fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
     bail!("A Datadam.app can only be made on macOS")
 }
 

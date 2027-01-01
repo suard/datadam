@@ -672,6 +672,9 @@ mod tests {
         std::fs::create_dir_all(contents.join("MacOS")).unwrap();
         std::fs::create_dir_all(contents.join("Resources")).unwrap();
         std::fs::write(contents.join("Resources/note"), version).unwrap();
+        let licenses = contents.join(crate::license_file::PLACE);
+        std::fs::write(&licenses, "MIT").unwrap();
+        std::fs::set_permissions(&licenses, PermissionsExt::from_mode(0o444)).unwrap();
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
             <key>CFBundleIdentifier</key><string>{id}</string>
@@ -799,6 +802,9 @@ mod tests {
         assert_eq!(shown(&s.bundle), "0.2.0");
         assert_eq!(shown(&s.root().join("previous/Datadam.app")), "0.1.0");
         assert_eq!(s.installer.staged(), None);
+        let file = s.bundle.join("Contents").join(crate::license_file::PLACE);
+        let mode = file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o444, "the licenses stay read-only");
         // No quarantine: macOS would ask about every update.
         let marks = Command::new("/usr/bin/xattr")
             .arg("-r")
