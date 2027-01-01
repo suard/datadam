@@ -1,0 +1,2 @@
+The crate iced_graphics has a small font with icons, Iced-Icons.ttf. In that font is
+written: "Copyright (C) 2020 by original authors @ fontello.com".

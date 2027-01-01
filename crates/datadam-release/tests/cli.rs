@@ -14,6 +14,7 @@ fn tool(args: &[&str]) -> Command {
     let mut command = Command::new(TOOL);
     command
         .args(args)
+        .env("CARGO_NET_OFFLINE", "true")
         .env_remove("DATADAM_UPDATE_KEY")
         .env_remove("DATADAM_UPDATE_URL")
         .env_remove("DATADAM_UPDATE_PUBLIC_KEY");
@@ -143,6 +144,7 @@ mod bundle {
             [
                 "Datadam.app/Contents/Info.plist",
                 "Datadam.app/Contents/MacOS/datadam",
+                "Datadam.app/Contents/Resources/Licenses.txt",
                 "Datadam.app/Contents/Resources/datadam.icns",
                 "Datadam.app/Contents/_CodeSignature/CodeResources",
             ]
@@ -155,6 +157,38 @@ mod bundle {
         assert!(message.contains("Usage"), "the packed program runs");
         let left: Vec<_> = std::fs::read_dir(&out).unwrap().collect();
         assert_eq!(left.len(), 2, "only the app and the zip: {left:?}");
+    }
+
+    #[test]
+    fn the_licenses_are_in_the_app_and_under_its_signature() {
+        let dir = TempDir::new();
+        let made = ["a", "b"].map(|out| {
+            let out = dir.path().join(out);
+            let made = bundle(Path::new(TOOL), &out).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+            out.join("Datadam.app/Contents/Resources/Licenses.txt")
+        });
+        let licenses = std::fs::read_to_string(&made[0]).unwrap();
+        for part in [
+            "\nInter (font)\n",
+            "\nJetBrainsMono (font)\n",
+            "\nRust standard library 1.",
+            "(in Rust's standard library)\n",
+            "\ncosmic-text 0.",
+            "\noption-ext 0.",
+            "\nwebpki-roots ",
+            "\nblock 0.",
+        ] {
+            assert!(licenses.contains(part), "{part:?}");
+        }
+        let again = std::fs::read_to_string(&made[1]).unwrap();
+        assert!(licenses == again, "two runs give the same file");
+
+        std::fs::write(&made[0], licenses + "x").unwrap();
+        let app = dir.path().join("a/Datadam.app");
+        let args = ["--verify", "--strict", text(&app)];
+        let changed = Command::new("/usr/bin/codesign").args(args).output();
+        assert!(failure(changed.unwrap()).contains("sealed resource"));
     }
 
     #[test]

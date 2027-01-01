@@ -1,0 +1,4 @@
+Crates: lyon, lyon_algorithms, lyon_geom, lyon_path, lyon_tessellation
+Address: https://github.com/nical/lyon
+Commit: 56219c95c658d4f39de7b190d98e57d5773ba241
+Commit: db98d26a1a90076a7a894262dcb51117eef643c8 (the same texts)

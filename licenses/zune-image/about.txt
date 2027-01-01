@@ -1,0 +1,4 @@
+Crates: zune-core, zune-jpeg
+Address: https://github.com/etemesi254/zune-image
+Commit: f8fbb123d5ed04441e8324a555bfcda0cb1bd28f (zune-core 0.4.12)
+Commit: fa2c767a01d7d9373911d0bf63e0588553d67e0e (zune-jpeg 0.4.21, the same texts)

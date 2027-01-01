@@ -37,6 +37,10 @@ TEST_NOTES=$(mktemp -d)
 export TEST_NOTES
 trap 'rm -rf "$TEST_NOTES"' EXIT
 
+# One test reads the licenses of all crates in the app, which is for a Mac. On a
+# Mac they are all there already.
+cargo fetch --locked --quiet --target aarch64-apple-darwin
+
 note="target.'cfg(all())'.runner = ['bash', '$PWD/scripts/test.sh', '--note']"
 cargo test --workspace --locked --tests --quiet --config "$note"
 

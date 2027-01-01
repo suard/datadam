@@ -43,6 +43,9 @@ jobs:
         run: cargo check --workspace --locked
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # One test reads the licenses of all crates in the app, which is for a Mac.
+      - name: Download the crates for a Mac
+        run: cargo fetch --locked --target aarch64-apple-darwin
       - name: Test
         run: cargo test --workspace --locked
 

@@ -4,6 +4,7 @@
 mod bundle;
 mod changes;
 mod key;
+mod licenses;
 mod notes;
 mod prepare;
 mod sign;
@@ -118,7 +119,9 @@ fn check(
 
 fn make_bundle(binary: &str, out: &str, version: Version, test: bool) -> Result<()> {
     let icon = root().join("assets/logo/datadam.icns");
-    let zip = bundle::bundle(Path::new(binary), &icon, Path::new(out), version, test)?;
+    let licenses = licenses::file(&root())?;
+    let (binary, out) = (Path::new(binary), Path::new(out));
+    let zip = bundle::bundle(binary, &icon, &licenses, out, version, test)?;
     println!("Made {}", zip.display());
     Ok(())
 }

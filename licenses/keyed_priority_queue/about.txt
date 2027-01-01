@@ -1,0 +1,3 @@
+Crates: keyed_priority_queue
+Address: https://github.com/AngelicosPhosphoros/keyed_priority_queue
+Commit: 2656a970a1ff174010bb8ebfb676f922d2d59599

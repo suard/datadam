@@ -1,0 +1,5 @@
+Crates: block
+Address: https://github.com/SSheldon/rust-block
+Commit: 47178790cfc9d4a8b092051d8b413b78bd31254a
+Note: The repository has no text of a license. This is the standard one of the license in Cargo.toml, with the authors that are named there.
+Standard text: SPDX, https://github.com/spdx/license-list-data, 31ba1a50e5397e00a304dbadc76531740e89ee48

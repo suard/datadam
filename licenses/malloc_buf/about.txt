@@ -1,0 +1,4 @@
+Crates: malloc_buf
+Address: https://github.com/SSheldon/malloc_buf
+Commit: d9a3e539642bd90e07df458d226b19cdfa606863
+Note: Version 0.0.6, a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9, has no text of a license. This is the one that its author added later.

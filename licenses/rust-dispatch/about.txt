@@ -1,0 +1,5 @@
+Crates: dispatch
+Address: https://github.com/SSheldon/rust-dispatch
+Commit: 82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748
+Note: The repository has no text of a license. This is the standard one of the license in Cargo.toml, with the authors that are named there.
+Standard text: SPDX, https://github.com/spdx/license-list-data, 31ba1a50e5397e00a304dbadc76531740e89ee48

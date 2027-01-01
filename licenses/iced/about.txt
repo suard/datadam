@@ -1,0 +1,6 @@
+Crates: iced_core, iced_debug, iced_futures, iced_graphics, iced_program, iced_renderer, iced_runtime, iced_tiny_skia, iced_wgpu, iced_widget, iced_winit
+Address: https://github.com/iced-rs/iced
+Commit: 3997291f318a8bc06fa522f5579836fb3feb94df (0.14.0)
+Commit: 54abf81d13fec06d4d9ac754b03ce2c3313e8a1f (iced_widget 0.14.2, the same text)
+Commit: 38237dd294da3256c2ac4d3f8288fc73956c91e0 (iced_winit 0.14.1, the same text)
+Commit: 0ecf60664df7b8ac7d7aef5f7279d5323027f693 (iced_tiny_skia 0.14.1. GitHub does not have this one, so its text is that of 0.14.0)

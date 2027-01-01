@@ -44,6 +44,9 @@ real servers. The tests that need macOS run there before each release (`macos.ym
 random walk and the time limit of the UI thread. Two tests never run there, as they are skipped
 without `DATADAM_TEST_UPDATE`: a whole update (see below) and starting the app again after one.
 
+One test reads the licenses of the crates in the app, and never downloads them. With `cargo test` on
+Linux, first run `cargo fetch --locked --target aarch64-apple-darwin`; `scripts/test.sh` does that itself.
+
 The tests on real servers are skipped without one. This starts MariaDB, MySQL and PostgreSQL in
 Docker, runs them all, and removes the servers again:
 
@@ -256,6 +259,19 @@ cargo build --locked -p datadam-release
 ./target/debug/datadam-release bundle --binary target/release/datadam --out dist
 DATADAM_UPDATE_KEY=$(cat <dir>/datadam-update.key) ./target/debug/datadam-release sign --dist dist
 ```
+
+## Licenses of others
+
+`bundle` puts a file with the licenses of all that is in the app in `Datadam.app`, which **Help > Licenses**
+opens. They come from the crates, the fonts and Rust itself, so there is nothing to keep up to date by hand.
+
+Some crates are published without the text of their license. A test fails then, and names the crate. Add the
+text to `licenses/`, from the repository of the crate: [licenses/README.md](licenses/README.md) tells how. The
+same test fails for a text that no crate needs any more. Never make up a copyright line.
+
+A new font in `assets/fonts` needs its license beside it, such as `Inter-LICENSE.txt` for `Inter-Bold.ttf`.
+Does something else of others come in the app, such as an icon? Then add it in
+`crates/datadam-release/src/licenses.rs`.
 
 ## Fonts
 
