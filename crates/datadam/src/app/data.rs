@@ -3,7 +3,9 @@
 
 use super::clause::Edited;
 use super::completion::Typed;
+use super::late::maybe_edited;
 use super::*;
+use datadam_core::domain::RowEdit;
 
 /// Says that what is shown can be from another server than the connection
 /// with this name has now.
@@ -518,5 +520,67 @@ impl App {
         self.row_editor_opened = Some(self.motion.now);
         self.menu = None;
         self.animate(400);
+    }
+
+    /// The table and the connection of a change of a row. Its tab can be closed
+    /// by the time of the answer, or another one in front.
+    pub(super) fn edit_label(&self, conn: ConnId, edit: &RowEdit) -> String {
+        let (database, table) = edit.table();
+        self.label(&format!("{database}.{table}"), conn)
+    }
+
+    /// Tells about a change of a row, and what waits for it. By now that can be
+    /// closed, or another one can be open. `label` is as it was called when it was
+    /// sent: that can be another server by now. And the connection of the tab is
+    /// maybe not the `current` one that it was on.
+    pub(super) fn edit_done(
+        &mut self,
+        label: &str,
+        tab: TabId,
+        number: u64,
+        edit: &RowEdit,
+        result: Result<u64, EditError>,
+        current: bool,
+    ) {
+        let now = self.motion.now;
+        let changed = !matches!(result, Err(EditError::Failed(_)));
+        let was_delete = self.deleting == Some(number);
+        let saving =
+            |e: &&mut RowEditor| e.save_number == number && matches!(e.status, Status::Saving);
+        let was_save = self.row_editor.as_mut().filter(saving).is_some();
+        if was_delete {
+            self.confirm_delete = None;
+            self.deleting = None;
+        }
+        if !was_delete && !was_save {
+            self.late_edit(label, edit, result);
+        } else {
+            match result {
+                Ok(_) => {
+                    let summary = edit.describe();
+                    if was_save {
+                        self.close_row_editor();
+                    }
+                    self.log(format!("[{label}] {summary}"));
+                    self.toast(ToastKind::Success, "Saved", format!("{label}: {summary}"));
+                }
+                Err(error) => {
+                    let (what, e) = match (error, was_delete) {
+                        (EditError::Failed(e), true) => ("Delete failed", e),
+                        (EditError::Failed(e), false) => ("Saving failed", e),
+                        (EditError::Unknown(e), deletes) => maybe_edited(deletes, &e),
+                    };
+                    self.log(format!("[{label}] {what}: {e}"));
+                    match self.row_editor.as_mut().filter(saving) {
+                        Some(editor) => editor.save_failed(e, now),
+                        None => self.toast(ToastKind::Error, what, format!("{label}: {e}")),
+                    }
+                }
+            }
+        }
+        if changed {
+            self.refresh_changed(tab, current);
+        }
+        self.animate(900);
     }
 }

@@ -576,4 +576,178 @@ impl App {
             self.disconnect(id);
         }
     }
+
+    /// Whether the app would read SQL in another dialect than the server that
+    /// answered: its type was changed while it was connecting.
+    pub(super) fn speaks_another_dialect(&self, id: ConnId, info: &ServerInfo) -> bool {
+        self.config
+            .get(id)
+            .is_some_and(|cfg| cfg.driver.dialect() != info.flavor.dialect())
+    }
+
+    /// Uses a new connection only when it was made with the settings that are
+    /// saved now: they can change while it is connecting. The answer to a connect
+    /// that was given up says nothing: there can be a newer one by now, and the
+    /// worker closes what it opened.
+    pub(super) fn connect_answered(
+        &mut self,
+        sent: &ConnectionConfig,
+        attempt: u64,
+        no_password: bool,
+        response: Response,
+    ) -> Task<Message> {
+        let id = sent.id;
+        let waits = |c: &ConnState| c.attempt == attempt;
+        if !self.conns.get(&id).is_some_and(waits) {
+            return Task::none();
+        }
+        let connected = match &response {
+            Response::Connected(_, Ok(info)) => Some(info),
+            _ => None,
+        };
+        let Some(saved) = self.config.get(id) else {
+            return Task::none();
+        };
+        // A password that was typed and saved in the meantime is one of them.
+        let outdated = saved.needs_new_session(sent);
+        let changed = || {
+            format!(
+                "The settings of {} changed while it was connecting. \
+                 Nothing was run; connect again.",
+                self.conn_name(id)
+            )
+        };
+        let usable = connected.is_some_and(|info| !self.speaks_another_dialect(id, info));
+        if outdated && usable {
+            self.refuse_connection(id, changed());
+            return Task::none();
+        }
+        if outdated && matches!(&response, Response::NeedPassword(..)) {
+            self.ignore_need(id, changed());
+            return Task::none();
+        }
+        if usable && no_password && saved.save_password {
+            self.change_password(id, Some(String::new()));
+        }
+        self.on_response(response)
+    }
+
+    /// The password for older settings could not be read, which says nothing
+    /// about the ones saved now. Asking for it here would send what is typed,
+    /// and the SQL that waits, to another server.
+    fn ignore_need(&mut self, id: ConnId, reason: String) {
+        let now = self.motion.now;
+        let state = self.conns.entry(id).or_default();
+        state.set_status(ConnStatus::Disconnected, now);
+        self.not_connected(id, reason);
+    }
+
+    /// Says why there is no connection, also to what waits for it.
+    fn not_connected(&mut self, id: ConnId, reason: String) {
+        self.log(reason.clone());
+        self.toast(ToastKind::Error, "Not connected", reason.clone());
+        self.animate(900);
+        self.fail_waiting(id, &reason);
+    }
+
+    /// A password was saved or removed, or not. When the same connection's
+    /// password was changed again since, or removed because it was deleted,
+    /// only that answer counts.
+    pub(super) fn password_answered(
+        &mut self,
+        number: u64,
+        asked_as: String,
+        response: Response,
+    ) -> Task<Message> {
+        let (Response::PasswordSaved(id, _) | Response::PasswordRemoved(id, _)) = response else {
+            return Task::none();
+        };
+        if self.password_changes.get(&id) != Some(&number) {
+            return Task::none();
+        }
+        let name = self.config.get(id).map_or(asked_as, |c| c.display_name());
+        match response {
+            Response::PasswordSaved(_, Err(e)) => {
+                self.set_password_lost(id, true);
+                self.log(format!("Password for {name} not saved: {e}"));
+                self.toast(
+                    ToastKind::Error,
+                    "Password not saved",
+                    format!("{e}. It is kept for this session only."),
+                );
+            }
+            // What is stored is still there and can be used.
+            Response::PasswordRemoved(_, Err(e)) => {
+                self.log(format!(
+                    "The saved password of {name} could not be removed: {e}"
+                ));
+                self.toast(
+                    ToastKind::Error,
+                    "The saved password could not be removed",
+                    format!("{name}: {e}"),
+                );
+            }
+            _ => self.set_password_lost(id, false),
+        }
+        Task::none()
+    }
+
+    /// A connection is closed, with all that ran on it or was asked of it.
+    pub(super) fn disconnected(&mut self, id: ConnId) {
+        for tab in self.tabs.iter_mut().filter(|t| t.conn == id) {
+            if let TabKind::Data(d) = &mut tab.kind {
+                d.loads.again = None;
+                if d.query.running && matches!(d.query.doing, Doing::Reload { .. }) {
+                    // What was asked for does not come: the fields say more
+                    // than the rows.
+                    d.loads.asked = d.loads.shown.clone();
+                }
+            }
+            // The rows in view stay.
+            if let Some(q) = tab.kind.query_mut()
+                && q.running
+                && matches!(
+                    q.doing,
+                    Doing::Reload { .. } | Doing::More | Doing::Export(_)
+                )
+            {
+                q.running = false;
+                q.doing = Doing::Run;
+            }
+        }
+        self.fail_waiting(id, "The connection was closed; connect again");
+        self.end_transactions_of(id);
+        let name = self.conn_name(id);
+        self.log(format!("Disconnected from {name}"));
+        self.toast(ToastKind::Info, "Disconnected", name);
+        self.hold_view(&Node::Conn(id), Change::Replaced);
+        let state = self.conns.entry(id).or_default();
+        *state = ConnState {
+            round: state.round + 1,
+            ..ConnState::default()
+        };
+        let other = |n: &Node| match n {
+            Node::Conn(c) | Node::Db(c, _) | Node::Table(c, ..) => *c != id,
+        };
+        self.expanded.retain(other);
+        self.filter_folded.retain(other);
+        self.filter_opened.retain(other);
+        self.folds.retain(|n, _| other(n));
+    }
+
+    pub(super) fn refuse_dialect(&mut self, id: ConnId, info: &ServerInfo) {
+        let name = self.conn_name(id);
+        let set_to = self.config.get(id).map_or("", |c| c.driver.label());
+        let reason = format!(
+            "{name} is set to {set_to}, but a {} server answered. Nothing was run; connect again.",
+            info.flavor.label()
+        );
+        self.refuse_connection(id, reason);
+    }
+
+    /// Drops a connection the app must not use.
+    fn refuse_connection(&mut self, id: ConnId, reason: String) {
+        self.not_connected(id, reason);
+        self.disconnect(id);
+    }
 }
