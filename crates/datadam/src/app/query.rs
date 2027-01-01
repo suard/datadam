@@ -197,7 +197,10 @@ const SESSION_CLOSED: &str = "The session that these rows came from was closed, 
 fn note_what_ran(tab: &mut TabKind, server: DriverKind, sql: &Arc<Script>, ok: bool) {
     if let TabKind::Data(d) = tab {
         d.loads.shown = d.loads.asked.clone();
-        d.loads.changed_since = false;
+        // More rows that do not come leave the others in view.
+        if ok {
+            d.loads.changed_since = d.loads.changed_during;
+        }
         let limit = d.loads.shown.limit;
         d.query.ran = ok.then(|| Ran::of_table(server, sql, limit));
     }
@@ -867,9 +870,18 @@ impl App {
     }
 
     /// What to tell when the server closed the session of a tab without a
-    /// chosen database. A new one starts in the database from the settings;
-    /// `None` when that is what the bar shows, so nothing changes.
+    /// chosen database, before a run.
     fn elsewhere_on_new_session(&self, tab: TabId) -> Option<String> {
+        let now = self.place_on_new_session(tab)?;
+        Some(format!(
+            "The server closed this tab's session, so it {now}. Nothing was run; run it again."
+        ))
+    }
+
+    /// Where a tab without a chosen database is on a new session, as in "it is back
+    /// in shop". That starts in the database from the settings; `None` when that is
+    /// what the bar shows, so nothing changes.
+    pub(super) fn place_on_new_session(&self, tab: TabId) -> Option<String> {
         let t = self.tab(tab)?;
         let config = self.config.get(t.conn)?;
         let TabKind::Sql(s) = &t.kind else {
@@ -884,13 +896,10 @@ impl App {
             SessionDatabase::In(shown) if *shown == in_settings => return None,
             SessionDatabase::In(_) | SessionDatabase::Unknown => {}
         }
-        let now = match in_settings {
-            Some(database) => format!("it is back in {database}"),
-            None => "it is in no database now".into(),
-        };
-        Some(format!(
-            "The server closed this tab's session, so {now}. Nothing was run; run it again."
-        ))
+        Some(match in_settings {
+            Some(database) => format!("is back in {database}"),
+            None => "is in no database now".into(),
+        })
     }
 
     /// What a run or a load gave. `session_database` is where the session of the tab is

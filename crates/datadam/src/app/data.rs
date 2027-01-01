@@ -48,7 +48,7 @@ pub enum FromBefore {
     Loading,
     /// Something was typed, and nobody asked for its rows.
     NotApplied,
-    /// A row was changed, or maybe, and there was no connection to read them again.
+    /// A row was changed, or maybe, and they can be from before that.
     Changed,
 }
 
@@ -58,7 +58,7 @@ impl FromBefore {
         match self {
             FromBefore::Loading => "Rows from before, loading…",
             FromBefore::NotApplied => "Rows from before, press Enter",
-            FromBefore::Changed => "Rows from before the last change",
+            FromBefore::Changed => "Rows may be old, refresh",
         }
     }
 
@@ -67,7 +67,7 @@ impl FromBefore {
         match self {
             FromBefore::Loading => "These rows are from before, the new ones are still loading.",
             FromBefore::NotApplied => "From before what you typed, which is not applied yet.",
-            FromBefore::Changed => "These rows are from before the last change.",
+            FromBefore::Changed => "These rows may be old: refresh to be sure.",
         }
     }
 }
@@ -85,8 +85,10 @@ pub(super) struct Loads {
     /// The last one began while the tab said already that its rows are from
     /// before, so that is no news.
     pub said_before: bool,
-    /// A row was changed after those that are shown were read.
+    /// A row was changed, or maybe, after those that are shown were read.
     pub changed_since: bool,
+    /// The same of the rows that are on their way.
+    pub changed_during: bool,
 }
 
 pub struct DataTab {
@@ -628,8 +630,10 @@ impl App {
 
     /// After a row was changed. Not when that was on a connection that is gone:
     /// it would connect again, maybe to another server. Then the tab says so. And
-    /// not when it was not on the `current` one: the rows can be newer.
-    pub(super) fn refresh_changed(&mut self, tab: TabId, current: bool) {
+    /// not when it was not on the `current` one: the rows can be newer. When it is not
+    /// `certain` that it was changed, the server can still be busy with it. So the
+    /// tab says it then too, until the user asks for the rows again.
+    fn refresh_changed(&mut self, tab: TabId, current: bool, certain: bool) {
         let Some(conn) = self.tab(tab).map(|t| t.conn) else {
             return;
         };
@@ -637,10 +641,21 @@ impl App {
         if self.rows_outdated(tab) {
             return;
         }
-        if open && current && !self.is_leaving() {
+        let loads = self.data_tab(tab).is_some_and(|d| d.query.running);
+        let again = open && current && !self.is_leaving();
+        if again && (certain || !loads) {
             self.refresh_rows(tab);
-        } else if let Some(d) = self.data_mut(tab) {
+        }
+        if !again || !certain {
+            self.rows_may_be_old(tab);
+        }
+    }
+
+    /// Also those that are on their way: they were asked for before this.
+    pub(super) fn rows_may_be_old(&mut self, tab: TabId) {
+        if let Some(d) = self.data_mut(tab) {
             d.loads.changed_since = true;
+            d.loads.changed_during = d.query.running;
         }
     }
 
@@ -709,6 +724,7 @@ impl App {
         d.query.asked_with = settings;
         d.loads.said_before = said_before;
         d.loads.asked = asked.clone();
+        d.loads.changed_during = false;
         let doing = d.next_load();
         d.query.start();
         d.query.doing = doing;
@@ -801,6 +817,7 @@ impl App {
     ) {
         let now = self.motion.now;
         let changed = !matches!(result, Err(EditError::Failed(_)));
+        let certain = result.is_ok();
         let was_delete = self.deleting == Some(number);
         let saving =
             |e: &&mut RowEditor| e.save_number == number && matches!(e.status, Status::Saving);
@@ -836,7 +853,7 @@ impl App {
             }
         }
         if changed {
-            self.refresh_changed(tab, current);
+            self.refresh_changed(tab, current, certain);
         }
         self.animate(900);
     }

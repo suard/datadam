@@ -509,7 +509,7 @@ impl App {
         let now = self.motion.now;
         let unsent = |change: u64| pending.iter().any(|r| is_edit(r, change));
         let on_conn = |tab: TabId| self.tabs.iter().any(|t| t.id == tab && t.conn == conn);
-        let mut maybe_deleted = None;
+        let (mut maybe_deleted, mut maybe_saved) = (None, None);
         if let Some(number) = self.deleting
             && let Some((tab, ..)) = self.confirm_delete
             && on_conn(tab)
@@ -524,9 +524,15 @@ impl App {
                 Status::Saving if unsent(editor.save_number) => {
                     editor.save_failed(err.to_string(), now);
                 }
-                Status::Saving => editor.save_failed(maybe_edited(false, err).1, now),
+                Status::Saving => {
+                    editor.save_failed(maybe_edited(false, err).1, now);
+                    maybe_saved = Some(editor.tab);
+                }
                 _ => {}
             }
+        }
+        for tab in maybe_deleted.into_iter().chain(maybe_saved) {
+            self.rows_may_be_old(tab);
         }
         if let Some(tab) = maybe_deleted {
             let (title, text) = maybe_edited(true, err);
