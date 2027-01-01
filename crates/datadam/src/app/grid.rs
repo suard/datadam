@@ -1,9 +1,12 @@
 //! The result grid: selecting cells, copying, sorting and scrolling.
 
-use iced::widget::operation::RelativeOffset;
+use iced::widget::operation::{AbsoluteOffset, RelativeOffset};
+use iced::widget::scrollable;
 
 use super::*;
 use crate::ui::format::{count, plural, thousands};
+use crate::worker::TextOf;
+use datadam_core::domain::Sort;
 
 /// Scroll position of a result grid, so only the visible rows get drawn.
 #[derive(Clone, Copy, Debug, Default)]

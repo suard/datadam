@@ -1,15 +1,19 @@
 //! The SQL editor: running SQL under the connection's mode.
 
 use super::completion::Typed;
+use super::grid::{reset_grid_scroll, scroll_grid_to_top};
 use super::result::TAKES_LONG;
 use super::shell::log_line;
 use super::*;
 use crate::ui::format::count;
 use crate::ui::highlight::Colours;
 use crate::worker::{Analysis, Pick};
+use datadam_core::domain::ConnectionMode;
 use datadam_core::domain::failure::MAYBE_NOT_DONE;
 use datadam_core::error::OnlyOnce;
+use datadam_core::usecase::paging::Ran;
 use datadam_core::usecase::run::{Decisions, RunDecision};
+use datadam_core::usecase::transaction::{CommitMode, Transaction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlPane {

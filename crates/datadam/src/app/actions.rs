@@ -2,6 +2,7 @@
 
 use super::navigator::Change;
 use super::*;
+use crate::ui::row_editor::Mode;
 
 impl App {
     pub(super) fn on_action(&mut self, action: Action) -> Task<Message> {

@@ -8,6 +8,7 @@ use datadam_core::domain::RowEdit;
 use datadam_core::domain::failure::MAYBE_NOT_DONE;
 use datadam_core::error::DbError;
 use datadam_core::usecase::stop::STOPPED;
+use datadam_core::usecase::transaction::Transaction;
 
 /// Goes with every notification about such an answer.
 const LATE: &str = "The tab did not wait for this answer any more.";

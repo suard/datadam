@@ -7,6 +7,9 @@ use iced::Font;
 
 use super::*;
 use crate::ui::results::{Columns, ROW_HEIGHT};
+use datadam_core::domain::Sort;
+use datadam_core::domain::fk::ColumnLink;
+use datadam_core::usecase::paging::Ran;
 
 /// What a run is for. All but the first two keep the rows on the screen.
 #[derive(Debug, Default, Clone)]

@@ -2,12 +2,14 @@
 //! menus, the clipboard and quitting.
 
 use datadam_core::domain::text::cut_short;
-use iced::{Element, Font};
+use iced::{Element, Font, Subscription, event};
 
+use super::keys::shortcut;
 use super::*;
+use crate::ui::connection_dialog::TestState;
 use crate::ui::format::cut;
 use crate::ui::style;
-use datadam_core::domain::{SettingsProblem, ViewSettings};
+use datadam_core::domain::{Settings, SettingsProblem, ViewSettings};
 
 /// The largest part of the width for the navigator. In the smallest window the
 /// tabs then keep 200 points.

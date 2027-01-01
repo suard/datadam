@@ -1,7 +1,8 @@
 //! Keyboard: moving between panes, arrow keys in the navigator and the grid,
 //! and the global shortcuts, also those on the side of the mouse.
 
-use iced::Event;
+use iced::widget::operation::AbsoluteOffset;
+use iced::{Event, event};
 
 use super::*;
 

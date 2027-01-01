@@ -3,6 +3,7 @@
 use super::*;
 use crate::ui::column_list::ColumnList;
 use crate::ui::fill::Then;
+use datadam_core::domain::TableStructure;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StructureView {
