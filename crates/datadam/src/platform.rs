@@ -57,6 +57,8 @@ pub fn set_app_icon() {
     let data = NSData::with_bytes(PNG);
     if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
         let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: only unsafe because no image might not be allowed, and there is
+        // one. The application retains it. This is the main thread.
         unsafe { app.setApplicationIconImage(Some(&image)) };
     }
 }
@@ -115,7 +117,9 @@ pub fn watch_quitting() -> bool {
     let class: *const _ = delegate.class();
     // SAFETY: the function has the signature of `applicationShouldTerminate:`,
     // and "Q@:@" describes that: it returns an NSUInteger and takes the
-    // receiver, the selector and the application.
+    // receiver, the selector and the application. So it is called as what it is,
+    // and not as the `Imp` without arguments. The class is that of a live object,
+    // and a class from winit is never removed. The runtime copies the text.
     let added = unsafe {
         let method = std::mem::transmute::<ShouldQuit, Imp>(should_quit);
         let selector = sel!(applicationShouldTerminate:);
@@ -168,7 +172,8 @@ fn is_logout(event: &objc2_foundation::NSAppleEventDescriptor) -> bool {
     use objc2_foundation::NSAppleEventDescriptor;
 
     let reason = u32::from_be_bytes(*b"why?"); // kAEQuitReason
-    // SAFETY: takes a four-letter code, and returns a descriptor or nil.
+    // SAFETY: takes a four-letter code, an `u32`, and returns a descriptor that
+    // `msg_send!` retains, or nil.
     let reason: Option<Retained<NSAppleEventDescriptor>> =
         unsafe { objc2::msg_send![event, attributeDescriptorForKeyword: reason] };
     reason.is_some()

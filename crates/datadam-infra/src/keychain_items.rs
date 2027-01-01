@@ -27,6 +27,10 @@ const INVALID_RECORD: i32 = -67701;
 const MODIFIED: u32 = u32::from_be_bytes(*b"mdat");
 
 // What `security-framework` does not have, or without the result.
+//
+// SAFETY: as in `SecKeychain.h`, `SecKeychainItem.h` and `CFBase.h`. `OSStatus`
+// is an `i32`, `UInt32` and `SecItemClass` are a `u32`, and every `…Ref` is a
+// pointer. macOS only reads `info`, which is not `const` there.
 unsafe extern "C" {
     fn SecKeychainCopyDomainDefault(domain: c_int, keychain: *mut *const c_void) -> i32;
     fn SecKeychainOpen(path: *const c_char, keychain: *mut *const c_void) -> i32;
@@ -54,7 +58,8 @@ unsafe extern "C" {
     fn CFRelease(object: *const c_void);
 }
 
-/// `SecKeychainAttributeInfo`: which attributes to give.
+/// `SecKeychainAttributeInfo`: which attributes to give. `tag` and `format` point
+/// to `count` numbers each.
 #[repr(C)]
 struct AttributeInfo {
     count: u32,
@@ -65,14 +70,18 @@ struct AttributeInfo {
 /// An object of macOS that is ours to release.
 struct Object(*const c_void);
 
-// SAFETY: keychains and their items may be used on any thread, as
-// `security-framework` also does.
+// SAFETY: nothing in a keychain or an item belongs to one thread, and the last
+// `CFRelease` may come from any.
 unsafe impl Send for Object {}
+// SAFETY: macOS takes a lock of the item or the keychain in each call. Its
+// documentation does not promise that, but its source does so, and
+// `security-framework` also counts on it.
 unsafe impl Sync for Object {}
 
 impl Drop for Object {
     fn drop(&mut self) {
-        // SAFETY: `made` only takes objects that are not null and ours.
+        // SAFETY: `made` only takes objects that are not null and ours: each call
+        // that gives one has retained it for us. This is the only release.
         unsafe { CFRelease(self.0) };
     }
 }
@@ -143,8 +152,8 @@ impl KeychainItem for MacItem {
     fn read(&self) -> Result<String, SecretError> {
         let (mut len, mut text) = (0, ptr::null_mut());
         // SAFETY: the item lives as long as `self`, and the pointers are to
-        // locals. On success `text` points to `len` bytes, which are copied
-        // before they are freed, once.
+        // locals, or null for what we do not ask. On success `text` is null or
+        // points to `len` bytes, which are copied before they are freed, once.
         let bytes = unsafe {
             let code = SecKeychainItemCopyAttributesAndData(
                 self.0.0,
@@ -178,7 +187,8 @@ impl KeychainItem for MacItem {
         };
         let mut attributes = ptr::null_mut();
         // SAFETY: the item lives as long as `self`, and the pointers are to
-        // locals. Attributes that were given are freed once.
+        // locals, or null for what we do not ask. `info` has one tag and one
+        // format, as its count says. Attributes that were given are freed once.
         let code = unsafe {
             let code = SecKeychainItemCopyAttributesAndData(
                 self.0.0,
@@ -209,7 +219,8 @@ impl KeychainItems for MacKeychain {
         // that one again. Mostly that thread is done in a moment.
         for _ in 0..10 {
             let mut item = ptr::null();
-            // SAFETY: the texts outlive the call and go with their lengths.
+            // SAFETY: the keychain and the texts outlive the call, the texts go
+            // with their lengths and need no NUL, and `item` is a local.
             // Without a place for the text, macOS does not read it.
             let code = unsafe {
                 SecKeychainFindGenericPassword(

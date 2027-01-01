@@ -93,11 +93,13 @@ pub fn config(driver: DriverKind, connector: Arc<dyn Connector>) -> Option<Conne
 /// Makes these databases, whose names come from [`own`]. Fails when there is one
 /// already: that is of somebody else.
 pub async fn create(cfg: &ConnectionConfig, names: &[&str]) {
+    // SAFETY: as in `stdlib.h`, of macOS and of Linux.
     unsafe extern "C" {
         fn atexit(then: extern "C" fn()) -> std::ffi::c_int;
     }
     static AT_EXIT: OnceLock<()> = OnceLock::new();
-    // SAFETY: `clean_up` can be called at any time, and never unwinds.
+    // SAFETY: `clean_up` takes nothing and is there until the program ends. A
+    // panic does not leave it: in `extern "C"` that ends the program.
     AT_EXIT.get_or_init(|| assert_eq!(unsafe { atexit(clean_up) }, 0));
 
     let conn = connect(cfg).await;

@@ -19,7 +19,9 @@ fn main() {
     let ask = || -> Reply {
         let delegate = app.delegate().expect("winit has a delegate");
         let delegate: &AnyObject = (*delegate).as_ref();
-        // SAFETY: the signature of `applicationShouldTerminate:`.
+        // SAFETY: the signatures of `respondsToSelector:`, which every object
+        // has, and of `applicationShouldTerminate:`, which is only called when it
+        // is there. Both are called on the main thread.
         unsafe {
             let answers: bool = msg_send![
                 delegate,
