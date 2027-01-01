@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use iced::advanced::graphics::text::Paragraph;
 use iced::advanced::text::{self, Paragraph as _};
@@ -97,6 +98,40 @@ fn one(c: char, font: Font) -> f64 {
 
 /// The size of a text that wraps within `room`.
 pub fn measure(s: &str, size: f32, font: Font, room: f32) -> Size {
+    laid_out(s, size, font, room).min_bounds()
+}
+
+/// What is drawn as one sign: a letter with its accents, a flag, a joined emoji.
+pub struct Sign {
+    /// Its part of the text.
+    pub bytes: Range<usize>,
+    pub x: f32,
+    pub width: f32,
+    /// In a text from right to left: its start is at the right.
+    pub backwards: bool,
+}
+
+/// The signs of one line of text, from left to right, where they are drawn.
+pub fn signs(s: &str, size: f32, font: Font) -> Vec<Sign> {
+    let text = laid_out(s, size, font, f32::INFINITY);
+    let mut signs: Vec<Sign> = Vec::new();
+    for glyph in text.buffer().layout_runs().flat_map(|run| run.glyphs) {
+        let bytes = glyph.start..glyph.end;
+        match signs.last_mut() {
+            // An accent can be a glyph of its own.
+            Some(sign) if sign.bytes == bytes => sign.width += glyph.w,
+            _ => signs.push(Sign {
+                bytes,
+                x: glyph.x,
+                width: glyph.w,
+                backwards: glyph.level.is_rtl(),
+            }),
+        }
+    }
+    signs
+}
+
+fn laid_out(s: &str, size: f32, font: Font, room: f32) -> Paragraph {
     #[cfg(test)]
     LAID_OUT.set(LAID_OUT.get() + 1);
     Paragraph::with_text(text::Text {
@@ -110,7 +145,6 @@ pub fn measure(s: &str, size: f32, font: Font, room: f32) -> Size {
         shaping: text::Shaping::Auto,
         wrapping: Wrapping::WordOrGlyph,
     })
-    .min_bounds()
 }
 
 /// All of `s` when it fits in `room` on one line, or as much as fits with an

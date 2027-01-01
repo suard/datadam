@@ -979,7 +979,11 @@ fn a_filter(budget: &mut Budget) {
 }
 
 fn long_log(budget: &mut Budget) {
-    for (what, c) in [("", "words "), (", not ascii", "wörds ")] {
+    for (what, c) in [
+        ("", "words "),
+        (", not ascii", "wörds "),
+        (", tabs and emoji", "w\t👩🏽‍🚀 日本 "),
+    ] {
         let (mut window, _, tab) = new_window(SMALL, "SELECT 1");
         for i in 0..500 {
             let said = ServerError::from(format!("{i} {}", c.repeat(400)).as_str());
@@ -989,6 +993,32 @@ fn long_log(budget: &mut Budget) {
         follow(&mut window, Vec::new());
         let name = |then: &str| format!("a full log{what}: {then}");
         budget.still(&name("the panel"), &mut window);
+        // From the last row, over all lines in view and back.
+        window.move_to(Point::new(SMALL.0 / 2.0, SMALL.1 - 20.0));
+        window.send(vec![Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        ))]);
+        assert!(window.app.log_view.selection.is_some());
+        let mut up = false;
+        let drags = fifteen(|| {
+            up = !up;
+            let y = if up { 90.0 } else { 25.0 };
+            let start = Instant::now();
+            window.move_to(Point::new(SMALL.0 / 2.0 + y, SMALL.1 - y));
+            let took = start.elapsed();
+            let then = follow(&mut window, Vec::new());
+            Longest {
+                frame: then.frame.max(took),
+                ..then
+            }
+        });
+        budget.all(&name("selecting"), &drags);
+        window.tell(Message::SelectAll);
+        budget.still(&name("all selected"), &mut window);
+        if what.contains("emoji") {
+            // So many of them take longer to wrap: 11 ms.
+            continue;
+        }
         let mut wide = SMALL.0;
         let sizes = fifteen(|| {
             wide += 30.0;

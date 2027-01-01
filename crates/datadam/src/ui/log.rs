@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use iced::widget::Id;
 use iced::widget::{container, responsive, scrollable, text};
@@ -14,7 +15,7 @@ use crate::ui::format::lines;
 use crate::ui::in_view::{self, Item};
 use crate::ui::log_selection::{Lines, Place, Selectable, Selection};
 use crate::ui::style;
-use crate::ui::text_width::char_width;
+use crate::ui::text_width::{Sign, char_width, signs};
 
 const TEXT: f32 = style::size::SMALL;
 /// iced gives a row of text 1.3 times its size.
@@ -182,8 +183,22 @@ fn rows_at(line: &str, width: f32) -> impl Iterator<Item = (usize, &str)> {
     rows.map(move |row| (row.as_ptr() as usize - start, row))
 }
 
-fn width_of(text: &str) -> f32 {
-    WIDTHS.with_borrow_mut(|widths| text.chars().map(|c| mono_width(c, widths)).sum::<f32>()) * TEXT
+/// The signs of a row, where they are drawn. A tab, a flag or a joined emoji is not as
+/// wide as its characters by themselves.
+fn signs_of(row: &str) -> Vec<Sign> {
+    let Some(wide) = WIDTHS.with_borrow_mut(|widths| same_width(row, widths)) else {
+        return signs(row, TEXT, style::MONO);
+    };
+    let width = wide * TEXT;
+    let places = row.char_indices().enumerate();
+    places
+        .map(|(i, (at, c))| Sign {
+            bytes: at..at + c.len_utf8(),
+            x: i as f32 * width,
+            width,
+            backwards: false,
+        })
+        .collect()
 }
 
 /// What to draw behind these bytes of a line, from its top left. `whole` when the
@@ -191,27 +206,45 @@ fn width_of(text: &str) -> f32 {
 fn selected_parts(
     line: &str,
     width: f32,
-    bytes: std::ops::Range<usize>,
+    bytes: Range<usize>,
     whole: bool,
 ) -> impl Iterator<Item = Rectangle> {
     let last = line.len();
-    rows_at(line, width)
-        .enumerate()
-        .filter_map(move |(i, (start, row))| {
-            let from = bytes.start.clamp(start, start + row.len());
-            let to = bytes.end.clamp(start, start + row.len());
-            let x = width_of(&line[start..from]);
-            let mut wide = width_of(&line[from..to]);
-            if whole && start + row.len() == last {
-                wide += width_of(" ");
+    let rows = rows_at(line, width).enumerate();
+    rows.flat_map(move |(i, (start, row))| {
+        let end = start + row.len();
+        let more = whole && end == last;
+        // From where to where, from left to right.
+        let mut parts: Vec<(f32, f32)> = Vec::new();
+        if more || bytes.start < end && bytes.end > start {
+            let signs = signs_of(row);
+            for sign in &signs {
+                let (from, to) = (start + sign.bytes.start, start + sign.bytes.end);
+                if from >= bytes.end || to <= bytes.start {
+                    continue;
+                }
+                let right = sign.x + sign.width;
+                match parts.last_mut() {
+                    Some((_, before)) if (sign.x - *before).abs() < 0.1 => *before = right,
+                    _ => parts.push((sign.x, right)),
+                }
             }
-            (wide > 0.0).then_some(Rectangle {
-                x,
-                y: i as f32 * ROW_HEIGHT,
-                width: wide,
-                height: ROW_HEIGHT,
-            })
+            if more {
+                let right = signs.last().map_or(0.0, |sign| sign.x + sign.width);
+                let space = char_width(' ', style::MONO) as f32 * TEXT;
+                match parts.last_mut() {
+                    Some((_, before)) if (right - *before).abs() < 0.1 => *before += space,
+                    _ => parts.push((right, right + space)),
+                }
+            }
+        }
+        parts.into_iter().map(move |(left, right)| Rectangle {
+            x: left,
+            y: i as f32 * ROW_HEIGHT,
+            width: right - left,
+            height: ROW_HEIGHT,
         })
+    })
 }
 
 /// The place in the log nearest to a point in all its rows, for one width.
@@ -233,19 +266,39 @@ fn place_at(app: &App, width: f32, point: Point) -> Option<Place> {
     Some(Place { line, byte })
 }
 
-/// The place between two characters that is nearest to `x`.
+/// The place between two signs that is nearest to `x`.
 fn byte_at(row: &str, x: f32) -> usize {
-    let mut before = 0.0;
-    WIDTHS.with_borrow_mut(|widths| {
-        for (i, c) in row.char_indices() {
-            let wide = mono_width(c, widths) * TEXT;
-            if x < before + wide / 2.0 {
-                return i;
+    let signs = signs_of(row);
+    let Some(last) = signs.last() else { return 0 };
+    let side = |sign: &Sign, left: bool| match left != sign.backwards {
+        true => sign.bytes.start,
+        false => sign.bytes.end,
+    };
+    let behind = |sign: &&Sign| x < sign.x + sign.width / 2.0;
+    signs
+        .iter()
+        .find(behind)
+        .map_or_else(|| side(last, false), |sign| side(sign, true))
+}
+
+/// The same bytes of a line, without half of a sign at an end.
+pub fn whole_signs(line: &str, mut bytes: Range<usize>) -> Range<usize> {
+    if line.is_ascii() {
+        return bytes;
+    }
+    for part in lines(line) {
+        let start = part.as_ptr() as usize - line.as_ptr() as usize;
+        for sign in signs_of(part) {
+            let (from, to) = (start + sign.bytes.start, start + sign.bytes.end);
+            if from < bytes.start && bytes.start < to {
+                bytes.start = from;
             }
-            before += wide;
+            if from < bytes.end && bytes.end < to {
+                bytes.end = to;
+            }
         }
-        row.len()
-    })
+    }
+    bytes
 }
 
 /// The rows that a line takes: broken after a space, or within a word that is
@@ -351,6 +404,7 @@ fn mono_width(c: char, widths: &mut [f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::text_width::measure;
 
     /// Room for so many characters.
     fn wide(chars: usize) -> f32 {
@@ -433,6 +487,48 @@ mod tests {
         assert!((parts[1].width - x(2.0)).abs() < 0.01 && parts[1].y == ROW_HEIGHT);
         assert_eq!(selected_parts("", ten, 0..0, true).count(), 1);
         assert_eq!(selected_parts("", ten, 0..0, false).count(), 0);
+    }
+
+    /// Where a text is drawn, and not where the widths of its characters say.
+    #[test]
+    fn the_marking_is_where_the_text_is_drawn() {
+        let room = wide(200);
+        let drawn = |s: &str| measure(s, TEXT, style::MONO, f32::INFINITY).width;
+        let word = "permission";
+        for before in [
+            "ERROR:\tcolumn\t",
+            "👨‍👩‍👧‍👦 and 👩🏽‍🚀: ",
+            "🇳🇱🇧🇪 🇫🇷: ",
+            "e\u{301}e\u{301}n: ",
+            "日本: ",
+        ] {
+            let line = format!("{before}{word} denied");
+            let (from, to) = (before.len(), before.len() + word.len());
+            // A space at an end is not measured.
+            let x = drawn(&format!("{before}|")) - drawn("|");
+            let parts: Vec<_> = selected_parts(&line, room, from..to, false).collect();
+            assert_eq!(parts.len(), 1, "{line}");
+            assert!((parts[0].x - x).abs() < 0.5, "{line}: {parts:?}, {x}");
+            assert!((parts[0].width - drawn(word)).abs() < 0.5, "{line}");
+            assert_eq!(byte_at(&line, x + 1.0), from, "{line}");
+            assert_eq!(byte_at(&line, x + drawn(word) - 1.0), to, "{line}");
+        }
+        // Never within a sign of more than one character.
+        for sign in ["👨‍👩‍👧‍👦", "🇳🇱", "e\u{301}"] {
+            let line = format!("a{sign}b");
+            for x in 0..80 {
+                let at = byte_at(&line, x as f32 * 0.5);
+                assert!(
+                    [0, 1, 1 + sign.len(), line.len()].contains(&at),
+                    "{sign}: {at}"
+                );
+            }
+            // Two clicks take all of it, from any character in it.
+            for (at, c) in sign.char_indices() {
+                let bytes = 1 + at..1 + at + c.len_utf8();
+                assert_eq!(whole_signs(&line, bytes), 1..1 + sign.len(), "{sign}");
+            }
+        }
     }
 
     #[test]

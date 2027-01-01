@@ -9,6 +9,7 @@ use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget, layout, overlay, renderer};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, window};
 
+use super::log::whole_signs;
 use crate::app::Message;
 
 /// Before the character that starts at this byte of the line with this number. Lines
@@ -65,7 +66,7 @@ impl<'a> Lines<'a> {
         let line = self.line(at.line).unwrap_or_default();
         let bytes = match unit {
             Unit::Character => at.byte..at.byte,
-            Unit::Word => word(line, at.byte),
+            Unit::Word => whole_signs(line, word(line, at.byte)),
             Unit::Line => 0..line.len(),
         };
         let place = |byte| Place { byte, ..at };
