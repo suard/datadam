@@ -1,0 +1,61 @@
+# What the crates of others have to meet. `.github/workflows/crates.yml` checks it
+# at every push and every day. By hand, with cargo-deny 0.19 or newer:
+#
+#     cargo deny check -W unmaintained
+#
+# What to do when it fails is in ARCHITECTURE.md.
+
+[advisories]
+# A known vulnerability always stops, and so does code that can corrupt memory.
+# "No longer maintained" only warns: that is what -W unmaintained is for, as this
+# file has no way to say it.
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+# Not seen: vendor/cosmic-text, as our copy does not come from crates.io. See
+# vendor/README.md.
+ignore = [
+    # Each one has a reason and a date to look at it again.
+    { id = "RUSTSEC-2026-0253", reason = "lru 0.16, through cryoglyph of iced 0.14, which cannot use the repaired 0.18.2. It takes a key whose Drop panics; the only keys there are plain numbers (Copy), which have none. Look again on 2027-03-31, or when iced has a new version." },
+]
+
+[licenses]
+# What these ask is that their text comes with the app. That fits an app that is
+# given to people, whatever licence Datadam itself gets.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+# One crate each, so that another one with this licence is looked at first.
+# Look at these again on 2027-06-30.
+exceptions = [
+    # Whoever gets the app must be able to get the source of this crate, with our
+    # changes to it. There are none, and it is on crates.io.
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    # The list of root certificates: data, whose licence has to come with it.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
+
+[licenses.private]
+# Our own crates, which have no licence yet.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io. Crates in this repo, such as vendor/, are always allowed.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

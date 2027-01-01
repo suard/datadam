@@ -3,6 +3,7 @@ name = "datadam-release"
 description = "Makes the files of a Datadam release: the app bundle and its signed description. Never shipped"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 
 [dependencies]
 datadam-core.workspace = true

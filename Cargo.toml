@@ -12,6 +12,8 @@ resolver = "3"
 [workspace.package]
 version = "0.11.1"
 edition = "2024"
+# Not for crates.io, so nobody can put them there by accident.
+publish = false
 
 [workspace.dependencies]
 datadam-core = { path = "crates/datadam-core" }

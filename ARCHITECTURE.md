@@ -226,6 +226,16 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 | change the tree of the navigator | which rows there are and how they fold is `app/tree.rs`, opening and closing by click and keeping the view and the selection in place is `app/navigator.rs`, the filter is `app/filter.rs`, and how they look is `ui/navigator.rs`, all in `crates/datadam/src/` |
 | add a database driver | a new adapter crate next to `datadam-mysql`, a `DriverKind`, a `Dialect` if its SQL differs, a field in `DriverConnector` (`datadam-worker`), and an icon of our own in `assets/icons` and `ui/icon.rs` |
 
+## Crates of others
+
+`cargo deny check -W unmaintained` compares our crates with the known vulnerabilities, and checks
+their licences and sources against `deny.toml`. `crates.yml` does it at every push and every day.
+When it fails on a vulnerability: `cargo update -p <crate>`. Is there no repaired version that fits,
+then find out whether Datadam uses the part that is wrong, and add an exception with that reason and
+a date to look again. When it fails on a licence or a source: look first at the crate, what its
+licence asks and where it comes from, and only then change `deny.toml`. It does not see `vendor/`:
+see [vendor/README.md](vendor/README.md).
+
 ## Testing
 
 - Use cases and domain: unit tests in `datadam-core`, using the in-memory fakes
