@@ -50,6 +50,11 @@ tokio-postgres-rustls = { version = "0.14", default-features = false }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 webpki-roots = "1"
 
+# For the crates with unsafe code, if only in their tests: each place says why it is
+# safe. The other crates forbid unsafe code.
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
 # The published 0.15.0 with one repair: kept shaped words know in which direction
 # they are read. Known there as https://github.com/pop-os/cosmic-text/issues/568.
 # It can go when iced uses a version with the repair. See vendor/README.md.

@@ -3,6 +3,9 @@
 //! What the app calls a database is a schema here: a connection is to one
 //! PostgreSQL database, and its schemas are what the navigator lists.
 
+// Here and not in `Cargo.toml`: the tests share a file that has unsafe code.
+#![forbid(unsafe_code)]
+
 mod catalog;
 mod ddl;
 mod error;

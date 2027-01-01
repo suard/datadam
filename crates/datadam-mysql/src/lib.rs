@@ -3,6 +3,9 @@
 //! Both servers speak the same wire protocol, so one implementation is enough.
 //! After connecting we use `VERSION()` to detect which flavor it really is.
 
+// Here and not in `Cargo.toml`: the tests share a file that has unsafe code.
+#![forbid(unsafe_code)]
+
 mod relations;
 
 use std::sync::Arc;

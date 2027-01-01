@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[lints.rust]
+unsafe_code = "forbid"
+
 # Keep this list short: core never depends on iced, a database driver, the
 # keychain, the file system or the tokio runtime. A new dependency here
 # needs agreement in review.
