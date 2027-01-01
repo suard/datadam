@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datadam::app::{Action, App, Message};
 use datadam::ui::date_picker::PickerMessage;
 use datadam::ui::row_editor::{Mode, RowEditor, RowEditorMessage, Status};
-use datadam::worker::Response;
+use datadam::worker::{EditError, Response};
 use datadam_core::domain::{
     Cell, ColumnInfo, Dialect, DriverKind, EditValue, IndexInfo, ResultSet, RowEdit, RowKey,
     TableStructure,
@@ -787,4 +787,334 @@ fn the_sql_of_a_copy_of_a_wide_row_is_cut_on_the_screen_only() {
     let start = on_screen.split('…').next().unwrap();
     assert!(sql.starts_with(start) && (4_000..10_000).contains(&start.len()));
     assert!(on_screen.ends_with(" characters)"), "{on_screen}");
+}
+
+/// A window with the dialog for a row with a short and a large field, both with this.
+fn two_fields(value: &str) -> Window {
+    let columns = [column("c0", "varchar(99)"), column("body", "longtext")];
+    let mut window = window_of(Dialect::MySql, &columns, vec![text(value); 2]);
+    window.fill_up();
+    window
+}
+
+/// The text of the first line of a field starts here.
+fn start_of(window: &mut Window, name: &str) -> Point {
+    let label = window.visible(name).expect("the field");
+    Point::new(label.x + 208.0, label.center_y() + 4.0)
+}
+
+fn modifiers(now: Modifiers) -> Event {
+    Event::Keyboard(keyboard::Event::ModifiersChanged(now))
+}
+
+/// Cmd with a letter, as the keyboard sends it: the key goes down and up between the
+/// two changes of Cmd.
+fn command(letter: char) -> Vec<Event> {
+    let code = match letter {
+        'a' => keyboard::key::Code::KeyA,
+        'c' => keyboard::key::Code::KeyC,
+        'v' => keyboard::key::Code::KeyV,
+        _ => panic!("another key"),
+    };
+    let key = Key::Character(letter.to_string().into());
+    let physical_key = keyboard::key::Physical::Code(code);
+    let location = keyboard::Location::Standard;
+    vec![
+        modifiers(Modifiers::COMMAND),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key.clone(),
+            physical_key,
+            location,
+            modifiers: Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        }),
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            modified_key: key.clone(),
+            key,
+            physical_key,
+            location,
+            modifiers: Modifiers::COMMAND,
+        }),
+        modifiers(Modifiers::empty()),
+    ]
+}
+
+/// What the user sees in the field with the focus: all of it is copied.
+fn shown_in_field(window: &mut Window) -> Option<String> {
+    window.clipboard = None;
+    window.send(command('a'));
+    window.send(command('c'));
+    window.clipboard.take()
+}
+
+/// A click puts the caret in the middle; Cmd+A and typing leave nothing of the old text.
+#[test]
+fn typing_after_select_all_replaces_the_whole_value() {
+    let lines = "old text\nand more\nof it";
+    for (name, value) in [("c0", "old text"), ("body", "old text"), ("body", lines)] {
+        for way in ["together", "one by one", "after an answer"] {
+            let what = format!("{name} {value:?} {way}");
+            let mut window = two_fields(value);
+            let start = start_of(&mut window, name);
+            window.click_at(start + iced::Vector::new(25.0, 0.0));
+            let keys = command('a').into_iter();
+            let keys: Vec<_> = keys.chain(iced_test::simulator::typewrite("new")).collect();
+            match way {
+                "together" => window.send_together(&keys),
+                "one by one" => window.send(keys),
+                _ => {
+                    // The server answers again, just before Cmd+A.
+                    window.queued = vec![fetched(0, vec![text("late"); 2])];
+                    window.send(keys);
+                }
+            }
+            let new = EditValue::Text("new".into());
+            assert_eq!(set(&window.app), [(name.into(), new)], "{what}");
+            assert_eq!(
+                shown_in_field(&mut window).as_deref(),
+                Some("new"),
+                "{what}"
+            );
+            window.click("Save");
+            assert!(
+                matches!(editor(&window.app).status, Status::Saving),
+                "{what}"
+            );
+        }
+    }
+}
+
+/// Right to left, joined signs, one outside the first 65,536, one of two parts, quotes,
+/// and spaces that are easy to lose.
+#[test]
+fn special_text_is_saved_as_it_was_pasted() {
+    let texts = [
+        "שלום abc 12",
+        "مرحبا",
+        "👩‍👩‍👧 🇳🇱",
+        "\u{216D9}",
+        "e\u{301}",
+        "O'Brien \\ \"x\"",
+        " both ends ",
+    ];
+    for (i, name) in ["c0", "body"].into_iter().enumerate() {
+        for pasted in texts {
+            let mut window = two_fields("a");
+            let start = start_of(&mut window, name);
+            window.click_at(start);
+            window.send(command('a'));
+            window.clipboard = Some(pasted.into());
+            window.send(command('v'));
+            window.fill_up();
+            let now = (name.into(), EditValue::Text(pasted.into()));
+            assert_eq!(set(&window.app), [now], "{name}");
+
+            // The server has it now, and the dialog opens again.
+            let mut cells = vec![text("a"); 2];
+            cells[i] = text(pasted);
+            let columns = [column("c0", "varchar(99)"), column("body", "longtext")];
+            let mut window = window_of(Dialect::MySql, &columns, cells);
+            window.fill_up();
+            let start = start_of(&mut window, name);
+            window.click_at(start);
+            assert_eq!(
+                shown_in_field(&mut window).as_deref(),
+                Some(pasted),
+                "{name}"
+            );
+            assert_eq!(editor(&window.app).edit(), None, "{name} {pasted:?}");
+            window.click("Save");
+            assert!(matches!(editor(&window.app).status, Status::Ready));
+        }
+    }
+}
+
+/// The editor has lines and not their ends, which the server must not lose.
+#[test]
+fn a_value_with_other_line_ends_is_not_saved_with_another_column() {
+    let columns = [column("c0", "varchar(99)"), column("body", "longtext")];
+    let cells = vec![text("a"), text("one\r\ntwo\r\n")];
+    let mut window = window_of(Dialect::MySql, &columns, cells);
+    window.fill_up();
+    // The caret was in the large field too.
+    for name in ["body", "c0"] {
+        let start = start_of(&mut window, name);
+        window.click_at(start);
+    }
+    window.send(command('a'));
+    window.send(iced_test::simulator::typewrite("b").collect());
+    let c0 = ("c0".into(), EditValue::Text("b".into()));
+    assert_eq!(set(&window.app), [c0]);
+}
+
+const SMALLEST: (f32, f32) = (800.0, 500.0);
+
+/// What a server can say about a change.
+fn errors() -> [EditError; 3] {
+    let unknown = "It is not known whether the row was saved. Refresh the table before you save \
+                   it again. (The connection was closed by the server)";
+    [
+        "Duplicate entry '12' for key 'orders.PRIMARY'".into(),
+        EditError::Unknown("The connection was closed by the server".into()),
+        EditError::Failed(unknown.chars().cycle().take(600).collect()),
+    ]
+}
+
+/// The server answers this to what was just sent.
+fn refuse(window: &mut Window, error: &EditError) {
+    let sent = answers(Task::batch(std::mem::take(&mut window.tasks)));
+    let mut edits = 0;
+    for mut answer in sent {
+        if let Message::Answered { response, .. } = &mut answer
+            && let Response::EditDone { result, .. } = response
+        {
+            *result = Err(error.clone());
+            edits += 1;
+        }
+        window.tell(answer);
+    }
+    assert_eq!(edits, 1);
+}
+
+/// Where a text is, which has to be in the window with a bit of room around it: that
+/// is the edge of its button.
+fn whole(window: &mut Window, label: &str) -> Rectangle {
+    let found = window.visible(label);
+    let seen = found.unwrap_or_else(|| panic!("{label} is not in view"));
+    let all = window.bounds(label).expect("it is in view");
+    assert!(
+        seen.height > 10.0 && (seen.height - all.height).abs() < 0.1,
+        "{label}: {seen:?} of {all:?}"
+    );
+    let size = window.size;
+    assert!(
+        seen.x >= 5.0
+            && seen.y >= 5.0
+            && seen.x + seen.width <= size.width - 5.0
+            && seen.y + seen.height <= size.height - 5.0,
+        "{label}: {seen:?}"
+    );
+    seen
+}
+
+fn click_on(window: &mut Window, label: &str) {
+    let at = whole(window, label).center();
+    window.click_at(at);
+}
+
+/// The dialog for a row of 40 columns with a change that the server refused.
+fn refused(error: &EditError) -> Window {
+    let (window, tab) = window_on_a_server(&[["7", "Ada"]]);
+    let mut window = Window::new(window.app, SMALLEST);
+    let columns: Vec<_> = (0..40)
+        .map(|i| column(&format!("c{i}"), "varchar(9)"))
+        .collect();
+    let (database, table) = ("shop".into(), "orders".into());
+    let mode = Mode::Edit(key("7"));
+    let dialog = RowEditor::new(tab, database, table, Dialect::MySql, &columns, mode);
+    window.app.row_editor = Some(dialog);
+    window.tell(fetched(0, vec![text("a"); 40]));
+    window.tell(Message::RowEditor(RowEditorMessage::Line(0, "b".into())));
+    window.tasks.clear();
+    click_on(&mut window, "Save");
+    refuse(&mut window, error);
+    assert!(matches!(editor(&window.app).status, Status::Failed(_)));
+    window
+}
+
+fn error_shown(window: &Window) -> String {
+    let Status::Failed(error) = &editor(&window.app).status else {
+        panic!("no error")
+    };
+    format!("✖ {error}")
+}
+
+/// How high this is where nothing is in its way, in lines of this width.
+fn free_height(line: &str, width: f32) -> f32 {
+    let free = iced::widget::container(iced::widget::text(line.to_string()));
+    let free = iced::widget::column![free.width(width.ceil())];
+    let settings = datadam::ui::style::settings();
+    let mut ui = iced_test::Simulator::<()>::with_size(settings, (1280.0, 1000.0), free);
+    ui.find(line).expect("the line").bounds().height
+}
+
+#[tokio::test]
+async fn the_error_and_the_buttons_stay_in_view_in_the_smallest_window() {
+    for (i, error) in errors().iter().enumerate() {
+        for end in ["as it opens", "the end", "the start"] {
+            let scrolled = || {
+                let mut window = refused(error);
+                settle(&mut window);
+                let ways: &[f32] = match end {
+                    "as it opens" => &[],
+                    "the end" => &[1.0e6],
+                    _ => &[1.0e6, -1.0e6],
+                };
+                for y in ways {
+                    let fields = (0..40).find_map(|c| window.visible(&format!("c{c}")));
+                    window.move_to(fields.expect("a field").center());
+                    let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -y };
+                    window.send(vec![Event::Mouse(mouse::Event::WheelScrolled { delta })]);
+                    settle(&mut window);
+                }
+                window
+            };
+            let mut window = scrolled();
+            let what = format!("error {i}, {end}");
+            if i < 2 {
+                let line = error_shown(&window);
+                let shown = whole(&mut window, &line);
+                let needs = free_height(&line, shown.width);
+                assert!(shown.height > needs - 1.0, "{what}: {shown:?} {needs}");
+                let save = whole(&mut window, "Save");
+                assert!(shown.y + shown.height <= save.y, "{what}");
+            }
+            click_on(&mut window, "Save");
+            assert!(
+                matches!(editor(&window.app).status, Status::Saving),
+                "{what}"
+            );
+            let mut window = scrolled();
+            click_on(&mut window, "Cancel");
+            assert!(window.app.row_editor.is_none(), "{what}");
+        }
+    }
+}
+
+/// Also for a key that takes many lines, and right after a delete that was refused.
+#[tokio::test]
+async fn the_question_of_a_delete_has_its_buttons_in_the_smallest_window() {
+    let long = RowKey(vec![
+        ("shop".into(), "7".into()),
+        ("code".into(), "x".repeat(200)),
+        ("line".into(), "12".into()),
+    ]);
+    let none = std::iter::once(None);
+    for error in none.chain(errors().map(Some)) {
+        for button in ["Delete", "Cancel"] {
+            let (window, tab) = window_on_a_server(&[["7", "Ada"]]);
+            let mut window = Window::new(window.app, SMALLEST);
+            // The question is in its place at once.
+            window.app.motion.enabled = false;
+            let now = window.app.motion.now;
+            let ask = Some((tab, long.clone(), now));
+            window.app.confirm_delete = ask.clone();
+            if let Some(error) = &error {
+                click_on(&mut window, "Delete");
+                refuse(&mut window, error);
+                assert!(window.app.confirm_delete.is_none());
+                let told = window.app.toasts.last().expect("says why");
+                assert!(told.title.contains("elete"), "{}", told.title);
+                window.app.confirm_delete = ask;
+            }
+            whole(&mut window, "Delete");
+            whole(&mut window, "Cancel");
+            click_on(&mut window, button);
+            let deletes = button == "Delete";
+            assert_eq!(window.app.deleting.is_some(), deletes, "{error:?}");
+            assert_eq!(window.app.confirm_delete.is_some(), deletes, "{error:?}");
+        }
+    }
 }

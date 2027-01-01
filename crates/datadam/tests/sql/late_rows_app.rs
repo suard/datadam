@@ -12,7 +12,8 @@ use datadam::ui::row_editor::{RowEditorMessage, Status};
 use datadam::worker::Response;
 use datadam_core::domain::export::{Block, Format};
 use datadam_core::domain::{
-    Cell, ColumnInfo, ConnId, DriverKind, IndexInfo, ResultSet, RowEdit, TableStructure,
+    Cell, ColumnInfo, ConnId, ConnectionConfig, DriverKind, IndexInfo, ResultSet, RowEdit,
+    TableStructure,
 };
 use datadam_core::error::DbError;
 use datadam_core::ports::Ports;
@@ -872,5 +873,123 @@ async fn enter_during_a_paste_does_not_connect_again() {
         assert_eq!(logged(&desk.app, "Nothing was loaded"), 1, "{after:?}");
         // The text is there, for the next Enter.
         assert!(desk.data().filter.text().ends_with("OR id = 5"));
+    }
+}
+
+/// The same table with the same row on two servers, each in a tab of its own.
+struct TwoServers {
+    app: App,
+    /// The tab that is changed, and its server.
+    own: (u64, Arc<FakeDatabase>),
+    other: (u64, Arc<FakeDatabase>),
+}
+
+impl TwoServers {
+    /// The tab on `own` is opened last, so it is in front.
+    async fn new(own: &str, other: &str) -> Self {
+        let servers = [other, own].map(|name| (name.to_string(), server("1")));
+        let mut app = app_with(Ports {
+            connector: Arc::new(FakeConnector::to_hosts(servers.clone().into())),
+            ..datadam_core::testing::ports()
+        });
+        app.motion.enabled = false;
+        // The list of connections is the same, whichever of them is changed.
+        let mut names = [own, other];
+        names.sort_unstable();
+        let conns = [(1, names[0]), (2, names[1])].map(|(id, name)| {
+            let mut connection = ConnectionConfig::new(DriverKind::MariaDb);
+            connection.id = id;
+            connection.name = name.into();
+            connection.host = name.into();
+            connection.password = "secret".into();
+            app.config.upsert(connection);
+            (name, id)
+        });
+        let mut tabs = Vec::new();
+        for (name, server) in servers {
+            let conn = conns.iter().find(|(n, _)| *n == name).unwrap().1;
+            let open = Action::OpenData {
+                conn,
+                database: "shop".into(),
+                table: "orders".into(),
+            };
+            settle(&mut app, Message::Do(open)).await;
+            let tab = app.active_tab.unwrap();
+            assert!(app.can_change_rows(tab), "{name}");
+            server.executed.lock().unwrap().clear();
+            tabs.push((tab, server));
+        }
+        let own = tabs.pop().unwrap();
+        let other = tabs.pop().unwrap();
+        assert_ne!(own.0, other.0);
+        Self { app, own, other }
+    }
+
+    fn other_in_front(&mut self) {
+        let other = Action::ActivateTab(self.other.0);
+        let _ = self.app.update(Message::Do(other));
+        assert_eq!(self.app.active_tab, Some(self.other.0));
+    }
+
+    /// Does all of a change but the last step. That is the message it gives.
+    async fn prepare(&mut self, change: &str) -> Message {
+        let tab = self.own.0;
+        let ask = match change {
+            "update" => Action::EditRow(tab, 0),
+            "insert" => Action::AddRow(tab),
+            _ => {
+                let _ = self.app.update(Message::Do(Action::DeleteRow(tab, 0)));
+                return Message::ConfirmDelete;
+            }
+        };
+        for mut answer in answers(self.app.update(Message::Do(ask))) {
+            // The server of a test has no single rows.
+            if let Message::Worker(Response::RowFetched { result, .. }) = &mut answer {
+                *result = Ok(vec![Cell::Text("1".into())]);
+            }
+            settle(&mut self.app, answer).await;
+        }
+        let typed = Message::RowEditor(RowEditorMessage::Line(0, "2".into()));
+        settle(&mut self.app, typed).await;
+        Message::RowEditor(RowEditorMessage::Save)
+    }
+
+    /// How many rows each server changed: the own one, and the other.
+    fn edits(&self) -> [usize; 2] {
+        [&self.own, &self.other].map(|(_, server)| server.edits.load(Ordering::SeqCst))
+    }
+
+    /// How often each server was asked for rows.
+    fn loads(&self) -> [usize; 2] {
+        [&self.own, &self.other].map(|(_, server)| server.executed.lock().unwrap().len())
+    }
+}
+
+/// The row with this key is on both servers, so a change on the wrong one works too.
+#[tokio::test]
+async fn a_change_goes_to_the_server_of_its_own_tab() {
+    for (own, other) in [("Production", "Test"), ("Test", "Production")] {
+        for change in ["update", "insert", "delete"] {
+            for other_in_front in ["never", "before it is sent", "before the answer"] {
+                let what = format!("{change} on {own}, {other} in front: {other_in_front}");
+                let mut two = TwoServers::new(own, other).await;
+                let last = two.prepare(change).await;
+                if other_in_front == "before it is sent" {
+                    two.other_in_front();
+                }
+                let late = answers(two.app.update(last));
+                assert_eq!(late.len(), 1, "{what}: {late:?}");
+                assert_eq!(two.edits(), [1, 0], "{what}");
+                if other_in_front == "before the answer" {
+                    two.other_in_front();
+                }
+                for answer in late {
+                    settle(&mut two.app, answer).await;
+                }
+                assert!(two.app.row_editor.is_none() && two.app.confirm_delete.is_none());
+                assert_eq!(two.edits(), [1, 0], "{what}");
+                assert_eq!(two.loads(), [1, 0], "{what}");
+            }
+        }
     }
 }
