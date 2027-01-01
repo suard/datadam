@@ -202,7 +202,7 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 | add a field or type the whole app shares | `datadam-core/src/domain/` |
 | ask the database something new | a method on `Database` in `ports.rs`, implemented in `datadam-mysql` and `datadam-postgres`, faked in `testing.rs` |
 | talk to a new outside system | a new port in `ports.rs`, an adapter in `datadam-infra` (or a new crate), wired in `main.rs` |
-| do I/O or other blocking work for the app | a `Request` and its `Response` in `datadam-worker` |
+| do I/O or other blocking work for the app | a `Request` and its `Response` in `message.rs` of `datadam-worker`, and what it does in `handle.rs`; the sessions of the tabs are in `sessions.rs` |
 | sort, copy, export or compare rows, or anything else that takes longer with more rows | a job in `jobs.rs` of `datadam-worker` ([how](#adding-a-job)); what is needed in every frame is worked out when the `Rows` are made |
 | change what is on screen | `crates/datadam/src/ui/`; for a list that can be long `ui/in_view.rs` |
 | react to a click or key | the topic module in `crates/datadam/src/app/` |
@@ -217,7 +217,7 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 | change how many rows a query loads, and when more | `usecase/paging.rs` in `datadam-core` |
 | change which database URLs can be pasted | `domain/database_url.rs` in `datadam-core`; reading the clipboard is `app/clipboard.rs` in `crates/datadam/src/`, because iced owns it |
 | add a setting | a field with a default on `ViewSettings` in `domain/settings.rs` or `UpdateSettings` in `domain/update.rs`; an older `settings.json` lacks it |
-| change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql.rs` in `datadam-core`, for each `Dialect`; `domain/script.rs` keeps the answers per statement |
+| change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql/` in `datadam-core`, for each `Dialect`: `lexer.rs` reads the tokens, `split.rs` finds the statements, `guard.rs` says what is a write or has no `WHERE`, `transactions.rs` and `changes.rs` what a statement does; `domain/script.rs` keeps the answers per statement |
 | change what is refused or asked before a run | `usecase/run.rs` in `datadam-core`; when that is decided, and what can happen meanwhile, is in `app/query.rs` |
 | change what happens to an answer that comes late | `app/late.rs` in `crates/datadam/src/` ([how](#answers-that-come-late)) |
 | change what the row editor shows or saves | `ui/row_editor.rs`, and `ui/row_field.rs` for one value, in `crates/datadam/src/`; which columns are written is in `usecase/rows.rs` in `datadam-core` |
@@ -242,7 +242,7 @@ see [vendor/README.md](vendor/README.md).
 
 - Use cases and domain: unit tests in `datadam-core`, using the in-memory fakes
   in `testing.rs` (`test-support` feature for other crates).
-- Worker: unit tests in `datadam-worker`, with the same fakes.
+- Worker: unit tests in `src/tests/` of `datadam-worker`, a file per subject, with the same fakes.
 - Adapters: tests in their own crate. Those that need a database server or the real keychain are skipped
   unless their environment variables are set (see [Testing](CONTRIBUTING.md#testing)). The macOS
   keychain calls are tested on a temporary keychain. Those for updating always run, with a local server and temporary folders, and
