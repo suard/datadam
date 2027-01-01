@@ -6,6 +6,13 @@ One `## <version>` section per release. The release tool puts that section in th
 in the draft on GitHub, and stops when it is missing, empty or longer than 8,000 characters. Datadam
 shows it as plain text, so Markdown such as `**bold**` or a link appears as you typed it.
 
+## 0.12.0
+
+- After an export of all rows, the log says how long it took, how fast it was, how large the file is, and how much of the time went to waiting for rows and to writing. (by Tim Fennis)
+- You can select text in the log with the mouse and copy it with Ctrl+C, or Cmd+C on a Mac. Two clicks select a word or a path, three a line, and Ctrl+A or Cmd+A everything. (by Tim Fennis)
+- Allow compression, in the dialog of a MySQL or MariaDB connection, makes exports and large results in SQL tabs faster over a VPN or a slow network. It is off unless you check it, because it is slower on a fast network and more work for the server. (by Tim Fennis)
+- Saving a compressed export takes much less time, for a file that is slightly larger. (by Tim Fennis)
+
 ## 0.11.2
 
 - After a change of a row that had no answer, the table says that its rows may be old, until you refresh it.
