@@ -10,13 +10,14 @@ use datadam_core::domain::{
     ServerInfo, Settings, Sort, TableInfo, TableProps, TableStructure,
 };
 use datadam_core::domain::{ConnId, ConnectionConfig, ConnectionMode, Dialect};
+use datadam_core::domain::{NotSavable, QueryChange, QueryChanged, SavedQuery};
 use datadam_core::domain::{Progress, Release, Version};
 use datadam_core::error::{DbError, OpenError, SecretError, UpdateError};
 use datadam_core::usecase::complete::TableClause;
 use datadam_core::usecase::export_all::{ExportJob, Exported};
 use datadam_core::usecase::row_graph::{Answer, Lookup};
 
-use crate::{Analysis, LoadedExport, Pick, Results, Saved, TabId, TextOf};
+use crate::{Analysis, ChangeFailed, LoadedExport, Pick, Results, Saved, TabId, TextOf};
 
 #[derive(Debug)]
 pub enum Request {
@@ -221,6 +222,25 @@ pub enum Request {
     },
     /// Opens the file with the licenses in another program.
     OpenLicenses,
+    /// Reads all saved queries. `number` comes back with the answer, which there
+    /// always is, as with the next two.
+    ListQueries {
+        number: u64,
+    },
+    /// Whether SQL may be saved: it has to read only, in each of `dialects`.
+    CheckQuery {
+        number: u64,
+        sql: Arc<String>,
+        dialects: Vec<Dialect>,
+    },
+    /// Changes the saved queries, one at a time and in this order.
+    ChangeQuery {
+        number: u64,
+        change: QueryChange,
+        /// The dialects in which its SQL has to read only, such as that of the tab.
+        /// Empty for what has no SQL.
+        check: Vec<Dialect>,
+    },
 }
 
 /// Why the keychain gave no password to connect with.
@@ -383,6 +403,19 @@ pub enum Response {
     UpdateRelaunched(Result<(), UpdateError>),
     UpdateCleanedUp,
     LicensesOpened(Result<(), OpenError>),
+    Queries {
+        number: u64,
+        result: Result<Arc<Vec<SavedQuery>>, String>,
+    },
+    QueryChecked {
+        number: u64,
+        result: Result<(), NotSavable>,
+    },
+    /// After an `Ok` it is on the disk.
+    QueryChanged {
+        number: u64,
+        result: Result<QueryChanged, ChangeFailed>,
+    },
     Saved {
         what: Saved,
         /// With where the settings are kept that could not be read.

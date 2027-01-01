@@ -10,10 +10,13 @@ use async_trait::async_trait;
 
 use crate::domain::{
     AppConfig, Blocked, Cell, ConnId, ConnectionConfig, FirstRows, ForeignKey, FoundSettings,
-    PeekRow, Progress, ReferringRows, Release, ResultSet, RowEdit, RowKey, ServerInfo, Settings,
-    TableColumn, TableInfo, TableProps, TableRelations, TableStructure, Version,
+    PeekRow, Progress, QueryChange, QueryChanged, ReferringRows, Release, ResultSet, RowEdit,
+    RowKey, SavedQuery, ServerInfo, Settings, TableColumn, TableInfo, TableProps, TableRelations,
+    TableStructure, Version,
 };
-use crate::error::{ConfigError, DbError, ExportError, OpenError, SecretError, UpdateError};
+use crate::error::{
+    ConfigError, DbError, ExportError, OpenError, QueryError, SecretError, UpdateError,
+};
 
 /// An open connection to a database server.
 #[async_trait]
@@ -298,6 +301,17 @@ pub trait SettingsStore: Send + Sync {
     fn save(&self, settings: &Settings) -> Result<Option<String>, ConfigError>;
 }
 
+/// Where the saved queries live. Other windows of Datadam use them too, so this
+/// reads them again each time. Calls may block.
+pub trait QueryStore: Send + Sync {
+    /// All of them, or why they can't be read. Changes nothing.
+    fn list(&self) -> Result<Vec<SavedQuery>, String>;
+    /// Makes one change, by the rules of
+    /// [`apply`](crate::usecase::saved_queries::apply), to what is there now. After
+    /// an `Ok` it is on the disk, after an `Err` nothing was changed.
+    fn change(&self, change: QueryChange) -> Result<QueryChanged, QueryError>;
+}
+
 /// The adapters the app runs with.
 #[derive(Clone)]
 pub struct Ports {
@@ -309,4 +323,5 @@ pub struct Ports {
     pub settings: Arc<dyn SettingsStore>,
     pub exports: Arc<dyn ExportFiles>,
     pub licenses: Arc<dyn LicenseFile>,
+    pub queries: Arc<dyn QueryStore>,
 }

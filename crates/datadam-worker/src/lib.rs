@@ -22,6 +22,7 @@ use futures_util::FutureExt;
 
 use conns::Conns;
 use handle::handle;
+use queries::Queries;
 use saving::Saving;
 use sessions::SessionMap;
 
@@ -31,6 +32,7 @@ mod data;
 mod handle;
 mod jobs;
 mod message;
+mod queries;
 mod results;
 mod saving;
 mod sessions;
@@ -39,6 +41,7 @@ mod start;
 pub use connector::DriverConnector;
 pub use jobs::{Analysis, LoadedExport, Pick, TextOf};
 pub use message::{EditError, NoPassword, Request, Response, SessionDatabase};
+pub use queries::ChangeFailed;
 pub use results::Results;
 pub use saving::Saved;
 pub use start::{First, Start, before_start};
@@ -83,6 +86,7 @@ struct Env {
     installer: Arc<dyn Installer>,
     exports: Arc<dyn ExportFiles>,
     licenses: Arc<dyn LicenseFile>,
+    queries: Queries,
     bin: Bin,
     saving: Saving,
     /// Held by the job that uses the update folder: one at a time, in order.
@@ -100,6 +104,7 @@ impl Worker {
             installer: ports.installer,
             exports: ports.exports,
             licenses: ports.licenses,
+            queries: Queries::new(ports.queries),
             bin: freeing(),
             saving: Saving::new(ports.config, ports.settings),
             installing: Arc::default(),

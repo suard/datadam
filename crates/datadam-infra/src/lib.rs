@@ -2,7 +2,8 @@
 //! [`datadam_core::ports::SecretStore`], on macOS together with a file of
 //! encrypted passwords ([`EncryptedStore`]), and files behind
 //! [`datadam_core::ports::ConfigStore`] and
-//! [`datadam_core::ports::SettingsStore`], and exports behind
+//! [`datadam_core::ports::SettingsStore`], the saved queries behind
+//! [`datadam_core::ports::QueryStore`], and exports behind
 //! [`datadam_core::ports::ExportFiles`].
 //!
 //! And for updating: releases on GitHub behind
@@ -24,6 +25,7 @@ pub mod mac_app;
 mod password_file;
 pub mod password_store;
 mod private_file;
+pub mod query_file;
 pub mod releases;
 pub mod settings_file;
 #[cfg(test)]
@@ -43,6 +45,7 @@ pub use mac_app::MacInstaller as SystemInstaller;
 pub use password_store::EncryptedStore;
 #[cfg(target_os = "macos")]
 pub use password_store::EncryptedStore as SystemSecretStore;
+pub use query_file::FileQueryStore;
 pub use releases::GitHubReleases;
 pub use settings_file::FileSettingsStore;
 #[cfg(not(target_os = "macos"))]

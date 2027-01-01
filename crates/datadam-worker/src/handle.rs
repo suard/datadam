@@ -49,6 +49,7 @@ pub(super) async fn handle(req: Request, env: Env) -> Response {
         installer,
         exports,
         licenses,
+        queries,
         bin,
         saving,
         installing,
@@ -91,6 +92,26 @@ pub(super) async fn handle(req: Request, env: Env) -> Response {
             let _ = updating(installing, clean_up).await;
             Response::UpdateCleanedUp
         }
+        Request::ListQueries { number } => Response::Queries {
+            number,
+            result: queries.list().await,
+        },
+        Request::CheckQuery {
+            number,
+            sql,
+            dialects,
+        } => Response::QueryChecked {
+            number,
+            result: crate::queries::check(sql, dialects).await,
+        },
+        Request::ChangeQuery {
+            number,
+            change,
+            check,
+        } => Response::QueryChanged {
+            number,
+            result: queries.change(change, check).await,
+        },
         Request::OpenLicenses => Response::LicensesOpened(open_licenses(licenses).await),
         Request::Connect {
             cfg,

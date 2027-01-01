@@ -27,6 +27,10 @@ impl App {
                     e.to_string(),
                 );
             }
+            // The app asks for none of these yet.
+            Response::Queries { .. }
+            | Response::QueryChecked { .. }
+            | Response::QueryChanged { .. } => {}
             // Can quit the app: see `on_response`.
             Response::UpdateRelaunched(_) => {}
             Response::ForeignKeys {

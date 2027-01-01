@@ -5,8 +5,8 @@ use datadam::ui::style;
 use datadam::worker::{DriverConnector, Start, Worker, before_start};
 use datadam_core::ports::Ports;
 use datadam_infra::{
-    BundledLicenses, DiskExports, FileConfigStore, FileSettingsStore, GitHubReleases,
-    SystemInstaller, SystemSecretStore,
+    BundledLicenses, DiskExports, FileConfigStore, FileQueryStore, FileSettingsStore,
+    GitHubReleases, SystemInstaller, SystemSecretStore,
 };
 use datadam_mysql::MySqlConnector;
 use datadam_postgres::PgConnector;
@@ -26,6 +26,7 @@ fn ports() -> Ports {
         settings: Arc::new(FileSettingsStore::system()),
         exports: Arc::new(DiskExports),
         licenses: Arc::new(BundledLicenses::system()),
+        queries: Arc::new(FileQueryStore::system()),
     }
 }
 

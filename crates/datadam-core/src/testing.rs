@@ -15,15 +15,18 @@ use crate::domain::failure::Failure;
 use crate::domain::sql::{self, TxEffect};
 use crate::domain::{
     AppConfig, Blocked, Cell, ColumnMeta, ConnId, ConnectionConfig, Dialect, DriverKind, FirstRows,
-    ForeignKey, FoundSettings, OffUi, PeekRow, Progress, ReferringRows, Release, ResultSet,
-    RowEdit, RowKey, Schema, Script, ServerError, ServerInfo, Settings, TableColumn, TableInfo,
-    TableProps, TableRelations, TableStructure, Version, off_ui,
+    ForeignKey, FoundSettings, OffUi, PeekRow, Progress, QueryChange, QueryChanged, ReferringRows,
+    Release, ResultSet, RowEdit, RowKey, SavedQuery, Schema, Script, ServerError, ServerInfo,
+    Settings, TableColumn, TableInfo, TableProps, TableRelations, TableStructure, Version, off_ui,
 };
-use crate::error::{ConfigError, DbError, ExportError, OpenError, SecretError, UpdateError};
+use crate::error::{
+    ConfigError, DbError, ExportError, OpenError, QueryError, SecretError, UpdateError,
+};
 use crate::ports::{
     ConfigStore, Connector, Database, ExportFile, ExportFiles, IN_TRANSACTION, Installer,
-    LicenseFile, Ports, ReleaseSource, RowSink, SecretStore, Session, SettingsStore,
+    LicenseFile, Ports, QueryStore, ReleaseSource, RowSink, SecretStore, Session, SettingsStore,
 };
+use crate::usecase::saved_queries::apply;
 
 thread_local! {
     static READINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -110,6 +113,7 @@ pub fn ports() -> Ports {
         settings: Arc::new(MemorySettings::default()),
         exports: Arc::new(MemoryExports::default()),
         licenses: Arc::new(FakeLicenses::default()),
+        queries: Arc::new(MemoryQueries::default()),
     }
 }
 
@@ -131,6 +135,41 @@ impl ConfigStore for MemoryConfig {
 
     fn location(&self) -> Option<String> {
         None
+    }
+}
+
+/// Saved queries in memory.
+#[derive(Default)]
+pub struct MemoryQueries {
+    /// What is saved. A test changes it as another window would.
+    pub saved: Mutex<Vec<SavedQuery>>,
+    /// While set, neither reading nor a change works.
+    pub error: Mutex<Option<String>>,
+    /// When set, the next change says that the file could not be read and is
+    /// kept here.
+    pub set_aside: Mutex<Option<String>>,
+    /// The changes that were asked for, those that failed too.
+    pub changes: Mutex<Vec<QueryChange>>,
+}
+
+impl QueryStore for MemoryQueries {
+    fn list(&self) -> Result<Vec<SavedQuery>, String> {
+        match &*self.error.lock().unwrap() {
+            Some(error) => Err(error.clone()),
+            None => Ok(self.saved.lock().unwrap().clone()),
+        }
+    }
+
+    fn change(&self, change: QueryChange) -> Result<QueryChanged, QueryError> {
+        self.changes.lock().unwrap().push(change.clone());
+        if let Some(error) = &*self.error.lock().unwrap() {
+            return Err(QueryError::Failed(error.clone()));
+        }
+        let query = apply(&mut self.saved.lock().unwrap(), change).map_err(QueryError::Refused)?;
+        Ok(QueryChanged {
+            query,
+            set_aside: self.set_aside.lock().unwrap().take(),
+        })
     }
 }
 

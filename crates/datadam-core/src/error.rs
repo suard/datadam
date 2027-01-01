@@ -4,6 +4,7 @@
 
 use thiserror::Error;
 
+use crate::domain::QueryRefused;
 use crate::domain::failure::ServerError;
 use crate::domain::update::Version;
 use crate::ports::CHANGES_SOMETHING;
@@ -82,6 +83,17 @@ pub enum ConfigError {
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("{0}")]
 pub struct ExportError(pub String);
+
+/// A failure of the [`crate::ports::QueryStore`] port.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum QueryError {
+    /// The rules do not allow it. Nothing was changed.
+    #[error("{0}")]
+    Refused(QueryRefused),
+    /// The file could not be read or written. Nothing was changed.
+    #[error("{0}")]
+    Failed(String),
+}
 
 /// A failure of the [`crate::ports::LicenseFile`] port.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]

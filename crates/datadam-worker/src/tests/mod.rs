@@ -5,6 +5,7 @@ mod data;
 mod edits;
 mod exports;
 mod panics;
+mod queries;
 mod runs;
 mod sessions;
 mod transactions;
