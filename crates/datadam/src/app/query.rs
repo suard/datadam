@@ -1,7 +1,10 @@
 //! The SQL editor: running SQL under the connection's mode.
 
 use super::completion::Typed;
+use super::shell::log_line;
 use super::*;
+use crate::ui::format::count;
+use datadam_core::domain::failure::MAYBE_NOT_DONE;
 use datadam_core::error::OnlyOnce;
 
 /// What the user asks to run: all of it (`script`), or what is selected or at the
@@ -70,6 +73,145 @@ const TRANSACTION_GONE: &str = "The server closed this tab's session, and with i
 
 const SESSION_CLOSED: &str = "The session that these rows came from was closed, so nothing was \
                               loaded. Run the query again.";
+
+/// Notes that what a tab shows comes from this query on this server. Before
+/// [`App::load_again`], which puts the next thing that is asked for in `asked`.
+/// Also for more rows: an answer says for sure which server it was.
+fn note_what_ran(tab: &mut TabKind, server: DriverKind, sql: &Arc<Script>, ok: bool) {
+    if let TabKind::Data(d) = tab {
+        d.loads.shown = d.loads.asked.clone();
+        d.loads.changed_since = false;
+        let limit = d.loads.shown.limit;
+        d.query.ran = ok.then(|| Ran::of_table(server, sql, limit));
+    }
+    if let Some(ran) = tab.query_mut().and_then(|q| q.ran.as_mut()) {
+        ran.confirm(server);
+    }
+}
+
+/// What the user goes on looking at when a run is done.
+struct ViewAfter {
+    /// The user may be looking at the first rows already: they stay where they
+    /// are, with the others below them.
+    seen: bool,
+    /// The table was in view already, and whether it has the same rows. That is not
+    /// worth an animation, and the user goes on at the same columns. With the same
+    /// rows also at the same height.
+    reloaded: Option<bool>,
+    selection: Option<GridSelection>,
+}
+
+/// Ends the run of a query, and says what of the view stays. Before its result is
+/// put there: that takes the selection away, and what was being done (`doing`)
+/// is known only here.
+fn end_run(query: &mut QueryState, ok: bool, now: Instant) -> ViewAfter {
+    query.running = false;
+    query.first = None;
+    let doing = std::mem::take(&mut query.doing);
+    let seen = matches!(doing, Doing::Rest) && ok;
+    let reloaded = match doing {
+        Doing::Reload { same } if ok => Some(same),
+        _ => None,
+    };
+    if let Some(same) = reloaded {
+        if !same {
+            query.scroll.y = 0.0;
+        }
+    } else if !seen {
+        // The rows of a table just appear: opening one is no news.
+        let opened = matches!(doing, Doing::Load) && ok;
+        query.finished = (!opened).then_some(now);
+        query.scroll = GridScroll::default();
+    }
+    ViewAfter {
+        seen,
+        reloaded,
+        selection: query.selection.filter(|_| seen),
+    }
+}
+
+/// Puts a result in the place of what was there. An error leaves no rows.
+fn show_result(
+    query: &mut QueryState,
+    result: Result<Results, Box<Failure>>,
+    selection: Option<GridSelection>,
+) {
+    match result {
+        Ok(results) => {
+            query.selected = results.shown;
+            query.set_results(results);
+            query.selection = selection;
+            query.error = None;
+        }
+        Err(failure) => {
+            query.error = Some(*failure);
+            query.set_results(Results::default());
+        }
+    }
+}
+
+/// What the user hears of a run: the line in the log, and the toast.
+struct Told {
+    line: String,
+    kind: ToastKind,
+    title: String,
+    body: String,
+}
+
+impl Told {
+    /// `not_typed` is the SQL, when that is of Datadam itself. From the result as it
+    /// came, before its rows go to the screen.
+    fn of(
+        label: &str,
+        not_typed: Option<&str>,
+        result: &Result<Results, Box<Failure>>,
+        ms: u128,
+    ) -> Self {
+        match result {
+            Ok(results) => {
+                let summary = if results.has_rows {
+                    let first = if results.truncated { "first " } else { "" };
+                    format!("{first}{}", count(results.rows as u64, "row"))
+                } else {
+                    format!("{} affected", count(results.affected, "row"))
+                };
+                let n = count(results.sets.len() as u64, "statement");
+                let line = if let Some(sql) = not_typed {
+                    let after = format!(" · {summary} in {ms} ms");
+                    log_line(&format!("[{label}] "), sql, &after)
+                } else {
+                    format!("[{label}] {n} executed in {ms} ms")
+                };
+                Self {
+                    line,
+                    kind: ToastKind::Success,
+                    title: format!("Done: {label}"),
+                    body: format!("{n} · {summary} · {ms} ms"),
+                }
+            }
+            Err(failure) => {
+                let unknown = failure.explained.title == MAYBE_NOT_DONE;
+                let (line, title, body) = match unknown {
+                    true => {
+                        let text = failure.explained.text.clone();
+                        let line = format!("[{label}] {MAYBE_NOT_DONE}: {text}");
+                        (line, MAYBE_NOT_DONE, text)
+                    }
+                    false => {
+                        let line = format!("[{label}] {}", failure.full_text());
+                        (line, "Failed", failure.summary())
+                    }
+                };
+                Self {
+                    line: log_line("", &line, ""),
+                    kind: ToastKind::Error,
+                    title: format!("{title}: {label}"),
+                    body,
+                }
+            }
+        }
+    }
+}
 
 impl App {
     pub(super) fn sql_mut(&mut self, tab: TabId) -> Option<&mut SqlTab> {
@@ -632,6 +774,108 @@ impl App {
         Some(format!(
             "The server closed this tab's session, so {now}. Nothing was run; run it again."
         ))
+    }
+
+    /// What a run or a load gave. `session_database` is where the session of the tab is
+    /// now, when that is known. The order matters: each part says what it relies on.
+    fn query_done(
+        &mut self,
+        tab: TabId,
+        sql: &Arc<Script>,
+        result: Result<Results, Box<Failure>>,
+        session_database: Option<SessionDatabase>,
+    ) {
+        let now = self.motion.now;
+        let active = self.active_tab == Some(tab);
+        let Some(t) = self.tab(tab) else {
+            return;
+        };
+        let (label, server) = (self.tab_label(t), self.server(t.conn));
+        let Some(t) = self.tab_mut(tab) else {
+            return;
+        };
+        t.unseen = !active;
+        note_what_ran(&mut t.kind, server, sql, result.is_ok());
+        if let (TabKind::Sql(s), Some(now)) = (&mut t.kind, session_database) {
+            s.session_database = now;
+            self.load_names(tab);
+        }
+        let Some(t) = self.tab_mut(tab) else {
+            return;
+        };
+        if matches!(t.kind.query(), Some(q) if matches!(q.doing, Doing::More)) {
+            t.unseen = false;
+            self.more_rows(tab, result);
+            return;
+        }
+        let is_table = matches!(t.kind, TabKind::Data(_));
+        let Some(query) = t.kind.query_mut() else {
+            return;
+        };
+        let view = end_run(query, result.is_ok(), now);
+        let elapsed = query.started.map(|s| s.elapsed()).unwrap_or_default();
+        // Nobody typed the query of a table, so the log says what it was.
+        let not_typed = is_table.then(|| sql.text());
+        let told = Told::of(&label, not_typed, &result, elapsed.as_millis());
+        show_result(query, result, view.selection);
+        self.keep_view(tab, &view);
+        // A data tab in view shows its new rows itself (e.g. after a
+        // sort click), so a success toast would only be noise.
+        let quiet = active && is_table && told.kind == ToastKind::Success;
+        self.tell_run(told, quiet);
+        self.animate(1200);
+        // Last, as both can send a request. The second only does that now that
+        // this load is not running any more, and takes its place.
+        self.load_fks_for_tab(tab);
+        self.load_again(tab);
+    }
+
+    /// Scrolls the grid to where [`end_run`] left it, which has the new rows by now.
+    fn keep_view(&mut self, tab: TabId, view: &ViewAfter) {
+        match view.reloaded {
+            Some(true) => {}
+            Some(false) => self.tasks.push(scroll_grid_to_top(tab)),
+            None if view.seen => {}
+            None => self.tasks.push(reset_grid_scroll(tab)),
+        }
+        // A menu of a cell is about the row that was there.
+        let of_cell = |m: &OpenMenu| matches!(m.menu, Menu::Cell { tab: t, .. } if t == tab);
+        if !view.seen && self.menu.as_ref().is_some_and(of_cell) {
+            self.menu = None;
+        }
+    }
+
+    fn tell_run(&mut self, told: Told, quiet: bool) {
+        self.log_cut(told.line);
+        if quiet {
+            // The rows are the news, not the line about them: that was just
+            // marked as new.
+            self.log_at = None;
+        } else {
+            self.toast(told.kind, told.title, told.body);
+        }
+    }
+
+    /// What a run, a load or more rows gave, for a tab that still waits for it.
+    pub(super) fn run_answered(
+        &mut self,
+        tab: TabId,
+        sql: &Arc<Script>,
+        result: Result<Results, Box<Failure>>,
+        lost_session: bool,
+        in_transaction: Option<bool>,
+        session_database: Option<SessionDatabase>,
+    ) {
+        // Asked before the transaction is followed, which forgets what was open.
+        let maybe_done = lost_session && self.may_be_done(tab, sql);
+        let result = result.map_err(|failure| match maybe_done && failure.no_answer {
+            true => Box::new(Failure::unknown(sql.clone(), &failure.said.to_string())),
+            false => failure,
+        });
+        // Before the rest: a lost session puts the tab back in the database from
+        // the settings, and `session_database` can know better.
+        self.follow_transaction(tab, sql, result.is_ok(), lost_session, in_transaction);
+        self.query_done(tab, sql, result, session_database);
     }
 }
 

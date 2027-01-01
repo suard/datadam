@@ -70,4 +70,57 @@ impl App {
         self.animate(300);
         Task::none()
     }
+
+    pub(super) fn props_loaded(&mut self, tab: TabId, result: Result<Box<TableProps>, String>) {
+        if let Some(s) = self.structure_mut(tab) {
+            s.props = result.map(|p| *p).into();
+        }
+    }
+
+    pub(super) fn rows_counted(&mut self, tab: TabId, result: Result<u64, String>) {
+        if let Some(s) = self.structure_mut(tab) {
+            s.count = match result {
+                Ok(rows) => CountState::Done {
+                    rows,
+                    at: jiff::ZonedDateTime::now().strftime("%H:%M").to_string(),
+                },
+                Err(e) => CountState::Failed(e),
+            };
+        }
+        self.animate(600);
+    }
+
+    /// Also for a data tab: its rows are changed by the key that this gives.
+    pub(super) fn structure_loaded(&mut self, tab: TabId, result: Result<TableStructure, String>) {
+        let now = self.motion.now;
+        let active = self.active_tab == Some(tab);
+        let label = self.tab(tab).map(|t| self.tab_label(t));
+        let mut failed = None;
+        if let Some(t) = self.tab_mut(tab) {
+            match &mut t.kind {
+                TabKind::Data(d) => {
+                    d.structure = result.into();
+                    return;
+                }
+                TabKind::Structure(s) => {
+                    t.unseen = !active;
+                    s.loaded = Some(now);
+                    match &result {
+                        Ok(v) => {
+                            s.ddl.start_over(v.ddl.clone().into(), Then::Start);
+                            s.columns = ColumnList::new(&v.columns);
+                        }
+                        Err(e) => failed = Some(e.clone()),
+                    }
+                    s.structure = result.into();
+                }
+                _ => {}
+            }
+        }
+        self.keep_filling(FillTarget::Ddl(tab));
+        if let (Some(label), Some(e)) = (label, failed) {
+            self.toast(ToastKind::Error, format!("Loading {label} failed"), e);
+        }
+        self.animate(600);
+    }
 }
