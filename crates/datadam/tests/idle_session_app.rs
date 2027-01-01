@@ -2,9 +2,9 @@
 //! app on a real MySQL or MariaDB server. Skipped without `DATADAM_TEST_PORT`;
 //! see CONTRIBUTING.md.
 //!
-//! A program of its own: the tests of one file share databases on the server with
-//! those of no other file that runs at the same time.
+//! A program of its own, as it has to be run against each server.
 
+mod server;
 mod window;
 
 use std::sync::Arc;
@@ -19,14 +19,8 @@ use window::{Window, app_with};
 const DELETE: &str = "DELETE FROM klant WHERE id = 12";
 
 fn config() -> Option<ConnectionConfig> {
-    let port = std::env::var("DATADAM_TEST_PORT").ok()?.parse().ok()?;
-    let mut cfg = ConnectionConfig::new(DriverKind::MySql);
+    let mut cfg = server::config(DriverKind::MySql, Arc::new(MySqlConnector))?;
     cfg.name = "Bob-db".into();
-    cfg.host = std::env::var("DATADAM_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    cfg.port = port;
-    cfg.user = std::env::var("DATADAM_TEST_USER").unwrap_or_else(|_| "root".into());
-    cfg.password = std::env::var("DATADAM_TEST_PASSWORD").unwrap_or_default();
-    cfg.save_password = false;
     Some(cfg)
 }
 
@@ -51,14 +45,11 @@ impl Live {
     /// An SQL tab with "(none)" chosen. Both databases have a table `klant`
     /// with the row 12. `name` keeps tests that run together apart.
     async fn new(name: &str, mode: ConnectionMode) -> Option<Self> {
-        let Some(mut cfg) = config() else {
-            eprintln!("DATADAM_TEST_PORT not set — test skipped");
-            return None;
-        };
+        let mut cfg = config()?;
         cfg.mode = mode;
         let server = MySqlConnector.connect(&cfg).await.expect("connect");
-        let shop = format!("datadam_{name}_shop");
-        let prod = format!("datadam_{name}_prod");
+        let shop = server::own("datadam_").to_string() + name + "_shop";
+        let prod = server::own("datadam_").to_string() + name + "_prod";
         for database in [&shop, &prod] {
             let setup = format!(
                 "DROP DATABASE IF EXISTS {database}; CREATE DATABASE {database};

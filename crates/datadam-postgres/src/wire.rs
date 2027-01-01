@@ -602,6 +602,8 @@ mod tests {
     async fn what_the_app_relies_on_holds_without_startup_options() {
         let var = |name: &str| std::env::var(format!("DATADAM_TEST_PG_{name}")).ok();
         let Some(port) = var("PORT").and_then(|p| p.parse().ok()) else {
+            let allowed = std::env::var_os("DATADAM_TEST_NO_SKIP").is_none();
+            assert!(allowed, "DATADAM_TEST_PG_PORT not set");
             eprintln!("DATADAM_TEST_PG_PORT not set — test skipped");
             return;
         };
@@ -613,16 +615,18 @@ mod tests {
         cfg.database = Some(var("DATABASE").unwrap_or_else(|| "postgres".into()));
         let admin = connect(&cfg).await.unwrap();
         let password = Dialect::Postgres.literal(&EditValue::Text(cfg.password.clone()));
+        // Another run of this test can be on the server too.
+        let role = format!("dd_odd_{}", std::process::id());
         admin
             .batch(&format!(
-                "DROP ROLE IF EXISTS dd_odd; CREATE ROLE dd_odd LOGIN PASSWORD {password};
-                 ALTER ROLE dd_odd SET standard_conforming_strings TO off;
-                 ALTER ROLE dd_odd SET bytea_output TO escape;
-                 ALTER ROLE dd_odd SET datestyle TO 'German, DMY'"
+                "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} LOGIN PASSWORD {password};
+                 ALTER ROLE {role} SET standard_conforming_strings TO off;
+                 ALTER ROLE {role} SET bytea_output TO escape;
+                 ALTER ROLE {role} SET datestyle TO 'German, DMY'"
             ))
             .await
             .unwrap();
-        cfg.user = "dd_odd".into();
+        cfg.user = role.clone();
 
         let shown = async |client: &PgClient| {
             let sql = "SHOW standard_conforming_strings; SHOW bytea_output; SHOW datestyle; \
@@ -668,7 +672,7 @@ mod tests {
                 assert_eq!(shown(&client).await, right, "{reset}");
             }
         }
-        admin.batch("DROP ROLE dd_odd").await.unwrap();
+        admin.batch(&format!("DROP ROLE {role}")).await.unwrap();
     }
 
     #[test]
