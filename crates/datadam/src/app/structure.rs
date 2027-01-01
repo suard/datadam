@@ -2,6 +2,71 @@
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructureView {
+    Columns,
+    Indexes,
+    Ddl,
+    Info,
+}
+
+/// The exact row count of a Structure tab's table.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum CountState {
+    #[default]
+    Idle,
+    Counting,
+    /// `at` is the local time of the count, `HH:MM`.
+    Done {
+        rows: u64,
+        at: String,
+    },
+    Failed(String),
+}
+
+pub struct StructureTab {
+    pub database: String,
+    pub table: String,
+    pub structure: Load<TableStructure>,
+    /// Where each column of the structure is in the list of them.
+    pub(crate) columns: ColumnList,
+    /// How far that list is scrolled.
+    pub(crate) scrolled: f32,
+    pub props: Load<TableProps>,
+    pub count: CountState,
+    pub view: StructureView,
+    /// Read-only editor that shows the DDL (selectable, with highlighting).
+    pub ddl: Editor,
+    /// When the structure arrived (fade-in).
+    pub loaded: Option<Instant>,
+}
+
+impl StructureTab {
+    /// For a tab that asks for the structure and the properties right away.
+    pub(super) fn new(database: String, table: String) -> Self {
+        Self {
+            database,
+            table,
+            structure: Load::Loading,
+            columns: ColumnList::default(),
+            scrolled: 0.0,
+            props: Load::Loading,
+            count: CountState::Idle,
+            view: StructureView::Columns,
+            ddl: Editor::default(),
+            loaded: None,
+        }
+    }
+
+    /// Something is still on its way: the structure, the properties or the
+    /// exact count (so the tab shows a spinner and animations keep running).
+    pub fn is_loading(&self) -> bool {
+        matches!(self.structure, Load::Idle | Load::Loading)
+            || matches!(self.props, Load::Loading)
+            || self.count == CountState::Counting
+    }
+}
+
 impl App {
     pub(super) fn structure_mut(&mut self, tab: TabId) -> Option<&mut StructureTab> {
         match &mut self.tab_mut(tab)?.kind {

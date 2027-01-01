@@ -7,6 +7,121 @@ use super::*;
 use crate::worker::NoPassword;
 use datadam_core::domain::ForeignKey;
 
+#[derive(Default)]
+pub enum ConnStatus {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected(ServerInfo),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub struct ConnState {
+    pub status: ConnStatus,
+    pub databases: Load<Vec<String>>,
+    /// What an SQL editor can choose from: these, after no database at all.
+    /// Made with the names, and not for every frame. Empty without names.
+    pub(super) choices: Vec<DbChoice>,
+    pub tables: HashMap<String, Load<Vec<TableInfo>>>,
+    /// Which of the tables of each loaded database the filter of the navigator
+    /// keeps, by their place in the list. Empty without a filter.
+    pub(super) kept: HashMap<String, Vec<usize>>,
+    /// When `status` last changed (drives the "ping" on the status dot).
+    pub since: Option<Instant>,
+    /// When loading the databases failed, and the tables of each: such an
+    /// error shakes.
+    pub databases_failed: Option<Instant>,
+    pub tables_failed: HashMap<String, Instant>,
+    /// Foreign keys per database, loaded when a result needs them.
+    pub fks: FkCache,
+    /// The names of tables and columns, for the suggestions in SQL editors.
+    pub schemas: SchemaCache,
+    /// Primary and foreign keys per table (database, name), for the drawings
+    /// of related rows.
+    pub relations: HashMap<(String, String), TableRelations>,
+    /// Goes up when these three are cleared, and never starts again.
+    /// An answer to what was asked in an earlier round is not kept.
+    pub round: u64,
+    /// Requests waiting for the connection to be established.
+    pub(super) pending: Vec<Request>,
+    /// The last connect: the answers to those before it do not count. None has the
+    /// number 0.
+    pub(super) attempt: u64,
+}
+
+impl ConnState {
+    pub(super) fn set_databases(&mut self, databases: Load<Vec<String>>) {
+        self.databases = databases;
+        let names = self.database_names().iter().cloned().map(Some);
+        self.choices = match names.len() {
+            0 => Vec::new(),
+            _ => std::iter::once(None).chain(names).map(DbChoice).collect(),
+        };
+    }
+
+    /// The databases that an SQL editor can choose from, and none.
+    pub fn database_choices(&self) -> &[DbChoice] {
+        match &self.choices[..] {
+            [] => &[DbChoice(None)],
+            choices => choices,
+        }
+    }
+
+    pub fn database_names(&self) -> &[String] {
+        match &self.databases {
+            Load::Ready(v) => v,
+            _ => &[],
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        matches!(self.status, ConnStatus::Connected(_))
+    }
+
+    /// Connecting, or loading databases or tables.
+    pub fn is_busy(&self) -> bool {
+        matches!(self.status, ConnStatus::Connecting)
+            || matches!(self.databases, Load::Loading)
+            || self.tables.values().any(|t| matches!(t, Load::Loading))
+    }
+
+    /// Forgets the keys and names of tables, also those that are still on their way.
+    pub(super) fn forget_keys(&mut self) {
+        self.fks.clear();
+        self.relations.clear();
+        self.schemas.clear();
+        self.round += 1;
+    }
+
+    pub(super) fn set_status(&mut self, status: ConnStatus, at: Instant) {
+        self.status = status;
+        self.since = Some(at);
+    }
+}
+
+pub struct PasswordPrompt {
+    pub conn: ConnId,
+    pub name: String,
+    /// Why the password is asked.
+    pub reason: String,
+    /// Whether there is certainly no saved password that can be used. Only then
+    /// an empty answer may be saved: it replaces what is there.
+    pub nothing_saved: bool,
+    pub input: String,
+    pub opened: Instant,
+}
+
+/// An entry in the "Database" pick list of a SQL editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbChoice(pub Option<String>);
+
+impl fmt::Display for DbChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.as_deref().unwrap_or("(none)"))
+    }
+}
+
 pub fn password_prompt_id() -> Id {
     Id::from("password-prompt")
 }

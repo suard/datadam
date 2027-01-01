@@ -4,14 +4,15 @@
 //! to a method in the module for its topic; the business rules those call
 //! live in `datadam_core::usecase`.
 //!
-//! - `state`, `message`: the types the UI works with
+//! - `message`: all messages; `state`: the types that every topic uses. The others are with their topic
 //! - `shell`: view, subscriptions, toasts, log, menus, clipboard, quitting
 //! - `keys`: panes, arrow keys and shortcuts
 //! - `navigator`: the tree on the left; `tree`: its rows and their places; `filter`: the field above it
 //! - `connections`: connecting, passwords, the connection dialog; `clipboard`: what it pastes
 //! - `query`: the SQL editor; `edit_history`: undo and redo in it; `data`: the data viewer and row edits;
 //!   `clause`: the text of its `WHERE` and `ORDER BY` fields;
-//!   `completion`: suggestions while typing; `structure`: the Structure tab; `grid`: the result grid
+//!   `completion`: suggestions while typing; `structure`: the Structure tab; `grid`: the result grid;
+//!   `result`: the rows that a tab shows, and the run that goes on for them
 //! - `row_graph`: the drawing of a row and the rows related to it
 //! - `history`: the back and forward buttons of the mouse
 //! - `peek`: foreign keys and the peek window; `exporting`: the export dialog
@@ -95,6 +96,7 @@ mod navigator;
 mod peek;
 mod query;
 mod responses;
+mod result;
 mod row_graph;
 mod shell;
 mod state;
@@ -111,18 +113,22 @@ use updates::{UpdateMessage, Updates};
 
 pub use clause::{Clause, ClauseEdit, ClauseText};
 pub use completion::{CompletionMessage, OpenCompletion, TypedIn};
-pub use connections::password_prompt_id;
+pub use connections::{ConnState, ConnStatus, DbChoice, PasswordPrompt, password_prompt_id};
 use data::is_edit;
-pub use data::{loaded_before, outdated_reason};
+pub use data::{DataTab, FromBefore, Unapplied, loaded_before, outdated_reason};
 pub(crate) use edit_history::EditHistory;
-pub use grid::{grid_body_id, grid_header_id};
+pub use grid::{GridScroll, GridSelection, grid_body_id, grid_header_id};
 pub use large_copy::{LargeCopy, LargeCopyMessage};
 pub use late::Sent;
 pub use message::*;
 use navigator::parent_of;
-pub use query::{Again, NotAgain};
+pub use query::{Again, NotAgain, PendingRun, SqlPane, SqlTab};
+pub use result::{Doing, Exporting, QueryState};
+use result::{ShownColumns, ShownFor};
 pub use row_graph::{RelationsMessage, RelationsTab, Spot};
 pub use state::*;
+pub use structure::{CountState, StructureTab, StructureView};
+pub use transactions::PendingDiscard;
 pub use tree::{Fold, Line, NodeRef, ROW, RowKind, Tree, TreeRow};
 
 pub const DEFAULT_DATA_LIMIT: usize = 200;

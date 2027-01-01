@@ -1,11 +1,97 @@
 //! The SQL editor: running SQL under the connection's mode.
 
 use super::completion::Typed;
+use super::result::TAKES_LONG;
 use super::shell::log_line;
 use super::*;
 use crate::ui::format::count;
 use datadam_core::domain::failure::MAYBE_NOT_DONE;
 use datadam_core::error::OnlyOnce;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlPane {
+    Editor,
+    Results,
+}
+
+/// What the user asked to run, as it was at that moment, while the worker reads
+/// it. Nothing was sent to a server yet, or connected. It is gone as soon as the
+/// connection gets other settings: see [`App::settings_changed`].
+pub(super) struct Analysing {
+    /// Only the answer with this number counts.
+    pub number: u64,
+    /// What this mode did not allow, or asked about, still is not allowed or is
+    /// asked about in another one.
+    pub mode: ConnectionMode,
+    pub database: Option<String>,
+    /// A commit or rollback was on its way: then a run did not start.
+    pub ending: bool,
+    pub since: Instant,
+    /// The answer, while it waits for the user to answer something else.
+    pub found: Option<(Arc<Script>, Box<Decisions>)>,
+}
+
+pub struct SqlTab {
+    /// `history` has the whole text, also while it is filling.
+    pub editor: Editor,
+    /// What was edited in `editor`, to undo it.
+    pub(super) history: edit_history::EditHistory,
+    pub database: Option<String>,
+    /// Split between the editor (top) and the results (bottom).
+    pub split: pane_grid::State<SqlPane>,
+    pub query: QueryState,
+    /// What will run next, when it may.
+    pub(super) analysing: Option<Analysing>,
+    pub commit_mode: CommitMode,
+    /// The transaction on the tab's session.
+    pub tx: Transaction,
+    /// The run in flight was preceded by `START TRANSACTION`.
+    pub began: bool,
+    /// A commit (`true`) or rollback (`false`) waiting for the server.
+    pub ending: Option<bool>,
+    /// Where the session is when no database is chosen.
+    pub session_database: SessionDatabase,
+    /// Tables were changed since their names were last loaded.
+    pub(super) tables_changed: bool,
+}
+
+impl SqlTab {
+    /// Text is still going into the editor. Until it is there, nothing can be
+    /// edited or run.
+    pub fn is_filling(&self) -> bool {
+        self.editor.is_filling()
+    }
+
+    /// The colours of what is in the editor.
+    pub fn colours(&self) -> Colours {
+        self.history.colours()
+    }
+
+    /// The worker reads what the user asked to run. No other run can start.
+    pub fn is_analysing(&self) -> bool {
+        self.analysing.is_some()
+    }
+
+    /// Whether that takes so long that the tab has to show it.
+    pub fn analysis_takes_long(&self, now: Instant) -> bool {
+        let long = |a: &Analysing| now.saturating_duration_since(a.since) >= TAKES_LONG;
+        self.analysing.as_ref().is_some_and(long)
+    }
+}
+
+/// SQL waiting for "Run anyway": it changes data on a cautious connection, or
+/// has an `UPDATE` or `DELETE` without a `WHERE`.
+pub struct PendingRun {
+    pub tab: TabId,
+    pub conn: ConnId,
+    pub database: Option<String>,
+    pub sql: Arc<Script>,
+    /// The statements that write, for the confirmation.
+    pub writes: Vec<String>,
+    /// The `UPDATE` and `DELETE` statements without a `WHERE`.
+    pub unbounded: Vec<String>,
+    pub asked: Instant,
+}
 
 /// What the user asks to run: all of it (`script`), or what is selected or at the
 /// cursor. The worker picks that out of the text.
