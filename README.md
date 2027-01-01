@@ -83,6 +83,7 @@ Linux a script adds Datadam to your application menu.
 - [What is new in each version](CHANGELOG.md)
 - [Building, testing and releasing](CONTRIBUTING.md), and the [architecture](ARCHITECTURE.md)
 - [Questions, bugs and ideas](https://github.com/suard/datadam/issues)
+- [Reporting a vulnerability](SECURITY.md), in private
 
 Written in Rust, inspired by DBeaver.
 
