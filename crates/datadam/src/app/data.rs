@@ -5,7 +5,7 @@ use super::clause::Edited;
 use super::completion::Typed;
 use super::late::maybe_edited;
 use super::*;
-use datadam_core::domain::RowEdit;
+use datadam_core::domain::{Cell, RowEdit};
 
 /// Says that what is shown can be from another server than the connection
 /// with this name has now.
@@ -582,5 +582,30 @@ impl App {
             self.refresh_changed(tab, current);
         }
         self.animate(900);
+    }
+
+    /// The newest values of a row, for the row editor.
+    pub(super) fn row_fetched(&mut self, number: u64, result: Result<Vec<Cell>, String>) {
+        let now = self.motion.now;
+        // By now the dialog can be closed, or another one can be open.
+        match &mut self.row_editor {
+            Some(editor) if editor.number == number && matches!(editor.status, Status::Loading) => {
+                editor.loaded(result, now);
+                self.animate(900);
+            }
+            _ => self.worker.free(result),
+        }
+    }
+
+    pub(super) fn edit_answered(
+        &mut self,
+        conn: ConnId,
+        tab: TabId,
+        number: u64,
+        edit: &RowEdit,
+        result: Result<u64, EditError>,
+    ) {
+        let label = self.edit_label(conn, edit);
+        self.edit_done(&label, tab, number, edit, result, true);
     }
 }

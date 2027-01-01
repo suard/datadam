@@ -639,7 +639,7 @@ impl App {
 
     /// What a run or a load gave. `session_database` is where the session of the tab is
     /// now, when that is known.
-    pub(super) fn query_done(
+    fn query_done(
         &mut self,
         tab: TabId,
         sql: &Arc<Script>,
@@ -781,6 +781,28 @@ impl App {
         self.animate(1200);
         self.load_fks_for_tab(tab);
         self.load_again(tab);
+    }
+
+    /// What a run, a load or more rows gave, for a tab that still waits for it.
+    pub(super) fn run_answered(
+        &mut self,
+        tab: TabId,
+        sql: &Arc<Script>,
+        result: Result<Results, Box<Failure>>,
+        lost_session: bool,
+        in_transaction: Option<bool>,
+        session_database: Option<SessionDatabase>,
+    ) {
+        // Asked before the transaction is followed, which forgets what was open.
+        let maybe_done = lost_session && self.may_be_done(tab, sql);
+        let result = result.map_err(|failure| match maybe_done && failure.no_answer {
+            true => Box::new(Failure::unknown(sql.clone(), &failure.said.to_string())),
+            false => failure,
+        });
+        // Before the rest: a lost session puts the tab back in the database from
+        // the settings, and `session_database` can know better.
+        self.follow_transaction(tab, sql, result.is_ok(), lost_session, in_transaction);
+        self.query_done(tab, sql, result, session_database);
     }
 }
 

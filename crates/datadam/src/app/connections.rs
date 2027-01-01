@@ -4,6 +4,8 @@
 use super::late::maybe_edited;
 use super::navigator::Change;
 use super::*;
+use crate::worker::NoPassword;
+use datadam_core::domain::ForeignKey;
 
 pub fn password_prompt_id() -> Id {
     Id::from("password-prompt")
@@ -579,7 +581,7 @@ impl App {
 
     /// Whether the app would read SQL in another dialect than the server that
     /// answered: its type was changed while it was connecting.
-    pub(super) fn speaks_another_dialect(&self, id: ConnId, info: &ServerInfo) -> bool {
+    fn speaks_another_dialect(&self, id: ConnId, info: &ServerInfo) -> bool {
         self.config
             .get(id)
             .is_some_and(|cfg| cfg.driver.dialect() != info.flavor.dialect())
@@ -735,7 +737,7 @@ impl App {
         self.folds.retain(|n, _| other(n));
     }
 
-    pub(super) fn refuse_dialect(&mut self, id: ConnId, info: &ServerInfo) {
+    fn refuse_dialect(&mut self, id: ConnId, info: &ServerInfo) {
         let name = self.conn_name(id);
         let set_to = self.config.get(id).map_or("", |c| c.driver.label());
         let reason = format!(
@@ -749,5 +751,116 @@ impl App {
     fn refuse_connection(&mut self, id: ConnId, reason: String) {
         self.not_connected(id, reason);
         self.disconnect(id);
+    }
+
+    pub(super) fn foreign_keys_loaded(
+        &mut self,
+        conn: ConnId,
+        round: u64,
+        database: String,
+        result: Result<Vec<ForeignKey>, String>,
+    ) {
+        if let Err(e) = &result {
+            self.log(format!("Loading foreign keys of {database} failed: {e}"));
+        }
+        if let Some(state) = self.conns.get_mut(&conn)
+            && state.round == round
+        {
+            state.fks.loaded(database, result);
+        }
+    }
+
+    /// What a connect gave, when [`Self::connect_answered`] lets it be used.
+    pub(super) fn connect_ended(&mut self, id: ConnId, result: Result<ServerInfo, String>) {
+        match result {
+            Ok(info) if self.speaks_another_dialect(id, &info) => self.refuse_dialect(id, &info),
+            Ok(info) => self.connected(id, info),
+            Err(e) => self.connect_failed(id, e),
+        }
+    }
+
+    fn connected(&mut self, id: ConnId, info: ServerInfo) {
+        let name = self.conn_name(id);
+        self.log(format!("Connected to {name} ({})", info.label()));
+        if let Some(cfg) = self.config.get(id)
+            && cfg.driver != info.flavor
+        {
+            let msg = format!(
+                "Note: {name} is configured as {} but the server is {}",
+                cfg.driver.label(),
+                info.flavor.label()
+            );
+            self.log(msg);
+        }
+        self.toast(
+            ToastKind::Success,
+            "Connected",
+            format!("{name} · {}", info.label()),
+        );
+        let now = self.motion.now;
+        let state = self.conns.entry(id).or_default();
+        state.set_status(ConnStatus::Connected(info), now);
+        state.set_databases(Load::Loading);
+        self.send(Request::ListDatabases(id));
+        if self.is_leaving() {
+            // What waits would still change something on the server, and
+            // nobody would see how it ends.
+            self.fail_waiting(id, ABOUT_TO_CLOSE);
+        }
+        let state = self.conns.entry(id).or_default();
+        for req in std::mem::take(&mut state.pending) {
+            self.send(req);
+        }
+        self.load_names_for_tabs(id);
+    }
+
+    fn connect_failed(&mut self, id: ConnId, e: String) {
+        let name = self.conn_name(id);
+        self.log(format!("Connecting to {name} failed: {e}"));
+        self.toast(
+            ToastKind::Error,
+            format!("Could not connect to {name}"),
+            e.clone(),
+        );
+        self.animate(900);
+        self.hold_view(&Node::Conn(id), Change::Arrives);
+        let now = self.motion.now;
+        let state = self.conns.entry(id).or_default();
+        state.set_status(ConnStatus::Failed(e.clone()), now);
+        self.fail_waiting(id, &e);
+    }
+
+    pub(super) fn password_needed(&mut self, id: ConnId, error: NoPassword) {
+        self.hold_view(&Node::Conn(id), Change::Replaced);
+        let reason = error.to_string();
+        let now = self.motion.now;
+        let state = self.conns.entry(id).or_default();
+        state.set_status(ConnStatus::Disconnected, now);
+        if error.is_certain() {
+            self.set_password_lost(id, true);
+        }
+        let asked = self.ask_password(
+            id,
+            format!("{reason}. The password is kept for this session only."),
+            error.is_certain(),
+        );
+        self.log(if asked {
+            format!("{reason}; asking for the password")
+        } else {
+            format!("{}: {reason}", self.conn_name(id))
+        });
+    }
+
+    pub(super) fn test_ended(&mut self, result: Result<ServerInfo, String>) {
+        // Without a test that runs, it is about what the fields were
+        // before a URL filled them in.
+        let testing = |d: &&mut ConnectionDialog| matches!(d.test, TestState::Running);
+        if let Some(dialog) = self.dialog.as_mut().filter(testing) {
+            dialog.test = match result {
+                Ok(info) => TestState::Ok(info.label()),
+                Err(e) => TestState::Failed(e),
+            };
+            self.show_dialog_result();
+        }
     }
 }

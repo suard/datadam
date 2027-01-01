@@ -319,4 +319,68 @@ impl App {
             _ => None,
         }
     }
+
+    pub(super) fn databases_loaded(&mut self, id: ConnId, result: Result<Vec<String>, String>) {
+        if self.config.get(id).is_none() {
+            return;
+        }
+        if let Err(e) = &result {
+            self.log(format!("Loading databases failed: {e}"));
+            self.toast(ToastKind::Error, "Loading databases failed", e.clone());
+        }
+        match result {
+            Ok(names) => {
+                self.list_arrives(Node::Conn(id), |app| {
+                    let state = app.conns.entry(id).or_default();
+                    state.set_databases(Load::Ready(names));
+                    app.keep_open(&Node::Conn(id));
+                });
+                self.load_open_databases(id);
+            }
+            Err(e) => {
+                self.hold_view(&Node::Conn(id), Change::Arrives);
+                let now = self.motion.now;
+                let state = self.conns.entry(id).or_default();
+                state.set_databases(Load::Failed(e));
+                state.databases_failed = Some(now);
+                self.animate(600);
+            }
+        }
+        self.refresh_completion(id);
+    }
+
+    pub(super) fn tables_loaded(
+        &mut self,
+        id: ConnId,
+        db: String,
+        result: Result<Vec<TableInfo>, String>,
+    ) {
+        if self.config.get(id).is_none() {
+            return;
+        }
+        if let Err(e) = &result {
+            self.log(format!("Loading tables of {db} failed: {e}"));
+            self.toast(
+                ToastKind::Error,
+                format!("Loading tables of {db} failed"),
+                e.clone(),
+            );
+        }
+        match result {
+            Ok(tables) => self.list_arrives(Node::Db(id, db.clone()), |app| {
+                app.filter_list(id, &db, &tables);
+                let state = app.conns.entry(id).or_default();
+                state.tables.insert(db.clone(), Load::Ready(tables));
+                app.keep_open(&Node::Db(id, db));
+            }),
+            Err(e) => {
+                self.hold_view(&Node::Db(id, db.clone()), Change::Arrives);
+                let now = self.motion.now;
+                let state = self.conns.entry(id).or_default();
+                state.tables_failed.insert(db.clone(), now);
+                state.tables.insert(db, Load::Failed(e));
+                self.animate(600);
+            }
+        }
+    }
 }
