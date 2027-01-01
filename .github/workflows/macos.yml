@@ -34,11 +34,19 @@ jobs:
           DATADAM_TEST_WALKS: "80"
         run: cargo test --workspace --locked --test random_walk
       # Here the limit is not the 4 ms of our own computers: this Mac is slower,
-      # and others use it too. It still finds what has become many times slower.
+      # and others use it too. What others do is over at the second or third
+      # attempt; what has become slow is not.
       - name: Time limit
         env:
           DATADAM_TEST_LIMIT_MS: "12"
-        run: cargo test --release -p datadam --locked --test budget -- --ignored --nocapture
+        run: |
+          for attempt in 1 2 3; do
+            echo "Attempt $attempt"
+            if cargo test --release -p datadam --locked --test budget -- --ignored --nocapture; then
+              exit 0
+            fi
+          done
+          exit 1
       # On Linux, in ci.yml, it does not see the code that is only for macOS.
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

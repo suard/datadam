@@ -536,7 +536,7 @@ fn the_workflows_know_each_other() {
         "- name: Random walk\n",
         "run: cargo test --workspace --locked --test random_walk\n",
         "- name: Time limit\n",
-        "run: cargo test --release -p datadam --locked --test budget -- --ignored --nocapture\n",
+        "if cargo test --release -p datadam --locked --test budget -- --ignored --nocapture; then\n",
     ] {
         assert!(mac.contains(line), "{line}");
     }
