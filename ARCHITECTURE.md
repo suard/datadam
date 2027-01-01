@@ -194,6 +194,28 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 - Which font has a rare sign, such as most of the Chinese ones above U+20000, is looked up in
   all fonts of the computer the first time it is shown. A screen full of new ones takes seconds.
 
+### The form of a topic
+
+A topic of the app is one file in `crates/datadam/src/app/`, or a folder once it has a view of its
+own. `app/large_copy/` is the small example, `app/updates.rs` the larger one. A new topic has this form;
+an older one gets it when there is work in it, not before.
+
+- **Messages**: an enum of its own. `Message` has one variant for it, such as
+  `LargeCopy(LargeCopyMessage)`, and `handle` one arm. What belongs to a tab has the tab in it:
+  `Relations(TabId, RelationsMessage)`.
+- **State**: one field in `App`, with a type of the topic. A field in that is private or
+  `pub(super)`, unless a view or a test reads it.
+- **Answers of the worker**: the arm in `app/responses.rs` is one call to a method in the topic.
+- **View**: `view.rs` in its folder. `ui/` keeps what more topics use, such as `ui/question.rs`.
+- **Imports**: `use super::*` for the types of the app. What else it needs it imports itself, so
+  the shared list in `app/mod.rs` does not grow.
+- **Another topic**: call its method on `App`, and do not send yourself a message for it. Reading
+  its state is fine, changing its fields is not. A view may send a message of another topic.
+
+Where the order is the rule, it stays in one place with a line for each topic: `escape`,
+`modal_open`, the layers in `ui::view`, the steps after `handle` in `update`, `fail_waiting` and
+`disconnected`.
+
 ## Where does my change go?
 
 | I want to… | Put it in |
@@ -205,7 +227,7 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 | do I/O or other blocking work for the app | a `Request` and its `Response` in `datadam-worker` |
 | sort, copy, export or compare rows, or anything else that takes longer with more rows | a job in `jobs.rs` of `datadam-worker` ([how](#adding-a-job)); what is needed in every frame is worked out when the `Rows` are made |
 | change what is on screen | `crates/datadam/src/ui/`; for a list that can be long `ui/in_view.rs` |
-| react to a click or key | the topic module in `crates/datadam/src/app/` |
+| react to a click or key | the topic module in `crates/datadam/src/app/` ([its form](#the-form-of-a-topic)) |
 | change when Datadam checks, downloads, installs or restarts for an update | `usecase/update.rs` in `datadam-core` |
 | add or change a tooltip | `crates/datadam/src/ui/tip.rs`, through `App::pane_tips` or `App::dialog_tips`; never the one of iced |
 | change the strip, the Help menu or the restart | `ui/updates.rs` and `app/updates.rs` in `crates/datadam/src/` |

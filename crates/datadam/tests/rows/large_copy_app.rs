@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use crate::window::Window;
 use datadam::app::{
-    Action, App, Clause, ClauseEdit, ConnStatus, LargeCopy, Message, PendingDiscard,
+    Action, App, Clause, ClauseEdit, ConnStatus, LargeCopy, LargeCopyMessage, Message,
+    PendingDiscard,
 };
 use datadam::ui::export_dialog::{ExportMessage, Scope};
 use datadam::worker::{Response, TabId};
@@ -163,7 +164,7 @@ fn with_a_filter_it_is_at_most_that_many() {
     // Only typed: the copy is still of the whole table.
     let _ = app.update(Message::CopyResult(tab));
     assert!(!app.large_copy.as_ref().unwrap().filtered);
-    let _ = app.update(Message::CancelLargeCopy);
+    let _ = app.update(Message::LargeCopy(LargeCopyMessage::Cancel));
 
     let _ = app.update(Message::Do(Action::ReloadData(tab)));
     let sql = "SELECT * FROM `shop`.`orders` WHERE id > 5 LIMIT 200";
@@ -215,7 +216,9 @@ fn enter_and_escape_cancel_until_tab_moves_the_focus() {
         assert_eq!(copies(&window.app, tab), agrees, "{button}");
     }
     let (mut window, tab) = asking();
-    let _ = window.app.update(Message::ConfirmLargeCopy);
+    let _ = window
+        .app
+        .update(Message::LargeCopy(LargeCopyMessage::Confirm));
     assert_eq!(finish(&mut window.app, tab), "Copied to clipboard");
 }
 
@@ -299,7 +302,9 @@ fn the_answer_is_only_for_what_was_asked() {
     let (mut window, tab) = asking();
     let _ = window.app.update(Message::Do(Action::CloseTab(tab)));
     assert!(window.app.large_copy.is_none(), "the tab is gone");
-    let _ = window.app.update(Message::ConfirmLargeCopy);
+    let _ = window
+        .app
+        .update(Message::LargeCopy(LargeCopyMessage::Confirm));
 
     // Another filter was still on its way.
     let (mut window, tab) = asking();
@@ -307,7 +312,9 @@ fn the_answer_is_only_for_what_was_asked() {
     let other = "SELECT * FROM `shop`.`orders` WHERE id > 5 LIMIT 200";
     answer(&mut window.app, tab, other, 200);
     assert!(window.app.large_copy.is_none(), "other rows");
-    let _ = window.app.update(Message::ConfirmLargeCopy);
+    let _ = window
+        .app
+        .update(Message::LargeCopy(LargeCopyMessage::Confirm));
     assert!(!copies(&window.app, tab));
 
     // Another tab in front changes nothing about it.
@@ -321,7 +328,9 @@ fn the_answer_is_only_for_what_was_asked() {
         table: "other".into(),
     }));
     let other = window.app.active_tab.unwrap();
-    let _ = window.app.update(Message::ConfirmLargeCopy);
+    let _ = window
+        .app
+        .update(Message::LargeCopy(LargeCopyMessage::Confirm));
     assert!(copies(&window.app, tab));
     assert!(copies(&window.app, other), "that one only loads");
 }

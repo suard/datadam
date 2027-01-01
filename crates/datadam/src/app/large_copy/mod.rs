@@ -4,10 +4,17 @@
 use super::*;
 
 mod view;
-pub(crate) use view::confirm_large_copy;
+pub(crate) use view::view;
 
 /// With more rows than this Datadam asks first.
 const LARGE: u64 = 100_000;
+
+#[derive(Debug, Clone)]
+pub enum LargeCopyMessage {
+    /// Go ahead.
+    Confirm,
+    Cancel,
+}
 
 /// A copy that the user is asked about, in `App::large_copy`.
 #[derive(Clone, Debug)]
@@ -69,16 +76,14 @@ impl App {
         }
     }
 
-    pub(super) fn large_copy_confirmed(&mut self) -> Task<Message> {
-        match self.large_copy.take() {
-            Some(asked) if asked.from_dialog => self.export_chosen(ExportMessage::Copy),
-            Some(asked) => self.copy_all_rows(asked.tab),
-            None => Task::none(),
+    pub(super) fn large_copy_message(&mut self, message: LargeCopyMessage) -> Task<Message> {
+        let asked = self.large_copy.take();
+        match (message, asked) {
+            (LargeCopyMessage::Confirm, Some(asked)) if asked.from_dialog => {
+                self.export_chosen(ExportMessage::Copy)
+            }
+            (LargeCopyMessage::Confirm, Some(asked)) => self.copy_all_rows(asked.tab),
+            (LargeCopyMessage::Confirm, None) | (LargeCopyMessage::Cancel, _) => Task::none(),
         }
-    }
-
-    pub(super) fn large_copy_cancelled(&mut self) -> Task<Message> {
-        self.large_copy = None;
-        Task::none()
     }
 }

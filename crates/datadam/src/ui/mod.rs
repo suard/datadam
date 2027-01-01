@@ -53,7 +53,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill, Point, Vector};
 
-use crate::app::large_copy::confirm_large_copy;
+use crate::app::large_copy;
 use crate::app::{
     Action, ActivePane, App, FillTarget, MainPane, Menu, Message, OpenMenu, PendingDiscard,
     PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
@@ -138,7 +138,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         layers = layers.push(modal(password_prompt(prompt), shown));
     }
     if let Some(asked) = &app.large_copy {
-        layers = layers.push(modal(confirm_large_copy(app, asked), 1.0));
+        layers = layers.push(modal(large_copy::view(app, asked), 1.0));
     }
     if let Some(run) = &app.confirm_run {
         let shown = app.motion.progress(Some(run.asked), 220);
