@@ -12,6 +12,8 @@ use crate::window::{Window, app_with, run, wait_for};
 fn log(lines: impl IntoIterator<Item = String>) -> Window {
     let mut app = app_with(datadam_core::testing::ports());
     app.motion.enabled = false;
+    // At its first message the app can log a line of its own, on a Mac.
+    let _ = app.update(Message::CloseMenu);
     app.log = lines.into_iter().collect();
     app.log_view.logged = app.log.len() as u64;
     Window::new(app, (1000.0, 700.0))
