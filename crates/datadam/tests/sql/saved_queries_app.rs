@@ -1243,6 +1243,28 @@ async fn long_names_and_lists_fit_in_the_smallest_window() {
     }
 }
 
+#[tokio::test]
+async fn the_window_draws_the_same_for_any_number_of_queries() {
+    let mut drawn = Vec::new();
+    for count in [30, 2_000] {
+        let (mut app, conn, queries) = app_on(DriverKind::MariaDb);
+        let first = add_query(&queries, conn, "Orders", None);
+        {
+            let mut all = queries.saved.lock().unwrap();
+            let query = all[0].clone();
+            all.extend((1..count).map(|i| SavedQuery {
+                id: first + i,
+                opened: i,
+                sql: "SELECT 1\n".repeat(1_000),
+                ..query.clone()
+            }));
+        }
+        tell(&mut app, Query::Find).await;
+        drawn.push(Window::new(app, SIZE).texts().len());
+    }
+    assert_eq!(drawn[0], drawn[1]);
+}
+
 // ---------------------------------------------------------------------------
 // Opening
 // ---------------------------------------------------------------------------

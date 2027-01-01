@@ -107,6 +107,23 @@ yet, see [Known limitations](limitations.md).
     saving changes to it that need a new connection, or quitting with an open transaction
     asks first (and rolls back).
     Row edits in the data viewer are committed right away, outside the tab's transaction.
+- **Saved queries**: a shortcut to a query on its connection.
+  - `Cmd/Ctrl+S` in an SQL tab, or *SQL > Save query*, saves the whole text of the tab under a name,
+    for the connection and the database of the tab. Press it again to save what you changed.
+    `Cmd/Ctrl+Shift+S` saves it as another query. The tab has the name of its query, and a dot while
+    the text or the database is not as it was saved.
+  - `Cmd/Ctrl+O`, or *SQL > Saved queries…*, finds one again, from anywhere. Type a part of the name,
+    the connection or the database; the one you opened last is on top. `Enter` opens it in an SQL tab
+    on its own connection, and connects when that is needed. **Opening never runs it.**
+  - `Cmd/Ctrl+Enter` in that window opens it on another connection that you choose. The query keeps its
+    own: saving there changes the text only.
+  - In the same window you rename and delete queries, also when their connection is not open.
+  - Only SQL that reads can be saved, by the same check as *Read only*, and at most 1 MB of it.
+  - Closing a tab or Datadam asks about changes that are not saved. When the query was changed or
+    deleted in another window, saving asks what to do.
+  - Deleting a connection asks whether to keep its queries. Those that you keep open on another
+    connection, and saving one there makes that its connection.
+  - They are in `queries.json`, next to `connections.json`. Only your account can read that file.
 - **Errors that point at the mistake**: when the server refuses your SQL, Datadam shows what kind of
   mistake it is and marks it in the SQL, with a tip for common ones such as `==`, a comma too many, a
   misspelled keyword or a quote that is not closed. Copy gives all that the server said.

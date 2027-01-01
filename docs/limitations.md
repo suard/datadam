@@ -1,6 +1,6 @@
 # Known limitations
 
-What Datadam cannot do yet, and what to know when you use it with PostgreSQL.
+What Datadam cannot do yet, and what to know about saved queries and PostgreSQL.
 
 ## Not there yet
 
@@ -11,6 +11,15 @@ What Datadam cannot do yet, and what to know when you use it with PostgreSQL.
 - [ ] Query history, and keeping open tabs between sessions.
 - [ ] More navigator nodes: routines, triggers, events, users.
 - [ ] Extra drivers: SQLite.
+
+## Saved queries
+
+- `queries.json` is not encrypted. What you type in a query, such as an email address in a `WHERE`, can be
+  read there by who can read your files, and in a backup of them.
+- Two windows of Datadam can have the same saved queries open: neither loses one. That does not go for
+  the connections: the window that saves last decides what is in `connections.json`. A query for a
+  connection that is gone that way says "not found", and opens on another connection.
+- The check that a query only reads does not see what a function of your own does.
 
 ## PostgreSQL
 

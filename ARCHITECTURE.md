@@ -12,7 +12,7 @@ add a crate, a dependency or a new kind of I/O.
 - `datadam-mysql`: `Database` and `Connector` for MySQL and MariaDB.
 - `datadam-postgres`: `Database` and `Connector` for PostgreSQL.
 - `datadam-infra`: `SecretStore` (OS keychain, and on macOS a file of
-  encrypted passwords), `ConfigStore` and `SettingsStore` (JSON files),
+  encrypted passwords), `ConfigStore`, `SettingsStore` and `QueryStore` (JSON files),
   `ReleaseSource` and `Installer` (updating Datadam itself), `ExportFiles`
   (exports, each in a temporary file until it is whole, and compressed when the
   name ends in `.gz`), and `LicenseFile` (the licenses in the app, which another
@@ -244,6 +244,7 @@ Where the order is the rule, it stays in one place with a line for each topic: `
 | change how SQL is quoted, split or guarded | `domain/dialect.rs` and `domain/sql/` in `datadam-core`, for each `Dialect`: `lexer.rs` reads the tokens, `split.rs` finds the statements, `guard.rs` says what is a write or has no `WHERE`, `transactions.rs` and `changes.rs` what a statement does; `domain/script.rs` keeps the answers per statement |
 | change what is refused or asked before a run | `usecase/run.rs` in `datadam-core`; when that is decided, and what can happen meanwhile, is in `app/query.rs` |
 | change what happens to an answer that comes late | `app/late.rs` in `crates/datadam/src/` ([how](#answers-that-come-late)) |
+| change the saved queries | what a change does, what may be saved and how one is found is `usecase/saved_queries.rs` in `datadam-core`; the file and its lock are `query_file.rs` in `datadam-infra`; the windows, the tabs and the questions are `app/saved_queries/` in `crates/datadam/src/`. Opening one never sends a request to run it |
 | change what the row editor shows or saves | `ui/row_editor.rs`, and `ui/row_field.rs` for one value, in `crates/datadam/src/`; which columns are written is in `usecase/rows.rs` in `datadam-core` |
 | put text in an editor, or change how an edit or undo does | `ui/fill.rs` and `app/edit_history.rs` in `crates/datadam/src/` |
 | change what the SQL editor and the `WHERE` and `ORDER BY` fields suggest | `usecase/complete/` in `datadam-core`; the popup is `app/completion.rs` and `ui/completion.rs` in `crates/datadam/src/` |
