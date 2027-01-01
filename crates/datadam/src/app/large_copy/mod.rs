@@ -3,6 +3,9 @@
 
 use super::*;
 
+mod view;
+pub(crate) use view::confirm_large_copy;
+
 /// With more rows than this Datadam asks first.
 const LARGE: u64 = 100_000;
 

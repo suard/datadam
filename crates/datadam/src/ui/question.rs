@@ -10,7 +10,7 @@ pub(super) const QUESTION_PADDING: f32 = 16.0;
 
 /// A question before data changes. What does not fit in the window scrolls, so
 /// the buttons are always in view.
-pub(super) fn question<'a>(
+pub(crate) fn question<'a>(
     app: &App,
     body: Element<'a, Message>,
     buttons: Element<'a, Message>,
@@ -29,7 +29,7 @@ pub(super) fn question<'a>(
 
 /// "`before` database.table on **name** (server)." in a question that is this
 /// wide. In parts, so that a long one does not take the room of the others.
-pub(super) fn on_table<'a>(
+pub(crate) fn on_table<'a>(
     app: &App,
     tab: &Tab,
     mut before: Vec<Text<'a>>,

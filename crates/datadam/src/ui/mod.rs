@@ -25,7 +25,7 @@ pub mod navigator;
 pub mod pane_click;
 pub mod place;
 pub mod query_error;
-mod question;
+pub(crate) mod question;
 pub mod results;
 pub mod row_editor;
 mod row_field;
@@ -53,9 +53,10 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill, Point, Vector};
 
+use crate::app::large_copy::confirm_large_copy;
 use crate::app::{
-    Action, ActivePane, App, FillTarget, LargeCopy, MainPane, Menu, Message, OpenMenu,
-    PendingDiscard, PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
+    Action, ActivePane, App, FillTarget, MainPane, Menu, Message, OpenMenu, PendingDiscard,
+    PendingRun, TOAST_EXIT_MS, ThemeChoice, Toast,
 };
 use crate::ui::driver_icon::driver_icon;
 use crate::ui::question::{QUESTION_PADDING, caution_note, on_table, question};
@@ -460,49 +461,6 @@ fn statement_list<'a>(statements: &'a [String]) -> Element<'a, Message> {
         .width(Fill)
         .style(style::pane)
         .into()
-}
-
-/// Asks before all rows of a very large table go to the clipboard.
-fn confirm_large_copy<'a>(app: &'a App, asked: &LargeCopy) -> Element<'a, Message> {
-    const WIDTH: f32 = 560.0;
-    let rows = format::thousands(asked.rows);
-    let rows = match asked.filtered {
-        true => format!("Up to about {rows} rows of"),
-        false => format!("About {rows} rows of"),
-    };
-    let sentence = app
-        .tab(asked.tab)
-        .map(|tab| on_table(app, tab, vec![text(rows)], WIDTH));
-    let body = column![
-        text("Copy all rows?")
-            .size(style::size::TITLE)
-            .font(style::BOLD),
-        sentence,
-        text(
-            "They all go through the memory of this computer to the clipboard. \
-             Export… to a file is lighter."
-        ),
-    ]
-    .spacing(10);
-    let buttons = row![
-        space().width(Fill),
-        focus::button(
-            button("Copy all")
-                .style(style::primary)
-                .on_press(Message::ConfirmLargeCopy),
-            Some(Message::ConfirmLargeCopy),
-        ),
-        // Enter by habit must not fill the memory.
-        focus::default_button(
-            button("Cancel")
-                .style(style::secondary)
-                .on_press(Message::CancelLargeCopy),
-            Message::CancelLargeCopy,
-        ),
-    ]
-    .spacing(8);
-    let dialog = question(app, body.into(), buttons.into(), WIDTH);
-    focus::question(dialog, app.questions_asked)
 }
 
 /// Asks before closing a tab, disconnecting, deleting or changing a connection,

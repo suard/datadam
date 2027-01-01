@@ -86,7 +86,7 @@ mod filter;
 mod grid;
 mod history;
 mod keys;
-mod large_copy;
+pub(crate) mod large_copy;
 mod late;
 mod leaving;
 mod message;
