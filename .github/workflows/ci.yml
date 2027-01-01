@@ -1,5 +1,6 @@
 # Tests every push on Linux. The tests that need macOS run before each release, in
-# macos.yml, except the two that need DATADAM_TEST_UPDATE: no workflow sets it.
+# macos.yml, with a long random walk and the time limit of the UI thread. The two
+# that need DATADAM_TEST_UPDATE do not: no workflow sets it.
 name: CI
 
 on:
@@ -44,3 +45,19 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+
+  # On real servers. In "test" these skip themselves, here that is a failure.
+  servers:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test on MariaDB, MySQL and PostgreSQL
+        run: scripts/test-servers.sh

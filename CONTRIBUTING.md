@@ -31,50 +31,42 @@ is somewhere else, and `--uninstall` to remove both files again.
 ## Testing
 
 ```bash
-cargo test --workspace
+scripts/test.sh           # all tests, in less than half the time of `cargo test --workspace`
 cargo clippy --workspace --all-targets
 cargo check --workspace   # as users get it: the other two also build what is only for tests
 ```
 
-The tests of the release workflows need `bash` and `jq`.
+`scripts/test.sh` runs the same tests as `cargo test --workspace`, but six test programs at a time.
+It needs `bash`, as the tests of the release workflows do; those need `jq` too.
 
-GitHub runs the format check and all of these on Linux at every push (`ci.yml`); the tests that
-need macOS run there before each release (`macos.yml`), except the two that are skipped without
-`DATADAM_TEST_UPDATE`: a whole update (see below) and starting the app again after one.
+GitHub runs the format check and all of these on Linux at every push (`ci.yml`), and the tests on
+real servers. The tests that need macOS run there before each release (`macos.yml`), with a longer
+random walk and the time limit of the UI thread. Two tests never run there, as they are skipped
+without `DATADAM_TEST_UPDATE`: a whole update (see below) and starting the app again after one.
 
-Integration tests against real servers (skipped without `DATADAM_TEST_PORT` or, for
-PostgreSQL, `DATADAM_TEST_PG_PORT`):
+The tests on real servers are skipped without one. This starts MariaDB, MySQL and PostgreSQL in
+Docker, runs them all, and removes the servers again:
 
 ```bash
-docker run -d --name dd-mariadb -e MARIADB_ROOT_PASSWORD=secret -p 3307:3306 mariadb:11
-docker run -d --name dd-mysql   -e MYSQL_ROOT_PASSWORD=secret   -p 3308:3306 mysql:8.4
-DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
-DATADAM_TEST_PORT=3308 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
-# The app itself, when the server closes the session of a tab: also on both ports.
-DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test idle_session_app
-# What a second run must not do, in the app: also with the two PostgreSQL variables below.
-DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test run_again_app
-# What the app says of a change when the connection breaks: with the same variables.
-DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test unknown_outcome_app
-# That the server stops too when an export is stopped: with the same variables.
-DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam --test stop_export_app
-# One test needs a second server, and a first one with a socket path that is free on your computer
-# (`docker run … mysql:8.4 --socket=/tmp/dd-test-a.sock`): set DATADAM_TEST_OTHER_PORT for it too.
+scripts/test-servers.sh
+```
 
+To run one of them on a server of your own, set `DATADAM_TEST_PORT` or, for PostgreSQL,
+`DATADAM_TEST_PG_PORT`:
+
+```bash
+docker run -d --name dd-mariadb -e MARIADB_ROOT_PASSWORD=secret -p 127.0.0.1:3307:3306 mariadb:11
+DATADAM_TEST_PORT=3307 DATADAM_TEST_PASSWORD=secret cargo test -p datadam-mysql --test mysql_integration
 docker run -d --name dd-postgres -e POSTGRES_PASSWORD=secret -p 127.0.0.1:5433:5432 postgres:17
 DATADAM_TEST_PG_PORT=5433 DATADAM_TEST_PG_PASSWORD=secret cargo test -p datadam-postgres --test postgres_integration
 ```
 
-`DATADAM_TEST_PG_HOST`, `_USER` and `_DATABASE` are read too. The TLS test needs a server with a
-self-signed certificate, and `DATADAM_TEST_PG_TLS=1`:
-
-```bash
-openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost -keyout server.key -out server.crt
-docker cp server.key dd-postgres:/var/lib/postgresql/data/
-docker cp server.crt dd-postgres:/var/lib/postgresql/data/
-docker exec dd-postgres sh -c 'cd /var/lib/postgresql/data && chown postgres server.* && chmod 600 server.key'
-docker exec dd-postgres psql -U postgres -c 'ALTER SYSTEM SET ssl = on' -c 'SELECT pg_reload_conf()'
-```
+`_HOST` and `_USER` are read too, and for PostgreSQL `_DATABASE`, where the tests begin. Each run
+makes databases of its own, called `datadam_<number>_…`, so several can use one server at the same
+time. They go at the end. Two tests need more, and `scripts/test-servers.sh` shows how:
+`DATADAM_TEST_OTHER_PORT` is a second MySQL or MariaDB server, and `DATADAM_TEST_PG_TLS=1` says that
+the PostgreSQL server has a certificate. With `DATADAM_TEST_NO_SKIP=1` a test that would be skipped
+fails.
 
 Round trip through the real OS keychain (writes and removes a temporary entry):
 
