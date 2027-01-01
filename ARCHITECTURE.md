@@ -202,7 +202,7 @@ These take longer than 4 ms, and are not in `tests/budget.rs`.
 | add a field or type the whole app shares | `datadam-core/src/domain/` |
 | ask the database something new | a method on `Database` in `ports.rs`, implemented in `datadam-mysql` and `datadam-postgres`, faked in `testing.rs` |
 | talk to a new outside system | a new port in `ports.rs`, an adapter in `datadam-infra` (or a new crate), wired in `main.rs` |
-| do I/O or other blocking work for the app | a `Request` and its `Response` in `datadam-worker` |
+| do I/O or other blocking work for the app | a `Request` and its `Response` in `message.rs` of `datadam-worker`, and what it does in `handle.rs`; the sessions of the tabs are in `sessions.rs` |
 | sort, copy, export or compare rows, or anything else that takes longer with more rows | a job in `jobs.rs` of `datadam-worker` ([how](#adding-a-job)); what is needed in every frame is worked out when the `Rows` are made |
 | change what is on screen | `crates/datadam/src/ui/`; for a list that can be long `ui/in_view.rs` |
 | react to a click or key | the topic module in `crates/datadam/src/app/` |
@@ -242,7 +242,7 @@ see [vendor/README.md](vendor/README.md).
 
 - Use cases and domain: unit tests in `datadam-core`, using the in-memory fakes
   in `testing.rs` (`test-support` feature for other crates).
-- Worker: unit tests in `datadam-worker`, with the same fakes.
+- Worker: unit tests in `src/tests/` of `datadam-worker`, a file per subject, with the same fakes.
 - Adapters: tests in their own crate. Those that need a database server or the real keychain are skipped
   unless their environment variables are set (see [Testing](CONTRIBUTING.md#testing)). The macOS
   keychain calls are tested on a temporary keychain. Those for updating always run, with a local server and temporary folders, and
