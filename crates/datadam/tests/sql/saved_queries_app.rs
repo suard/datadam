@@ -1678,3 +1678,20 @@ async fn a_shortcut_that_is_held_types_nothing_when_cmd_is_let_go_first() {
     }
     assert_eq!(typed(&window), "oo");
 }
+
+#[tokio::test]
+async fn what_is_chosen_while_the_list_is_read_again_stays_chosen() {
+    let (window, ..) = finding().await;
+    let mut app = window.app;
+    settle(&mut app, find(Find::Rename)).await;
+    settle(&mut app, find(Find::RenameTo("a2".into()))).await;
+    // The answer to the rename is there, and that with the list not yet.
+    let save = app.update(find(Find::SaveRename));
+    let lists: Vec<_> = answers(save).into_iter().map(|m| app.update(m)).collect();
+    assert_eq!(chosen(&app), "a");
+    settle(&mut app, find(Find::Move(FindStep::Down))).await;
+    assert_eq!(chosen(&app), "b");
+    settle_task(&mut app, Task::batch(lists)).await;
+    assert_eq!(names(&app), ["a2", "b", "c"]);
+    assert_eq!(chosen(&app), "b");
+}

@@ -123,8 +123,6 @@ pub struct Finding {
     number: u64,
     pub queries: Load<Arc<Vec<SavedQuery>>>,
     pub list: Choices,
-    /// The query to choose once the list is read again.
-    keep: Option<QueryId>,
     /// Enter was pressed before the list was there; with `true` to open it on
     /// another connection.
     enter: Option<bool>,
@@ -178,7 +176,6 @@ impl App {
             number,
             queries: Load::Loading,
             list: Choices::default(),
-            keep: None,
             enter: None,
             doing: Doing::Finding,
             opened: self.motion.now,
@@ -222,8 +219,10 @@ impl App {
             Ok(queries) => Load::Ready(queries),
             Err(e) => Load::Failed(e),
         };
+        // As it is now: it can be another one than when the list was asked for.
+        let chosen = finding.chosen().map(|query| query.id);
         let old = std::mem::replace(&mut finding.queries, queries);
-        let (keep, enter) = (finding.keep.take(), finding.enter.take());
+        let enter = finding.enter.take();
         let error = match &finding.queries {
             Load::Failed(e) => Some(format!("The saved queries could not be read: {e}")),
             _ => None,
@@ -232,7 +231,7 @@ impl App {
         if let Some(error) = error {
             self.log(error);
         }
-        self.find_queries(keep);
+        self.find_queries(chosen);
         match enter {
             Some(false) => self.open_chosen(),
             Some(true) => self.choose_elsewhere(None),
@@ -534,7 +533,6 @@ impl App {
         let number = self.list_queries();
         if let Some(finding) = &mut self.queries.finding {
             finding.number = number;
-            finding.keep = finding.chosen().map(|query| query.id);
         }
     }
 
