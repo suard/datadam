@@ -3,6 +3,46 @@
 use super::*;
 use crate::ui::format::{count, plural, thousands};
 
+/// Scroll position of a result grid, so only the visible rows get drawn.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GridScroll {
+    pub x: f32,
+    pub y: f32,
+    pub height: f32,
+    pub width: f32,
+}
+
+/// A block of selected cells: from where it started to where it ends now,
+/// as (row, column) of the shown (possibly sorted) result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridSelection {
+    pub anchor: (usize, usize),
+    pub focus: (usize, usize),
+    /// The mouse button is still down: entering a cell moves the focus.
+    pub dragging: bool,
+}
+
+impl GridSelection {
+    pub fn block(&self) -> Block {
+        Block::spanning(self.anchor, self.focus)
+    }
+}
+
+/// Next step when a column header is clicked: ascending → descending → off.
+fn next_sort(current: Option<Sort>, column: usize) -> Option<Sort> {
+    match current {
+        Some(s) if s.column == column && !s.descending => Some(Sort {
+            column,
+            descending: true,
+        }),
+        Some(s) if s.column == column => None,
+        _ => Some(Sort {
+            column,
+            descending: false,
+        }),
+    }
+}
+
 pub fn grid_header_id(tab: TabId) -> Id {
     Id::from(format!("grid-header-{tab}"))
 }
@@ -429,5 +469,49 @@ impl App {
     pub(super) fn active_query_mut(&mut self) -> Option<&mut QueryState> {
         let id = self.active_tab?;
         self.tab_mut(id)?.kind.query_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    pub(super) fn selection_block_any_direction() {
+        let sel = GridSelection {
+            anchor: (5, 3),
+            focus: (1, 1),
+            dragging: false,
+        };
+        assert_eq!(
+            sel.block(),
+            Block {
+                rows: 1..6,
+                cols: 1..4
+            }
+        );
+    }
+
+    #[test]
+    pub(super) fn header_click_cycles_ascending_descending_off() {
+        let asc = Some(Sort {
+            column: 1,
+            descending: false,
+        });
+        let desc = Some(Sort {
+            column: 1,
+            descending: true,
+        });
+        assert_eq!(next_sort(None, 1), asc);
+        assert_eq!(next_sort(asc, 1), desc);
+        assert_eq!(next_sort(desc, 1), None);
+        // Another column starts over at ascending.
+        assert_eq!(
+            next_sort(desc, 2),
+            Some(Sort {
+                column: 2,
+                descending: false
+            })
+        );
     }
 }

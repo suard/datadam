@@ -5,6 +5,20 @@
 use super::late::maybe_committed;
 use super::*;
 
+/// Something that would drop open transactions, waiting for "Roll back".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingDiscard {
+    CloseTab(TabId),
+    Disconnect(ConnId),
+    /// Deleting the connection, which closes its tabs.
+    Delete(ConnId),
+    /// Saving the connection dialog, when the changes need a new session.
+    Save(ConnId),
+    Quit,
+    /// Restarting into a new version.
+    Restart,
+}
+
 impl App {
     /// SQL tabs with an open transaction that `what` would roll back.
     pub fn open_transactions(&self, what: PendingDiscard) -> Vec<TabId> {
